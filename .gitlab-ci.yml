@@ -176,6 +176,8 @@ test:unit:
   script:
     - ulimit -n "$(ulimit -Hn)"
     - echo "open-file limit $(ulimit -n)"
+    - git fetch --quiet --depth=1 origin master:refs/remotes/origin/master
+    - export MNEMOS_REQUIRE_MASTER_REF=1
     - pytest tests/
         --tb=short
         --ignore=tests/test_live_e2e.py

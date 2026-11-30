@@ -4,6 +4,12 @@ All notable changes to MNEMOS are documented here.
 
 ## Unreleased
 
+## 7.3.4 — 2026-11-30
+
+### Fixed
+
+- **Federation journal on MariaDB** — startup provisioning no longer creates the first-pass update trigger with a reference to a column that MariaDB nodes do not have, which MariaDB 12.3 rejects when the trigger is created. 7.3.3 carried that regression for MariaDB nodes; PostgreSQL, Oracle, SQLite and MySQL nodes were not affected. A test now checks every statement issued for a dedicated-embeddings node.
+
 ## 7.3.3 — 2026-11-30
 
 ### Fixed

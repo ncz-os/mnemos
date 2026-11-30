@@ -1751,6 +1751,9 @@ async def _ensure_mysql_federation_journal(conn: Any, *, separate_embeddings: bo
     directory = Path(__file__).resolve().parents[1] / "db_migrations" / "migrations_mysql"
     sql = (directory / "0062_federation_journal.sql").read_text()
     if separate_embeddings:
+        # MariaDB validates trigger bodies when they are created, so the 0062
+        # update trigger must not mention a column memories does not have.
+        sql = sql.replace(" OR NOT (OLD.embedding <=> NEW.embedding)", "")
         # MariaDB applies migrations_mysql/0072 only through this provisioning
         # path (the ordered MariaDB runner ships 0074 instead), so the
         # event_kind column and its index must be created inline -- before the

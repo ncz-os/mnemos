@@ -1,0 +1,34 @@
+#!/bin/sh
+# Bare-repo update hook: keep one shipping line.
+#   1. A v* tag must point at a commit that master already contains.
+#   2. master may only move to a commit that contains every existing v* tag.
+#   3. master and v* tags are never deleted or force-moved.
+# Never rewrites history; it only refuses. Install: see docs/RELEASE-PLAN.md.
+ref="$1"; old="$2"; new="$3"
+zero=0000000000000000000000000000000000000000
+MASTER=refs/heads/master
+case "$ref" in
+  refs/tags/v[0-9]*)
+    [ "$old" != "$zero" ] && { echo "release-guard: tag ${ref#refs/tags/} already exists; tags are immutable" >&2; exit 1; }
+    [ "$new" = "$zero" ] && { echo "release-guard: deleting release tags is not allowed" >&2; exit 1; }
+    tgt=$(git rev-parse "$new^{commit}") || exit 1
+    if git rev-parse -q --verify "$MASTER" >/dev/null && ! git merge-base --is-ancestor "$tgt" "$MASTER"; then
+      echo "release-guard: ${ref#refs/tags/} -> $tgt is not contained in master. Merge the release line into master first (docs/RELEASE-PLAN.md)." >&2
+      exit 1
+    fi ;;
+  "$MASTER")
+    [ "$new" = "$zero" ] && { echo "release-guard: deleting master is not allowed" >&2; exit 1; }
+    if [ "$old" != "$zero" ] && ! git merge-base --is-ancestor "$old" "$new"; then
+      echo "release-guard: non-fast-forward update of master refused" >&2; exit 1
+    fi
+    missing=""
+    for t in $(git for-each-ref --format='%(refname)' 'refs/tags/v[0-9]*'); do
+      c=$(git rev-parse "$t^{commit}" 2>/dev/null) || continue
+      git merge-base --is-ancestor "$c" "$new" || missing="$missing ${t#refs/tags/}"
+    done
+    if [ -n "$missing" ]; then
+      echo "release-guard: master update does not contain release tag(s):$missing. Merge the release line first (docs/RELEASE-PLAN.md)." >&2
+      exit 1
+    fi ;;
+esac
+exit 0
