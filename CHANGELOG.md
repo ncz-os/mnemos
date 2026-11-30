@@ -4,6 +4,12 @@ All notable changes to MNEMOS are documented here.
 
 ## Unreleased
 
+## 7.3.3 — 2026-11-30
+
+### Fixed
+
+- **Federation journal on MariaDB** — nodes that keep vectors in the `memory_embeddings` table now get the final journal trigger shape from both the startup provisioning path and migration 0074. The update trigger no longer references a column MariaDB does not have, the `event_kind` column and index are created before the triggers that use them, and explicit vector writes are journaled by triggers on `memory_embeddings`. Provisioning is safe to repeat.
+
 ## 7.3.2 — 2026-11-28
 
 ### Fixed

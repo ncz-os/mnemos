@@ -1571,6 +1571,13 @@ class MariadbBackend(MysqlBackend):
                 )
                 await _ensure_mysql_oauth_schema(conn)
                 await _ensure_mysql_webhook_schema(conn)
+                # separate_embeddings=True: MariaDB keeps vectors in the
+                # memory_embeddings join table, not on memories -- the update
+                # trigger must not compare OLD.embedding/NEW.embedding (that
+                # column does not exist here), and explicit vector mutations
+                # are journaled by the memory_embeddings triggers appended by
+                # the shared helper (migrations_mariadb/0074 keeps the same
+                # shape on file for ordered migration runners).
                 await _ensure_mysql_federation_journal(conn, separate_embeddings=True)
                 await _ensure_mysql_federation_replica_health(conn)
                 await _ensure_mysql_columns(

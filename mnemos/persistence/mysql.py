@@ -1733,21 +1733,57 @@ _INIT_DDLS = [
 
 
 async def _ensure_mysql_federation_journal(conn: Any, *, separate_embeddings: bool = False) -> None:
+    """Provision the federation journal tables and triggers inline.
+
+    MySQL nodes replay 0062 then 0068 (the narrowed update trigger); MariaDB
+    nodes (``separate_embeddings=True``) keep vectors in the
+    ``memory_embeddings`` join table, so ``memories`` has no ``embedding``
+    column and the final trigger shape comes from
+    ``migrations_mariadb/0072`` with that one comparison removed -- applied
+    here together with the ``event_kind`` column/index and the shared
+    ``memory_embeddings`` trigger helper.
+
+    Every statement is replay-safe (``IF NOT EXISTS`` / ``DROP TRIGGER IF
+    EXISTS``). The inline 0072 ALTER uses MariaDB's ``ADD COLUMN IF NOT
+    EXISTS`` (supported since 10.1.5), so replaying it on an
+    already-provisioned node is a no-op rather than a swallowed error.
+    """
     directory = Path(__file__).resolve().parents[1] / "db_migrations" / "migrations_mysql"
     sql = (directory / "0062_federation_journal.sql").read_text()
     if separate_embeddings:
-        sql = sql.replace(" OR NOT (OLD.embedding <=> NEW.embedding)", "")
-    # F-4: 0068 re-creates fed_journal_update with the narrowed predicate
-    # (no subcategory/updated/source_*). It is replayed here, after 0062,
-    # rather than relying on an ordered migration runner -- this provisioning
-    # path is the one every MySQL/MariaDB node actually takes.
-    narrowed = (directory / "0068_federation_journal_narrow_trigger.sql").read_text()
-    # 0068 rebuilds the trigger from scratch, so it must honour the same
-    # separate_embeddings strip as 0062 -- otherwise replaying it silently
-    # restores the embedding comparison on a dedicated-embeddings table.
-    if separate_embeddings:
-        narrowed = narrowed.replace(" OR NOT (OLD.embedding <=> NEW.embedding)", "")
-    sql += narrowed
+        # MariaDB applies migrations_mysql/0072 only through this provisioning
+        # path (the ordered MariaDB runner ships 0074 instead), so the
+        # event_kind column and its index must be created inline -- before the
+        # triggers below that read and write them. The full 0072 shape (all
+        # three triggers) is applied so the journal carries one consistent
+        # event_kind on every write path; the ALTER inside 0072 is dropped
+        # here because it was just applied inline, and the embedding comparison
+        # is removed (memories has no such column on MariaDB). IF NOT EXISTS
+        # makes replay safe on MariaDB (supported since 10.1.5) without
+        # swallowing 1060/1061.
+        sql += (
+            "ALTER TABLE federation_changes ADD COLUMN IF NOT EXISTS event_kind VARCHAR(16) DEFAULT 'content';\n"
+            "CREATE INDEX IF NOT EXISTS idx_fed_changes_memory_event ON federation_changes(memory_id, event_id);\n"
+        )
+        metadata_only = (
+            Path(__file__).resolve().parents[1] / "db_migrations" / "migrations_mariadb"
+            / "0072_federation_journal_metadata_only.sql"
+        ).read_text()
+        metadata_only = metadata_only.replace(
+            "ALTER TABLE federation_changes ADD COLUMN event_kind VARCHAR(16) DEFAULT 'content';\n", ""
+        )
+        metadata_only = metadata_only.replace(" OR NOT (OLD.embedding <=> NEW.embedding)", "")
+        # The 0072 column list includes embedding (it fires on vector writes
+        # on MySQL); MariaDB has no such column, so drop it from the scope.
+        metadata_only = metadata_only.replace(",embedding,", ",")
+        sql += metadata_only
+    else:
+        # F-4: 0068 re-creates fed_journal_update with the narrowed predicate
+        # (no subcategory/updated/source_*). It is replayed here, after 0062,
+        # rather than relying on an ordered migration runner -- this
+        # provisioning path is the one every MySQL/MariaDB node actually takes.
+        narrowed = (directory / "0068_federation_journal_narrow_trigger.sql").read_text()
+        sql += narrowed
     if separate_embeddings:
         sql += (directory.parent / "mariadb_helpers" / "federation_journal_mariadb_embeddings.sql").read_text()
     async with conn.cursor() as cursor:
@@ -1756,7 +1792,12 @@ async def _ensure_mysql_federation_journal(conn: Any, *, separate_embeddings: bo
             try:
                 await cursor.execute(statement)
             except Exception as exc:
+                # 1061: duplicate index (replay of 0062 / the inline index);
+                # 1060: duplicate column (replay of the inline 0072 ALTER on
+                # an already-provisioned node).
                 if _mysql_errno(exc) == 1061 and "CREATE INDEX" in statement.upper():
+                    continue
+                if _mysql_errno(exc) == 1060 and "ALTER TABLE" in statement.upper():
                     continue
                 raise
 

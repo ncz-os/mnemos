@@ -236,13 +236,15 @@ def test_sqlite_migration_is_registered():
 
 
 def test_mysql_provisioning_strips_embedding_from_the_narrowed_trigger():
-    """0068 rebuilds the trigger, so it must honour ``separate_embeddings``.
+    """The provisioning path must never emit an embedding comparison for
+    ``separate_embeddings=True`` nodes.
 
-    0062 is patched to drop the embedding comparison on a dedicated-embeddings
-    table; 0068 is replayed afterwards and re-creates ``fed_journal_update``
-    from the file, so an unpatched 0068 silently restores the comparison and
-    the journal starts firing on embedding-only writes again. Drives the real
-    provisioning function with a recording cursor.
+    MySQL nodes (``separate_embeddings=False``) apply 0062 then 0068, both of
+    which compare ``OLD.embedding``. MariaDB nodes (``separate_embeddings=True``)
+    apply 0062 (embedding comparison stripped) then 0072 (embedding comparison
+    and column removed), so the final trigger body must reference
+    ``OLD.embedding`` nowhere. Drives the real provisioning function with a
+    recording cursor and checks the emitted ``fed_journal_update`` DDL.
     """
     import asyncio
 
@@ -271,11 +273,15 @@ def test_mysql_provisioning_strips_embedding_from_the_narrowed_trigger():
     def _trigger_bodies(separate_embeddings: bool) -> str:
         conn = _Conn()
         asyncio.run(mysql._ensure_mysql_federation_journal(conn, separate_embeddings=separate_embeddings))
-        return " ".join(s for s in conn.statements if "fed_journal_update" in s)
+        # Only check the FINAL update trigger (the last one emitted), since
+        # earlier triggers (e.g. 0062) are replaced by later ones (0068/0072).
+        updates = [s for s in conn.statements if "CREATE TRIGGER fed_journal_update" in s]
+        return updates[-1] if updates else ""
 
     assert "OLD.embedding" in _trigger_bodies(separate_embeddings=False)
     assert "OLD.embedding" not in _trigger_bodies(separate_embeddings=True), (
-        "the narrowed trigger restored the embedding comparison on a dedicated-embeddings table"
+        "the final trigger shape still compares the embedding column on a "
+        "dedicated-embeddings table"
     )
 
 
