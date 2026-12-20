@@ -48,8 +48,8 @@ Schema migrations: `0004_oauth_providers`, `0005_oauth_identities`,
 The OAuth discovery document and the authorization-code endpoints used by
 connectors (`/.well-known/oauth-authorization-server`,
 `/.well-known/oauth-protected-resource`, `/oauth/authorize`, `/oauth/token`,
-`/oauth/register`) are served by the MCP edge (`mnemos serve mcp-http`) on
-port 5004, not by the REST API on 5002 — see the next section.
+`/oauth/register`) are served by the MCP edge (`mnemos serve mcp-http`; the
+examples here start it on port 5004), not by the REST API on 5002 — see the next section.
 
 ---
 
@@ -66,7 +66,9 @@ To enable remote connectors (ChatGPT, Codex, etc.):
 3. Set `MNEMOS_OAUTH_ADMIN_PASSPHRASE`.
 4. Start the server with `mnemos serve mcp-http`.
 
-`mnemos serve mcp-http` listens on **port 5004** by default. That single
+`mnemos serve mcp-http` listens on port 5003 unless you pass `--port`; the
+examples in this guide, the tunnel manager and the bare module use
+**port 5004**, so start it with `mnemos serve mcp-http --port 5004`. That single
 process serves both the MCP transport (`/sse`, `/mcp`, `/messages/`) and the
 OAuth endpoints the connector needs (`/.well-known/oauth-authorization-server`,
 `/.well-known/oauth-protected-resource`, `/oauth/authorize`, `/oauth/token`,
