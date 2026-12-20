@@ -19,7 +19,7 @@ Code:
 ## Install
 
 ```bash
-python -m pip install 'mnemos-core[docling]'
+python -m pip install -e '.[docling]'  # from the MNEMOS checkout
 ```
 
 The extra (`pyproject.toml`) pulls `docling>=2.5.0`, `docling-core>=2.0.0`, and

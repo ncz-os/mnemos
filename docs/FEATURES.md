@@ -30,7 +30,7 @@ Pages referenced from the table, so a reader can go straight to them:
 
 | Page | Covers |
 |---|---|
-| [README.md](../README.md) | Install, MCP connect, integrations, persistence overview |
+| [README.md](../README.md) | Quick start, storage and feature overview |
 | [docs/INSTALL.md](INSTALL.md) | Module/extra matrix, backends, DSNs |
 | [docs/SPECIFICATION.md](SPECIFICATION.md) | Data model, invariants, REST and MCP surface |
 | [API_DOCUMENTATION.md](../API_DOCUMENTATION.md) | Core REST endpoints with examples |
@@ -39,6 +39,9 @@ Pages referenced from the table, so a reader can go straight to them:
 | [docs/COMPRESSION.md](COMPRESSION.md) | MOIRAI compression |
 | [docs/GRAEAE_FEATURES.md](GRAEAE_FEATURES.md) | GRAEAE reasoning bus |
 | [docs/PANTHEON.md](PANTHEON.md) | PANTHEON LLM facade |
+| [docs/PINAKES.md](PINAKES.md) | Compilation, review, agent packs and scheduled upkeep |
+| [docs/RECALL_RECEIPTS.md](RECALL_RECEIPTS.md) | Signed search results |
+| [docs/federation-sleeping-peers.md](federation-sleeping-peers.md) | Retry behavior for sleeping peers |
 | [docs/KRONOS.md](KRONOS.md) | KRONOS recall observability |
 | [docs/AUDIT_CHAIN.md](AUDIT_CHAIN.md) | Signed audit chain |
 | [docs/BACKEND_PARITY.md](BACKEND_PARITY.md) | Per-backend capability matrix |
@@ -138,12 +141,12 @@ Pages referenced from the table, so a reader can go straight to them:
 | Feature | Purpose | Status | Source | Documented in |
 |---|---|---|---|---|
 | Container image | Single multi-arch enterprise image with all drivers | stable | `Dockerfile.enterprise`, `Dockerfile.everything`, `Dockerfile.core` | README.md, docs/INSTALL.md |
-| Deployment profiles | `server`, `edge`, `dev` extras bundles | stable | `pyproject.toml`, `mnemos/cli/main.py` | docs/INSTALL.md |
+| Deployment profiles | `server`, `edge`, `dev` runtime settings | stable | `pyproject.toml`, `mnemos/cli/main.py` | docs/INSTALL.md |
 | Generic backup scaffolding | Per-host rsync plus `pg_dump` push, central retention, off-site copy | stable | `mnemos/tools/backup/` | mnemos/tools/backup/README.md |
-| Model sync unit | Daily catalog refresh from the model registry | stable | `deploy/pythia/` | docs/DEPLOY_PYTHIA.md |
+| Production deployment | Versioned enterprise image with runtime database selection | stable | `Dockerfile.enterprise` | [Production guide](DEPLOY_PRODUCTION.md) |
 | GRAEAE OAuth shim | Small HTTP shim in front of CLI inference routes | stable | `deploy/graeae-oauth-shim/` | deploy/graeae-oauth-shim/README.md |
 | PANTHEON gateway cutover | Worker-pool launch artifacts for the public gateway | optional | `deploy/pantheon/` | deploy/pantheon/README.md |
-| Compose deployment | Compose file for a containerized API node | stable | `deploy/docker-compose.mnemos-api.yml` | docs/DEPLOY_PYTHIA.md |
+| Compose deployment | Compose file for a containerized API node | stable | `deploy/docker-compose.mnemos-api.yml` | [Production guide](DEPLOY_PRODUCTION.md) |
 | HA automation | Patroni + etcd + HAProxy configuration artifacts | optional | `docs/HA_AUTOMATION.md` | docs/HA_AUTOMATION.md |
 | Observability stack | Prometheus metrics and Grafana dashboards | optional | `mnemos/core/observability.py`, `docs/observability/` | docs/OBSERVABILITY.md |
 | Systemd unit | Run the API under systemd | stable | `mnemos.service` | docs/OPERATIONS.md |
@@ -192,9 +195,6 @@ These are implemented and reachable, and have no page beyond this table:
 
 ## Related pages
 
-These pages are owned by other tracks. They are named here by their target
-path and are not linked until they exist on `master`:
-
-- `docs/CHARON.md` — CHARON portability subsystem.
-- `docs/DOCLING.md` — Docling document conversion.
-- `docs/REMOTE_ACCESS.md` — remote MCP access.
+- [CHARON](CHARON.md) covers portability.
+- [Docling](DOCLING.md) covers document conversion.
+- [Remote access](REMOTE_ACCESS.md) covers remote MCP connections.

@@ -1,13 +1,9 @@
 # MNEMOS Install Guide
 
-MNEMOS ships as a memory kernel (`mnemos-core`) plus a set of **separate,
-optional subsystem distributions** that contribute to the same `mnemos.*`
-PEP 420 namespace and are **runtime-gated** — if a subsystem isn't installed,
-its routes/MCP tools are simply not mounted (and return HTTP 503 with the exact
-install command, never an import crash).
-
-There are two ways to deploy: **pre-built container images** (turnkey) or
-**`pip install`** (compose your own). Pick one.
+Choose the enterprise container or install `mnemos-core` from source with
+pip. CHARON and STYX ship in core. GRAEAE, KNEMON and PANTHEON are
+separate distributions included in the container. See the
+[production guide](DEPLOY_PRODUCTION.md) for upgrades and rollback.
 
 ---
 
@@ -28,21 +24,17 @@ packages. See `.github/workflows/release-images.yml` and
 `ghcr.io/ncz-os/mnemos-core` packages were last published at 6.2.5 and are
 removed from the registry; `ghcr.io/ncz-os/mnemos-enterprise` is the only image.
 
-> **Db2 is the only amd64 restriction.** The published manifest is a real
-> multi-arch OCI index (verified: `7.0.0` resolves to `linux/amd64` and
-> `linux/arm64`), and Oracle/MySQL/MariaDB work on both. `ibm_db` has no
-> reliable arm64 wheel, so Db2 support is present on the amd64 layer only.
-> Other arches (Power/`ppc64le`, LinuxONE/`s390x`) are available on request
-> with sponsor-provided build + CI resources, because the native drivers need
-> validation on that hardware.
+> The image supports amd64 and arm64. Only the amd64 build includes Db2.
 
 > **STIPHOS has no container image.** It is pip-only (`mnemos-stiphos`) and
 > runs as its own service on its own port; see the pip section below.
 
-### Run the everything image (SQLite, zero config)
+### Run the enterprise image with SQLite
 
 ```bash
-docker run --rm -p 5002:5002 -v mnemos-data:/data ghcr.io/ncz-os/mnemos-enterprise:8.0.2
+docker run --rm -p 127.0.0.1:5002:5002 -v mnemos-data:/data \
+  -e MNEMOS_DATABASE_DSN=sqlite:////data/mnemos.db \
+  ghcr.io/ncz-os/mnemos-enterprise:8.0.2
 # → http://localhost:5002/health
 ```
 
@@ -52,46 +44,38 @@ The backend is chosen by `MNEMOS_DATABASE_DSN` at runtime — no rebuild:
 
 ```bash
 # PostgreSQL + pgvector
-docker run -p 5002:5002 \
-  -e MNEMOS_DATABASE_DSN='postgres://user:pass@host:5432/mnemos' \
+docker run -p 127.0.0.1:5002:5002 \
+  -e MNEMOS_DATABASE_DSN='postgres://user:pass@db.example.com:5432/mnemos' \
   ghcr.io/ncz-os/mnemos-enterprise:8.0.2
 
 # Oracle Database 26ai (thin mode — no extra driver install needed)
-docker run -p 5002:5002 \
-  -e MNEMOS_DATABASE_DSN='oracle://MNEMOS:pass@host:1521/ORCLPDB1' \
+docker run -p 127.0.0.1:5002:5002 \
+  -e MNEMOS_DATABASE_DSN='oracle://MNEMOS:pass@db.example.com:1521/ORCLPDB1' \
   ghcr.io/ncz-os/mnemos-enterprise:8.0.2
 
 # IBM Db2 — amd64 layer only (the ibm_db driver has no arm64 wheel)
-docker run -p 5002:5002 \
-  -e MNEMOS_DATABASE_DSN='db2://MNEMOS:pass@host:50000/MNEMOS' \
+docker run -p 127.0.0.1:5002:5002 \
+  -e MNEMOS_DATABASE_DSN='db2://MNEMOS:pass@db.example.com:50000/MNEMOS' \
   ghcr.io/ncz-os/mnemos-enterprise:latest
 
 # MariaDB 11.7+ — native vector search in the FREE Community edition
 # (VEC_DISTANCE_COSINE + HNSW VECTOR INDEX; no extension needed). Uses the
 # aiomysql driver (enterprise image). The default open-source / self-hosted
 # vector backend for the MySQL family.
-docker run -p 5002:5002 \
-  -e MNEMOS_DATABASE_DSN='mariadb://mnemos:pass@host:3306/mnemos' \
+docker run -p 127.0.0.1:5002:5002 \
+  -e MNEMOS_DATABASE_DSN='mariadb://mnemos:pass@db.example.com:3306/mnemos' \
   ghcr.io/ncz-os/mnemos-enterprise:latest
 
 # MySQL 9.0+ — VECTOR_DISTANCE ships only in Enterprise/HeatWave (NOT
 # Community; verified absent through 9.3). For open-source MySQL-family
 # vector search, use MariaDB above.
-docker run -p 5002:5002 \
-  -e MNEMOS_DATABASE_DSN='mysql://mnemos:pass@host:3306/mnemos' \
+docker run -p 127.0.0.1:5002:5002 \
+  -e MNEMOS_DATABASE_DSN='mysql://mnemos:pass@db.example.com:3306/mnemos' \
   ghcr.io/ncz-os/mnemos-enterprise:latest
 ```
 
-> **Choosing a backend.** Every backend self-provisions its full schema on
-> first connect (DSN + `MNEMOS_EMBEDDING_DIM`, no installer step). For
-> vector/semantic workloads the **recommended default is PostgreSQL +
-> pgvector** — the most mature and predictable vector store with the broadest
-> managed-service support. **MariaDB** is the best *open-source MySQL-family*
-> choice (built-in vectors, no extension, free Community edition — unlike MySQL
-> Community which has no `VECTOR_DISTANCE`), but its vector engine is new
-> (11.4/11.7+) and less battle-tested at scale than pgvector. SQLite + sqlite-vec
-> is the zero-dependency edge/dev default; Oracle 26ai and IBM Db2 12.1.5 target
-> enterprise/big-iron deployments.
+For the 8.0 test configurations, see the [storage table](../README.md#storage-tested-for-80).
+MySQL Community lacks `VECTOR_DISTANCE`. MariaDB supports native vector search.
 
 ### Read-only monitoring key
 
@@ -138,43 +122,31 @@ The HTTP/SSE service accepts signed requests from clients that implement the
 same protocol. ChatGPT's built-in connector does not sign requests and
 continues to use the documented OAuth or bearer setup.
 
-### Run the STIPHOS hive service (separate process)
-
-STIPHOS ships no container image. Install it alongside any deployment and run
-it as its own service on its own port:
-
-```bash
-pip install mnemos-stiphos
-# → http://localhost:8080/health
-```
-
----
-
 ## 2. pip install (compose your own)
 
-The PyPI/installable package is **`mnemos-core`** (there is no `mnemos-os`
-dist — `mnemos` is the *image* name, not a pip package). Subsystems are
-separate distributions pulled in via extras:
+Use a Python 3.13 or newer virtual environment. Install the base distribution
+from GitLab. Public package names alone cannot install the add-ons.
 
-```bash
-# kernel only (SQLite)
-pip install 'mnemos-core[sqlite]'
-
-# kernel + reasoning
-pip install 'mnemos-core[graeae]'
-
-# everything (matches the API layer) — installs the three add-on dists
-pip install 'mnemos-core[server]'
-
-# everything + enterprise drivers
-pip install 'mnemos-core[full,enterprise]'
+```sh
+git clone --branch v8.0.2 https://gitlab.com/ncz-os/mnemos.git
+cd mnemos
+python -m pip install -e '.[sqlite]'
 ```
 
-> **Do not use `[full]` on arm64 hosts** — `full` no longer pulls the
-> Intel-only `openvino` accelerator. Use `[server]` (which is
-> `nats,persephone,pantheon,knemon,graeae`) for an arch-neutral
-> everything install, and add accelerators per host (`[openvino]`/`[cuda]`/`[amd]`)
-> only where supported.
+For the optional reasoning and routing stack, use the commits recorded in
+[the release lock file](../.github/addons.lock.json). Run this loop from
+the checkout in a POSIX shell.
+
+```sh
+for addon in graeae knemon pantheon; do
+  revision=$(python -c 'import json,sys; print(json.load(open(".github/addons.lock.json"))[sys.argv[1]])' "$addon") || break
+  python -m pip install "git+https://gitlab.com/ncz-os/$addon.git@$revision" || break
+done
+```
+
+Add driver extras from the same checkout, for example
+`python -m pip install -e '.[mysql]'` for MySQL or MariaDB. Db2 and the
+optional OpenVINO accelerator require amd64. The `full` bundle excludes OpenVINO.
 
 ### Subsystem → distribution map
 
@@ -189,13 +161,13 @@ pip install 'mnemos-core[full,enterprise]'
 | `mysql` | `aiomysql` | MySQL 9.0+ backend (Enterprise/HeatWave for vectors) |
 | `mysql` | `aiomysql` | **MariaDB 11.7+** backend too — same `aiomysql` driver; use a `mariadb://` DSN. Vector search is in the free Community edition (no extra driver). |
 
-STIPHOS (the hive) is the standalone **`mnemos-stiphos`** distribution — it is
-NOT an extra of core and is NOT in the everything image; install/run it
-separately:
+### Run the STIPHOS hive service (separate process)
 
-```bash
-pip install 'mnemos-stiphos[mcp]'
-uvicorn mnemos.hive_mind.service:app --host 0.0.0.0 --port 8080
+Install STIPHOS separately for either deployment path.
+
+```sh
+python -m pip install 'mnemos-stiphos[mcp] @ git+https://gitlab.com/ncz-os/mnemos-stiphos.git'
+uvicorn mnemos.hive_mind.service:app --host 127.0.0.1 --port 8080
 ```
 
 ### Bundles
@@ -211,7 +183,7 @@ uvicorn mnemos.hive_mind.service:app --host 0.0.0.0 --port 8080
 ### Adding a subsystem later
 
 ```bash
-pip install 'mnemos-core[docling]'  # optional heavy document conversion
+python -m pip install -e '.[docling]'  # optional heavy document conversion
 systemctl restart mnemos
 mnemos doctor                        # reports installed extras/bundles
 ```
@@ -223,9 +195,11 @@ mnemos doctor                        # reports installed extras/bundles
 Highest precedence first:
 
 1. `MNEMOS_DATABASE_DSN` (preferred — single DSN, scheme picks the backend)
-2. Per-backend env vars: `ORACLE_DSN`, `DB2_DSN`, `PG_HOST`/`PG_DATABASE`/…
-3. `MNEMOS_PERSISTENCE_BACKEND` / `PG_BACKEND` (`postgres`|`sqlite`|`oracle`|`db2`|`mysql`|`mariadb`)
-4. `MNEMOS_PROFILE` defaults (`server` → postgres, `edge`/`dev` → sqlite)
+2. Explicit backend name (`MNEMOS_PERSISTENCE_BACKEND` or `PG_BACKEND`)
+3. `ORACLE_DSN` or `DB2_DSN`
+4. Explicit PostgreSQL connection settings
+5. Configured backend other than `auto`, then an implicit DSN scheme
+6. Profile defaults (PostgreSQL for server, SQLite for edge or dev)
 
 DSN scheme detection:
 
@@ -266,7 +240,7 @@ Pool tuning env (Oracle eng review, 2026-05-21):
 
 ### IBM Db2 12.1.5
 
-Needs the `mnemos-enterprise` image (or `pip install 'mnemos-core[db2]'` on a
+Needs the `mnemos-enterprise` image (or `python -m pip install -e '.[db2]'` on a
 host with the Db2 CLI driver). `Db2Backend` runs on Db2 Oracle Compatibility
 Mode and overrides `semantic_search` with native Db2 SQL so the DiskANN index
 engages. Vector column `VECTOR(768, FLOAT32)`; `VECTOR_DISTANCE(..., EUCLIDEAN)`
@@ -290,7 +264,7 @@ Core's CHARON MPF export is backend-agnostic and lossless for native rows:
 # 1. Export from the current backend
 mnemos export --format mpf --out /tmp/mnemos-backup.mpf.json
 # 2. Point at the new DSN (driver must be installed — enterprise image for Db2)
-export MNEMOS_DATABASE_DSN='oracle://MNEMOS:pass@host:1521/service_name'
+export MNEMOS_DATABASE_DSN='oracle://MNEMOS:pass@db.example.com:1521/service_name'
 # 3. Apply migrations on the new backend
 mnemos install --profile server
 # 4. Import
@@ -303,13 +277,13 @@ See [docs/MEMORY_EXPORT_FORMAT.md](MEMORY_EXPORT_FORMAT.md).
 
 ## Running without tokens on a trusted LAN
 
-The MCP HTTP/SSE edge (`mnemos serve mcp-http`, port 5004) uses the same
+The MCP HTTP/SSE edge (`mnemos serve mcp-http`, port 5003) uses the same
 on/off rule as the REST API, so a home or lab deployment needs no tokens and
 has none to leak.
 
 | Variable | Values | Default |
 |---|---|---|
-| `MNEMOS_AUTH_ENABLED` | `true` / `false` | profile: `server` on; `edge`, `personal`, `dev` off. Images built from `Dockerfile.core` (and so the everything/enterprise images on top of it), `Dockerfile.split` and `Dockerfile.oracle` set it to `true` |
+| `MNEMOS_AUTH_ENABLED` | `true` / `false` | profile: `server` on; `edge`, `personal`, `dev` off. Images built from `Dockerfile.core` (and so the enterprise image on top of it), `Dockerfile.split` and `Dockerfile.oracle` set it to `true` |
 | `MNEMOS_MCP_AUTH_ENABLED` | `true` / `false` (also `1`/`0`, `yes`/`no`, `on`/`off`) | unset: same as the resolved `MNEMOS_AUTH_ENABLED` |
 | `MNEMOS_MCP_TOKENS` / `MNEMOS_MCP_TOKEN` | bearer tokens | required only while MCP auth is on |
 
@@ -343,14 +317,14 @@ is required, the server refuses to start without one, and requests without a
 valid bearer get 401.
 
 Turn it on explicitly (`MNEMOS_MCP_AUTH_ENABLED=true`) before you publish
-port 5004 through a tunnel, reverse proxy or port forward. Off means anyone
+port 5003 through a tunnel, reverse proxy or port forward. Off means anyone
 who can reach the port can read and write memories. See
 [docs/REMOTE_ACCESS.md](REMOTE_ACCESS.md) for tunnel, VPN/Tailscale, and
 reverse-proxy exposure patterns.
 
 Upgrading: an `edge`/`personal`/`dev` deployment that relied on
 `MNEMOS_MCP_TOKEN(S)` while REST auth was off now runs the MCP edge without
-auth. Set `MNEMOS_MCP_AUTH_ENABLED=true` to keep the old behaviour.
+auth. Set `MNEMOS_MCP_AUTH_ENABLED=true` to keep the old behavior.
 
 ## For agents
 

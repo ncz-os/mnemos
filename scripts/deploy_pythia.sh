@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # deploy_pythia.sh: roll mnemos-api on PYTHIA to a new image tag, with backup,
-# health loop and automatic rollback. Procedure: docs/DEPLOY_PYTHIA.md.
+# health loop and automatic rollback. Procedure: docs/DEPLOY_PRODUCTION.md.
 #
 # DRY-RUN BY DEFAULT: prints every mutating command and runs only read-only
 # checks. Pass --apply to execute.

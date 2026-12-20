@@ -1,6 +1,6 @@
 # MNEMOS model_registry daily sync on PYTHIA.
 #
-# Install: see docs/DEPLOY_PYTHIA.md, "Model registry sync".
+# Install: copy to /etc/systemd/system and enable; the deployment layout is in docs/DEPLOY_PRODUCTION.md.
 #
 # mnemos-api is a ROOTFUL podman quadlet container (unit mnemos-api.service).
 # The previous unit ran `docker exec mnemos-api` as jasonperlow: Docker on

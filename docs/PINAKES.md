@@ -6,11 +6,12 @@
 > [ID_EGO_ARCHITECTURE.md](ID_EGO_ARCHITECTURE.md). This document remains the
 > record of the wiki-style substrate and its shipped verbs.
 
-**Status:** design / partial-shipped. The derived-index + cross-link-graph
-layers exist today (the `mnemos_sync` reference frontend writes them), and the
-wiki-semantic MCP verb set (section 3, P1 + P2) is shipped; the review
-lifecycle and the concept layer are planned. This doc is the feature tree and the source-of-truth for what PINAKES
-is and is not.
+**Review in 8.0.** Model compilation writes cited records in the
+`compiled` state. The wiki review lifecycle tracks pages separately.
+A draft must be verified before publication. Publication checks the
+reviewer's permissions and the confidence score. A manual edit returns
+reviewed content to draft. Writes with an outdated content hash are rejected.
+
 **Position in stack:** Above the `PersistenceBackend` (memory CRUD + KG triples +
 vector search); beside the MCP server (PINAKES adds wiki-semantic verbs there);
 below any file-aware agent or static-site renderer that consumes the corpus.
@@ -79,68 +80,67 @@ lives in the MNEMOS repo; only the capability does.
 
 ## Feature tree
 
-Legend: ✅ shipped · 🔨 in progress / partial · 📋 planned · (F) = frontend-side,
-(M) = MNEMOS-side.
+(F) marks frontend features and (M) marks MNEMOS features.
 
 ```
 PINAKES — LLM Wiki Substrate
 ├── 1. Derived index over a markdown corpus
-│   ├── 1.1 ✅ (M) Page → one memory, namespace-isolated per corpus
-│   ├── 1.2 ✅ (M) Upsert keyed by stable slug, gated on content_hash
+│   ├── 1.1 shipped (M) Page → one memory, namespace-isolated per corpus
+│   ├── 1.2 shipped (M) Upsert keyed by stable slug, gated on content_hash
 │   │         (unchanged pages cost one list call, zero writes)
-│   ├── 1.3 ✅ (M) Reconciliation: page removed from disk → memory + edges deleted
-│   ├── 1.4 ✅ (M) Transactional commit order (blank hash → edges → real hash)
+│   ├── 1.3 shipped (M) Reconciliation: page removed from disk → memory + edges deleted
+│   ├── 1.4 shipped (M) Transactional commit order (blank hash → edges → real hash)
 │   │         so a mid-flight failure forces a clean redo, never a half-synced graph
-│   └── 1.5 ✅ (F) Markdown is source-of-truth; index is fully rebuildable
+│   └── 1.5 shipped (F) Markdown is source-of-truth; index is fully rebuildable
 ├── 2. Cross-link knowledge graph
-│   ├── 2.1 ✅ (M) [[slug]] → outbound `links_to` triple
-│   ├── 2.2 ✅ (M) Backlinks DERIVED at query time (?object=slug) — no stored inverse,
+│   ├── 2.1 shipped (M) [[slug]] → outbound `links_to` triple
+│   ├── 2.2 shipped (M) Backlinks DERIVED at query time (?object=slug) — no stored inverse,
 │   │         so editing one page never drifts a neighbour's graph
-│   ├── 2.3 ✅ (M) Edge sync as a delta (add wanted, collapse dup, drop unwanted)
-│   └── 2.4 ✅ (M) Typed edges beyond `links_to` (cites, supersedes, part_of):
+│   ├── 2.3 shipped (M) Edge sync as a delta (add wanted, collapse dup, drop unwanted)
+│   └── 2.4 shipped (M) Typed edges beyond `links_to` (cites, supersedes, part_of):
 │         metadata-produced typed triples, read by the wiki verbs through the
 │         KG repository on every engine; backlinks derived the same way
 ├── 3. Wiki-semantic MCP surface  ← the current gap
-│   ├── 3.1 ✅ (M) namespace param on search_memories / list_memories,
+│   ├── 3.1 shipped (M) namespace param on search_memories / list_memories,
 │   │         fenced to the caller's scope on both transports: a non-root
 │   │         principal may name only its own namespace, root may name any,
 │   │         and a transport with no principal may name none
-│   ├── 3.2 ✅ (M) read_article(slug, namespace) — slug lookup scoped to one
+│   ├── 3.2 shipped (M) read_article(slug, namespace) — slug lookup scoped to one
 │   │         corpus; same fence, and the namespace is required
-│   ├── 3.3 ✅ (M) list_articles / search_articles (vector + FTS, scoped to corpus;
+│   ├── 3.3 shipped (M) list_articles / search_articles (vector + FTS, scoped to corpus;
 │   │         the page predicate is sent with the search, not applied after it)
-│   ├── 3.4 ✅ (M) get_concept / neighbours (KG ?subject=) + trace_lineage (?object=),
+│   ├── 3.4 shipped (M) get_concept / neighbours (KG ?subject=) + trace_lineage (?object=),
 │   │         each reported endpoint confirmed to be a page in the corpus
-│   ├── 3.5 ✅ (M) list_sources (filter by source_type; distinct sources paged)
-│   └── 3.6 ✅ (M) answer_question (cited Q&A over one corpus; grounding measured
+│   ├── 3.5 shipped (M) list_sources (filter by source_type; distinct sources paged)
+│   └── 3.6 shipped (M) answer_question (cited Q&A over one corpus; grounding measured
 │             over the citations actually returned)
 ├── 4. Ingest / compile pipeline
-│   ├── 4.1 ✅ (F) LLM page generation, single-pass + map-reduce for large sources
-│   ├── 4.2 ✅ (F) Per-page LLM one-sentence summaries (no blind char truncation)
-│   ├── 4.3 ✅ (F) Mermaid diagram generation grounded only in stated relationships
-│   ├── 4.4 ✅ (F) Source-intake connectors (pull external docs into raw/; local directory + URL shipped; git path + feed follow-up)
-│   ├── 4.5 📋 (F) Incremental compile (only recompile pages tied to a changed source)
-│   └── 4.6 📋 (F) Concept layer: synthesized concept pages above source pages,
+│   ├── 4.1 shipped (F) LLM page generation, single-pass + map-reduce for large sources
+│   ├── 4.2 shipped (F) Per-page LLM one-sentence summaries (no blind char truncation)
+│   ├── 4.3 shipped (F) Mermaid diagram generation grounded only in stated relationships
+│   ├── 4.4 shipped (F) Source-intake connectors (pull external docs into raw/; local directory + URL shipped; git path + feed follow-up)
+│   ├── 4.5 planned (F) Incremental compile (only recompile pages tied to a changed source)
+│   └── 4.6 planned (F) Concept layer: synthesized concept pages above source pages,
 │             dedup/merge across sources (the Karpathy "one article per concept")
 ├── 5. Review lifecycle
-│   ├── 5.1 🔨 (M) content_hash exists; enforce hand-edit protection on resync
+│   ├── 5.1 shipped (M) content_hash protects manual edits on resync
 │   │         (never clobber a page edited since last compile)
-│   ├── 5.2 🔨 (M) draft → verified → published states (index); a publish is
+│   ├── 5.2 shipped (M) draft → verified → published states (index); a publish is
 │   │         only accepted from verified, so the review step cannot be skipped
-│   ├── 5.3 🔨 (M) confidence score per compiled draft + threshold publish
+│   ├── 5.3 shipped (M) confidence score per compiled draft + threshold publish
 │   │         (a publish with no new score is judged on the stored one)
-│   └── 5.4 📋 rejection feedback loop (reason injected into next compile)
+│   └── 5.4 planned rejection feedback loop (reason injected into next compile)
 ├── 6. Render / consumption targets
-│   ├── 6.1 ✅ (F) Static site (mkdocs): landing page, per-page, nav collapse
-│   ├── 6.2 ✅ (F) Mind-map / graph view derived from the KG
-│   └── 6.3 ✅ (M) Agent-pack export (index + entry points for any file-aware agent):
+│   ├── 6.1 shipped (F) Static site (mkdocs): landing page, per-page, nav collapse
+│   ├── 6.2 shipped (F) Mind-map / graph view derived from the KG
+│   └── 6.3 shipped (M) Agent-pack export (index + entry points for any file-aware agent):
 │             a directory of entry files plus a hashed manifest, with REST, MCP
 │             and CLI surfaces, offline verify and a round-trip import; see
 │             [docs/design/AGENT_PACK_EXPORT.md](design/AGENT_PACK_EXPORT.md)
 └── 7. Trust / safety for external sources
-    ├── 7.1 📋 prompt-injection hardening (nonce-delimited source blocks)
-    ├── 7.2 📋 source trust-tiering + license-gated verbatim passage access
-    └── 7.3 📋 review gate before an externally-sourced page is published
+    ├── 7.1 shipped (M) retrieved text is framed as reference data
+    ├── 7.2 shipped (M) source trust tiers and reviewer attribution
+    └── 7.3 shipped (M) untrusted sources require explicit trusted reviewer approval
 ```
 
 ---
@@ -282,9 +282,9 @@ in code. The feature is off until you turn it on and name an endpoint.
 | Setting | Meaning | Default |
 |---|---|---|
 | `MNEMOS_PINAKES_COMPILE_ENABLED` | Allow the compile surfaces to call a model | off |
-| `MNEMOS_PINAKES_COMPILE_BASE_URL` | OpenAI-compatible base URL, for example `http://host:8000/v1` | none |
+| `MNEMOS_PINAKES_COMPILE_BASE_URL` | OpenAI-compatible base URL, for example `http://model.example.com:8000/v1` | none |
 | `MNEMOS_PINAKES_COMPILE_MODEL` | Model name sent to that server | none |
-| `MNEMOS_PINAKES_COMPILE_ENDPOINTS` | Pairs written as the URL, a vertical bar, then the model, separated by `;`. Compiles rotate across them and fall over to the next one when an endpoint fails; replaces the single pair above | none |
+| `MNEMOS_PINAKES_COMPILE_ENDPOINTS` | Pairs written as the URL, a vertical bar, then the model, separated by `;`. Compiles rotate across them and fail over to the next one when an endpoint fails; replaces the single pair above | none |
 | `MNEMOS_PINAKES_COMPILE_API_KEY` | Bearer key, if the server needs one | none |
 | `MNEMOS_PINAKES_COMPILE_MAX_SOURCES` | Most sources per call | 20 |
 | `MNEMOS_PINAKES_COMPILE_MAX_INPUT_CHARS` | Most source characters per call | 60000 |
@@ -317,8 +317,7 @@ default and does two things on a timer:
   them with the model configured above, a small batch at a time.
 
 **What it does not do yet.** It does not refresh a record whose sources
-changed; that is the next task to add (8.1), and until then you recompile
-those by hand. It also remembers when each task last ran only while the
+changed. Recompile those records manually. It also remembers when each task last ran only while the
 process is up: after a restart a task may run once, one window early. Run it
 in ONE API process; two would call the model for the same notes (the write is
 still protected by the record revision, so nothing is corrupted, tokens are
@@ -398,11 +397,10 @@ Every run logs one line with the task, namespace, outcome and tokens.
     namespace, memory id) stay machine-readable as stored.
     `extract_wikilinks` accepts `[[slug#part]]` and `[[slug#part|label]]` and
     discards the anchor.
-- **P3 — Review lifecycle.** 5.1 hand-edit protection (enforce the existing
-  content_hash), then 5.2 draft→verified→published.
+- **P3 — Review lifecycle.** See the review rules above.
 - **P4 — Concept layer.** 4.6 synthesized concept pages + 4.5 incremental
   compile — the Karpathy core, the largest new build.
-- **P5 — External-source trust.** Section 7, gated on P2/P3 landing.
+- **P5 — External-source trust.** See section 7.
 - **P6 — Agent-pack export (shipped).** 6.3 (V8-P10). A bounded, deterministic
   directory of compiled-record entry files plus a manifest with a content hash
   per entry and a digest over the pack, reachable from REST

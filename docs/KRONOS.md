@@ -4,11 +4,11 @@ KRONOS is the MNEMOS time-series layer for recall-pattern anomaly detection and
 recall-load forecasting. It reads the existing recall tracking surface on
 `memories`: `recall_count` and `last_recalled_at`.
 
-## Install
+## Install from the checkout
 
 ```bash
-pip install mnemos-core[kronos]       # NumPy compute path
-pip install mnemos-core[kronos-gpu]   # adds CuPy for the GPU backend
+python -m pip install -e '.[kronos]'       # NumPy compute path
+python -m pip install -e '.[kronos,kronos-gpu]'   # adds CuPy for the GPU backend
 ```
 
 `kronos` is also a member of the `ml` bundle. The GPU backend is an independent

@@ -47,42 +47,11 @@ SQLite has no LISTEN/NOTIFY. Federation workers use polling.
 SQLite has no advisory locks. The backend serializes transactions through one
 connection mutex, matching SQLite's serialized-write model.
 
-### Webhook delivery is not available on this profile
+### Webhooks and API keys
 
-`SqliteBackend.supports_webhooks` is `False`, and the API lifecycle hooks refuse
-to start the webhook delivery and NATS-trigger workers against any backend that
-does not advertise the capability. The claim/send/finalize worker is
-asyncpg-specific.
-
-The write side is complete: the SQLite schema provisions the full canonical
-`webhook_deliveries` shape described in
-[`WEBHOOK_PERSISTENCE_CONTRACT.md`](WEBHOOK_PERSISTENCE_CONTRACT.md), and
-`SqliteWebhookRepository` implements the repository surface, so subscriptions
-can be created and outbox rows are appended durably and transactionally. Nothing
-drains them. **Rows are written but never delivered on this profile.** Use
-Postgres for any deployment that depends on webhooks firing.
-
-Where the terminal-success invariant is enforced also differs: Postgres uses a
-trigger, while the SQLite profile enforces it in `mnemos.webhooks.finalize`
-because the profile does not rely on trigger functions for retry-chain safety.
-
-## What Works On This Profile, And What Does Not
-
-Two long-standing PostgreSQL-only paths were closed on `master` after the
-v7.0.0 tag, so they are **not in the published `7.0.0` artifact**; see the
-*Unreleased* section of [`CHANGELOG.md`](../CHANGELOG.md).
-
-### API keys can now be minted here
-
-Looking a key up had been backend-neutral since v6.3, but *creating* one was
-PostgreSQL-only in both the admin route and the installer, so this profile could
-authenticate with a key and never produce one. Both now go through
-`OAuthRepository`. A second, quieter bug is fixed with it: PostgreSQL has seeded
-the `default` root user since `migrations_v1_multiuser.sql` and SQLite never
-did, so `api_keys.user_id` had nothing to join against and every minted key was
-silently dropped by `lookup_api_key`'s INNER JOIN.
-`migrations_v7_0_default_user_seed_sqlite.sql` seeds that row; seeding grants
-nothing on its own.
+SQLite supports the [webhook delivery lifecycle](WEBHOOK_PERSISTENCE_CONTRACT.md).
+The backend advertises `supports_webhooks` and provides a webhook repository.
+The installer and admin route can create API keys through `OAuthRepository`.
 
 ### MPF export and import now run here
 
@@ -108,43 +77,24 @@ Round-tripping (export, restore into a second empty database, idempotent
 re-import, tenant/vault scoping, and a concurrent-write snapshot test) is
 live-tested on this profile.
 
-### Still returns 503 here
+### Repository coverage
 
-`POST`/`GET /admin/users`, the OAuth provider/identity admin routes, all five
-`/v1/webhooks` routes, `/v1/kg/*`, the version and DAG routes,
-`/v1/memories/{id}/compression-manifests`, `restore=true`,
-`POST /v1/memories/rehydrate`, and the KRONOS routes still require a PostgreSQL
-pool. The full list, and which of them are deliberate, is in
-[`KNOWN_LIMITATIONS.md`](../KNOWN_LIMITATIONS.md).
+SQLite supports memory version reads and [KRONOS](KRONOS.md) recall
+series. Check the [backend matrix](BACKEND_PARITY.md) for individual
+repository methods.
 
 ## Configuration
 
-Install the optional dependencies:
+From the GitLab checkout, install the SQLite dependencies and start the
+edge profile on loopback.
 
-```bash
-pip install 'mnemos-core[sqlite]'
+```sh
+python -m pip install -e '.[sqlite]'
+MNEMOS_SQLITE_PATH=mnemos.db mnemos serve --profile edge --host 127.0.0.1
 ```
 
-Prefer the profile flag:
-
-```bash
-mnemos serve --profile edge
-mnemos serve --profile dev
-```
-
-Select SQLite explicitly when you need to override the profile default:
-
-```bash
-MNEMOS_PERSISTENCE_BACKEND=sqlite
-MNEMOS_SQLITE_PATH=/var/lib/mnemos/mnemos.db
-```
-
-Or use URI auto-detection:
-
-```bash
-MNEMOS_PERSISTENCE_BACKEND=auto
-MNEMOS_DATABASE_URL=sqlite:////var/lib/mnemos/mnemos.db
-```
+An explicit SQLite DSN takes precedence over the profile. See
+[backend selection](INSTALL.md#backend-selection-precedence).
 
 The legacy `personal` profile name resolves to `edge`.
 

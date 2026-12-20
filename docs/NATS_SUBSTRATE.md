@@ -107,8 +107,8 @@ When `MNEMOS_NATS_AUDIT_CONSUMER_ENABLED=1`, the
 events into the `pantheon_routing_audit` table.
 
 **That worker ships in the `mnemos-pantheon` add-on distribution, not in
-mnemos-core.** Install the `pantheon` extra (`pip install mnemos-core[pantheon]`)
-to get it; startup checks `is_extra_installed("pantheon")` and logs a skip
+mnemos-core.** Follow the [GitLab installation steps](INSTALL.md).
+At startup MNEMOS checks `is_extra_installed("pantheon")` and logs a skip
 rather than failing when the add-on is absent
 (`mnemos/api/lifecycle_hooks.py:_pantheon_routing_audit_post_db_hook`). The
 `mnemos.pantheon.>` stream itself is declared by core regardless, so an

@@ -100,30 +100,18 @@ compilation and fenced in the compile prompt.
 
 ## 7. Automatic operation (CROSS-T37)
 
-Consolidation is scheduled, not on demand: a worker with per-namespace cadence,
-idle detection and a daily budget cap, off by default behind a flag, bounded
-batches, per-run rollback and a kill switch. KRONOS recall signals choose the
-namespaces and candidates. Admission goes through the lease queue (section 8)
-and never starts a run while a live lease is held.
+[Scheduled upkeep](PINAKES.md#scheduled-upkeep) is opt-in. Operators
+choose namespaces and separate intervals for discovery and compilation.
+Discovery queues a MORPHEUS run with consolidation and extraction disabled.
+Compilation selects uncited notes and observes a daily token budget.
 
 ## 8. Engine neutrality (CROSS-T35, T36)
 
-MORPHEUS and KRONOS are currently Postgres-only for historical reasons
-(PostgreSQL advisory locks for the job queue, Postgres-specific time-bucketing
-SQL), not because of a technical limit.
-
-- **KRONOS** reads bounded recall series through a repository contract and
-  buckets in Python, so results are identical across engines. A truncated
-  series is reported as such and never silently forecast.
-- **MORPHEUS** replaces the advisory lock with a lease row (owner, token,
-  expiry). The lease is a real fence: every phase transaction verifies it,
-  terminal writes are fenced in the same transaction, execution is cancelled and
-  awaited before the run is terminalised, and an expired lease surfaces for
-  operator inspection and never silently replays destructive partial work.
-- A capability is advertised only where it is served. PINAKES makes no engine
-  parity claim until these land and are verified on the engines concerned.
-  Where an engine's concurrency path cannot be verified, it keeps its existing,
-  proven mechanism.
+All six engines implement the [KRONOS](KRONOS.md) recall series and
+[MORPHEUS](MORPHEUS_JOBS.md) lease queue contracts. PostgreSQL workers
+also use a session advisory lock. The run and cluster list endpoints
+still require PostgreSQL. See [backend parity](BACKEND_PARITY.md) for
+method coverage.
 
 ## 9. Evaluation
 

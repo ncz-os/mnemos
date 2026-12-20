@@ -304,7 +304,8 @@ python -m mnemos.tools.styx verify
 It exits `1` and prints a message on standard error when it finds no
 artifacts for this host. A container deployment can run it inside the
 container with the same environment variables the service uses.
-`docs/DEPLOY_PYTHIA.md` has a worked example.
+For the [production container](DEPLOY_PRODUCTION.md), run
+`docker exec mnemos python -m mnemos.tools.styx verify` with STYX configured.
 
 ## Restore
 
@@ -398,16 +399,11 @@ the container with `podman exec`. Pass each required variable as a bare
 `rclone` destination, mount the host's `rclone.conf` into the container so
 the container's `rclone` binary can see the configured remote.
 
-`docs/DEPLOY_PYTHIA.md` documents a concrete two-destination layout and the
-one-shot `podman run` form used for a manual backup of a containerized
-instance.
-
 ## Related pages
 
 - `deploy/styx/README.md` — short deployment note: key ceremony, install
   commands, restore commands.
-- `docs/DEPLOY_PYTHIA.md` — container deployment notes, including STYX
-  recovery steps and per-destination timers.
+- [Production deployment](DEPLOY_PRODUCTION.md) covers container configuration and rollback.
 - `docs/RESTORE-DRILL.md` — import, validation, and cleanup procedure for
   restoring an export into a target instance.
 - `docs/MEMORY_EXPORT_FORMAT.md` — MIF and MPF format reference.
