@@ -1647,3 +1647,63 @@ def test_db2_nonce_reuses_oracle_dialect() -> None:
         _db2_repo(tx).retain_agent_identity_nonces(RetentionPolicy(max_age_seconds=900, batch_size=5), NOW)
     )
     assert result.table == "agent_identity_nonces"
+
+
+def test_bounded_delete_validates_identifier_before_building_sql() -> None:
+    """A retention table or order column that is not a bare identifier is refused.
+
+    The bounded delete interpolates the table name and the order column into
+    the statement text; both must be validated before the SQL is assembled so
+    a non-identifier value never reaches the text and no statement is emitted.
+    """
+
+    def _driver() -> None:
+        tx = _RecordingTransaction()
+        repo = _mysql_repo(tx)
+        try:
+            asyncio.run(
+                repo._bounded_delete_by_id(
+                    conn=tx,
+                    table="webhook_deliveries; DROP TABLE memories",
+                    where="started_at < %s",
+                    params=(),
+                    order_by="started_at",
+                    policy=RetentionPolicy(max_age_seconds=900, batch_size=4),
+                )
+            )
+        except ValueError:
+            pass
+        else:  # pragma: no cover - the assertion below reports the failure
+            raise AssertionError("expected ValueError for a non-identifier table")
+        assert tx.executed == []
+
+        tx2 = _RecordingTransaction()
+        repo2 = _mysql_repo(tx2)
+        try:
+            asyncio.run(
+                repo2._bounded_delete_by_id(
+                    conn=tx2,
+                    table="webhook_deliveries",
+                    where="started_at < %s",
+                    params=(),
+                    order_by="started_at DESC; --",
+                    policy=RetentionPolicy(max_age_seconds=900, batch_size=4),
+                )
+            )
+        except ValueError:
+            pass
+        else:  # pragma: no cover
+            raise AssertionError("expected ValueError for a non-identifier order column")
+        assert tx2.executed == []
+
+    _driver()
+
+
+def test_validated_identifier_accepts_bare_names_and_rejects_others() -> None:
+    from mnemos.persistence.retention import validated_identifier
+
+    assert validated_identifier("agent_identity_nonces") == "agent_identity_nonces"
+    assert validated_identifier("_col1") == "_col1"
+    for bad in ("", "a b", "a.b", "a'b", "a;b", "a-b", "1abc", None):
+        with pytest.raises(ValueError):
+            validated_identifier(bad)  # type: ignore[arg-type]

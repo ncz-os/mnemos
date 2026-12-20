@@ -19,10 +19,7 @@ Each feature cites the files that define it. Paths are relative to the
 repository root. When code and prose disagree, the code is the source of
 truth.
 
-Link policy: pages already on this branch are linked directly. Pages that
-belong to the CHARON, Docling, and remote-access tracks are named by their
-target path (`docs/CHARON.md`, `docs/DOCLING.md`, `docs/REMOTE_ACCESS.md`)
-and referenced in plain text rather than linked until they land.
+Link policy: pages already on this branch are linked directly.
 
 ## Documentation index
 

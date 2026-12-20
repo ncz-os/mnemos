@@ -16,37 +16,40 @@ Related pages:
 ## Built-in OAuth / OIDC login
 
 MNEMOS ships its own OpenID Connect provider. The core implementation lives in
-`mnemos/core/oauth.py`; the HTTP endpoints are in `mnemos/api/routes/oauth.py`.
+`mnemos/core/oauth.py`; the login/callback endpoints are in
+`mnemos/api/routes/oauth.py` (mounted under `/auth/oauth`) and the admin
+provider endpoints live in `mnemos/api/routes/admin.py`.
 
-Key endpoints (relative to the server root):
+Key endpoints:
 
 | Endpoint | Purpose |
 |---|---|
-| `/.well-known/oauth-authorization-server` | Discovery document (`authorization_endpoint`, `token_endpoint`, `introspection_endpoint`, `registration_endpoint`, `client_registration_endpoint`) |
-| `/oauth/authorize` | Authorization endpoint |
-| `/oauth/token` | Token endpoint |
-| `/oauth/register` | Dynamic client registration |
-| `/oauth/introspect` | Token introspection (RFC 7662) |
-| `/oauth/revoke` | Token revocation (RFC 7009) |
-| `/oauth/login` | Login page for OIDC users |
-| `/oauth/logout` | Logout endpoint |
-| `/oauth/userinfo` | User info endpoint |
-| `/admin/oauth/*` | Admin routes: provider management, client management, token management, session management, token rotation, token revocation |
+| `GET /auth/oauth/providers` | List enabled login providers (public) |
+| `GET /auth/oauth/{provider}/login` | Start an authorization-code login, redirecting to the provider |
+| `GET /auth/oauth/{provider}/callback` | Provider redirect target; exchanges code, provisions user, sets the `mnemos_session` cookie |
+| `POST /auth/oauth/logout` | Invalidate the current session (or all sessions with `all_devices=true`) |
+| `GET /auth/oauth/me` | Current-user profile |
+| `GET /admin/oauth/providers` | List configured providers (admin) |
+| `POST /admin/oauth/providers` | Create a provider (admin) |
+| `PATCH /admin/oauth/providers/{name}` | Update a provider (admin) |
+| `DELETE /admin/oauth/providers/{name}` | Delete a provider (admin) |
+| `GET /admin/oauth/identities` | List linked identities (admin) |
 
-Admin routes (`mnemos/api/routes/oauth_admin.py`) cover:
+Schema migrations: `0004_oauth_providers`, `0005_oauth_identities`,
+`0006_oauth_sessions`, `0038_oauth_sessions_consultations`, `0053_mcp_oauth`.
 
-- **Providers** — `POST /admin/oauth/providers`, `PUT /admin/oauth/providers/{provider_id}`, `DELETE /admin/oauth/providers/{provider_id}`, `POST /admin/oauth/providers/{provider_id}/rotate-secrets`
-- **Clients** — `POST /admin/oauth/clients`, `PUT /admin/oauth/clients/{client_id}`, `DELETE /admin/oauth/clients/{client_id}`
-- **Tokens / sessions / rotation / revocation** — `POST /admin/oauth/tokens/rotate`, `POST /admin/oauth/tokens/revoke`, plus session list/get endpoints
-
-Schema migrations: `0004_oauth_providers`, `0005_oauth_clients`, `0006_oauth_tokens`,
-`0038_oauth_providers`, `0053_mcp_oauth`.
-
-**Environment variables** (`mnemos/core/oauth.py`):
+**Environment variables** (`mnemos/core/config.py` `oauth` settings):
 
 - `MNEMOS_OAUTH_ISSUER` — public issuer URL, used for discovery and redirects
-- `MNEMOS_OAUTH_CLIENT_ID` — pre-configured client ID (skips dynamic registration)
-- `MNEMOS_OAUTH_ADMIN_PASSPHRASE` — admin authentication for `/admin/oauth/*`
+- `MNEMOS_OAUTH_ADMIN_PASSPHRASE` — admin authentication for the OAuth admin routes
+- `MNEMOS_OAUTH_SIGNING_KEY` — key the MCP-edge OAuth service signs tokens with
+- `MNEMOS_OAUTH_REGISTRATION_SECRET` — dynamic client-registration secret
+
+The OAuth discovery document and the authorization-code endpoints used by
+connectors (`/.well-known/oauth-authorization-server`,
+`/.well-known/oauth-protected-resource`, `/oauth/authorize`, `/oauth/token`,
+`/oauth/register`) are served by the MCP edge (`mnemos serve mcp-http`) on
+port 5004, not by the REST API on 5002 — see the next section.
 
 ---
 
@@ -79,16 +82,14 @@ through registering the connector URL, redirect URIs, and client settings.
 
 ## Tunnels
 
-MNEMOS has an admin tunnel management interface (`mnemos/api/routes/tunnels.py`):
+MNEMOS has an admin tunnel management interface (`mnemos/api/routes/tunnels.py`),
+gated behind `MNEMOS_TUNNELS_ENABLED` and root auth:
 
-- `GET /admin/tunnels` — list tunnels
-- `POST /admin/tunnels` — create tunnel
-- `GET /admin/tunnels/{tunnel_id}` — get tunnel
-- `DELETE /admin/tunnels/{tunnel_id}` — delete tunnel
-- `POST /admin/tunnels/{tunnel_id}/token` — generate token
-- `POST /admin/tunnels/{tunnel_id}/rotate-token` — rotate token
-- `POST /admin/tunnels/{tunnel_id}/pause` — pause tunnel
-- `POST /admin/tunnels/{tunnel_id}/resume` — resume tunnel
+- `POST /admin/tunnels/start` — open a tunnel and return the connector URL and token
+- `GET /admin/tunnels/status` — current tunnel status
+- `DELETE /admin/tunnels/stop` — tear the active tunnel down
+
+There is one active tunnel per process; the REST contract carries no tunnel id.
 
 The connector docs (`docs/connectors/README.md`) describe two external tunnel
 modes for remote OAuth. Every example forwards to the MCP edge on **5004**
@@ -143,7 +144,7 @@ for the graeae router. It should not be exposed via tunnel or reverse proxy.
 - Bind the server to `127.0.0.1` or a private interface; do not bind to `0.0.0.0`.
 - Terminate TLS in front (tunnel, reverse proxy, or load balancer). MNEMOS itself listens on HTTP.
 - Restrict origins: configure the tunnel or proxy to allow only the expected connector domains.
-- Rotate tokens regularly via `POST /admin/oauth/tokens/rotate`.
+- Rotate tokens by re-running the connector's OAuth flow; there is no separate token-rotation endpoint.
 - Do not publish the plain HTTP port to the internet. This applies to both the
   REST API (`5002`) and the MCP edge (`5004`); terminate TLS in a tunnel or
   proxy in front, and publish only the MCP edge (`5004`) where a connector
@@ -258,9 +259,9 @@ the hostname or certificate changes.
 | Symptom | Check |
 |---|---|
 | `Invalid OAuth issuer` in ChatGPT / Codex | `MNEMOS_OAUTH_ISSUER` is not set, or does not match the tunnel/proxy public URL. Restart with the correct URL. |
-| `redirect_uri_mismatch` | The `redirect_uri` the client sent does not match one registered for that OAuth client. Fix the client's registered `redirect_uris` (via `/admin/oauth/clients` or the connector settings) — do not change them merely because the tunnel host rotated. |
+| `redirect_uri_mismatch` | The `redirect_uri` the client sent does not match one registered for that OAuth client. Re-register the client (or fix its `redirect_uris` in the connector settings) — do not change them merely because the tunnel host rotated. |
 | Discovery endpoint returns wrong URL | The server is behind a proxy but `MNEMOS_OAUTH_ISSUER` still points to a local URL such as `http://localhost:5004`. Set it to the public HTTPS URL. |
-| `401` / `403` on MCP endpoint | `MNEMOS_MCP_AUTH_ENABLED` is `true` but the connector has no valid token, or the token is stale. Rotate via `/admin/oauth/tokens/rotate`. |
+| `401` / `403` on MCP endpoint | `MNEMOS_MCP_AUTH_ENABLED` is `true` but the connector has no valid token, or the token is stale. Re-authorize the connector to get a fresh token. |
 | Tunnel drops connections | The tunnel process died or the free-tier URL expired. Restart the tunnel and update `MNEMOS_OAUTH_ISSUER`. |
 | Server unreachable over VPN | The VPN tunnel is not up, or the server is bound to loopback only. Check `curl http://localhost:5004/healthz` on the server host (the MCP edge; `http://localhost:5002/health` for the REST API). |
 

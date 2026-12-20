@@ -789,6 +789,66 @@ def install_structured_logging(
     _STRUCTLOG_INSTALLED = True
 
 
+# ─── Recall token accounting (roadmap 8.1 — measurement only) ──────────────
+#
+# One counter pair per source type records the estimated prompt tokens a
+# recall call returned and how many items contributed them, and a third
+# counter tracks calls whose result a token budget truncated. Labels are
+# fixed (source — raw|compiled|compressed; truncated — true|false): no memory
+# content, query text, id or namespace ever becomes a label, and no
+# caller-supplied value can either (the recorder coerces an unknown source
+# to "other").
+if _PROMETHEUS_AVAILABLE:
+    RECALL_TOKENS_TOTAL = Counter(
+        "mnemos_recall_tokens_total",
+        "Estimated prompt tokens returned by recall calls, by source type.",
+        ["source"],
+    )
+    RECALL_ITEMS_TOTAL = Counter(
+        "mnemos_recall_items_total",
+        "Items returned by recall calls, by source type.",
+        ["source"],
+    )
+    RECALL_CALLS_TOTAL = Counter(
+        "mnemos_recall_calls_total",
+        "Recall calls measured, by whether a token budget truncated the result.",
+        ["truncated"],
+    )
+else:  # pragma: no cover
+    RECALL_TOKENS_TOTAL = None
+    RECALL_ITEMS_TOTAL = None
+    RECALL_CALLS_TOTAL = None
+
+
+def note_recall_tokens(
+    *,
+    total_tokens: int,
+    tokens_raw: int,
+    tokens_compiled: int,
+    tokens_compressed: int,
+    count_raw: int,
+    count_compiled: int,
+    count_compressed: int,
+    truncated: bool,
+    source: str,
+) -> None:
+    """Increment the recall token counters for one recorded recall call.
+
+    Called by :mod:`mnemos.core.recall_accounting` right after it stores a
+    sample; a no-op when ``prometheus_client`` is not installed. Only the
+    numeric accounting is passed in — no text reaches this function.
+    """
+    if not _PROMETHEUS_AVAILABLE:
+        return
+    RECALL_TOKENS_TOTAL.labels(source="raw").inc(int(tokens_raw))
+    RECALL_TOKENS_TOTAL.labels(source="compiled").inc(int(tokens_compiled))
+    RECALL_TOKENS_TOTAL.labels(source="compressed").inc(int(tokens_compressed))
+    RECALL_ITEMS_TOTAL.labels(source="raw").inc(int(count_raw))
+    RECALL_ITEMS_TOTAL.labels(source="compiled").inc(int(count_compiled))
+    RECALL_ITEMS_TOTAL.labels(source="compressed").inc(int(count_compressed))
+    RECALL_CALLS_TOTAL.labels(truncated="true" if truncated else "false").inc(1)
+
+
 __all__ = [
     "REQUEST_ID_HEADER",
     "RequestIDMiddleware",
@@ -801,4 +861,8 @@ __all__ = [
     "metrics_router",
     "HTTP_REQUESTS_TOTAL",
     "HTTP_REQUEST_DURATION_SECONDS",
+    "RECALL_TOKENS_TOTAL",
+    "RECALL_ITEMS_TOTAL",
+    "RECALL_CALLS_TOTAL",
+    "note_recall_tokens",
 ]

@@ -64,10 +64,12 @@ mnemos is configured entirely by environment (see `docker-compose.yml`). The rul
 whether vector recall works at all:
 
 > **`MNEMOS_EMBEDDING_DIM` must equal the embedder's output dimension.** The env var is
-> `MNEMOS_EMBEDDING_DIM` (aliases `MNEMOS_EMBEDDING_DIM` / `PG_EMBEDDING_DIM`). bge-m3 → `1024`,
-> nomic-embed-text → `768`. **`MNEMOS_DATABASE_EMBEDDING_DIM` is NOT a recognized key** — set
-> it and mnemos silently defaults to 768, the schema builds `VECTOR(768)`, and every store
-> fails with a vector-dimension cast error.
+> `MNEMOS_EMBEDDING_DIM` (legacy alias `PG_EMBEDDING_DIM`). bge-m3 → `1024`,
+> nomic-embed-text → `768`. Unset, the width follows the configured embedding model
+> (bge-m3 → `1024`). **`MNEMOS_DATABASE_EMBEDDING_DIM` is NOT a recognized key** — set
+> it and the width silently falls back to the model default, the schema builds
+> `VECTOR(1024)` (or whatever the model implies), and every store against a mismatched
+> embedder fails with a vector-dimension cast error.
 
 Per-backend DSNs, the Db2/Oracle vector-mode specifics, and the Oracle-EE licensing note are in
 [`docs/BACKENDS.md`](docs/BACKENDS.md). The search field is the boolean **`semantic: true`**

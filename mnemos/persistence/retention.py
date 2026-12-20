@@ -22,6 +22,7 @@ Safety floors prevent deletion of rows that must remain:
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
@@ -65,6 +66,23 @@ class RetentionPolicy:
             raise ValueError("max_age_seconds must be non-negative")
         if self.batch_size <= 0:
             raise ValueError("batch_size must be positive")
+
+
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def validated_identifier(name: str, *, what: str = "identifier") -> str:
+    """Return *name* after validating it is a bare SQL identifier.
+
+    Retention deletes from tables named by module constants and orders by a
+    fixed timestamp column. The builder interpolates those names into the
+    statement text, so it calls this helper first: a name that is not a bare
+    identifier (a dotted or qualified name, a space, a quote) is refused
+    rather than pasted in. The return value is the name unchanged.
+    """
+    if not isinstance(name, str) or not _IDENTIFIER_RE.match(name):
+        raise ValueError(f"invalid {what}: {name!r}")
+    return name
 
 
 @dataclass(frozen=True)

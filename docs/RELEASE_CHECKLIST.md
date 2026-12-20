@@ -20,11 +20,12 @@ sections that apply to what's shipping.
       house style (`## [x.y.z] — YYYY-MM-DD`, `### Added/Fixed/Removed/...`,
       one bullet per user-visible change).
 - [ ] Any new SQL migrations are wired into both loaders:
-  - [ ] `mnemos/installer/db.py` (Postgres list)
-  - [ ] `mnemos/persistence/sqlite.py` (SQLite list)
-  - [ ] SQLite mirror file exists in `db/migrations_sqlite/` if the new
-        migration uses Postgres-only features (TIMESTAMPTZ, gen_random_uuid,
-        TEXT[]). Mirrors translate per the conventions in v5.2.1.
+  - [ ] `mnemos/db_migrations/postgres_manifest.txt` (Postgres list)
+  - [ ] `mnemos/db_migrations/migrations_sqlite/manifest.txt` (SQLite list)
+  - [ ] SQLite mirror file exists in
+        `mnemos/db_migrations/migrations_sqlite/` if the new migration uses
+        Postgres-only features (TIMESTAMPTZ, gen_random_uuid, TEXT[]).
+- [ ] `python3 scripts/check_migration_parity.py --mode full` is clean.
 - [ ] `tests/` + `tests/integration*/` all green locally with both
       `--ignore=tests/integration_nats` and the integration-tier suite
       where applicable.
@@ -39,11 +40,12 @@ sections that apply to what's shipping.
 - [ ] `git push origin master --tags` (gitlab fires CI first; let it
       finish before the other pushes if a CI green is part of the gate).
 - [ ] `git push github master --tags`.
-- [ ] `GIT_SSH_COMMAND='sshpass -p "${ARGONAS_ROOT_PASS:?set ARGONAS_ROOT_PASS env var; never commit}" ssh -o PubkeyAuthentication=no -o StrictHostKeyChecking=no' git push argonas master --tags`.
+- [ ] `GIT_SSH_COMMAND="ssh -i $SSH_KEY_PATH" git push <internal-remote> master --tags`
+      (substitute your internal remote name and SSH key; never embed a password).
 - [ ] Verify all three remotes converged:
   ```bash
-  for r in origin github argonas; do
-    case $r in argonas) tip=$(GIT_SSH_COMMAND='sshpass -p "${ARGONAS_ROOT_PASS:?set ARGONAS_ROOT_PASS env var; never commit}" ssh -o PubkeyAuthentication=no -o StrictHostKeyChecking=no' git ls-remote $r master | awk '{print $1}');;
+  for r in origin github <internal-remote>; do
+    case $r in <internal-remote>) tip=$(GIT_SSH_COMMAND="ssh -i $SSH_KEY_PATH" git ls-remote $r master | awk '{print $1}');;
       *) tip=$(git ls-remote $r master | awk '{print $1}');;
     esac
     printf "  %-8s %s\n" "$r" "${tip:0:12}"
@@ -122,19 +124,19 @@ watch it and then pull on each host.
 
 ### HA / replication
 
-- [ ] pg-host → gpu-host streaming replication still healthy:
+- [ ] primary → standby streaming replication still healthy:
   ```bash
   ssh <user>@<host> "podman exec mnemos-v3x-podman_postgres_1 psql -U mnemos_user -d mnemos -c 'SELECT application_name, state, replay_lag FROM pg_stat_replication;'"
   ```
-- [ ] If the release added migrations, confirm they replicated to
-      gpu-host automatically:
+- [ ] If the release added migrations, confirm they replicated to the
+      standby automatically:
   ```bash
   ssh <user>@<host> 'podman exec mnemos-standby psql -U mnemos_user -d mnemos -p 5434 -h 127.0.0.1 -c "\dt" | grep <new_table_name>'
   ```
 
 ### Bridge tier-2 verification
 
-- [ ] pg-host cron `bridge-tier2-nightly.sh` succeeded last night:
+- [ ] The primary host's cron `bridge-tier2-nightly.sh` succeeded last night:
   ```bash
   ssh <user>@<host> 'tail -20 /tmp/bridge-tier2-$(date -u +%Y-%m-%d).log'
   ```
@@ -179,7 +181,7 @@ namespace `ncz-os/mnemos-bridge-<name>`. The `/tmp/publish-bridge.sh`
 helper script captures the canonical sequence (init + glab create + push +
 gh create + push + argonas init + push).
 
-### pg-host refresh (if the cron consumes the new version)
+### Primary host refresh (if the cron consumes the new version)
 
 The nightly tier-2 cron uses clones at `/opt/mnemos-bridges/`. If a bridge
 just released:
@@ -236,7 +238,7 @@ The realistic path is the `mnemos-bridge-gemini` v0.2.0 adapter:
 - [ ] Run the included example script that builds a `genai.Client.aio`
       session with `await adapter.gemini_tools()`.
 - [ ] Send a tool-using prompt; verify the function_call lands and the
-      adapter dispatches it to pg-host.
+      adapter dispatches it to the primary MNEMOS host.
 
 ### Claude.ai Connectors
 
@@ -299,7 +301,7 @@ For each runner that's part of the operator's stack:
 - Per-bridge releases follow the same pattern, scoped to that bridge's
   surface — no separate copy needed.
 - The fleet helper script for tier-2 cron lives at
-  `/usr/local/bin/bridge-tier2-nightly.sh` on pg-host. Source of truth
+  `/usr/local/bin/bridge-tier2-nightly.sh` on the primary host. Source of truth
   is `ops/bridge-tier2-nightly.sh` in this repo. Refresh the deployed
   copy with:
   ```bash

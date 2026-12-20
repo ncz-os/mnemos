@@ -319,6 +319,12 @@ the surfaces land (section 18, J8).
 
 ## 6. Bounded fetch
 
+Proposed policy constants: the `MNEMOS_INTAKE_*` names and defaults below are
+this design's specification, not settings read by the current worker. The
+intake worker as shipped today takes `concurrency` and `max_sources` as
+constructor arguments (`mnemos/workers/intake.py`) and is gated only by
+`MNEMOS_SOURCE_INTAKE_ENABLED`.
+
 Every fetch obeys one policy object, per connector class:
 
 - **Size bound.** The response body is read incrementally against a

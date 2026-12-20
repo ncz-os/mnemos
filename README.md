@@ -13,7 +13,9 @@ MNEMOS v8.0.2 is a memory service for applications and agents that need
 to carry context across sessions. Developers can store notes, search them
 and trace an answer back to its sources through the [API](API_DOCUMENTATION.md)
 or [MCP tools](docs/MCP_TOOLS.md). Operators choose where the data lives,
-which model can read it and when background work runs.
+which model can read it and when background work runs. The MCP registry
+covers memory, PINAKES, knowledge-graph, versioning, intake and deletion-log
+(`list_deletions`) surfaces.
 
 ## TL;DR: install with your agent
 

@@ -38,6 +38,7 @@ from mnemos.persistence.retention import (
     RetentionPolicy,
     RetentionRepository,
     RetentionResult,
+    validated_identifier,
 )
 
 _FEDERATION_TABLE = "federation_sync_log"
@@ -101,6 +102,8 @@ class MysqlRetentionRepository(RetentionRepository):
         policy: RetentionPolicy,
     ) -> tuple[int, int]:
         """Delete the oldest matching rows by single-column ``id`` key."""
+        table = validated_identifier(table, what="retention table")
+        order_by = validated_identifier(order_by, what="retention order column")
         delete_sql = (
             f"DELETE FROM {table} WHERE id IN ("
             f"SELECT id FROM (SELECT id FROM {table} WHERE {where} "

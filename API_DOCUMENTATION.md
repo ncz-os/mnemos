@@ -217,7 +217,6 @@ Run a multi-LLM consensus consultation. Writes a tamper-evident audit row.
   "prompt": "Design a microservices architecture.",
   "task_type": "architecture_design",
   "mode": "debate",
-  "context": "optional context to prepend",
   "limit_chars": 12000,
   "format": "full",
   "models": ["openai/gpt-5.2-chat-latest"],

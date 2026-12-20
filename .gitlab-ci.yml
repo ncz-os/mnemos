@@ -168,6 +168,23 @@ lint:outbound-policy:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH
 
+# Ratchet guard for the SQL construction sweep: every place SQL text is
+# assembled with an f-string, %-formatting, .format() or + concatenation in
+# shipped code is a reviewed site. The committed baseline
+# tests/sql_construction_baseline.json holds the per-file counts and one
+# classified (class a/b) reason per site; the job fails when a count goes UP,
+# a new file appears, or a scanned line has no reviewed entry. After removing
+# a site, re-run the script with --prune to record the change in the same MR.
+lint:sql-construction:
+  stage: lint
+  tags: [argos, ncz-os]
+  script:
+    - python3 scripts/check_sql_construction_guard.py
+    - pytest tests/test_sql_construction_guard.py --tb=short -q
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
 # Ratchet guard for orphan modules: a module under mnemos/ or scripts/ that no
 # production code imports, no CI/deploy config names, and no mnemos/ string
 # literal references is reported. The committed baseline

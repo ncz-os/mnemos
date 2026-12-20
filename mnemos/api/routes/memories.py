@@ -1419,10 +1419,48 @@ async def search_memories(
     )
     _log_search_phase(search_trace_id, search_started_at, "serialize")
 
+    # Roadmap 8.1: recall token accounting (measurement only). Records how
+    # many estimated prompt tokens this recall call returned, split by
+    # source type, and whether anything was truncated. Pure observation —
+    # runs after the response is built and never alters it or its ordering.
+    _record_search_token_accounting(memories)
+
     # No response-cache write: the search cache is gone (see the note
     # above the backend lookup). Search responses are computed per request.
 
     return response
+
+
+def _record_search_token_accounting(memories) -> None:
+    """Record one search call's token accounting (measurement only).
+
+    Each returned item is attributed to exactly one source bucket by
+    :func:`mnemos.core.recall_accounting.split_item_tokens` — the text that
+    was actually served — so ``raw``, ``compiled`` and ``compressed`` are
+    mutually exclusive and sum to the call's ``total_tokens``. An item that
+    carries a compressed variant is counted as ``compressed`` (not also as
+    ``raw``), a compiled record as ``compiled``, and a plain memory as
+    ``raw``. No item count or token total ever carries text into the
+    accounting store — only the integers.
+    """
+    from mnemos.core.recall_accounting import record_recall_tokens, split_item_tokens
+
+    totals = {"raw": 0, "compiled": 0, "compressed": 0}
+    counts = {"raw": 0, "compiled": 0, "compressed": 0}
+    for item in memories or []:
+        source, tokens = split_item_tokens(item)
+        totals[source] += tokens
+        counts[source] += 1
+    record_recall_tokens(
+        tokens_raw=totals["raw"],
+        count_raw=counts["raw"],
+        tokens_compiled=totals["compiled"],
+        count_compiled=counts["compiled"],
+        tokens_compressed=totals["compressed"],
+        count_compressed=counts["compressed"],
+        truncated=False,
+        source="search",
+    )
 
 
 @router.post("/memories", response_model=MemoryItem, status_code=201)
@@ -2497,6 +2535,11 @@ async def rehydrate_memories(
             rows = await conn.fetch(sql, *sql_params)
 
     if not rows:
+        # Roadmap 8.1: an empty budget-limited recall is still a measured
+        # call (zero tokens, zero truncation).
+        from mnemos.core.recall_accounting import record_recall_tokens
+
+        record_recall_tokens(total_tokens=0, truncated=False, source="rehydrate")
         return RehydrationResponse(
             context="",
             tokens_used=0,
@@ -2511,6 +2554,16 @@ async def rehydrate_memories(
     variant_hits = 0
     from mnemos.core.secret_detection import redact_content as _redact_content
     from mnemos.core.injection_defense import quarantine_injections as _quarantine, frame_untrusted as _frame
+    from mnemos.core.recall_accounting import count_tokens, record_recall_tokens
+
+    # Roadmap 8.1: recall token accounting (measurement only). The rehydrate
+    # path picks the compressed variant in place of the raw body when one
+    # exists, so the tokens returned are attributed to compressed when the
+    # variant won and to raw when the raw body was served.
+    rehydrate_tokens_raw = 0
+    rehydrate_tokens_compressed = 0
+    rehydrate_count_raw = 0
+    rehydrate_count_compressed = 0
 
     for row in rows:
         # Prefer contest winner (variant_used=True), else raw.
@@ -2528,7 +2581,14 @@ async def rehydrate_memories(
         # enters the context blob. Legit operational prose passes through.
         effective = _quarantine(effective)
         created_str = row["created"].strftime("%Y-%m-%d") if row["created"] else "unknown"
-        context_parts.append(f"[{row['category']} / {created_str}]\n{effective[:2000]}")
+        part = f"[{row['category']} / {created_str}]\n{effective[:2000]}"
+        if row["variant_used"]:
+            rehydrate_tokens_compressed += count_tokens(part)
+            rehydrate_count_compressed += 1
+        else:
+            rehydrate_tokens_raw += count_tokens(part)
+            rehydrate_count_raw += 1
+        context_parts.append(part)
     combined_context = "\n\n---\n\n".join(context_parts)
     # Wrap the whole rehydrated blob in an untrusted-data boundary so the
     # consuming agent treats injected memories as reference DATA.
@@ -2545,6 +2605,22 @@ async def rehydrate_memories(
     else:
         compression_ratio = 1.0
 
+    # Roadmap 8.1: record the rehydrate call's token accounting. The raw
+    # and compressed buckets are mutually exclusive — each row's variant
+    # wins or its raw body is served — and each bucket counts the part
+    # text it contributed (the per-row prefix plus the returned body), so
+    # the sum is the measured cost of what the context was built from;
+    # ``truncated`` is true when the token budget clipped the result.
+    record_recall_tokens(
+        tokens_raw=rehydrate_tokens_raw,
+        count_raw=rehydrate_count_raw,
+        tokens_compiled=0,
+        count_compiled=0,
+        tokens_compressed=rehydrate_tokens_compressed,
+        count_compressed=rehydrate_count_compressed,
+        truncated=bool(request.budget_tokens) and tokens_used < original_tokens,
+        source="rehydrate",
+    )
     logger.info(
         f"[REHYDRATE] query='{request.query[:30]}' | memories={len(rows)} | "
         f"variant_hits={variant_hits} | original_tokens={original_tokens} | "

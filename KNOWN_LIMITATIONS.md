@@ -267,9 +267,10 @@ concurrent-sealer and live-rollback cases there run only when
 
 **Coverage of required mode:** `MNEMOS_AUDIT_CHAIN=required` covers the
 ordinary memory CRUD/bulk/import paths, document import, deduplication,
-federation replication, and the archive/restore and deletion-worker paths
-described in [AUDIT_CHAIN.md](docs/AUDIT_CHAIN.md). It is not a universal
-database-write interceptor: MORPHEUS, arbitrary SQL, and portability
+federation replication, MORPHEUS phase operations
+(`mnemos/domain/morpheus/runner.py`), and the archive/restore and
+deletion-worker paths described in [AUDIT_CHAIN.md](docs/AUDIT_CHAIN.md). It
+is not a universal database-write interceptor: arbitrary SQL and portability
 restoration do not all have signed-entry enforcement. The existing signed
 payload also does not attest every ACL or lifecycle field. PostgreSQL and
 SQLite mutation rollback behavior has live integration coverage;

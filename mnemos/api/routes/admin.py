@@ -595,6 +595,68 @@ def _installed_engine_flags() -> tuple[dict, dict, Optional[str], Optional[str]]
     return apollo_flags, artemis_flags, apollo_reason, artemis_reason
 
 
+class RecallSourceStatsResponse(BaseModel):
+    """Per-source-type token accounting over the requested window."""
+
+    calls: int
+    total_tokens: int
+    p50_tokens: Optional[float] = None
+    p95_tokens: Optional[float] = None
+    count: int
+
+
+class RecallStatsResponse(BaseModel):
+    """Roadmap 8.1: recall token accounting totals + p50/p95 per source.
+
+    Every field is a number derived from the in-process accounting ring
+    (``mnemos.core.recall_accounting``) — no memory content, no query text,
+    no ids. ``p50_tokens`` / ``p95_tokens`` are ``null`` when the window has
+    no samples for that source.
+    """
+
+    window_seconds: float
+    calls: int
+    total_tokens: int
+    truncated_calls: int
+    sources: dict[str, RecallSourceStatsResponse]
+    all_time: dict[str, int]
+
+
+@router.get("/recall-stats", response_model=RecallStatsResponse)
+async def recall_stats_endpoint(
+    window_seconds: Optional[int] = Query(
+        None,
+        ge=0,
+        le=7 * 24 * 3600,
+        description="Window over which totals and percentiles are computed (seconds).",
+    ),
+    _: UserContext = Depends(require_root),
+):
+    """Recall token accounting (roadmap 8.1 — measurement only), root-only.
+
+    Returns totals and p50/p95 per source type (raw memories, PINAKES
+    compiled records, compressed variants) over a window, plus the
+    all-time counter totals. Same admin-only gate as
+    ``GET /admin/compression/status`` (``require_root``). Read-only: the
+    route only reads the process-local accounting ring that the recall and
+    rehydrate paths record into; it never stores or returns memory content
+    or query text.
+    """
+    from mnemos.core.recall_accounting import DEFAULT_WINDOW_SECONDS, MAX_WINDOW_SECONDS, recall_stats
+
+    effective_window = DEFAULT_WINDOW_SECONDS if window_seconds is None else int(window_seconds)
+    effective_window = max(0, min(effective_window, MAX_WINDOW_SECONDS))
+    stats = recall_stats(effective_window)
+    return RecallStatsResponse(
+        window_seconds=stats["window_seconds"],
+        calls=stats["calls"],
+        total_tokens=stats["total_tokens"],
+        truncated_calls=stats["truncated_calls"],
+        sources={name: RecallSourceStatsResponse(**values) for name, values in stats["sources"].items()},
+        all_time=stats["all_time"],
+    )
+
+
 @router.get("/compression/status", response_model=CompressionStatusResponse)
 async def compression_status(_: UserContext = Depends(require_root)):
     """Read-only compression/contest state (F-15).

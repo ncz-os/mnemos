@@ -199,7 +199,8 @@ unhealthy. Check, in order:
    `asyncpg.PostgresError` in the log stream.
 2. **LLM provider** — GRAEAE consultations 5xx when all
    configured providers fail. The 5xx will be concentrated on
-   `/v1/consultations`. Check `mnemos.domain.graeae.engine` log
+   `/v1/consultations` (GRAEAE-gated optional router). Check the
+   consultation handler log
    for provider-specific failures; a single provider being down
    should NOT cause 5xx (we have fallback).
 3. **Federation peer** — federation pull failures don't directly
@@ -232,8 +233,8 @@ routes panel: probably a single hot endpoint with a slow downstream.
 - A federation peer client not closing sessions properly. Check
   `mnemos.federation.nats_consumer` reconnect path; pre-v4.2.0a8
   there was a leak fixed in `_drain_partial`.
-- An LLM provider client (httpx session) not closed. GRAEAE
-  pools sessions; if pool size grows unbounded that's a leak.
+- An LLM provider client (httpx session) not closed — outbound clients
+  are built by `mnemos/core/safe_http.py`; a pool growing unbounded is a leak.
 - Postgres connection pool growing. Check pool config — should
   be bounded by `PG_POOL_MAX` (defined in
   `_DatabaseSettings.pool_max_size`, default 20).
@@ -248,10 +249,10 @@ cache that doesn't bound. The two known caches:
 
 - `mnemos.core.lifecycle._cache` (Redis fallback in-memory cache).
   Bounded at startup; should not grow.
-- The provider-worker pools in `mnemos.domain.graeae.provider_worker`
-  + `mnemos.domain.graeae.provider_sync` — provider-specific
-  session pools. Grow per-distinct-provider; bounded by your
-  provider count.
+- Provider-specific pools resolved through
+  `mnemos/core/provider_registry.py` (see `mnemos/domain/providers.py`
+  for the credential/config seam) — grow per-distinct-provider, bounded
+  by your provider count.
 
 A fast RSS climb (>100 MB / hour) is almost always a request
 loop with a memory-resident result set — usually federation pull
@@ -340,6 +341,76 @@ additional metrics will land:
 All future additions will keep the existing metric names stable —
 operators' alert configs won't need rewrites between minor
 versions.
+
+---
+
+## 7.1 Recall token accounting (roadmap 8.1)
+
+Recall token accounting measures what a recall call costs in prompt
+tokens so operators can decide whether a recall-efficiency feature
+(headlines, compiled-first ordering, cached prefixes) is worth
+building. It is **measurement only**: it never changes a recall
+result or its ordering.
+
+Every recall call on the search path (`POST /v1/memories/search`, the
+route the MCP search tools call) and the rehydrate path
+(`POST /v1/memories/rehydrate`) records one sample containing:
+
+- total estimated tokens returned;
+- tokens and item count from **raw memories**;
+- tokens and item count from **PINAKES compiled records**;
+- tokens and item count from **compressed variants**;
+- whether a token budget truncated the result.
+
+The three source buckets are **mutually exclusive**: each returned item
+is attributed to exactly one bucket — the text that was actually served
+— and `total_tokens` is the sum of the three. A memory whose compressed
+variant was returned counts under `compressed` only (not also under
+`raw`), a compiled record counts under `compiled`, and a plain memory
+counts under `raw` (its content plus a small fixed per-item envelope).
+This means `total_tokens` always equals
+`sources.raw.total_tokens + sources.compiled.total_tokens +
+sources.compressed.total_tokens` — no token is counted twice.
+
+Tokens come from the repository's deterministic estimator
+(`mnemos.core.tokens.estimate_tokens`) — no tokenizer dependency is
+added. A sample is a fixed tuple of integers plus the truncation flag
+and a source label; **no memory content, query text, memory id or
+namespace is stored or logged**.
+
+The samples live in a bounded, thread-safe in-process ring
+(`mnemos.core.recall_accounting`, the most recent 4096 calls) plus
+all-time integer totals. The same recording call increments the
+Prometheus counters when `prometheus_client` is installed:
+
+```
+mnemos_recall_tokens_total{source} (counter)     # source: raw | compiled | compressed
+mnemos_recall_items_total{source} (counter)      # source: raw | compiled | compressed
+mnemos_recall_calls_total{truncated} (counter)   # truncated: true | false
+```
+
+### Reading the numbers
+
+`GET /admin/recall-stats` returns totals and p50/p95 per source type
+over a window, plus all-time totals. It is admin-only, the same
+`require_root` gate as `GET /admin/compression/status`.
+
+```bash
+curl -fsS -H "Authorization: Bearer $MNEMOS_ROOT_KEY" \
+  'http://localhost:5002/admin/recall-stats?window_seconds=3600'
+```
+
+Response fields: `window_seconds`, `calls`, `total_tokens`,
+`truncated_calls`, `sources.{raw,compiled,compressed}`
+(`calls`, `total_tokens`, `p50_tokens`, `p95_tokens`, `count`), and
+`all_time`. Percentiles are `null` when the window holds no samples for
+that source. The window defaults to one hour and may be at most seven
+days (604800 seconds).
+
+Because the ring is process-local (matching the existing
+`mnemos_federation_peer_*` gauges), scrape each API replica for the
+process view; `mnemos_recall_tokens_total` on `/metrics` aggregates
+across the scrape window in Prometheus.
 
 ---
 

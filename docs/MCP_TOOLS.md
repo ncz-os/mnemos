@@ -85,7 +85,7 @@ exposes 39–45 tools.
 | Group | Module | Tools |
 |---|---|---|
 | Memory | `mnemos/mcp/tools/memory.py` | `search_memories`, `update_memory`, `get_memory`, `create_memory`, `delete_memory`, `list_memories`, `get_stats`, `bulk_create_memories`, `read_article` |
-| PINAKES wiki | `mnemos/mcp/tools/pinakes.py` | `list_articles`, `search_articles`, `get_concept`, `trace_lineage`, `list_sources`, `answer_question`, `read_records`, `export_agent_pack`, `import_agent_pack`, `compile_records` |
+| PINAKES wiki | `mnemos/mcp/tools/pinakes.py` | `list_articles`, `search_articles`, `get_concept`, `trace_lineage`, `list_sources`, `get_source_trust`, `attribute_source`, `answer_question`, `read_records`, `export_agent_pack`, `import_agent_pack`, `compile_records` |
 | Knowledge graph | `mnemos/mcp/tools/kg.py` | `kg_create_triple`, `kg_search`, `kg_timeline`, `update_triple`, `delete_triple` |
 | Versioning (DAG) | `mnemos/mcp/tools/dag.py` | `log_memory`, `branch_memory`, `diff_memory_commits`, `checkout_memory`, `list_memory_versions`, `get_memory_version`, `verify_memory_lineage` |
 | Models | `mnemos/mcp/tools/models.py` | `recommend_model`, `pantheon_list_models`*, `pantheon_route_explain`* |

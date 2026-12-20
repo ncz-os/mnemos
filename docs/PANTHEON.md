@@ -18,11 +18,23 @@ OpenAI-compatible client.
 
 ## Shipped behavior
 
-The `/pantheon/v1` slice provides per-(user, session) hard caps for
+mnemos-core carries the PANTHEON seams and nothing else: the
+`MNEMOS_PANTHEON_*` settings surface (`mnemos/core/config.py`), the
+`pantheon` and `pantheon_routing_audit_consumer` service entries
+(`mnemos/core/services.py`), the `pantheon_routing_audit` migrations for
+PostgreSQL, SQLite, Oracle, and Db2, the two capability-filtered MCP tool
+wrappers, and the catalog-refresh console-script shim. The gateway itself
+and every route below it ship in the `mnemos-pantheon` add-on, so nothing
+under `/pantheon/v1` is mounted until that add-on is installed and the
+`pantheon` service is enabled.
+
+**Status: proposed for the add-on.** The description that follows — the
+`/pantheon/v1` slice, per-(user, session) hard caps for
 `usage_tier=consultation_only` models, best-effort MNEMOS `pantheon_routing`
-memory writes for successful and failed gateway calls, rolling-window adaptive
-selection for `auto:*` aliases, and `/pantheon/v1/route/explain` output
-carrying candidates, scores, the selected backend, and the selection reason.
+memory writes, rolling-window adaptive selection for `auto:*` aliases, and
+`/pantheon/v1/route/explain` — is the `mnemos-pantheon` 0.2 design. None of
+it lives in this repository; treat it as the specification the add-on is
+built to, not as a shipped surface.
 
 The consultation cap bucket is process-local. That is correct for a single
 MNEMOS process and for test/dev deployments; a horizontally scaled deployment
@@ -140,6 +152,11 @@ GRAEAE remains a peer service — but PANTHEON's catalog can advertise GRAEAE-ba
 
 ## Catalog: extended `/v1/models`
 
+**Status: proposed.** This catalog design, including the `pantheon` block on
+each model entry, is the `mnemos-pantheon` add-on contract. mnemos-core ships
+only the `pantheon_routing_audit` migration, the settings surface, and the
+refresh shim; the catalog itself is not assembled in this tree.
+
 Stock OpenAI returns `{id, object, created, owned_by}`. PANTHEON returns the same plus structured metadata; clients that ignore the new fields still see a normal model list.
 
 ```json
@@ -250,6 +267,9 @@ metadata and the gateway overlays observed health and latency.
 ---
 
 ## Routing
+
+**Status: proposed** (add-on `mnemos-pantheon`; no routing code ships in this
+repository).
 
 ### Capability-based model names
 
@@ -543,7 +563,12 @@ or the `full` bundle, or by setting `MNEMOS_PANTHEON_ENABLED` directly.
 
 ### Gateway process
 
-The gateway app is `mnemos.api.pantheon_shadow:app`, run single-process for dev
+**Status: proposed / ops artifacts only.** The gateway app
+`mnemos.api.pantheon_shadow:app` lives in the `mnemos-pantheon` add-on; it is
+not part of this tree, so the commands below only work once that distribution
+is installed. The files under `deploy/pantheon/` are present here.
+
+Run single-process for dev:
 
 ```sh
 uvicorn mnemos.api.pantheon_shadow:app --port 4101

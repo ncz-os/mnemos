@@ -68,16 +68,18 @@ or the ordered list at ``_TOOL_ORDER`` in ``mnemos/mcp/tools/__init__.py``.
 **45 tools total; some are capability-filtered.** The registry constant
 ``_TOOL_ORDER`` in ``mnemos/mcp/tools/__init__.py`` is the count every
 other doc (SPECIFICATION.md, KNOSSOS.md) is pinned to, and the
-extra-gated tools live in it too; the per-table tallies below sum to
-36 on that basis. ``pantheon_list_models``,
+extra-gated tools live in it too. ``pantheon_list_models``,
 ``pantheon_route_explain``, ``graeae_consult``, and
 ``graeae_get_consultation`` require the ``pantheon``/``graeae`` extras;
 ``kronos_anomalies`` and ``kronos_forecast`` require the ``kronos`` extra.
 Any of the 6 not installed on a given deployment is removed from the
 registry at startup, so two correctly-configured instances on the same
-version can legitimately expose 30–36 tools.
+version can legitimately expose 39–45 tools.
 
-**Read tools (safe to auto-approve on any key) — 26:**
+Tools marked **write** below are the ``_WRITE_TOOLS`` set in
+``mnemos/mcp/tools/__init__.py``; everything else in the registry is read.
+
+**Read tools (safe to auto-approve on any key) — 30:**
 
 | Tool                       | Surface   | Purpose                                  |
 |----------------------------|-----------|--------------------------------------------|
@@ -91,26 +93,28 @@ version can legitimately expose 30–36 tools.
 | ``list_sources``           | pinakes   | Raw sources one corpus was built from    |
 | ``answer_question``        | pinakes   | Cited answer over one corpus             |
 | ``read_article``           | pinakes   | One page's body by slug                  |
+| ``read_records``           | pinakes   | Read compiled records under a token budget |
+| ``export_agent_pack``      | pinakes   | Export an agent pack                     |
 | ``get_source_trust``       | pinakes   | Source tier + publish decision for a page|
+| ``attribute_source``       | pinakes   | Plan a source-tier attribution (reviewer)|
 | ``get_stats``              | memory    | Operator stats (counts, namespaces)      |
 | ``kg_search``              | kg        | Subject/predicate/object KG search       |
 | ``kg_timeline``            | kg        | Temporal KG query                        |
-| ``log_memory``             | dag       | Per-memory version history               |
 | ``diff_memory_commits``    | dag       | Diff between two commits                 |
-| ``checkout_memory``        | dag       | Fetch a specific commit (read-only view) |
 | ``list_memory_versions``   | dag       | List version snapshots on a branch       |
 | ``get_memory_version``     | dag       | Fetch one version snapshot by number     |
 | ``verify_memory_lineage``  | dag       | Verify one memory's lineage (read-only)  |
 | ``recommend_model``        | models    | Provider/model catalog query             |
 | ``list_deletions``         | deletions | List pending deletion requests           |
+| ``intake_list_sources``    | intake    | List source-intake sources               |
+| ``intake_get_source``      | intake    | Read one intake source                   |
 | ``pantheon_list_models``   | pantheon  | List models — needs the `pantheon` extra |
 | ``pantheon_route_explain`` | pantheon  | Explain routing — needs the `pantheon` extra |
-| ``graeae_consult``         | graeae    | Multi-model consultation — needs the `graeae` extra |
 | ``graeae_get_consultation``| graeae    | Fetch a prior consultation — needs the `graeae` extra |
 | ``kronos_anomalies``       | kronos    | Recall-pattern anomaly detection — needs the `kronos` extra |
 | ``kronos_forecast``        | kronos    | Recall-load forecast — needs the `kronos` extra |
 
-**Write tools (require approval; see per-connector guidance) — 9:**
+**Write tools (require approval; see per-connector guidance) — 15:**
 
 | Tool                    | Surface  | Mutation shape                          |
 |-------------------------|----------|------------------------------------------|
@@ -122,15 +126,21 @@ version can legitimately expose 30–36 tools.
 | ``update_triple``       | kg       | UPDATE existing KG triple. **No ``kg_`` prefix in MCP registry.** |
 | ``delete_triple``       | kg       | DELETE existing KG triple. **No ``kg_`` prefix in MCP registry.** |
 | ``branch_memory``       | dag      | INSERT new branch on a memory's DAG      |
-| ``attribute_source``    | pinakes  | Plan a source-tier attribution (reviewer)|
+| ``checkout_memory``     | dag      | INSERT a new commit row from a snapshot  |
+| ``log_memory``          | dag      | INSERT a new commit row                  |
+| ``graeae_consult``      | graeae   | Run a consultation — needs the `graeae` extra |
+| ``import_agent_pack``   | pinakes  | Import an agent pack                     |
+| ``intake_register_source``   | intake | Register a source                     |
+| ``intake_unregister_source`` | intake | Unregister a source                   |
+| ``intake_pull_source``  | intake   | Pull a source                            |
 
 The ``kg_``-prefix asymmetry on ``update_triple`` / ``delete_triple``
 vs the rest of the KG tools is a registry quirk — autoApprove /
 deny-list configs match exact names, so listing ``kg_delete_triple``
 does NOTHING while leaving ``delete_triple`` available.
 
-The ``branch_memory`` DAG tool is a write — it creates a new
-branch. ``checkout_memory`` and ``diff_memory_commits`` are
+``checkout_memory``, ``log_memory``, and ``branch_memory`` are writes
+(they create commit/branch rows), while ``diff_memory_commits`` is
 read-only despite the "DAG" naming.
 
 **Optional Hive job tools (off by default).** A deployment that also
