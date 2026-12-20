@@ -3,6 +3,10 @@
 > [releases](https://github.com/ncz-os/mnemos/releases) and the
 > `ghcr.io/ncz-os/mnemos-enterprise` container image.
 
+<p align="center">
+  <img src="docs/images/logo.png" alt="MNEMOS" width="400" />
+</p>
+
 # MNEMOS
 
 MNEMOS v8.0.2 is a memory service for applications and agents that need
