@@ -2,7 +2,14 @@
 
 All notable changes to MNEMOS are documented here.
 
-## 8.0.0 — Unreleased
+## 8.0.1 — 2026-12-20
+
+- **Release image.** 8.0.0 was tagged but its image build failed before publishing anything, because the three add-on packages (pantheon, knemon, graeae) still required `mnemos-core` below 8. They now allow 8.x and the lock file pins the new commits. 8.0.0 published no image and should not be used.
+- **PINAKES compile.** Compiles can rotate across several model endpoints with failover (`MNEMOS_PINAKES_COMPILE_ENDPOINTS`), and the rotation now carries across scheduler runs. The compile client is built through the outbound-policy factory, and scheduler failures log their message.
+- **MORPHEUS.** Scheduled discovery uses an origin the runs table accepts, skips machine-generated memories when choosing what to compile, and no longer writes summaries of clusters that repeat one note. A blank cluster produces no summary.
+- **Docs.** `AGENTS.md` now has a PINAKES compile setup section, so an agent installing MNEMOS asks the operator which model server to use.
+
+## 8.0.0 — 2026-12-20 (published no image)
 
 MNEMOS 8 brings every shipped storage engine (SQLite, PostgreSQL, MySQL, MariaDB, Oracle and Db2) to the same behavior behind one repository contract, and adds optional provenance features on top of it. The release date is set when the tag is cut.
 

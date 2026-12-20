@@ -31,6 +31,7 @@ from typing import Any
 
 import httpx
 
+from mnemos.core.safe_http import make_provider_client
 from mnemos.core.pinakes_rules import ClaimDraft, CompileError, RecordDraft, SourceSnapshot, slug_for_subject
 
 
@@ -197,7 +198,7 @@ class OpenAICompatModelCompiler:
         }
         url = config.base_url.rstrip("/") + "/chat/completions"
         owns = self._client is None
-        client = self._client or httpx.AsyncClient(timeout=config.timeout_seconds)
+        client = self._client or make_provider_client(timeout=config.timeout_seconds)
         try:
             response = await client.post(url, json=body, headers=headers, timeout=config.timeout_seconds)
         except httpx.HTTPError as exc:

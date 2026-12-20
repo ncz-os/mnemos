@@ -219,6 +219,32 @@ don't stand up a public tunnel for an operator who only wanted local stdio.
 
 ---
 
+## PINAKES compile model (ask the operator)
+
+PINAKES compiled records and the scheduled upkeep call an OpenAI-compatible
+model, and they do nothing until one is configured. After install, ASK the
+operator whether they want compiled records, and which model server to use;
+do not invent an endpoint, and do not enable compile with no model behind it.
+
+1. **One server:** set `MNEMOS_PINAKES_COMPILE_ENABLED=true`,
+   `MNEMOS_PINAKES_COMPILE_BASE_URL` (for example `http://host:8000/v1`) and
+   `MNEMOS_PINAKES_COMPILE_MODEL`; add `MNEMOS_PINAKES_COMPILE_API_KEY` only if
+   that server needs one.
+2. **Several servers (recommended for a backlog):** set
+   `MNEMOS_PINAKES_COMPILE_ENDPOINTS` to `url|model` pairs separated by `;`.
+   Compiles rotate across them and fall over to the next when one fails.
+3. **Scheduled upkeep (optional, off by default):** set
+   `MNEMOS_PINAKES_SCHEDULER_NAMESPACES` and a compile interval
+   (`MNEMOS_PINAKES_SCHEDULER_COMPILE_INTERVAL_SECONDS` above 0), and a MORPHEUS
+   interval if wanted. Run it in one API process only. Check the daily token
+   budget with the operator.
+
+A local or LAN model keeps source text on the operator's network; ask before
+pointing it at a hosted service. Restart the API after changing these, then
+confirm with the compile status in [docs/PINAKES.md](docs/PINAKES.md).
+
+---
+
 ## Verification
 
 ```bash

@@ -2,7 +2,7 @@
   "id": "v8-p11-source-intake-connectors-pull-external-docs",
   "title": "Source-intake connectors (pull external docs into raw)",
   "kind": "feature",
-  "status": "done",
+  "status": "merged",
   "area": "pinakes",
   "refs": [
     "V8-P11",

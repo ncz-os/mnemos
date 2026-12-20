@@ -11,7 +11,7 @@
     "open a PR. Tagging vX.Y.Z then publishes wheels built from exactly",
     "the SHA recorded here -- the resulting image label is reproducible."
   ],
-  "pantheon": "c4e0c320a1f0df6ef9fa3509aa952300b7991088",
-  "knemon": "1c4b9201b016d88ef874a15a63896a73164299c7",
-  "graeae": "8909b9f40a126d151940ef6c8169085519185040"
+  "pantheon": "5647fac808f9b9e6680e9324714c56e93af7df86",
+  "knemon": "736744d491680388e6edd828cd8eda528bd10327",
+  "graeae": "c253d46da476cff6aa81e074fa2e425f5f46c465"
 }
