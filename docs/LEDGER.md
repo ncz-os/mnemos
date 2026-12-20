@@ -9,7 +9,7 @@ fragment) and the version is the first `v*` tag containing it. Rebuild this page
 `python3 scripts/ledger.py freeze <tag>`. The commit column is ref-relative, so the page
 is regenerated when the ledger is pinned rather than drift-checked in CI.
 
-Per-area status audits: [CROSS](v8-status/CROSS.md) (`docs/v8-status/CROSS.md`).
+Per-area status audits are kept with the release notes, not in this tree.
 
 ## Status
 

@@ -52,8 +52,7 @@ Code signal at decision time: `EXTRA_PROBES` already gated `pantheon`; `knemon`,
 
 This document is about the core/add-on **split**; the complementary governing
 rule for **how storage work is done** lives in [AGENTS.md](../AGENTS.md)
-("Governing rule — ABC-first persistence") and
-[FEATURES_TO_BE_DONE.md §0b](FEATURES_TO_BE_DONE.md): every new or repaired
+("Governing rule — ABC-first persistence"): every new or repaired
 storage capability is delivered as **ABC method → implementation on all six
 backends → facade exposure → route calls the ABC**. Raw `_lc._pool` access
 outside `mnemos/persistence/` is the defect, not the shortcut. CI enforces

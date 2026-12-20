@@ -82,7 +82,9 @@ def main(argv: list[str] | None = None) -> int:
     findings = fixable_blocking(report)
     print(f"fixable Critical/High findings: {len(findings)}; accepted: {len(findings) - len(blocked)}")
     for e in expired:
-        print(f"EXPIRED accepted risk: {e['package']} {e['version']} {e['vuln_id']} (review_by {e['review_by']})")
+        print(
+            f"EXPIRED accepted risk: {e['package']} {e['version']} {e.get('vuln_id', '*')} (review_by {e['review_by']})"
+        )
     for f in blocked:
         print(f"BLOCKED: {f['severity']} {f['package']} {f['version']} {f['vuln_id']} (fixed in {f['fixed_in']})")
     return 1 if blocked or expired else 0

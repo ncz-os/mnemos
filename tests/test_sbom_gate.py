@@ -95,3 +95,21 @@ def test_cli_exit_codes(tmp_path):
     assert subprocess.run(cmd, capture_output=True).returncode == 1
     accepted.write_text(json.dumps({"accepted": [_entry(review_by="2999-01-01")]}))
     assert subprocess.run(cmd, capture_output=True).returncode == 0
+
+
+def test_expired_entry_without_vuln_id_is_reported_not_a_crash(tmp_path, capsys):
+    report = tmp_path / "grype.json"
+    report.write_text(json.dumps(_report(("stdlib", "go1.27.3", "GO-2026-1", "High", ["1.27.5"]))))
+    accepted = tmp_path / "accepted.json"
+    accepted.write_text(
+        json.dumps(
+            {
+                "accepted": [
+                    {"package": "stdlib", "version": "go1.27.3", "reason": "upstream", "review_by": "2026-01-01"}
+                ]
+            }
+        )
+    )
+    rc = sbom_gate.main(["--grype", str(report), "--accepted", str(accepted), "--today", "2026-06-01"])
+    assert rc == 1
+    assert "EXPIRED accepted risk: stdlib go1.27.3 * " in capsys.readouterr().out

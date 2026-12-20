@@ -2,7 +2,13 @@
 
 All notable changes to MNEMOS are documented here.
 
-## 8.0.1 — 2026-12-20
+## 8.0.2 — 2026-12-20
+
+- **Release image.** 8.0.1 built an image but its security gate refused it: the bundled cloudflared and rclone binaries were built with a Go standard library that has fixable High findings, and the gate crashed while reporting expired accepted risks. cloudflared is now 2026.12.2 and rclone 1.76.1. The remaining findings are in the latest upstream ngrok and rclone builds, which no newer release fixes; they are accepted until 2026-12-27 and re-checked on every release. 8.0.1 published no image and should not be used.
+- **Parity matrix.** `scripts/generate_backend_parity_matrix.py` reads `base.py` as source instead of importing it, so the generated `docs/BACKEND_PARITY.md` is the same on every interpreter and with or without the package installed.
+- **Gate.** `scripts/sbom_gate.py` prints expired accepted-risk entries that name no vulnerability id.
+
+## 8.0.1 — 2026-12-20 (published no image)
 
 - **Release image.** 8.0.0 was tagged but its image build failed before publishing anything, because the three add-on packages (pantheon, knemon, graeae) still required `mnemos-core` below 8. They now allow 8.x and the lock file pins the new commits. 8.0.0 published no image and should not be used.
 - **PINAKES compile.** Compiles can rotate across several model endpoints with failover (`MNEMOS_PINAKES_COMPILE_ENDPOINTS`), and the rotation now carries across scheduler runs. The compile client is built through the outbound-policy factory, and scheduler failures log their message.

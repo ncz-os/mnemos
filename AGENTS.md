@@ -34,8 +34,7 @@ This is enforced in CI by a ratchet guard — `lint:abc-first` runs
 baseline `tests/abc_first_baseline.json`. The guard fails when an
 in-baseline file's raw `_lc._pool` count goes **UP** or a **new** file gains
 one; it never fails on a reduced count. Remove a reference, then re-run the
-script with `--regen` to record the lower count. Full rule text:
-[docs/FEATURES_TO_BE_DONE.md](docs/FEATURES_TO_BE_DONE.md) §0b (F-14).
+script with `--regen` to record the lower count. The rule is enforced by the script itself.
 
 The same CI pattern enforces the outbound-policy split (CROSS-T23): every
 outbound `httpx.AsyncClient` in shipped code must be built by a policy

@@ -2736,15 +2736,52 @@ REPOSITORY_OPERATIONS: dict[str, tuple[str, ...]] = {}
 _REPOSITORY_OPERATIONS_LOADED = False
 
 
-def _abstract_method_names(module: object, class_name: str) -> tuple[str, ...]:
-    """Abstract method names of ``class_name`` in ``module``, alphabetical."""
-    import inspect as _inspect
+class _BaseSource:
+    """Abstract method names and operation tuples read from ``base.py`` by AST."""
 
-    cls = getattr(module, class_name, None)
-    if cls is None:  # pragma: no cover - the ABCs always exist
+    def __init__(self, tree: ast.Module) -> None:
+        self._tree = tree
+
+    def _abstract_set(self, class_name, seen=frozenset()):
+        if class_name in seen:
+            return set()
+        for node in ast.walk(self._tree):
+            if isinstance(node, ast.ClassDef) and node.name == class_name:
+                names = set()
+                for base in node.bases:
+                    if isinstance(base, ast.Name):
+                        names |= self._abstract_set(base.id, seen | {class_name})
+                for stmt in node.body:
+                    if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    if any(
+                        (isinstance(d, ast.Name) and d.id == "abstractmethod")
+                        or (isinstance(d, ast.Attribute) and d.attr == "abstractmethod")
+                        for d in stmt.decorator_list
+                    ):
+                        names.add(stmt.name)
+                    else:
+                        names.discard(stmt.name)
+                return names
+        return set()
+
+    def abstract_methods(self, class_name: str) -> tuple[str, ...]:
+        return tuple(sorted(self._abstract_set(class_name)))
+
+    def model_registry_operations(self) -> tuple[str, ...]:
+        for node in self._tree.body:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if any(isinstance(t, ast.Name) and t.id == "MODEL_REGISTRY_OPERATIONS" for t in targets) and node.value:
+                    try:
+                        return tuple(ast.literal_eval(node.value))
+                    except ValueError:
+                        return ()
         return ()
-    names = getattr(cls, "__abstractmethods__", frozenset())
-    return tuple(name for name, _value in _inspect.getmembers(cls, predicate=_inspect.isfunction) if name in names)
+
+
+def _abstract_method_names(base: _BaseSource, class_name: str) -> tuple[str, ...]:
+    return base.abstract_methods(class_name)
 
 
 def _ensure_repository_operations_loaded() -> None:
@@ -2752,11 +2789,11 @@ def _ensure_repository_operations_loaded() -> None:
     global _REPOSITORY_OPERATIONS_LOADED
     if _REPOSITORY_OPERATIONS_LOADED:
         return
-    try:
-        from mnemos.persistence import base as _base  # local import: optional dependency
-    except Exception:  # pragma: no cover - base.py always imports in this repo
-        return
-    REPOSITORY_OPERATIONS["ModelRegistryRepository"] = tuple(getattr(_base, "MODEL_REGISTRY_OPERATIONS", ()))
+    # Read base.py as source, never import it: importing needs the package's runtime
+    # dependencies, so the output used to differ between a bare interpreter and an
+    # environment with the project installed.
+    _base = _BaseSource(ast.parse(_BASE_PY_PATH.read_text(encoding="utf-8", errors="replace")))
+    REPOSITORY_OPERATIONS["ModelRegistryRepository"] = _base.model_registry_operations()
     for abc_name, key, _only in (entry for pairs in OPERATION_GROUPS.values() for entry in pairs):
         REPOSITORY_OPERATIONS[key] = _abstract_method_names(_base, abc_name)
     # Every capability that resolves per-operation support declares the ABC it

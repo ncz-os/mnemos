@@ -1,34 +1,16 @@
 {
   "accepted": [
     {
-      "package": "github.com/DataDog/dd-trace-go/v2",
-      "version": "v2.3.0",
-      "reason": "Part of the bundled ngrok 3.39.13 binary, which is the latest upstream release; no newer ngrok build exists. Re-check on every release scan and update when upstream ships.",
-      "review_by": "2026-12-11"
-    },
-    {
-      "package": "github.com/andybalholm/brotli",
-      "version": "v1.2.4",
-      "reason": "Part of the bundled ngrok 3.39.13 binary, which is the latest upstream release; no newer ngrok build exists. Re-check on every release scan and update when upstream ships.",
-      "review_by": "2026-12-11"
-    },
-    {
-      "package": "github.com/klauspost/compress",
-      "version": "v1.18.1",
-      "reason": "Part of the bundled ngrok 3.39.13 binary, which is the latest upstream release; no newer ngrok build exists. Re-check on every release scan and update when upstream ships.",
-      "review_by": "2026-12-11"
+      "package": "stdlib",
+      "version": "go1.27.3",
+      "reason": "Upstream's latest ngrok (3.39.16, checked 2026-12-20) is built with Go 1.27.3 and no newer build exists. Re-check on every release scan and update when upstream ships.",
+      "review_by": "2026-12-27"
     },
     {
       "package": "golang.org/x/net",
-      "version": "v0.60.0",
-      "reason": "Part of the bundled ngrok 3.39.13 binary, which is the latest upstream release; no newer ngrok build exists. Re-check on every release scan and update when upstream ships.",
-      "review_by": "2026-12-11"
-    },
-    {
-      "package": "google.golang.org/grpc",
-      "version": "v1.82.0",
-      "reason": "Part of the bundled ngrok 3.39.13 binary, which is the latest upstream release; no newer ngrok build exists. Re-check on every release scan and update when upstream ships.",
-      "review_by": "2026-12-11"
+      "version": "v0.62.0",
+      "reason": "Upstream's latest ngrok (3.39.16) and rclone (1.76.1), both checked 2026-12-20, still carry golang.org/x/net v0.62.0. Re-check on every release scan and update when upstream ships.",
+      "review_by": "2026-12-27"
     }
   ]
 }
