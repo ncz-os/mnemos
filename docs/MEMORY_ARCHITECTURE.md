@@ -561,7 +561,7 @@ envelope:
   "mpf_version": "0.1.1",
   "source_system": "mnemos",
   "source_version": "4.2.0a11",
-  "source_instance": "pythia",
+  "source_instance": "pg-host",
   "exported_at": "2026-05-01T07:01:37Z",
   "record_count": 1234,
   "records": [...]

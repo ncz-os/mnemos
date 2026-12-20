@@ -29,5 +29,4 @@ For anything you intend to act on, use the live documentation instead:
 | `V3_0_0_IMPLEMENTATION_SUMMARY.md`, `v3.0.0_RELEASE_SUMMARY.md` | Implementation and release summaries for the 3.0.0 line. |
 | `V3_5_CHARTER.md`, `V3_6_CHARTER.md` | Release charters for 3.5 and 3.6 — scope proposed at the time, not scope delivered. |
 | `V4_PLAN.md` | The 4.0 plan, including proposals that were never built. |
-| `CORPUS-REVIEW-2026-04-29.md`, `CORPUS-REVIEW-V4.2-NATS.md` | Point-in-time corpus reviews. |
 | `RFC-002-REENGAGEMENT.md` | A design memo. |

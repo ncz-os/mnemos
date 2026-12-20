@@ -70,8 +70,8 @@ Node-specific values:
 
 | Node | Patroni name | PostgreSQL listen/connect | REST connect |
 |---|---|---|---|
-| pg-host | `pythia` | `0.0.0.0:5433` / `<host>:5433` | `<host>:8008` |
-| gpu-host | `cerberus` | `0.0.0.0:5434` / `<host>:5434` | `<host>:8008` |
+| pg-host | `pg-host` | `0.0.0.0:5433` / `<host>:5433` | `<host>:8008` |
+| gpu-host | `gpu-host` | `0.0.0.0:5434` / `<host>:5434` | `<host>:8008` |
 
 The local PostgreSQL ports intentionally preserve the current deployment:
 pg-host stays on `5433`, gpu-host stays on `5434`, and pgvector remains part of

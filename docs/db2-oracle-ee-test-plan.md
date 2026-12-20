@@ -253,9 +253,9 @@ Too heavy for single-tenant memory backend. Revisit at scale.
 3. On primary:
    ```sql
    UPDATE DB CFG FOR MNEMOS USING HADR_DB_ROLE PRIMARY
-                                    HADR_LOCAL_HOST pythia
+                                    HADR_LOCAL_HOST pg-host
                                     HADR_LOCAL_SVC  60000
-                                    HADR_REMOTE_HOST cerberus
+                                    HADR_REMOTE_HOST gpu-host
                                     HADR_REMOTE_SVC  60000
                                     HADR_REMOTE_INST db2inst1
                                     HADR_SYNCMODE SYNC
