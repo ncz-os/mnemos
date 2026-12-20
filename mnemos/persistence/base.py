@@ -15,25 +15,54 @@ code should depend on this facade instead of driver-specific SQL.
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from dataclasses import field
+from mnemos.core.config import runtime_env_bool_from, runtime_env_snapshot
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
-from typing import Any, AsyncContextManager, Literal, Protocol, TypeAlias, Union, runtime_checkable
+from typing import (
+    Any,
+    AsyncContextManager,
+    Literal,
+    NoReturn,
+    Protocol,
+    TypeAlias,
+    Union,
+    runtime_checkable,
+)
 
-from fastapi import HTTPException
+from fastapi import HTTPException  # used by DeletionFenceUnavailable and BackendCapabilityMissing
 
 from mnemos.core.auth_context import UserContext
+from mnemos.persistence.morpheus_queue import MorpheusQueueUnavailable, OutstandingRun
 from mnemos.persistence.types import Row
 from mnemos.persistence.visibility import VisibilityFilter
 
 
 class DuplicateMemoryError(ValueError):
     """Raised when an explicit memory id already exists."""
+
+
+class SessionNotFound(LookupError):
+    """A scoped session operation matched no live session row.
+
+    Raised by ``SessionsRepository`` implementations when a write that is
+    fenced on a live session row finds no match. The miss may be *global*
+    (no session with that id exists, or it was deleted) or *scoped* (the
+    session exists but belongs to a different ``user_id``/``namespace``).
+    Both are surfaced explicitly — instead of silently affecting zero rows —
+    so a concurrent delete or an out-of-scope caller is never reported as a
+    successful turn. The fence is evaluated atomically with the write itself
+    (a fenced ``INSERT ... SELECT`` / ``UPDATE``), not as a separate
+    check-then-write, so a delete racing the write cannot leave orphaned
+    rows. Callers map this to HTTP 404.
+    """
 
 
 class ModelRegistryUnavailable(Exception):
@@ -49,6 +78,71 @@ class ModelRegistryUnavailable(Exception):
     unchanged; the canonical definition lives here so the persistence layer
     does not import from the db layer.
     """
+
+
+class DeletionFenceUnavailable(HTTPException):
+    """The deletion scope cannot be validated; callers may retry.
+
+    503 with ``Retry-After`` — an unavailable probe is never a silently
+    accepted write. Raised by the storage adapter when the scope lock or the
+    probe cannot be obtained, and by the domain helper when the probe fails
+    or the facade's repository is not wired on a caller transaction.
+
+    The canonical definition lives here, in the layer that owns the storage
+    capability, so the persistence adapter does not import ``mnemos.domain``
+    (which would break the layered import contract). ``mnemos.domain.
+    deletion_fence`` re-exports this same class, so every caller keeps the
+    historical import path and ``except DeletionFenceUnavailable`` matches
+    either spelling.
+    """
+
+    def __init__(self):
+        super().__init__(status_code=503, detail="Deletion scope validation unavailable", headers={"Retry-After": "1"})
+
+
+PINAKES_STALE_HASH_REASON = "stale_hash"
+"""Stable reason code carried by :class:`StaleContentHash`.
+
+Mirrors ``mnemos.domain.pinakes.review.REVIEW_STALE_HASH``; this module holds
+the canonical copy because the persistence layer does not import the domain.
+"""
+
+
+class _PinakesUnset:
+    """Marker meaning "no compare-and-set fence was supplied".
+
+    ``record_source_metadata`` needs to tell three apart: a fence of ``None``
+    (the stored document must be NULL), a fence of a mapping (the stored
+    document must equal it), and no fence at all. ``None`` alone cannot express
+    the third, so this singleton does. It is a module-level object, not a
+    literal, so identity comparison is a normal ``is``/``is not``.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return "PINAKES_UNSET"
+
+
+PINAKES_UNSET = _PinakesUnset()
+
+
+class StaleContentHash(ValueError):
+    """A PINAKES content write carried a hash the stored row no longer has.
+
+    Raised by :meth:`PinakesReviewRepository.record_content_write` when the
+    letter was edited (by hand or by another compiler) after the write was
+    prepared. Nothing is written; the caller re-reads and recompiles. This is
+    the hand-edit protection: a manual edit changes the stored hash, so the
+    next stale compiler pass is refused instead of overwriting the edit.
+
+    ``reason`` is the stable code a caller can match on; the domain layer
+    re-exports this class so the two import paths name the same type.
+    """
+
+    def __init__(self, reason: str = PINAKES_STALE_HASH_REASON) -> None:
+        self.reason = reason
+        super().__init__(reason)
 
 
 class ModelRegistryNotSupported(NotImplementedError):
@@ -76,6 +170,534 @@ class ModelRegistryNotSupported(NotImplementedError):
         if operation is not None:
             detail = f"{detail} (operation: {operation})"
         super().__init__(detail)
+
+
+# ── Agent identity (V8-O08) — contract constants and typed errors ────────────
+#
+# The repository contract, its dataclasses, and the typed errors below are the
+# persistence half of job J2a (docs/design/AGENT_IDENTITY.md § 3.1, § 3.3,
+# § 3.4, § 3.7, § 3.10). The validators they reuse live in
+# ``mnemos.agent_identity.crypto`` (job J1) and are imported lazily inside the
+# dataclass ``__post_init__`` hooks: a module-level import would cycle through
+# ``mnemos.audit`` (whose package ``__init__`` imports ``route_helper``, which
+# imports this module), exactly the cycle the deferred imports in
+# ``admin_lifecycle.py`` / ``worker_lifecycle.py`` avoid.
+
+#: Upper bound on the number of rows one bounded list page may return.
+AGENT_IDENTITY_LIST_MAX_LIMIT = 500
+
+#: Upper bound on the ``limit`` argument of the nonce prune sweep.
+AGENT_IDENTITY_NONCE_PRUNE_MAX_LIMIT = 10_000
+
+#: The closed scope vocabulary an enrolled agent may be narrowed to (§ 3.1).
+#: The server intersects the requested scopes with the principal's rights, so
+#: an agent can be narrower than its principal, never wider.
+AGENT_IDENTITY_SCOPES: tuple[str, ...] = ("read", "write", "delete", "admin")
+
+#: Upper bound on the number of scopes one identity may carry. The vocabulary
+#: above is already closed and small, so this bound only pins the argument
+#: shape: a caller may not pass a sequence longer than the vocabulary, which
+#: makes an accidental wide ``scopes`` value a typed refusal instead of a
+#: stored row that can never satisfy the vocabulary check.
+AGENT_IDENTITY_MAX_SCOPES = 64
+
+#: Upper bound on a stored label, in UTF-8 BYTES. The engines carry the label
+#: in a fixed-width character column (``VARCHAR2(128)`` on Oracle,
+#: ``VARCHAR(128)`` on MySQL/MariaDB), so the bound is a byte bound: a
+#: multi-byte label that fits in characters can still overflow the column.
+AGENT_IDENTITY_LABEL_MAX_BYTES = 128
+
+#: Upper bound on a stored principal string (``user_id`` / ``owner_id`` /
+#: ``enrolled_by`` / ``rotated_by``), in UTF-8 BYTES, for the same
+#: fixed-width-column reason as the label.
+AGENT_IDENTITY_PRINCIPAL_MAX_BYTES = 128
+
+#: Upper bound on a stored possession proof, in bytes. The route verifies the
+#: proof and never stores it (§ 3.1); the bound exists so a caller cannot hand
+#: the repository an unbounded buffer to length-check.
+AGENT_IDENTITY_POSSESSION_PROOF_MAX_BYTES = 4096
+
+#: Upper bound on ``key_version``: the largest signed 32-bit integer, which is
+#: the widest integer column the six engines agree on. A version above it
+#: cannot be stored on every engine, so it is a typed refusal, not a
+#: dialect-specific truncation.
+AGENT_IDENTITY_KEY_VERSION_MAX = 2**31 - 1
+
+#: Upper bound on the number of superseded key generations one identity
+#: retains. Rotation is bounded: past this many rotations the 65th is refused
+#: with a typed error rather than silently dropping the head of the chain, so
+#: the chain back to the first enrollment is never lost quietly.
+AGENT_IDENTITY_MAX_KEY_HISTORY = 64
+
+#: Upper bound the reference implementation accepts for ``max_identities``.
+AGENT_IDENTITY_MEMORY_MAX_IDENTITIES_CEILING = 1_000_000
+
+#: Upper bound the reference implementation accepts for ``max_nonces``.
+AGENT_IDENTITY_MEMORY_MAX_NONCES_CEILING = 10_000_000
+
+#: The ``agent_id`` shape, per § 3.1. No ``:`` and no whitespace, so the
+#: ``Authorization: Agent <agent_id>:<signature>`` header parses
+#: unambiguously. Matched with ``fullmatch`` so a trailing newline — which
+#: ``$`` would happily allow — cannot slip through. Mirrors
+#  ``mnemos.agent_identity.crypto.AGENT_ID_RE``; the crypto module stays the
+#: authority and this copy only keeps the dataclass free of a lazy import.
+AGENT_IDENTITY_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{2,63}")
+
+#: Upper bound on the ``agent_id`` length, in UTF-8 BYTES. The shape regex
+#: caps the character count at 64, but the engines carry the id in a
+#: fixed-width byte column, so the byte bound is the storage-safe one.
+AGENT_IDENTITY_AGENT_ID_MAX_BYTES = 64
+
+#: The one canonical timestamp form the contract accepts (design § 3.3
+#: clarification 7). UTC only, ``Z`` suffix, fixed six-digit microsecond
+#: precision, ASCII digits only:
+#: ``YYYY-MM-DDTHH:MM:SS.ffffffZ``. One form means string order equals
+#: instant order on every engine, so a lexicographic comparison of two
+#: stored instants is a correct instant comparison — which is what the
+#: expiry gate, the prune sweep and the keyset page cursor all rely on.
+#: A non-canonical spelling (an offset zone, a space separator, a naive
+#: instant, fewer or more fractional digits, Unicode digits, an
+#: out-of-range field) is REFUSED, never normalized: normalizing would let
+#: two callers store two spellings of one instant and compare them as text.
+_AGENT_IDENTITY_TIMESTAMP_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z")
+
+
+class AgentIdentityError(ValueError):
+    """Base of the typed agent-identity repository errors.
+
+    Every agent-identity repository failure is one of the subclasses below.
+    Driver exceptions never escape a repository: implementations translate
+    duplicate-key races, missing rows, and constraint violations into these
+    types so the auth path can map them to the generic 401 (§ 3.10) without
+    knowing which engine ran the statement.
+    """
+
+
+class AgentIdentityDuplicate(AgentIdentityError):
+    """An ``agent_id`` is already enrolled.
+
+    Raised by a first creation whose ``agent_id`` already exists. Per § 3.1 a
+    duplicate id is a conflict (the admin route answers 409), and a revoked
+    id is never reused: re-enrolling needs a new id. The message names the
+    field only — never the enrolled row's key material or principal — so it
+    is safe for operator logs but never for a client response.
+    """
+
+
+class AgentIdentityRevoked(AgentIdentityError):
+    """The identity exists but has been revoked.
+
+    Raised when a mutating call (rotation) targets a revoked identity. The
+    auth path never surfaces this to a client — a revoked identity is a 401
+    with the same generic body as every other failure (§ 3.10) — but the
+    repository distinguishes it so an operator-facing call can explain the
+    refusal.
+    """
+
+
+class AgentIdentityExpired(AgentIdentityError):
+    """The identity exists but its ``expires_at`` has passed.
+
+    Raised by a mutating call against an expired identity. Like revocation,
+    the auth path folds this into the generic 401; the type exists so the
+    distinction survives the repository boundary for diagnosis.
+    """
+
+
+class AgentIdentityNotFound(AgentIdentityError):
+    """No identity matches the given ``agent_id``.
+
+    Raised by calls that require the identity to exist (rotation) or by a
+    read that must distinguish "absent" from "present". The auth path turns
+    an absent identity into the same generic 401 as every other failure
+    (§ 3.10), so the type is for repository-level clarity, not for the
+    client response.
+    """
+
+
+class AgentIdentityInvalid(AgentIdentityError):
+    """A field of the enrollment or nonce record is malformed.
+
+    Raised when a value fails its structural validation (bad ``agent_id``
+    shape, wrong public-key length, out-of-vocabulary scope, negative page
+    bound). The message names the field and the rule, never the rejected
+    value, so it is safe for operator logs.
+    """
+
+
+class AgentIdentityConflict(AgentIdentityError):
+    """A compare-and-set fence did not match the stored state.
+
+    Raised by :meth:`AgentIdentityRepository.rotate` when the caller's
+    ``expected_key_version`` is not the version currently stored: the caller
+    read an older generation than the one the rotation would build on, so
+    applying it would silently drop the rotation that landed in between. The
+    message names the field and the rule only, never the stored key material.
+    """
+
+
+class AgentIdentityCapExceeded(AgentIdentityError):
+    """A per-principal or per-agent bound would be exceeded.
+
+    Raised when an enrollment would take a principal past
+    ``max_active``, or when a nonce write would take one agent past
+    ``max_nonces_per_agent``. Both bounds are enforced inside the same
+    critical section as the write they guard (§ 3.1), so 200 racing
+    enrollments produce exactly ``max_active`` winners and one agent's nonce
+    flood can never exhaust another agent's budget.
+    """
+
+
+def _agent_identity_crypto() -> Any:
+    """Return ``mnemos.agent_identity.crypto`` without an import cycle.
+
+    The crypto module is the authority for the ``agent_id`` shape and the
+    canonical nonce form (§ 3.2). A module-level import would cycle:
+    ``mnemos.audit.route_helper`` imports this module, and the crypto module
+    imports ``mnemos.audit.crypto``. The lazy import keeps the single
+    authority while leaving the import graph acyclic, exactly the pattern the
+    dataclass ``__post_init__`` hooks already use.
+    """
+    from mnemos.agent_identity import crypto
+
+    return crypto
+
+
+def _require_exact_type(value: Any, expected: type, field_name: str) -> None:
+    """Refuse anything that is not EXACTLY ``expected`` (subclasses included).
+
+    A ``str`` subclass with a mutating ``__hash__`` defeats a duplicate check
+    that keys on the value; one whose ``__eq__`` is always true makes every
+    identity in a store compare equal; a ``bytes`` subclass with a changing
+    ``__bytes__`` can store different bytes than the caller handed over. An
+    ``int`` subclass can carry a coercion hook. Only the exact base type is
+    accepted, so the validator sees the value the caller actually wrote.
+    ``bool`` is refused explicitly even where ``int`` is expected: it is a
+    different type, and ``True`` as a page bound is a caller defect.
+    """
+    if type(value) is not expected:
+        raise AgentIdentityInvalid(f"{field_name} must be exactly {expected.__name__}")
+
+
+def _require_utf8_bytes(value: str, field_name: str) -> None:
+    """Refuse a string that cannot be stored as UTF-8.
+
+    A lone surrogate has no UTF-8 encoding, so an engine that stores the
+    value as bytes or as a NUL-terminated string either truncates it or
+    raises a driver error that escapes as an untyped exception. Both are
+    refusals here, at the boundary.
+    """
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise AgentIdentityInvalid(f"{field_name} must be UTF-8 encodable") from exc
+
+
+def _require_no_nul(value: str, field_name: str) -> None:
+    """Refuse an embedded NUL.
+
+    A NUL byte terminates a C string, so several engines would truncate the
+    stored value at the NUL and compare the truncated prefix — which makes
+    two different inputs the same row. Refused at the boundary instead.
+    """
+    if "\x00" in value:
+        raise AgentIdentityInvalid(f"{field_name} must not contain a NUL")
+
+
+def _bounded_utf8(value: str, field_name: str, max_bytes: int) -> str:
+    """Validate a bounded stored string: exact ``str``, UTF-8, no NUL, byte cap.
+
+    The bound is measured in UTF-8 BYTES, not characters: the engines carry
+    these columns in fixed-width byte columns, and a multi-byte label that
+    fits the character count can still overflow the column. A subclass is
+    normalized to the exact base type by the caller's exact-type check.
+    """
+    _require_utf8_bytes(value, field_name)
+    _require_no_nul(value, field_name)
+    size = len(value.encode("utf-8"))
+    if size > max_bytes:
+        raise AgentIdentityInvalid(f"{field_name} must not exceed {max_bytes} bytes")
+    return str(value)
+
+
+def _agent_identity_timestamp(value: Any, field_name: str, *, required: bool = True) -> str | None:
+    """Validate one canonical UTC timestamp and return it unchanged.
+
+    The accepted form is pinned by :data:`_AGENT_IDENTITY_TIMESTAMP_RE`:
+    ``YYYY-MM-DDTHH:MM:SS.ffffffZ`` — UTC only, ``Z`` suffix, exactly six
+    fractional digits, ASCII digits only (design § 3.3 clarification 7).
+    One form is the whole point: with a single canonical spelling, string
+    order equals instant order on every engine, so the expiry gate, the
+    prune sweep and the keyset page cursor can all compare stored instants
+    as text and get the right answer.
+
+    Every non-canonical spelling is REFUSED, never normalized: an offset
+    zone, a space separator, a naive (zone-less) instant, a different
+    fractional precision, Unicode digits, or an out-of-range field (month 13,
+    hour 24) is a typed invalid. Normalizing would let two callers store two
+    spellings of the same instant, which the text comparison above then
+    orders wrongly.
+
+    ``required=True`` (the default) refuses ``None``: a required instant has
+    no safe default, and accepting ``None`` would store a record whose
+    expiry or revocation gate can never be evaluated. Pass ``required=False``
+    only for genuinely optional fields (``expires_at``).
+    """
+    if value is None:
+        if required:
+            raise AgentIdentityInvalid(f"{field_name} is required")
+        return None
+    # Exact type first: a ``datetime`` is not the pinned text form, and an
+    # exact-type check placed after the datetime branch would let a ``datetime``
+    # SUBCLASS through to the coercion branch below. Refusing the exact type
+    # refuses every datetime (naive has no zone, aware is a different shape)
+    # and every subclass in one step, with the typed error.
+    _require_exact_type(value, str, field_name)
+    if not _AGENT_IDENTITY_TIMESTAMP_RE.fullmatch(value):
+        raise AgentIdentityInvalid(f"{field_name} must be 'YYYY-MM-DDTHH:MM:SS.ffffffZ' (UTC, Z suffix)")
+    # The regex pins the shape; these pin the VALUES the shape admits. A
+    # month of 13 matches the pattern but is not an instant, and accepting it
+    # would store a row whose expiry gate compares a non-instant as text.
+    year = int(value[0:4])
+    month = int(value[5:7])
+    day = int(value[8:10])
+    hour = int(value[11:13])
+    minute = int(value[14:16])
+    second = int(value[17:19])
+    if not 1 <= month <= 12:
+        raise AgentIdentityInvalid(f"{field_name} has a month outside 1-12")
+    if hour > 23 or minute > 59 or second > 59:
+        raise AgentIdentityInvalid(f"{field_name} has an out-of-range time field")
+    if year < 1:
+        raise AgentIdentityInvalid(f"{field_name} has a year outside the supported range")
+    # The day must be a real calendar day for that month and year: 2026-02-31
+    # matches the shape but is not an instant, and a stored non-instant would
+    # compare wrongly against every other stored instant. ``datetime`` does
+    # the calendar arithmetic (month lengths, leap years) without parsing the
+    # string into a zone-aware value, so the stored text stays untouched.
+    try:
+        datetime(year, month, day)
+    except ValueError as exc:
+        raise AgentIdentityInvalid(f"{field_name} is not a real calendar date") from exc
+    return value
+
+
+def _agent_identity_public_key(value: Any) -> bytes:
+    """Validate a raw Ed25519 public key and return immutable ``bytes``.
+
+    The key must be exactly ``bytes`` (not a subclass) and exactly 32 bytes
+    (§ 3.1: the server stores public keys only). A ``bytes`` subclass with a
+    changing ``__bytes__`` could store different bytes than the caller handed
+    over, so the exact type is required and the copy is taken from the value
+    itself, never from a coercion hook.
+
+    The on-curve and small-order checks live in
+    ``mnemos.agent_identity.crypto.load_public_key`` and are applied by the
+    enrollment route before the key reaches the repository; this layer
+    enforces the shape and immutability so a stored key is never mutable
+    state.
+    """
+    _require_exact_type(value, bytes, "public_key")
+    if len(value) != 32:
+        raise AgentIdentityInvalid("public_key must be exactly 32 bytes")
+    return bytes(value)
+
+
+def _agent_identity_scopes(value: Any, field_name: str = "scopes") -> tuple[str, ...] | None:
+    """Validate an optional scope sequence against the closed vocabulary.
+
+    Returns a frozen tuple in the CALLER'S order, or ``None`` when the
+    argument is ``None``. ``None`` and ``()`` are DIFFERENT answers and stay
+    different: ``None`` means "unset — the identity keeps the default rights"
+    and ``()`` means "explicitly narrowed to no rights". Collapsing them
+    would let an empty scope list read as all rights (§ 3.1).
+
+    Only ``list`` and ``tuple`` are accepted, exactly: the contract types
+    ``scopes`` as ``Sequence[str]``, and an ordered sequence is the one input
+    whose stored order is deterministic. An unordered or one-shot iterable —
+    a ``set``, ``frozenset``, ``dict``, a dict view, an iterator, a
+    generator — is REFUSED with :class:`AgentIdentityInvalid`, because its
+    iteration order is not the caller's stated order (a set's order depends
+    on the hash seed and changes between processes), so storing it would make
+    the stored scope order non-deterministic across engines and runs. ``str``
+    and ``bytes`` are refused too: they are sequences of characters, not
+    sequences of scope names.
+
+    Duplicate entries are COLLAPSED, keeping the first occurrence: a scope
+    set is a set of rights, and listing ``("read", "read")`` means the same
+    rights as ``("read",)``. The collapsed order is the caller's order with
+    the repeats removed, so the stored tuple is deterministic.
+
+    Every scope must be one of :data:`AGENT_IDENTITY_SCOPES`; an
+    out-of-vocabulary scope is a caller defect and raises
+    :class:`AgentIdentityInvalid`.
+    """
+    if value is None:
+        return None
+    # Only an ordered sequence of scope names is accepted: list or tuple,
+    # exactly. A set/frozenset/dict/dict-view has no caller-stated order, and
+    # an iterator/generator is one-shot (it cannot be re-read and its order is
+    # not guaranteed to be the caller's); storing either would make the stored
+    # scope order non-deterministic. ``str``/``bytes`` are sequences of
+    # characters, not of scope names.
+    if type(value) not in (list, tuple):
+        raise AgentIdentityInvalid(f"{field_name} must be a list or tuple of scope names")
+    items = value
+    if len(items) > AGENT_IDENTITY_MAX_SCOPES:
+        raise AgentIdentityInvalid(f"{field_name} must not exceed {AGENT_IDENTITY_MAX_SCOPES} entries")
+    result: list[str] = []
+    for item in items:
+        _require_exact_type(item, str, f"{field_name} entry")
+        _require_utf8_bytes(item, f"{field_name} entry")
+        if item not in AGENT_IDENTITY_SCOPES:
+            raise AgentIdentityInvalid("a scope outside the closed vocabulary was requested")
+        if item not in result:
+            result.append(item)
+    return tuple(result)
+
+
+def _agent_identity_label(value: Any, field_name: str = "label") -> str | None:
+    """Validate an optional label: ``None``, or a bounded non-empty string.
+
+    The empty string is REFUSED, not stored: Oracle stores ``''`` as ``NULL``,
+    so an empty label and an absent label would become the same stored row on
+    one engine and different rows on another. A label that is present must be
+    present and mean something.
+    """
+    if value is None:
+        return None
+    _require_exact_type(value, str, field_name)
+    if not value:
+        raise AgentIdentityInvalid(f"{field_name} must not be empty")
+    return _bounded_utf8(value, field_name, AGENT_IDENTITY_LABEL_MAX_BYTES)
+
+
+def _agent_identity_principal(value: Any, field_name: str) -> str:
+    """Validate a required principal string (owner / enroller / creator).
+
+    The empty string is refused for the same reason as the label: Oracle
+    stores ``''`` as ``NULL``, so an empty principal would be an absent
+    principal on one engine and a present one on another.
+    """
+    _require_exact_type(value, str, field_name)
+    if not value:
+        raise AgentIdentityInvalid(f"{field_name} must not be empty")
+    return _bounded_utf8(value, field_name, AGENT_IDENTITY_PRINCIPAL_MAX_BYTES)
+
+
+def _agent_identity_agent_id(value: Any) -> str:
+    """Validate an ``agent_id`` against the § 3.1 shape.
+
+    Delegates the shape to ``mnemos.agent_identity.crypto.validate_agent_id``
+    — the single authority — so this layer can never drift from the signing
+    side. The exact-type check runs first: a ``str`` subclass whose ``__eq__``
+    is always true would let every principal compare equal inside a store.
+    """
+    _require_exact_type(value, str, "agent_id")
+    crypto = _agent_identity_crypto()
+    try:
+        return crypto.validate_agent_id(str(value))
+    except crypto.AgentIdentityCryptoError as exc:
+        raise AgentIdentityInvalid("agent_id is not a valid agent identifier") from exc
+
+
+def _agent_identity_nonce(value: Any) -> str:
+    """Validate a nonce against the canonical wire form (§ 3.2).
+
+    Delegates to ``mnemos.agent_identity.crypto.validate_nonce`` — the single
+    authority — so the stored value is exactly the value the signing side
+    produced. Accepting a looser shape here would be a replay-alias hole: two
+    text spellings that decode to the same nonce would be two rows, and the
+    second would read as a first use.
+    """
+    _require_exact_type(value, str, "nonce")
+    crypto = _agent_identity_crypto()
+    try:
+        return crypto.validate_nonce(str(value))
+    except crypto.AgentIdentityCryptoError as exc:
+        raise AgentIdentityInvalid("nonce must be the canonical 22-character base64url form") from exc
+
+
+def _agent_identity_positive_int(value: Any, field_name: str, *, maximum: int | None = None) -> int:
+    """Validate a bounded integer argument and return it.
+
+    ``bool`` is refused (it is not an integer, however Python compares it) and
+    so is any subclass, so a coercion hook never reaches the arithmetic.
+    ``maximum`` is the inclusive ceiling; ``None`` means unbounded above, and
+    callers pass a ceiling wherever the value is stored in a fixed-width
+    column.
+
+    Zero is admitted: the paging and sweep bounds document ``0`` as a valid
+    no-op request (an empty page, a no-op sweep), and a negative bound is a
+    caller defect refused by the caller's own check where one is required.
+    """
+    _require_exact_type(value, int, field_name)
+    if maximum is not None and value > maximum:
+        raise AgentIdentityInvalid(f"{field_name} must not exceed {maximum}")
+    return value
+
+
+def _agent_identity_bounded_int(value: Any, field_name: str, *, maximum: int) -> int:
+    """Validate an integer that must be non-negative and at most ``maximum``.
+
+    Used for the paging and sweep bounds, where zero is a valid no-op and a
+    negative bound is a caller defect: the contract refuses it rather than
+    clamping, because a silent zero-removal reading would hide a sweep request
+    that asked for something impossible.
+    """
+    _require_exact_type(value, int, field_name)
+    if value < 0:
+        raise AgentIdentityInvalid(f"{field_name} must not be negative")
+    if value > maximum:
+        raise AgentIdentityInvalid(f"{field_name} must not exceed {maximum}")
+    return value
+
+
+def _agent_identity_key_id(value: Any) -> tuple[str, int]:
+    """Parse a ``"<agent_id>:v<key_version>"`` key id into its parts.
+
+    Splits on the LAST colon. The version digits are length-capped before
+    ``int()`` is called: Python refuses ``int()`` on a decimal string over
+    4300 digits, which would surface as a bare ``ValueError`` instead of the
+    typed error, and ``str.isdigit`` accepts superscript and other
+    non-ASCII digits, which would store a version the engines cannot hold.
+
+    The version digits must be the CANONICAL spelling: a ``v`` followed by
+    one or more ASCII digits with no leading zero. ``'agent-a:v01'`` and
+    ``'agent-a:v0000000001'`` would otherwise resolve to the same stored
+    record as ``'agent-a:v1'`` — two spellings of one key id — and the
+    contract allows exactly one spelling per key id, so every non-canonical
+    version is refused with the typed invalid.
+    """
+    _require_exact_type(value, str, "key_id")
+    _require_utf8_bytes(value, "key_id")
+    _require_no_nul(value, "key_id")
+    if ":" not in value:
+        raise AgentIdentityInvalid("key_id must be '<agent_id>:v<key_version>'")
+    agent_id, _, version_text = value.rpartition(":")
+    if not version_text.startswith("v") or len(version_text) < 2:
+        raise AgentIdentityInvalid("key_id version must be 'v' followed by ASCII digits")
+    digits = version_text[1:]
+    # ASCII-only digit check: ``str.isdigit`` also accepts superscripts and
+    # other Unicode decimal digits, which are not the digits this contract
+    # stores. Length is capped before the conversion so a 5000-digit string
+    # never reaches ``int()`` (Python refuses conversions over 4300 digits
+    # with a bare ValueError), and the shared bounded-int validator then
+    # enforces the 2**31-1 ceiling centrally, exactly where every other
+    # key-version check enforces it.
+    if not all("0" <= ch <= "9" for ch in digits):
+        raise AgentIdentityInvalid("key_id version must be 'v' followed by ASCII digits")
+    if len(digits) > 10:
+        raise AgentIdentityInvalid(f"key_id version must not exceed {AGENT_IDENTITY_KEY_VERSION_MAX}")
+    # Canonical spelling only: no leading zero. ``v0`` is still refused (the
+    # version must be at least 1), and ``v01`` / ``v0001`` are refused here
+    # so one key id has exactly one spelling on every engine.
+    if digits[0] == "0":
+        raise AgentIdentityInvalid("key_id version must not carry leading zeros")
+    version = _agent_identity_positive_int(int(digits), "key_id version", maximum=AGENT_IDENTITY_KEY_VERSION_MAX)
+    if version < 1:
+        raise AgentIdentityInvalid("key_id version must be at least 1")
+    return _agent_identity_agent_id(agent_id), version
 
 
 # Operations every ``ModelRegistryRepository`` implementation must provide.
@@ -107,9 +729,13 @@ MODEL_REGISTRY_OPERATIONS: tuple[str, ...] = (
     "health_write",
 )
 
-# Backend ids that do not implement ``ModelRegistryRepository`` yet. The
-# contract suite skips on this set with ``unsupported backend: <name> — phase 2``.
-MODEL_REGISTRY_PHASE2_BACKENDS: tuple[str, ...] = ("oracle", "db2", "mysql", "mariadb")
+# Backend ids that do not implement ``ModelRegistryRepository``. The contract
+# suite skips on this set with ``unsupported backend: <name> — phase 2``. The
+# tuple is empty: SQLite, Postgres, MySQL, MariaDB, Oracle and Db2 are all
+# fully conformant (Db2 in ``mnemos.persistence.db2_model_registry``). The
+# constant stays so the suite's skip path remains exercised by a named
+# unsupported repository.
+MODEL_REGISTRY_PHASE2_BACKENDS: tuple[str, ...] = ()
 
 PRICING_MODELS: tuple[str, ...] = ("payg", "subscription", "free_tier", "local", "unknown")
 PRICE_BANDS: tuple[str, ...] = ("standard", "peak", "off_peak")
@@ -355,6 +981,80 @@ class WebhookSubscriptionRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class WebhookSubscriptionCursor:
+    """Keyset position for a bounded webhook subscription listing.
+
+    The listing is ordered newest-first by ``(created, id)``. A cursor
+    carries the ``(created, id)`` pair of the last row of the previous
+    page so the next page can resume strictly after that position
+    instead of re-reading the prefix. ``id`` is the tiebreaker, so two
+    rows sharing a ``created`` instant still produce a total order and
+    a traversal that neither duplicates nor skips a row.
+
+    ``created`` is the *stored* value in the backend's own domain (a
+    ``datetime`` for the typed engines, the raw column text for the
+    text-column engines). Implementations normalize it to the domain
+    their column comparison uses.
+    """
+
+    created: datetime | str
+    id: str
+
+
+def webhook_subscription_sort_key(created: Any, subscription_id: str) -> tuple[float, str]:
+    """The total order of the bounded webhook subscription listing.
+
+    The listing is newest-first by ``created``, with ``id`` ascending
+    within one instant. The key is expressed as ``(-instant, id)`` so
+    an ascending sort of the key reproduces the listing order exactly.
+
+    This is the ONE definition of the order. Every backend's SQL, every
+    in-memory stand-in used by a test, and the cursor comparison all
+    derive from it, so a page boundary is reached the same way
+    everywhere: a row follows the cursor when it is strictly greater in
+    this key.
+    """
+    return (-_webhook_instant(created), str(subscription_id))
+
+
+def _webhook_instant(value: Any) -> float:
+    """The numeric instant of a webhook ``created`` value, in UTC seconds.
+
+    ``created`` reaches the persistence layer either as a ``datetime``
+    (the typed engines) or as the raw column text (the text-column
+    engines). Both denote the same instant, so both are normalized
+    through UTC before they are ordered.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, (bytes, bytearray)):
+        parsed = datetime.fromisoformat(value.decode("utf-8").strip().replace("Z", "+00:00"))
+    elif isinstance(value, str):
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    else:
+        raise ValueError(
+            f"webhook listing cursor position must be a datetime or an ISO-8601 string, got {type(value).__name__}"
+        )
+    if parsed.tzinfo is None:
+        # A naive value is UTC — the domain every engine stores — never a
+        # local wall clock.
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).timestamp()
+
+
+def webhook_subscription_follows_cursor(row: Any, after: WebhookSubscriptionCursor) -> bool:
+    """True when ``row`` sits strictly after the cursor position.
+
+    "Strictly after" is defined by :func:`webhook_subscription_sort_key`:
+    the row's key must be strictly greater than the cursor's key. Rows
+    that share the cursor's instant therefore need a greater ``id``.
+    """
+    row_key = webhook_subscription_sort_key(row.created, row.id)
+    cursor_key = webhook_subscription_sort_key(after.created, after.id)
+    return row_key > cursor_key
+
+
+@dataclass(frozen=True, slots=True)
 class WebhookDeliveryRecord:
     """One canonical row-per-attempt webhook delivery audit record."""
 
@@ -433,6 +1133,239 @@ class WebhookFinalizationResult:
     successor_delivery_id: str | None = None
 
 
+@dataclass(frozen=True)
+class AgentIdentityRecord:
+    """One enrolled agent identity, backend-neutral (§ 3.3).
+
+    The server stores public keys only: ``public_key`` is the raw 32-byte
+    Ed25519 key the agent submitted with its proof of possession, and the
+    private key never reaches this layer (§ 3.1). The record is frozen and
+    carries its timestamps as arguments the caller supplied — the repository
+    never reads the clock, so a record's ``created_at`` / ``revoked_at`` are
+    exactly the instants the enroll/revoke calls were given.
+
+    ``key_version`` starts at 1 and is bumped by every rotation (§ 3.7);
+    ``rotated_from`` names the exact ``key_id`` this generation replaced, so
+    the rotation chain is walkable back to the first enrollment. The chain
+    invariants are enforced at construction: version 1 has no ``rotated_from``
+    (it IS the first enrollment), and a version above 1 must name the same
+    ``agent_id`` at version ``N-1`` — a chain that names a different agent, or
+    skips a version, is a construction defect, not stored data.
+
+    ``owner_id`` is the principal the agent acts for, ``enrolled_by`` the
+    principal that performed the original enrollment, and ``rotated_by`` the
+    principal that performed the rotation that produced THIS generation
+    (``None`` on the first generation). ``enrolled_by`` therefore keeps the
+    original enroller across every rotation, and the rotation author is a
+    separate field: an audit can name both who authorized the identity and
+    who last changed its key.
+
+    ``proof_recorded`` states whether a verified possession proof
+    accompanied the enrollment or rotation that produced this generation
+    (§ 3.1): a boolean flag, not the signature bytes — the proof is verified
+    at the route and never stored, so the record carries the fact, never the
+    material.
+
+    ``superseded_at`` is the instant this generation stopped being the current
+    key, set by :meth:`AgentIdentityRepository.rotate`. It is ``None`` on the
+    current generation and an instant on every retained predecessor. A
+    verifier MUST refuse a request signed under a key whose record is
+    ``revoked``, ``superseded``, or past ``expires_at``: resolving a key id is
+    not authorization, it names the key generation a signature was made
+    under (§ 3.7).
+    """
+
+    agent_id: str
+    user_id: str
+    public_key: bytes
+    label: str | None
+    scopes: tuple[str, ...] | None
+    key_version: int
+    created_at: str
+    expires_at: str | None
+    revoked_at: str | None
+    rotated_from: str | None
+    owner_id: str
+    enrolled_by: str
+    proof_recorded: bool = False
+    rotated_by: str | None = None
+    superseded_at: str | None = None
+
+    def __post_init__(self) -> None:
+        # Frozen dataclass: validation runs here so every construction path
+        # (direct, ``dataclasses.replace``, a repository read) carries the
+        # same invariants. The public key is copied to immutable bytes so a
+        # caller's mutable buffer can never mutate a stored record.
+        object.__setattr__(self, "agent_id", _agent_identity_agent_id(self.agent_id))
+        object.__setattr__(self, "user_id", _agent_identity_principal(self.user_id, "user_id"))
+        object.__setattr__(self, "public_key", _agent_identity_public_key(self.public_key))
+        object.__setattr__(self, "label", _agent_identity_label(self.label))
+        # ``None`` (unset — default rights) and ``()`` (explicitly no rights)
+        # stay distinct all the way into the record; collapsing them here is
+        # what would let an empty scope list read as all rights (§ 3.1).
+        object.__setattr__(self, "scopes", _agent_identity_scopes(self.scopes))
+        object.__setattr__(self, "owner_id", _agent_identity_principal(self.owner_id, "owner_id"))
+        object.__setattr__(self, "enrolled_by", _agent_identity_principal(self.enrolled_by, "enrolled_by"))
+        if self.rotated_by is not None:
+            object.__setattr__(self, "rotated_by", _agent_identity_principal(self.rotated_by, "rotated_by"))
+        object.__setattr__(self, "proof_recorded", self.proof_recorded is True)
+        object.__setattr__(
+            self,
+            "key_version",
+            _agent_identity_positive_int(self.key_version, "key_version", maximum=AGENT_IDENTITY_KEY_VERSION_MAX),
+        )
+        if self.key_version < 1:
+            raise AgentIdentityInvalid("key_version must be at least 1")
+        object.__setattr__(self, "created_at", _agent_identity_timestamp(self.created_at, "created_at"))
+        object.__setattr__(self, "expires_at", _agent_identity_timestamp(self.expires_at, "expires_at", required=False))
+        object.__setattr__(self, "revoked_at", _agent_identity_timestamp(self.revoked_at, "revoked_at", required=False))
+        # No lifecycle instant may precede the enrollment instant: a revocation
+        # or an expiry stamped before the identity existed would make the
+        # record's own gate order its own creation wrongly.
+        if self.expires_at is not None and self.expires_at < self.created_at:
+            raise AgentIdentityInvalid("expires_at must not precede created_at")
+        if self.revoked_at is not None and self.revoked_at < self.created_at:
+            raise AgentIdentityInvalid("revoked_at must not precede created_at")
+        if self.superseded_at is not None and self.superseded_at < self.created_at:
+            raise AgentIdentityInvalid("superseded_at must not precede created_at")
+        if self.rotated_from is None:
+            # Version 1 IS the first enrollment: it has no predecessor, and a
+            # higher version with no predecessor is a chain that lost its head.
+            if self.key_version != 1:
+                raise AgentIdentityInvalid("a key_version above 1 must name its rotated_from key id")
+            object.__setattr__(self, "rotated_from", None)
+        else:
+            # ``rotated_from`` records the predecessor's ``key_id``
+            # (``"<agent_id>:v<key_version>"``) so the rotation chain names
+            # the exact key generation it replaced (§ 3.7). The head must be
+            # this same agent id and the version must be exactly this
+            # generation's version minus one.
+            head_agent_id, head_version = _agent_identity_key_id(self.rotated_from)
+            if head_agent_id != self.agent_id:
+                raise AgentIdentityInvalid("rotated_from must name the same agent_id")
+            if head_version != self.key_version - 1:
+                raise AgentIdentityInvalid("rotated_from must name the immediately preceding key version")
+            object.__setattr__(self, "rotated_from", f"{self.agent_id}:v{head_version}")
+
+    @property
+    def revoked(self) -> bool:
+        """True once a revocation instant has been recorded."""
+        return self.revoked_at is not None
+
+    @property
+    def superseded(self) -> bool:
+        """True once this generation stopped being the current key.
+
+        A superseded generation is retained so the rotation chain stays
+        walkable, NOT so it can still authorize: a verifier must refuse a
+        signature made under a superseded key exactly as it refuses a revoked
+        one (§ 3.7).
+        """
+        return self.superseded_at is not None
+
+    @property
+    def key_id(self) -> str:
+        """The stable key identifier: ``agent_id`` plus the key version.
+
+        Rotation swaps the public key under the same ``agent_id`` and bumps
+        ``key_version``, so this is the value a verifier names when it needs
+        to distinguish one key generation from the next (§ 3.7).
+        """
+        return f"{self.agent_id}:v{self.key_version}"
+
+    def __repr__(self) -> str:
+        """Render the record without printing key material.
+
+        The dataclass default would print the full public key, and a log line
+        that carries a record is a log line that carries key material. Only a
+        short prefix of the key is printed; the rest is a length.
+        """
+        prefix = self.public_key[:4].hex()
+        return (
+            f"AgentIdentityRecord(agent_id={self.agent_id!r}, key_id={self.key_id!r}, "
+            f"user_id={self.user_id!r}, owner_id={self.owner_id!r}, "
+            f"public_key=<{prefix}… ({len(self.public_key)} bytes)>, "
+            f"label={self.label!r}, scopes={self.scopes!r}, key_version={self.key_version}, "
+            f"created_at={self.created_at!r}, expires_at={self.expires_at!r}, "
+            f"revoked_at={self.revoked_at!r}, rotated_from={self.rotated_from!r}, "
+            f"rotated_by={self.rotated_by!r}, superseded_at={self.superseded_at!r}, "
+            f"proof_recorded={self.proof_recorded!r})"
+        )
+
+
+@dataclass(frozen=True)
+class AgentNonceRecord:
+    """One replay-nonce record (§ 3.4).
+
+    A nonce is recorded once per request and is never reused: the row's
+    existence IS the replay decision. ``first_seen_at`` is the instant the
+    nonce was recorded (a caller argument — the repository never reads the
+    clock) and ``expires_at`` is the instant after which the nonce can no
+    longer be replayed because the timestamp check rejects the request
+    first. The pair ``(agent_id, nonce)`` is the primary key; a second
+    record of the same pair is a replay, not an update.
+
+    Both instants are REQUIRED: ``first_seen_at`` is what the retention
+    sweep's ordering is measured against, and ``expires_at`` is what the
+    sweep deletes on (§ 3.3 time bound). Accepting ``None`` for either would
+    leave a row the sweep can never bound. ``expires_at`` must not precede
+    ``first_seen_at``: a nonce that expired before it was seen could never be
+    replayed, and storing one would make the sweep's bound meaningless.
+    """
+
+    agent_id: str
+    nonce: str
+    first_seen_at: str
+    expires_at: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "agent_id", _agent_identity_agent_id(self.agent_id))
+        object.__setattr__(self, "nonce", _agent_identity_nonce(self.nonce))
+        # Both instants are REQUIRED (``required=True`` is explicit, not left
+        # to the default): a nonce row whose expiry is unknown can never be
+        # bounded by the retention sweep, and a row whose first-seen instant is
+        # unknown cannot be ordered against a sweep cursor at all.
+        first_seen_at = _agent_identity_timestamp(self.first_seen_at, "first_seen_at", required=True)
+        expires_at = _agent_identity_timestamp(self.expires_at, "expires_at", required=True)
+        if first_seen_at is None or expires_at is None:
+            # Unreachable while both calls pass ``required=True``; stated so a
+            # future change to the validator cannot silently reintroduce a
+            # row with a null instant, which the prune sweep would then fail
+            # to bound.
+            raise AgentIdentityInvalid("a nonce record requires both first_seen_at and expires_at")
+        object.__setattr__(self, "first_seen_at", first_seen_at)
+        object.__setattr__(self, "expires_at", expires_at)
+        if self.expires_at < self.first_seen_at:
+            raise AgentIdentityInvalid("expires_at must not precede first_seen_at")
+
+    def __repr__(self) -> str:
+        """Render the record without printing the nonce value in full.
+
+        A nonce is a replay token; a log line that carries one in full carries
+        a token an operator could replay. Only a short prefix is printed.
+        """
+        prefix = self.nonce[:4]
+        return (
+            f"AgentNonceRecord(agent_id={self.agent_id!r}, nonce=<{prefix}… ({len(self.nonce)} chars), "
+            f"first_seen_at={self.first_seen_at!r}, expires_at={self.expires_at!r})"
+        )
+
+
+@dataclass(frozen=True)
+class AgentNonceRecordResult:
+    """Typed outcome of :meth:`AgentIdentityRepository.record_nonce`.
+
+    ``first_seen`` is ``True`` when this call recorded the nonce for the
+    first time — the caller may proceed — and ``False`` when the nonce was
+    already present, which is a replay and must be refused (§ 3.4). The
+    result is atomic with the insert: there is no window between the check
+    and the write in which a second writer could also claim first use.
+    """
+
+    first_seen: bool
+    record: AgentNonceRecord | None = None
+
+
 IsolationLevel: TypeAlias = Literal["read_committed", "repeatable_read", "serializable"]
 """Backend-neutral transaction isolation levels.
 
@@ -464,6 +1397,46 @@ class Transaction(Protocol):
     async def rollback(self) -> None:
         """Rollback the transaction."""
         ...
+
+
+#: Width, in bytes, of the audit key stored on an audit-chain entry:
+#: the first 16 bytes of ``sha256(memory_id)``. The value is fixed by the
+#: audit-chain format (``mnemos.audit.route_helper.memory_id_to_audit_bytes``)
+#: and every backend's audit-key lookup must resolve exactly this key.
+AUDIT_KEY_WIDTH = 16
+
+
+def audit_key_bytes(audit_key: Any) -> bytes:
+    """Normalize an audit key to exactly ``AUDIT_KEY_WIDTH`` bytes.
+
+    Accepts the canonical ``bytes`` (also ``bytearray``/``memoryview``) or a
+    32-character hex ``str``. Anything else — including a wrong-width value —
+    returns ``b""``, which every lookup treats as "cannot match" and resolves
+    to ``None`` instead of probing the database with a key that could never
+    be correct.
+    """
+    if isinstance(audit_key, str):
+        try:
+            raw = bytes.fromhex(audit_key)
+        except ValueError:
+            return b""
+    elif isinstance(audit_key, (bytes, bytearray, memoryview)):
+        raw = bytes(audit_key)
+    else:
+        return b""
+    return raw if len(raw) == AUDIT_KEY_WIDTH else b""
+
+
+def memory_id_audit_key(memory_id: Any) -> bytes:
+    """The canonical audit key for ``memory_id``: ``sha256(text)[:16]``.
+
+    This is the reference computed in Python. Every backend's SQL helper
+    (``SHA256(convert_to(...))`` on PostgreSQL, ``STANDARD_HASH`` on Oracle,
+    ``SHA2`` on MySQL/MariaDB, the two-argument ``HASH(..., 2)`` on Db2)
+    must produce the same 16 bytes for the same id text, and every lookup
+    re-checks the SQL result with this function before returning a row.
+    """
+    return hashlib.sha256(str(memory_id).encode("utf-8")).digest()[:AUDIT_KEY_WIDTH]
 
 
 @runtime_checkable
@@ -619,6 +1592,8 @@ class MemoryRepository(ABC):
         record_cursor: tuple[Any, str] | None = None,
     ) -> list[Row]:
         """Return one page of exportable memory rows in ``(created, id)`` order.
+
+        Empty strings and ``None`` omit the owner, namespace, or category filter.
 
         ``include_secrets`` is the root-only backup escape hatch. When ``False``
         (the default, and the only value a non-root caller can reach) rows in
@@ -851,25 +1826,32 @@ class MemoryRepository(ABC):
         """
         ...
 
+    @abstractmethod
     async def get_memory_by_audit_key(
-        self, tx: Transaction, audit_key: bytes, *, visibility: VisibilityFilter,
+        self,
+        tx: Transaction,
+        audit_key: bytes,
+        *,
+        visibility: VisibilityFilter,
         include_archived: bool = False,
     ) -> Row | None:
-        """Resolve a stored audit key through each backend's visible memory listing."""
-        import hashlib
+        """Resolve an audit key to its memory row with a bounded lookup.
 
-        offset = 0
-        while True:
-            rows, total = await self.list_memories(
-                tx, visibility=visibility, include_archived=include_archived,
-                limit=200, offset=offset,
-            )
-            for row in rows:
-                if hashlib.sha256(str(row["id"]).encode("utf-8")).digest()[:16] == bytes(audit_key):
-                    return row
-            offset += len(rows)
-            if not rows or offset >= total:
-                return None
+        ``audit_key`` is :func:`memory_id_audit_key` — the first 16 bytes of
+        ``sha256(memory_id)``. The audit-inclusion route calls this once per
+        request, so a lookup must never page through the caller's visible
+        memory set to find the match. Every backend expresses the audit key
+        in its own SQL (the first 16 bytes of a SHA-256 digest, with the key
+        itself bound as a parameter) and returns only the rows that match;
+        the caller re-checks each returned id with :func:`memory_id_audit_key`
+        before trusting it.
+
+        ``visibility`` and ``include_archived`` must be applied exactly as
+        :meth:`get_memory` applies them, so a row the caller cannot see (or a
+        soft-deleted one) resolves to ``None`` — the same 404-vs-403 collapse
+        ``get_memory`` gives.
+        """
+        ...
 
     @abstractmethod
     async def get_memory(
@@ -903,6 +1885,31 @@ class MemoryRepository(ABC):
         it. Mutation paths use ``VisibilityScope.OWN_ONLY`` — non-owner
         callers cannot edit a row they merely have read access to via
         group/world bits.
+
+        The returned row is the POST-WRITE image, not a pre-update
+        fetch, and MUST carry the committed ``content_hash`` whenever a
+        content write committed (callers fence the post-commit vector
+        write on it via :meth:`fetch_memory_content_revision` — never a
+        recompute from content, never the old hash).
+
+        The shared projection is what makes this uniform:
+          * Postgres: ``UPDATE ... RETURNING`` over the shared
+            ``MEMORY_COLS`` projection (which includes ``content_hash``),
+            so the returned row image carries the committed revision.
+          * SQLite: ``RETURNING`` over ``_sqlite_memory_cols()``, which is
+            derived from ``MEMORY_COLS`` and therefore includes
+            ``content_hash`` — the returned image carries the revision
+            directly, no extra read.
+          * MySQL / MariaDB: no ``UPDATE ... RETURNING`` and ``get_memory``
+            uses a fixed SELECT list that omits ``content_hash``. A content
+            write therefore also sets ``content_hash`` in the same UPDATE
+            (kept current for ARTEMIS dedup and the fence), and the method
+            then reads that committed hash back with an explicit
+            same-transaction ``SELECT`` and injects it into the returned
+            row image.
+          * Oracle / Db2: no ``UPDATE ... RETURNING``, but ``get_memory``
+            already projects ``content_hash`` in its fixed SELECT list, so
+            the post-write ``get_memory`` image carries the revision.
 
         ``fields`` keys are validated and translated by the handler;
         the repository assumes they map cleanly to memory columns.
@@ -1029,8 +2036,15 @@ class MemoryRepository(ABC):
         return await fetch_daily_recall_counts(tx, namespace=namespace, start=start, end=end)
 
     async def mutate_exact_duplicates(
-        self, tx: Transaction, *, canonical_id: str, duplicate_ids: Sequence[str],
-        owner_id: str, namespace: str, content_hash: str, consolidate: bool = False,
+        self,
+        tx: Transaction,
+        *,
+        canonical_id: str,
+        duplicate_ids: Sequence[str],
+        owner_id: str,
+        namespace: str,
+        content_hash: str,
+        consolidate: bool = False,
     ) -> list[Row]:
         """Lock and validate an exact group; return only changed rows.
 
@@ -1040,8 +2054,12 @@ class MemoryRepository(ABC):
         from mnemos.persistence.exact_groups import mutate_exact_duplicates
 
         return await mutate_exact_duplicates(
-            tx, canonical_id=canonical_id, duplicate_ids=duplicate_ids,
-            owner_id=owner_id, namespace=namespace, content_hash=content_hash,
+            tx,
+            canonical_id=canonical_id,
+            duplicate_ids=duplicate_ids,
+            owner_id=owner_id,
+            namespace=namespace,
+            content_hash=content_hash,
             consolidate=consolidate,
         )
 
@@ -1150,13 +2168,13 @@ class MemoryRepository(ABC):
         """
         ...
 
-    async def upsert_memory_embedding(
-        self, tx: Transaction, memory_id: str, embedding: Sequence[float]
-    ) -> None:
+    async def upsert_memory_embedding(self, tx: Transaction, memory_id: str, embedding: Sequence[float]) -> None:
         """Write a precomputed embedding vector for ``memory_id``.
 
-        Idempotent; a no-op when the embedding is empty. Every backend
-        implements this (inline ``memories.embedding`` column on
+        Idempotent; a no-op when the embedding is empty or when no live
+        memories row matches ``memory_id`` (a vector side-table row is
+        never created for an absent memory). Every backend implements
+        this (inline ``memories.embedding`` column on
         Postgres/Oracle/Db2/MySQL, the ``memory_embeddings`` join table
         plus ``memories.embedding`` mirror on SQLite, the
         ``memory_embeddings`` join table on MariaDB).
@@ -1170,6 +2188,89 @@ class MemoryRepository(ABC):
         must not survive — semantic search would keep matching the
         previous text. Clearing marks the row for the embedding
         backfill (which selects ``embedding IS NULL`` rows).
+        """
+        ...
+
+    async def fetch_memory_content_revision(self, tx: Transaction, memory_id: str) -> str | None:
+        """Return the committed content revision of a live row, or ``None``.
+
+        The revision is the stored ``content_hash`` column itself — read
+        straight from the row, never recomputed from content. That keeps
+        the persisted hash the single source of truth for the fence used
+        by :meth:`set_memory_embedding_if_revision` and
+        :meth:`clear_memory_embedding_if_revision`: the value captured
+        here is exactly the value those conditional mutations compare
+        against, so no normalization or hashing logic can drift between
+        the capture and the guard. Callers read it inside the same
+        transaction as the content write, so it is the revision that
+        write commits.
+
+        Returns ``None`` when the row is absent or soft-deleted
+        (``deleted_at IS NOT NULL``), matching the live-row predicate the
+        conditional mutations fence on.
+
+        Encoding: every backend computes its stored hash with the same
+        CRLF-normalized ``sha256(...).hexdigest()`` (64 lowercase hex
+        characters), so live rows always expose a 64-character revision —
+        contract suites may assert that shape rather than re-deriving it.
+        """
+        ...
+
+    async def set_memory_embedding_if_revision(
+        self,
+        tx: Transaction,
+        memory_id: str,
+        embedding: Sequence[float],
+        *,
+        expected_revision: str,
+    ) -> bool:
+        """Write a precomputed vector only if the row still matches a committed revision.
+
+        ``expected_revision`` is the content revision (the stored
+        ``content_hash``) captured from the row AFTER the content write
+        committed. The write is a single conditional statement fenced on
+        ``id = memory_id AND content_hash = expected_revision AND
+        deleted_at IS NULL`` so a vector computed for an older revision
+        cannot land on a row that has since been updated, soft-deleted,
+        or deleted and recreated. The model round trip that produced
+        ``embedding`` runs OUTSIDE any transaction; this method only
+        opens the short write transaction the caller supplies, so no DB
+        lock is held while embedding.
+
+        Returns ``True`` when the fence matched and the vector was
+        applied (including a re-apply of the identical vector — the
+        signal is the fence match, not a value delta), ``False`` when
+        the fence did not match (the row moved on) and nothing was
+        written. A no-op returning ``False`` when ``embedding`` is
+        empty. Every
+        backend implements this on the same storage its unconditional
+        :meth:`upsert_memory_embedding` uses (inline ``memories.embedding``
+        on Postgres/Oracle/Db2/MySQL, the ``memory_embeddings`` join table
+        plus mirror on SQLite, the ``memory_embeddings`` join table on
+        MariaDB), keeping the vector side tables atomic with the fence.
+        """
+        ...
+
+    async def clear_memory_embedding_if_revision(
+        self,
+        tx: Transaction,
+        memory_id: str,
+        *,
+        expected_revision: str,
+    ) -> bool:
+        """Clear the stored vector only if the row still matches a committed revision.
+
+        The failure-path counterpart of
+        :meth:`set_memory_embedding_if_revision`: an older re-embed that
+        failed must not clear a vector a newer committed revision already
+        owns. Same fence (``id`` + ``content_hash`` + ``deleted_at IS
+        NULL``) and same side-table atomicity as the conditional set.
+
+        Returns ``True`` when the fence matched and the vector was
+        cleared (including an idempotent clear of an already-cleared
+        row — the signal is the fence match, not row presence),
+        ``False`` when the fence did not match and nothing was
+        written.
         """
         ...
 
@@ -1221,6 +2322,43 @@ class KGRepository(ABC):
 
     @abstractmethod
     async def fetch_kg_triple_by_id(self, tx: Transaction, triple_id: str) -> Row | None: ...
+
+    @abstractmethod
+    async def fetch_kg_triples_for_page(
+        self,
+        tx: Transaction,
+        *,
+        subject: str | None,
+        obj: str | None,
+        predicates: Sequence[str],
+        namespace: str | None,
+        owner_id: str | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[Row], int]:
+        """Read one endpoint's page edges for a corpus, with a total count.
+
+        PINAKES page edges are ``subject -> predicate -> object`` triples
+        whose endpoints are page slugs inside one namespace. The wiki verbs
+        read them in two directions: outbound (``subject`` set, ``obj``
+        ``None``) for a page's neighbours, and backlinks (``obj`` set,
+        ``subject`` ``None``) for the pages that link *to* it. Backlinks are
+        derived here at query time — the index stores no inverse edge — so
+        editing one page can never drift a neighbour's graph.
+
+        ``predicates`` restricts the read to a known edge-type set (for
+        example ``links_to`` alone, or the typed page edges ``cites``,
+        ``supersedes`` and ``part_of``); an empty sequence reads every
+        predicate. The row window is ``LIMIT``/``OFFSET`` and the returned
+        total is the count of matching live rows, so a paged reader can tell
+        a complete read from a truncated one without a second query.
+
+        ``namespace`` and ``owner_id`` scope the read to one corpus and one
+        owner when given; a ``None`` leaves that dimension unfiltered for
+        callers that already enforce scope elsewhere. Rows carry the same
+        projection as :meth:`fetch_kg_triple_by_id` plus ``id``.
+        """
+        ...
 
 
 class VersionRepository(ABC):
@@ -1478,6 +2616,45 @@ class WebhookRepository(ABC):
         return secrets.
         """
         raise NotImplementedError("list_subscriptions not implemented for this backend")
+
+    async def list_subscriptions_page(
+        self,
+        tx: Transaction,
+        *,
+        owner_id: str | None,
+        namespace: str | None,
+        include_revoked: bool,
+        limit: int,
+        after: WebhookSubscriptionCursor | None = None,
+    ) -> list[WebhookSubscriptionRecord]:
+        """List one bounded page of newest subscriptions within a scope.
+
+        The listing is a *bounded* keyset traversal, not an unbounded
+        dump. Rows are ordered newest-first by ``(created, id)`` and the
+        page contains at most ``limit`` rows.
+
+        ``after`` is the resume position: when it is not ``None`` the
+        page contains only rows strictly after that ``(created, id)``
+        position in the same total order, so a caller that walks the
+        cursor sees every row exactly once. ``after`` never widens the
+        scope — the ``owner_id``/``namespace`` pair still applies, and a
+        position from another tenant simply yields the rows that follow
+        it *within the caller's own scope*.
+
+        Implementations must:
+
+        * reject a partial scope (exactly one of ``owner_id`` /
+          ``namespace`` is ``None``);
+        * never return secrets;
+        * order by ``(created, id)`` descending so ``id`` breaks ties
+          between rows sharing a ``created`` instant;
+        * honor the bound — never return more than ``limit`` rows.
+
+        ``list_subscriptions`` remains the unbounded-prefix convenience
+        read; new callers that surface rows to a client should use this
+        method so the response size stays bounded.
+        """
+        raise NotImplementedError("list_subscriptions_page not implemented for this backend")
 
     async def get_subscription(
         self,
@@ -2084,6 +3261,75 @@ class UnsupportedModelRegistryRepository(ModelRegistryRepository):
         raise self._unsupported("health_write")
 
 
+class ReplicaConsistencyError(ValueError):
+    """Raised when a replica read barrier is given an unusable request."""
+
+
+class ReplicaConsistencyRepository(ABC):
+    """Opt-in read-your-writes barrier for hot-standby replica reads.
+
+    A writer on the primary returns the commit LSN (``pg_current_wal_lsn``);
+    a reader directed at a replica carries that LSN through
+    :meth:`wait_for_commit` before issuing reads. The barrier is OFF unless
+    requested: a ``None`` LSN is a no-op returning immediately, and every
+    keyword defaults to the primary path (no wait). Other engines return
+    immediately; only Postgres waits.
+    """
+
+    @abstractmethod
+    async def commit_lsn(self, tx: Transaction) -> str | None:
+        """LSN of the newest commit visible to this transaction, or None.
+
+        Postgres reads ``pg_current_wal_lsn()`` (the write-ahead position
+        the primary has reached, so a replica can wait for it). Other
+        engines have no LSN and return None; callers pass the None
+        straight into :meth:`wait_for_commit`, which treats it as a
+        no-op.
+        """
+        ...
+
+    @abstractmethod
+    async def wait_for_commit(
+        self,
+        tx: Transaction,
+        lsn: str | None,
+        *,
+        timeout_ms: int | None = None,
+    ) -> bool:
+        """Block until the backend has replayed ``lsn``, then return True.
+
+        ``lsn`` None returns True immediately (no barrier requested).
+        Postgres on a standby waits up to ``timeout_ms`` (None means wait
+        without a bound) and returns False on timeout instead of raising,
+        so callers can retry against the primary. A Postgres primary is
+        already at or beyond its current position and returns True at once.
+        Other engines return True without waiting. A malformed non-None LSN
+        or negative timeout raises :class:`ReplicaConsistencyError`.
+        """
+        ...
+
+
+class UnsupportedReplicaConsistencyRepository(ReplicaConsistencyRepository):
+    """No-op barrier for engines without a commit position.
+
+    ``commit_lsn`` returns None and ``wait_for_commit`` returns True at
+    once, so replica-directed reads behave exactly like primary reads on
+    these engines. Postgres overrides this class with a real barrier.
+    """
+
+    async def commit_lsn(self, tx: Transaction) -> str | None:
+        return None
+
+    async def wait_for_commit(
+        self,
+        tx: Transaction,
+        lsn: str | None,
+        *,
+        timeout_ms: int | None = None,
+    ) -> bool:
+        return True
+
+
 class ConsultationAuditRepository(ABC):
     """OpenAI-compatible gateway and consultation audit persistence lookups."""
 
@@ -2490,7 +3736,24 @@ class SessionsRepository(ABC):
         session_id: str,
         message_id: Any,
         memory_ids: Sequence[str],
-    ) -> None: ...
+        user_id: str | None = None,
+        namespace: str | None = None,
+    ) -> None:
+        """Record the memories injected for a turn.
+
+        Each row is written by a single fenced ``INSERT ... SELECT`` that
+        reads the live session row in the same statement, so the existence
+        check and the insert are atomic — a session deleted concurrently
+        cannot leave an orphaned injection row. When ``user_id``/``namespace``
+        are supplied the fence is scoped to that owner/namespace as well;
+        when omitted it is scoped to ``session_id`` alone (backwards
+        compatible). A global or scoped miss raises ``SessionNotFound``
+        rather than silently inserting zero rows. An empty ``memory_ids``
+        is a no-op. The batch is all-or-nothing: a miss raises
+        ``SessionNotFound``, which the caller's transaction rolls back,
+        undoing any rows already written earlier in the batch.
+        """
+        ...
 
     @abstractmethod
     async def update_metrics(
@@ -2501,7 +3764,15 @@ class SessionsRepository(ABC):
         user_id: str,
         namespace: str,
         tokens_used: int,
-    ) -> None: ...
+    ) -> None:
+        """Advance the per-turn counters once for a completed turn.
+
+        The update is fenced by ``(session_id, user_id, namespace)``. When no
+        live session matches, implementations raise ``SessionNotFound`` rather
+        than silently updating zero rows, so a concurrent delete or an
+        out-of-scope caller is not reported as a successful turn.
+        """
+        ...
 
     @abstractmethod
     async def fetch_history(
@@ -2618,6 +3889,30 @@ class ConsultationsRepository(ABC):
         JSON-serialise the result without further unwrapping.
         """
         ...
+
+
+def peer_flag_is_true(value: Any) -> bool:
+    """Read a boolean peer column across every engine's storage type.
+
+    The same flag is stored as ``BOOLEAN`` (Postgres, MariaDB/MySQL
+    ``TINYINT(1)``), ``INTEGER`` (SQLite), ``NUMBER(1)`` (Oracle) and
+    ``SMALLINT`` (Db2), and a row that predates the column arrives as ``None``
+    from a repository whose SELECT does not carry it. All of those mean the
+    same thing here: only a truthy value is "yes".
+
+    ``"0"`` and ``""`` are text spellings of false, not truthy strings.
+    """
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, (bytes, bytearray)):
+        return any(value)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(value)
 
 
 class FederationRepository(ABC):
@@ -2763,7 +4058,16 @@ class FederationRepository(ABC):
         enabled: bool,
         sync_interval_secs: int,
         compat_mode: str,
-    ) -> Row: ...
+        power_managed: bool = False,
+    ) -> Row:
+        """Create a peer.
+
+        ``power_managed`` marks a host that is suspended when idle. It only
+        changes how an unreachable peer is reported ('sleeping' instead of
+        'degraded') and the log level of its state change; it is never a
+        reason to contact the host, and nothing here wakes one.
+        """
+        ...
 
     @abstractmethod
     async def list_peers(self, tx: Transaction) -> list[Row]: ...
@@ -2786,7 +4090,94 @@ class FederationRepository(ABC):
     ) -> None: ...
 
     @abstractmethod
-    async def delete_peer(self, tx: Transaction, peer_id: str) -> bool: ...
+    async def delete_peer(self, tx: Transaction, peer_id: str) -> bool:
+        """Remove one peer and every durable sync-state row scoped to it.
+
+        Deleting the ``federation_peers`` row alone leaves the node holding
+        state that belongs to a peer that no longer exists: the journal
+        cursor that says where the last pull stopped, the receive fence
+        that rejects a replayed inbound event, the consolidation
+        tombstones and the sync-log rows. The cleanup is therefore one
+        transaction that covers BOTH keys of the peer -- the peer ID
+        (cursor, sync log) and the peer NAME (receive fence, consolidation
+        tombstones) -- because the receive fence is keyed by name: a peer
+        re-created under the same name would otherwise inherit the old
+        fence and silently reject its own first inbound event.
+
+        Implementations call :meth:`purge_peer_state` for the state and
+        then remove the peer row, and they fence a concurrent sync through
+        :meth:`lock_peer_for_sync`. Returns True when a peer was removed,
+        False when the peer id was unknown.
+
+        Only the peer's SYNC STATE is removed. The replica content rows
+        (``memories.federation_source`` = peer name) are content this node
+        holds, not sync state: they stay, and a peer registered again under
+        the same name re-pulls and updates them.
+        """
+        ...
+
+    @abstractmethod
+    async def purge_peer_state(
+        self,
+        tx: Transaction,
+        *,
+        peer_id: str,
+        peer_name: str,
+    ) -> dict[str, int]:
+        """Delete every durable sync-state row scoped to one peer.
+
+        The rows covered are the ones a backend keeps about a peer:
+
+        * ``federation_peer_cursors`` -- keyed by peer ID; where the last
+          pull stopped for a filter scope.
+        * ``federation_sync_log`` -- keyed by peer ID; the per-pull audit
+          rows.
+        * ``federation_receive_state`` -- keyed by peer NAME; the inbound
+          sequence fence that rejects a replayed event.
+        * ``federation_consolidation_tombstones`` -- keyed by peer NAME;
+          present only on the backends that keep a side table for them
+          (Oracle, Db2). On every other backend consolidation is recorded
+          in-place on the row (``memories.consolidated_into``), which is
+          replica content, not sync state, so there is no peer-scoped tombstone
+          row to delete -- but the key is still returned, as ``0``.
+
+        Every backend returns a dict with the SAME four keys. That makes the
+        engines parity-equivalent: an engine that keeps the tombstones as a
+        table deletes them; an engine that records them in-place reports
+        ``0`` rather than omitting the kind. A caller never has to special-
+        case a missing key to know whether consolidation state was cleared.
+
+        Retention policy (explicit): no row scoped to a deleted peer is
+        retained. The sync log is peer-scoped, so it goes with the peer --
+        which is also what the ``ON DELETE CASCADE`` foreign key already
+        does on the backends that declare one, and the explicit delete
+        keeps the remaining backends at parity. A retained peer-scoped row
+        could be misread as belonging to a future peer that reuses the same
+        name, so the audit trail of a removal is the operator's own access
+        log, not a leftover row in the database.
+
+        Returns the number of rows removed per state kind -- always all four.
+        """
+        ...
+
+    @abstractmethod
+    async def lock_peer_for_sync(self, tx: Transaction, peer_id: str) -> bool:
+        """Fence an in-flight sync against a concurrent peer deletion.
+
+        Returns True when the peer still exists, False when it is gone.
+        Where the engine supports one, the implementation takes the peer's
+        row lock, so a deletion that is already under way either completed
+        before this call (the peer is gone and the caller must not write
+        anything) or waits for this transaction to finish and then purges
+        whatever this transaction wrote.
+
+        A sync calls this in the same transaction as its replica writes
+        and its cursor write. That makes the outcome deterministic: either
+        the sync's writes are all purged by the deletion, or the sync sees
+        no peer and writes nothing. Neither leaves an orphaned cursor, log
+        row or fence behind.
+        """
+        ...
 
     @abstractmethod
     async def fetch_sync_log(self, tx: Transaction, peer_id: str, limit: int) -> list[Row]: ...
@@ -2825,7 +4216,7 @@ class FederationRepository(ABC):
         categories: Sequence[str],
     ) -> Row | None: ...
 
-    async def compact_journal(self, tx: Transaction, *, older_than_days: int = 30) -> int:
+    async def compact_journal(self, tx: Transaction, *, older_than_days: int = 30, batch: int | None = None) -> int:
         """F-4: drop superseded federation journal events; return the count.
 
         The journal accumulates one event per mutation, while the feed
@@ -2833,9 +4224,54 @@ class FederationRepository(ABC):
         other event is dead weight every consumer cursor has already passed.
         Compaction removes those, keeping the event the feed resolves to.
 
+        One call removes **at most ``batch``** events inside ``tx`` (the
+        backend's default cap when ``None``), so the caller bounds the work
+        and the locks of a single transaction. An eligible backlog larger
+        than the cap is drained by calling again, or in one operation with
+        :meth:`compact_journal_all`. Neither form ever removes the newest
+        published event of a memory or an unpublished event, and an
+        interruption between calls loses no progress: the remaining events
+        are still eligible.
+
         The default implementation is a no-op returning ``0``; backends that
         implement the journal override it. A backend that does not override it
         keeps its full journal, exactly as before F-4.
+        """
+        return 0
+
+    def transactional(self, *, isolation: Any | None = None, readonly: bool = False) -> Any:
+        """Open a backend-neutral transaction on this repository's backend.
+
+        The default implementation raises: a bare ``FederationRepository``
+        (e.g. a test double) has no engine to open one on, and the only
+        caller -- :meth:`compact_journal_all` -- must fail loudly rather than
+        silently report "nothing to compact". Backends override this to
+        delegate to their facade (``self._backend.transactional(...)``), so
+        every per-transaction method continues to take the caller's ``tx``
+        and never reaches for this seam. Declared here so the ABC owns the
+        boundary the draining form depends on, and a backend that forgets to
+        wire it trips a clear error at the first drain instead of leaking an
+        ``AttributeError`` from the middle of a loop.
+        """
+        raise NotImplementedError("this federation repository cannot open its own transactions")
+
+    async def compact_journal_all(
+        self,
+        *,
+        older_than_days: int = 30,
+        batch: int | None = None,
+        max_batches: int | None = None,
+    ) -> int:
+        """Drain an eligible journal backlog in bounded transactions.
+
+        Composes :meth:`compact_journal` over consecutive transactions and
+        returns the total removed, opening each transaction through
+        :meth:`transactional`. Stops on the first short batch or after
+        ``max_batches`` passes. The default implementation is a no-op
+        returning ``0``, matching :meth:`compact_journal`; backends that
+        implement the journal override it to delegate to the shared loop.
+        A backend that overrides it must also provide a working
+        :meth:`transactional`.
         """
         return 0
 
@@ -2972,7 +4408,66 @@ class FederationRepository(ABC):
         peer_id: str,
         cursor: Any,
         total_pulled: int,
-    ) -> None: ...
+    ) -> None:
+        """Record a successful sync and clear any sleeping-peer sample."""
+        ...
+
+    # ── Sleeping-peer state (docs/federation-sleeping-peers.md) ───────────
+    #
+    # Some fleet hosts are suspended by a power keeper when idle and woken on
+    # demand. To MNEMOS such a peer is simply unreachable, and being
+    # unreachable is NOT a fault: it must not raise an ERROR, must not move a
+    # failure streak, and must never be answered with a wake packet (MNEMOS
+    # has no wake mechanism of any kind — the only outbound contact is the
+    # ordinary probe this pass already makes).
+    #
+    # The two methods below are the durable half of that behaviour. The rest
+    # (classification, backoff, wording) is engine-neutral and lives in
+    # ``mnemos.domain.federation_peer_state``; nothing about it needs SQL.
+    # ``power_managed`` is the per-peer column migration 0081 adds — it changes
+    # wording and log level only, never transport or timing.
+
+    @abstractmethod
+    async def record_unreachable_peer(
+        self,
+        tx: Transaction,
+        peer_id: str,
+        *,
+        reason: str,
+    ) -> None:
+        """Record a pass that could not reach the peer at all.
+
+        The sync-log row is still written by the caller (the pass is
+        auditable), but the peer's FAULT surface is deliberately untouched:
+
+        * ``consecutive_failures`` is NOT incremented — an unreachable peer is
+          not a failing peer, and a streak that grows every 60 s tick is what
+          an operator alert fires on;
+        * ``last_error`` / ``last_error_at`` keep whatever the last recorded
+          *fault* was. The pass neither sets nor clears them, so
+          ``/v1/federation/status``'s ``error_count`` keeps reporting the real
+          fault population.
+
+        What IS recorded is the reachability sample itself:
+        ``last_unreachable_at`` / ``last_unreachable_reason`` name why and
+        when the peer last failed to answer. ``last_sync_at`` is NOT touched —
+        it remains the timestamp of the last *successful* sync, and the
+        bounded-backoff gate reads ``last_unreachable_at`` for its retry
+        timing.
+        """
+        ...
+
+    @abstractmethod
+    async def list_peer_reachability(self, tx: Transaction) -> list[Row]:
+        """Every enabled peer's reachability sample, for the backoff gate.
+
+        ``[{id, name, power_managed, sync_interval_secs, last_sync_at,
+        last_unreachable_at, last_unreachable_reason}]`` — the columns the
+        worker's bounded-backoff gate reads to decide whether a peer may be
+        probed again yet. One row per enabled peer, ordered by ``name`` so the
+        pass is deterministic across engines.
+        """
+        ...
 
     @abstractmethod
     async def count_federated_rows_without_embedding_per_peer(self, tx: Transaction) -> dict[str, int]:
@@ -3338,6 +4833,54 @@ class StateRepository(ABC):
     ) -> int: ...
 
 
+class ExportSnapshotRepository(ABC):
+    """Resumable cross-request MPF v0.3 export snapshots.
+
+    A snapshot freezes one export's membership (the ordered memory-id list
+    plus deletion-log ids and the per-page sidecar document) so pages served
+    as independent HTTP requests stay consistent after the opening
+    transaction closes. Implementations persist the snapshot document in the
+    backend's existing ``state`` key/value table
+    (``owner_id="export"``, ``namespace="snapshots"``, key
+    ``"export-snapshot:<snapshot_id>"``) with the expiry carried inside the
+    JSON value — no new table, no DDL, identical shape on all six engines —
+    and expose it through ``Backend.export_snapshots``.
+
+    Lifecycle: :meth:`store_snapshot` writes the document; :meth:`load_snapshot`
+    reads it back (returning ``None`` for unknown ids so the route answers
+    404); :meth:`delete_snapshot` removes it early; :meth:`purge_expired`
+    deletes expired rows and returns their count. Expiry is compared in the
+    database where the engine has a reliable now() and in Python as a
+    fallback, so the contract holds even on engines whose clock functions
+    differ.
+    """
+
+    @abstractmethod
+    async def store_snapshot(self, tx: Transaction, *, snapshot_id: str, document: str) -> None:
+        """Persist one snapshot document under ``snapshot_id`` (upsert)."""
+        ...
+
+    @abstractmethod
+    async def load_snapshot(self, tx: Transaction, *, snapshot_id: str) -> Row | None:
+        """Return the snapshot row for ``snapshot_id``, or ``None``."""
+        ...
+
+    @abstractmethod
+    async def delete_snapshot(self, tx: Transaction, *, snapshot_id: str) -> bool:
+        """Delete one snapshot; return ``True`` when a row was removed."""
+        ...
+
+    @abstractmethod
+    async def purge_expired(self, tx: Transaction, *, now_iso: str, keep_newest: int) -> int:
+        """Delete expired snapshots; return the number removed.
+
+        ``now_iso`` is the caller's UTC instant in ISO-8601. ``keep_newest``
+        bounds retention: after expiry deletion, at most ``keep_newest`` live
+        rows remain (oldest first by key order).
+        """
+        ...
+
+
 class AuditChainRepository(ABC):
     """v6.2 M-2.2.1 per-memory append-only audit chain.
 
@@ -3386,6 +4929,7 @@ class AuditChainRepository(ABC):
         writer_pubkey: bytes,
         signature: bytes,
         signed_at: Any,
+        actor: str = "",
     ) -> None:
         """Insert a signed audit entry; commits in the caller's tx so
         the memory UPSERT and the audit entry are atomic.
@@ -3393,6 +4937,11 @@ class AuditChainRepository(ABC):
         ``op`` MUST be one of: ``create``, ``update``, ``delete``,
         ``archive``, ``replicate`` (enforced by CHECK constraint;
         callers usually pass a build_entry() AuditOp Literal).
+
+        ``actor`` names the acting agent (payload version 3); the empty
+        string means no signed agent acted. Backends persist it where
+        the column exists and read it back on the latest-entry reads so
+        verification can rebuild the signed bytes.
         """
         ...
 
@@ -3444,6 +4993,22 @@ class AuditChainRepository(ABC):
         sealed_at: Any,
     ) -> None:
         """Sealer-side: INSERT into memory_audit_roots."""
+        ...
+
+    @abstractmethod
+    async def get_audit_root(
+        self,
+        tx: Transaction,
+        global_root: bytes,
+    ) -> Row | None:
+        """Fetch the sealed-window record for ``global_root``.
+
+        Read side of :meth:`insert_audit_root`, used by lineage
+        verification to check a window's root signature. Returns a row
+        with ``global_root``, ``entry_count``, ``root_signature``,
+        ``signer_pubkey`` (all binary values as ``bytes``) and
+        ``sealed_at``; ``None`` when no window was sealed under that root.
+        """
         ...
 
     @abstractmethod
@@ -3594,6 +5159,568 @@ class AclRepository(ABC):
         grant/revoke on memories in that group. Reads
         ``user_groups.is_admin`` for the (user, group) edge; returns
         ``False`` when no membership row exists."""
+        ...
+
+
+class AgentIdentityRepository(ABC):
+    """Signed agent identity and replay-nonce persistence (§ 3.3).
+
+    One row per enrolled agent in ``agent_identities`` carries the public
+    key only — the server never generates or stores a private key (§ 3.1) —
+    plus the principal the agent acts for, the enrollment provenance, the
+    optional scope narrowing, the key version, and the revocation instant.
+    A second table, ``agent_nonces``, carries one row per recorded nonce
+    keyed by ``(agent_id, nonce)``; the row's existence IS the replay
+    decision (§ 3.4).
+
+    Every method runs inside the caller's :class:`Transaction` and never
+    reads the clock: every timestamp and every key-material argument is
+    supplied by the caller, so the same call replays to the same stored
+    state on every engine and the contract tests can pin exact instants.
+    Implementations raise the typed errors above — never a driver exception
+    — so the auth path can map every failure to the generic 401 (§ 3.10)
+    without knowing which engine ran the statement.
+
+    Idempotency is per method and stated in each docstring: a call that Hive,
+    the admin API, or a retry can re-run either repeats cleanly (revoke,
+    prune, record_nonce) or raises the typed duplicate (:meth:`enroll`,
+    :meth:`rotate`). Ordering, bounds, and duplicate-key behavior are part
+    of the contract, not caller hygiene.
+
+    Input typing is part of the contract, not caller hygiene. Every argument
+    is accepted only as the exact ``str`` / ``bytes`` / ``int`` type named in
+    its signature — a subclass, a ``bool`` where an ``int`` is asked for, a
+    generator with a raising hook, and any other shape is refused with
+    :class:`AgentIdentityInvalid`. No bare ``TypeError``, ``ValueError`` or
+    ``RuntimeError`` escapes a repository method on any engine.
+
+    Timestamps are one canonical form everywhere (design § 3.3
+    clarification 7): ``YYYY-MM-DDTHH:MM:SS.ffffffZ``, UTC only, ASCII
+    digits, fixed precision. A required instant refuses ``None``. One form is
+    what makes a text comparison of two stored instants a correct instant
+    comparison on all six engines, which the expiry gate, the prune sweep and
+    the page cursor all depend on.
+
+    .. note:: Engine notes an SQL implementation must honor
+
+       These statements are part of the contract, not advice. Each names the
+       behavior an engine's SQL can and cannot produce, so a later job cannot
+       satisfy the contract with a clause its engine does not have.
+
+       * **MySQL / MariaDB — no ``RETURNING``.** Neither engine supports a
+         ``RETURNING`` clause, so the first-creation write cannot read the
+         stored row back from the insert. Use
+         ``INSERT ... ON DUPLICATE KEY UPDATE <pk> = <pk>`` (a no-op update on
+         the primary key) and then either read the row back by primary key in
+         the same transaction, or map the duplicate signal from the
+         no-op/no-change result. ``INSERT IGNORE`` is NOT acceptable: it
+         downgrades every ignored error to a warning, so a duplicate key is
+         indistinguishable from a foreign-key violation, a data-truncation or
+         any other ignored condition, and the repository would report a
+         duplicate where the caller passed a bad value. A duplicate must be a
+         :class:`AgentIdentityDuplicate` and every other constraint violation
+         must stay a distinct typed error.
+       * **Oracle / Db2 — duplicate-key mapping.** Both engines signal a
+         unique-constraint violation as a driver error code, not as a row
+         count: ORA-00001 and Db2 SQLSTATE 23505 / SQLCODE -803. The
+         implementation must translate exactly that code to
+         :class:`AgentIdentityDuplicate` and let every other code surface as
+         its own typed error. A blanket ``except IntegrityError`` mapping
+         would report a duplicate for a not-null violation.
+       * **Rows changed vs rows matched — the idempotent ``revoke`` bool.**
+         Postgres and Oracle report rows MATCHED by an UPDATE; MySQL/MariaDB
+         report rows CHANGED unless ``CLIENT_FOUND_ROWS`` is set, and Db2
+         reports rows affected. Reading a driver row count for the ``revoke``
+         result would therefore answer differently per engine for the same
+         stored state. The contract defines the result as the STATE AFTER THE
+         CALL (see :meth:`revoke`), so an implementation derives it from the
+         read-back state and never from a row count.
+       * **Collation of the stored identifier columns.** ``user_id``,
+         ``owner_id``, ``enrolled_by``, ``rotated_by`` and ``label`` are
+         matched and compared exactly. Several engine collations
+         (``utf8mb4_unicode_ci`` on MySQL/MariaDB, ``NLS_COMP=LINGUISTIC`` on
+         Oracle) are case- and trailing-space-insensitive, which would make
+         two distinct principals the same row and would compare ``'alice'``
+         with ``'Alice '``. The contract REFUSES that: an implementation must
+         compare with an explicit binary / case-sensitive comparison so the
+         stored bytes and the matched bytes are the same, and the enrollment
+         path rejects a trailing space so a value that could be padded by a
+         collation is never stored. ``agent_id`` is lowercase-only by the § 3.1
+         shape, so a case-insensitive collation cannot collide two valid ids —
+         but the refusal above is what keeps it true on every engine.
+       * **Paging.** ``list_agent_identities`` pages by keyset cursor, not by
+         offset (see its docstring). An offset page is unstable under
+         concurrent inserts on every engine, and the canonical timestamp form
+         is what makes the cursor's text comparison an instant comparison.
+    """
+
+    @abstractmethod
+    async def enroll(
+        self,
+        tx: Transaction,
+        *,
+        agent_id: str,
+        user_id: str,
+        public_key: bytes,
+        label: str | None,
+        scopes: Sequence[str] | None,
+        created_at: str,
+        expires_at: str | None,
+        owner_id: str,
+        enrolled_by: str,
+        max_active: int,
+        possession_proof: bytes | None = None,
+    ) -> AgentIdentityRecord:
+        """Create one agent identity and return its record.
+
+        Atomicity: the per-principal cap check and the insert are ONE
+        critical section under the caller's transaction. The cap is never a
+        separate count-then-write: 200 racing enrollments against a principal
+        with ``max_active = N`` produce exactly ``N`` winners and
+        ``200 - N`` :class:`AgentIdentityCapExceeded`, on every engine.
+
+        Duplicate-key behavior: an ``agent_id`` that already exists — enrolled,
+        revoked, or expired — raises :class:`AgentIdentityDuplicate`. A
+        revoked id is never reused (§ 3.1); re-enrolling needs a new id. The
+        method is NOT idempotent: a retry of a lost first enrollment sees the
+        duplicate and must not overwrite the stored key.
+
+        ``scopes`` distinguishes two different answers and the
+        implementation must keep them distinct: ``None`` means "unset — the
+        identity carries the default rights" and is stored as ``None``;
+        ``()`` means "explicitly narrowed to no rights" and is stored as the
+        empty tuple. An empty scope list is NEVER read as all rights (§ 3.1).
+        The signature types ``scopes`` as ``Sequence[str]``, but the
+        validator accepts ONLY an exact ``list`` or ``tuple``: every
+        unordered or one-shot iterable (set, frozenset, dict, dict views,
+        iterators, generators) and ``str``/``bytes`` is refused with
+        :class:`AgentIdentityInvalid`, because their order is not the
+        caller's stated order. The argument length is bounded by
+        :data:`AGENT_IDENTITY_MAX_SCOPES` (the bound runs before duplicate
+        collapse), duplicate entries collapse to the first occurrence, and
+        a passed ``list`` mutated after the call cannot change the stored
+        scopes: the boundary copies the argument at the call.
+
+        ``possession_proof`` is the signature by the new private key over the
+        canonical bytes of the enrollment request (§ 3.1). The route verifies
+        it before calling. The repository's recording obligation is the
+        boolean :attr:`AgentIdentityRecord.proof_recorded` flag — True when a
+        non-empty proof was presented, False otherwise — NOT the signature
+        bytes: the proof is verified at the route and never stored, so the
+        record carries the fact that a proof accompanied the enrollment and
+        the public key only. A present proof must be exactly ``bytes`` within
+        :data:`AGENT_IDENTITY_POSSESSION_PROOF_MAX_BYTES`.
+
+        ``max_active`` is the per-principal cap for this enrollment and must
+        be an ``int`` of at least 1.
+
+        The cap counts identities active at the NEW identity's ``created_at``
+        under the same injected-instant definition
+        :meth:`count_active_agent_identities` uses: an identity counts as
+        active when its ``revoked_at`` is ``None`` or later than
+        ``created_at`` and its ``expires_at`` is ``None`` or not earlier than
+        ``created_at``. An identity whose expiry passed before ``created_at``
+        therefore does NOT consume a slot — the cap and the active count are
+        one definition, so a principal at its cap by expiry still enrolls.
+
+        Raises: :class:`AgentIdentityInvalid` (malformed field),
+        :class:`AgentIdentityDuplicate` (id already enrolled),
+        :class:`AgentIdentityCapExceeded` (principal at its cap).
+        """
+        ...
+
+    @abstractmethod
+    async def get_agent_identity(self, tx: Transaction, agent_id: str) -> AgentIdentityRecord | None:
+        """Return the identity for ``agent_id``, or ``None``.
+
+        Idempotent read. Returns the record regardless of revocation or
+        expiry — the auth path decides what a revoked or expired identity
+        means (§ 3.5); this layer only reports what is stored. An unknown id
+        is ``None``, never an error, so the caller can answer the generic 401
+        without a second round-trip.
+
+        A caller that gets a record here must still refuse it when
+        :attr:`AgentIdentityRecord.revoked`, :attr:`AgentIdentityRecord.superseded`
+        or ``expires_at`` says so; resolution is not authorization (§ 3.7).
+
+        Raises: :class:`AgentIdentityInvalid` (malformed ``agent_id``, or any
+        type other than exact ``str``).
+        """
+        ...
+
+    @abstractmethod
+    async def get_agent_identity_by_key_id(self, tx: Transaction, key_id: str) -> AgentIdentityRecord | None:
+        """Return the identity whose ``key_id`` matches, or ``None``.
+
+        ``key_id`` is ``"<agent_id>:v<key_version>"`` (:attr:`AgentIdentityRecord.key_id`).
+        Resolves the current generation AND the superseded generations the
+        implementation retains. Every record this method returns is
+        authoritative about its own state: a superseded generation carries
+        its ``superseded_at`` instant, and a revoked identity's retained
+        generations all carry ``revoked_at`` — a past key id therefore never
+        reads as a live key.
+
+        The key id has ONE canonical spelling: the version digits carry no
+        leading zero (``'agent-a:v1'``, never ``'agent-a:v01'`` or
+        ``'agent-a:v0000000001'``). A non-canonical spelling is refused with
+        :class:`AgentIdentityInvalid` rather than normalized or resolved, so
+        exactly one text resolves one key on every engine — a second spelling
+        would be a second name for the same stored row and an alias surface.
+
+        Idempotent read; an unknown key id is ``None``. Used by a verifier
+        that needs to name the exact key generation a signature was made
+        under (§ 3.7). The verifier MUST then refuse the request when the
+        record is superseded or revoked: resolving a key id names the key,
+        it does not authorize the request.
+
+        Raises: :class:`AgentIdentityInvalid` (malformed ``key_id``, a
+        non-canonical version spelling, or any type other than exact ``str``).
+        """
+        ...
+
+    @abstractmethod
+    async def list_agent_identities(
+        self,
+        tx: Transaction,
+        user_id: str,
+        *,
+        after: tuple[str, str] | None = None,
+        limit: int = 100,
+    ) -> list[AgentIdentityRecord]:
+        """Return one bounded, stably-ordered page of a principal's identities.
+
+        Ordering: ``created_at`` ascending, ties broken by ``agent_id``
+        ascending — a total order, because ``agent_id`` is unique. Paging is
+        by KEYSET, not by offset: pass the cursor ``after=(created_at,
+        agent_id)`` of the last row of the previous page and the next page
+        starts strictly after it. An offset page is not stable under
+        concurrent inserts (a row inserted before the current page shifts
+        every later row by one, so a row is either skipped or repeated); the
+        keyset cursor is stable by construction, and the canonical timestamp
+        form is what makes the text comparison of ``created_at`` an instant
+        comparison. ``after=None`` starts at the beginning.
+
+        Bounds: ``limit`` must be an ``int`` of at least 0 and at most
+        :data:`AGENT_IDENTITY_LIST_MAX_LIMIT`; a larger or negative value
+        raises :class:`AgentIdentityInvalid` rather than being clamped, so a
+        page never silently differs in size from the request. ``after`` must
+        be an exact two-element ``(str, str)`` tuple or list of
+        canonical-timestamp / agent-id text, or ``None``.
+
+        Revoked and expired identities are included and flagged rather than
+        filtered, matching the API-key listing behavior.
+
+        Idempotent read. Raises: :class:`AgentIdentityInvalid` (a negative or
+        wrongly-typed bound, a malformed cursor).
+
+        Collation note for the SQL engines: ``user_id`` is matched exactly.
+        The contract REFUSES trailing-space and case variants rather than
+        normalizing them — the enrollment path stores what the caller wrote,
+        and a case- or space-insensitive engine collation would make two
+        distinct principals the same listing. An implementation whose column
+        collation is case- or space-insensitive must compare with an
+        explicit binary/case-sensitive comparison so the stored value and the
+        matched value are the same bytes.
+        """
+        ...
+
+    @abstractmethod
+    async def count_active_agent_identities(self, tx: Transaction, user_id: str, *, now: str) -> int:
+        """Count this principal's non-revoked, non-expired identities at ``now``.
+
+        ``now`` is REQUIRED and is an injected instant, never a clock read:
+        the same call with the same arguments returns the same count on every
+        engine, which is what makes the per-principal cap testable. An
+        identity counts as active when it is not revoked AT ``now`` and its
+        ``expires_at`` is ``None`` or not earlier than ``now``: a revocation
+        stamped after ``now`` does not count against the identity at ``now``,
+        exactly as an expiry stamped after ``now`` does not. The comparison
+        is text on the canonical form, which is instant order.
+
+        Idempotent read. Raises: :class:`AgentIdentityInvalid` (a malformed
+        or wrongly-typed ``user_id`` or ``now``).
+        """
+        ...
+
+    @abstractmethod
+    async def revoke(self, tx: Transaction, agent_id: str, *, revoked_at: str) -> bool:
+        """Record the revocation instant; return whether THIS call changed it.
+
+        Atomicity: one fenced update under the caller's transaction, applied
+        to the current generation AND to every retained superseded generation
+        of the same identity — a retained predecessor must never read as a
+        live key after the identity it belongs to is revoked (§ 3.7).
+
+        Return value: the result is "did THIS call change the revocation
+        state", not a rows-affected count and not "is it revoked after".
+        ``True`` means this call changed the revocation state: it either
+        recorded the first revocation, or moved an already-revoked identity
+        to an EARLIER stamp (see below). ``False`` means this call changed
+        nothing: an unknown id, or an identity already revoked AT OR BEFORE
+        the stamp this call carries. Defining it this way is deliberate: the
+        engines disagree about what an UPDATE reports (Postgres and Oracle
+        count matched rows, MySQL/MariaDB report changed rows and are off by
+        default for ``CLIENT_FOUND_ROWS``, Db2 reports affected rows), so a
+        rows-affected reading would make the same call answer differently per
+        engine. An implementation that needs the "did anything change" signal
+        for logging must derive it from the read-back state, never from a
+        driver row count.
+
+        Scheduled revocation can be made immediate. A revocation stamped in
+        the future is a SCHEDULED revocation: it does not take effect until
+        its own instant. An operator can make it immediate by revoking again
+        with an EARLIER stamp: a later ``revoke`` whose ``revoked_at`` is
+        earlier than the stored ``revoked_at`` moves the revocation earlier
+        and returns ``True``. A later ``revoke`` whose ``revoked_at`` is NOT
+        earlier than the stored stamp (a repeat, or a later stamp) returns
+        ``False`` and changes nothing — the revocation is never moved later.
+        The history records and any rotate successor carry the new earlier
+        stamp consistently, and :meth:`count_active_agent_identities` follows
+        the moved stamp.
+
+        A revocation stamp may not be earlier than the latest rotation
+        instant of the chain — the maximum of the chain's retained
+        generations' ``superseded_at`` instants (each is the instant that
+        generation stopped being current, i.e. a rotation instant). Such a
+        revoke returns ``False`` and changes nothing; it is NOT a typed
+        error, matching the unknown-id and already-revoked answers. The
+        reason is the documented consequence of moving a revocation earlier:
+        a stamp earlier than a rotation that already happened would place
+        the revocation BEFORE that rotation, and moving a revocation earlier
+        retroactively invalidates the nonces accepted AFTER the new stamp —
+        a nonce accepted at an instant after the new stamp would be refused
+        on replay at that same instant, because the revocation now reads as
+        effective from the earlier stamp. (Replay safety is unchanged either
+        way: a replay always returns ``first_seen=False`` — the nonce row
+        exists and is never stored twice — what the move changes is only
+        whether the REVOCATION gate reads the nonce's acceptance instant as
+        revoked.) A stamp AT or AFTER the latest rotation instant is
+        accepted and may move the revocation earlier, as above.
+
+        Idempotency: repeating the revoke of an already-revoked identity with
+        the same or a later stamp returns ``False`` rather than raising, so
+        an admin retry and a concurrent revocation converge. An unknown id
+        also returns ``False`` — the caller 404s both identically without a
+        second round-trip, exactly like :meth:`OAuthRepository.revoke_api_key`.
+
+        ``revoked_at`` is a REQUIRED caller argument; the repository never
+        reads the clock. It must not precede the identity's ``created_at``:
+        that check fires BEFORE the rotation floor above (a stamp before
+        creation is typed :class:`AgentIdentityInvalid`; a stamp at or after
+        creation but earlier than the latest rotation instant is the floor's
+        ``False``). The two rules never conflict — a stamp before creation
+        necessarily precedes every rotation of the chain — so a stamp before
+        creation is never allowed to move the revocation.
+        Raises: :class:`AgentIdentityInvalid` (malformed id, a missing or
+        malformed timestamp, or a revocation that precedes creation).
+        """
+        ...
+
+    @abstractmethod
+    async def rotate(
+        self,
+        tx: Transaction,
+        *,
+        agent_id: str,
+        public_key: bytes,
+        rotated_at: str,
+        rotated_by: str,
+        possession_proof: bytes,
+        expected_key_version: int,
+        expires_at: str | None = None,
+        scopes: Sequence[str] | None = None,
+        label: str | None = None,
+    ) -> AgentIdentityRecord:
+        """Swap the stored public key under the same ``agent_id`` (§ 3.7).
+
+        Atomicity: the key swap, the version bump and the ``expected_key_version``
+        fence are one critical section; the old key stops verifying
+        immediately and the private key never transits the server.
+
+        Chain integrity: ``key_version`` is bumped by one and ``rotated_from``
+        records the predecessor's ``key_id``, so the rotation chain is
+        walkable back to the first enrollment. The predecessor generation is
+        marked ``superseded_at = rotated_at`` and is retained. A revocation
+        that is already effective at ``rotated_at`` is REFUSED, not carried
+        over: a revoked identity raises :class:`AgentIdentityRevoked`, and an
+        expired one raises :class:`AgentIdentityExpired`. The revocation gate
+        is relative to ``rotated_at`` — the same injected-instant definition
+        :meth:`count_active_agent_identities` uses: an identity is revoked
+        only once its ``revoked_at`` is not later than ``rotated_at``, so a
+        revocation stamped after ``rotated_at`` does not block the rotation.
+        A revocation stamped after ``rotated_at`` is a SCHEDULED revocation:
+        it is CARRIED to the successor record (the successor's ``revoked_at``
+        is that same scheduled instant), because a rotation that does not
+        block the revocation must not erase it — the revocation was recorded
+        against the identity, and every gate keeps its relative definition, so
+        the carried revocation still takes effect only at its own instant.
+        ``enrolled_by`` keeps the ORIGINAL enroller across every rotation; the
+        principal that performed THIS rotation is recorded separately as
+        ``rotated_by``.
+
+        Possession proof: ``possession_proof`` is REQUIRED, exactly like
+        enrollment (§ 3.1) — a rotation without a proof of possession of the
+        new private key is not a rotation the server may accept. The route
+        verifies it; the repository records the boolean
+        :attr:`AgentIdentityRecord.proof_recorded` flag from it and never
+        stores the bytes.
+
+        Same-key refusal: rotating onto the public key already stored raises
+        :class:`AgentIdentityInvalid`. A rotation that changes nothing bumps
+        the version and invalidates the key that was in fact in use, which is
+        never what the caller meant.
+
+        Retry fence: ``expected_key_version`` is the ``key_version`` the
+        caller read before it built this request. It is checked inside the
+        same critical section as the write:
+
+        * an EXACT retry whose result is already stored — the same
+          ``expected_key_version`` whose successor is the current generation
+          with a matching ``rotated_from`` and public key — returns the
+          EXISTING successor record, unchanged, and does not bump again;
+        * any other mismatch raises :class:`AgentIdentityConflict`, so a
+          rotation built on a generation another caller already rotated
+          cannot silently drop that rotation.
+
+        ``scopes`` and ``label`` inherit the previous generation when the
+        argument is ``None``; an explicit ``()`` clears the scopes to no
+        rights and an explicit label replaces the previous one. ``expires_at``
+        behaves the same way: ``None`` keeps the previous expiry. The
+        ``scopes`` signature types the argument as ``Sequence[str]``, but the
+        validator accepts ONLY an exact ``list`` or ``tuple`` — every
+        unordered or one-shot iterable and ``str``/``bytes`` is refused with
+        :class:`AgentIdentityInvalid`, the same boundary ``enroll`` uses —
+        and the argument length is bounded by
+        :data:`AGENT_IDENTITY_MAX_SCOPES` before duplicate collapse; a
+        passed ``list`` mutated after the call cannot change the stored
+        scopes, because the boundary copies the argument at the call.
+
+        Raises: :class:`AgentIdentityInvalid` (a malformed field, a rotation
+        onto the same key), :class:`AgentIdentityNotFound` (unknown id),
+        :class:`AgentIdentityRevoked`, :class:`AgentIdentityExpired`,
+        :class:`AgentIdentityConflict` (fence mismatch),
+        :class:`AgentIdentityCapExceeded` (the key history is at its bound).
+        """
+        ...
+
+    @abstractmethod
+    async def record_nonce(
+        self,
+        tx: Transaction,
+        *,
+        agent_id: str,
+        nonce: str,
+        first_seen_at: str,
+        expires_at: str,
+    ) -> AgentNonceRecordResult:
+        """Atomically record a nonce and report first use (§ 3.4).
+
+        The agent must be ENROLLED and NOT REVOKED at ``first_seen_at``: a
+        nonce recorded for an unknown or revoked identity would be a row the
+        auth path can never reach, and would let one caller fill another's
+        nonce budget. Both are refused with :class:`AgentIdentityNotFound` /
+        :class:`AgentIdentityRevoked` rather than relying on a foreign key,
+        because a foreign key alone would surface as a driver error and this
+        contract promises typed errors only.
+
+        The revocation gate is relative to ``first_seen_at``, the same
+        injected-instant definition :meth:`count_active_agent_identities`
+        uses: an identity counts as revoked only once its ``revoked_at`` is
+        not later than ``first_seen_at``. A revocation stamped after
+        ``first_seen_at`` therefore does NOT block this call — the nonce is
+        recorded for a request the auth path would have accepted at that
+        instant — exactly as an identity revoked at ``T3`` still counts as
+        active at ``now < T3``.
+
+        Atomicity: the check-and-insert is one statement under the caller's
+        transaction, relying on the ``(agent_id, nonce)`` primary key — never
+        a SELECT-then-INSERT pair — so two concurrent writers cannot both
+        claim first use. Exactly one wins; the loser sees ``first_seen``
+        ``False``.
+
+        Idempotency: repeating the same nonce returns ``first_seen=False``
+        with the existing record — a replay is detected, never stored twice
+        and never treated as a failure of the request itself. On engines
+        without a native upsert-conflict read the implementation follows the
+        lost-claim pattern: insert first, treat a duplicate-key error as
+        "already seen".
+
+        The nonce row is written in its own short transaction that commits
+        before the route handler runs, so a handler rollback cannot make a
+        consumed nonce replayable.
+
+        The per-agent nonce bound is PER AGENT, not global: one agent's flood
+        exhausts its own budget and raises
+        :class:`AgentIdentityCapExceeded` for that agent only, so it can
+        never make another agent's ``record_nonce`` fail.
+
+        Raises: :class:`AgentIdentityInvalid` (malformed id, nonce, or
+        timestamps), :class:`AgentIdentityNotFound` (never enrolled),
+        :class:`AgentIdentityRevoked`, :class:`AgentIdentityCapExceeded` (the
+        agent's nonce budget is exhausted).
+        """
+        ...
+
+    @abstractmethod
+    async def prune_nonces(
+        self,
+        tx: Transaction,
+        *,
+        older_than: str,
+        limit: int,
+        now: str | None = None,
+    ) -> int:
+        """Delete nonce records that EXPIRED before ``older_than``; return the count.
+
+        Atomicity: a single bounded delete under the caller's transaction.
+
+        The time bound is ``expires_at``, never ``first_seen_at`` (design
+        § 3.3): a nonce row is deleted only once its ``expires_at`` is
+        earlier than ``older_than``, because ``expires_at`` is the instant
+        after which the row can no longer be replayed at all (§ 3.2 step 5
+        rejects the request first). Deleting by ``first_seen_at`` would delete
+        rows that are still live — and the very same nonce text would then be
+        a first use again, which reopens the replay window. A row whose
+        ``expires_at`` EQUALS ``older_than`` is KEPT: the bound is strict, and
+        the nonce is still inside its replay window at that instant.
+
+        The bound must not lie about the past: ``older_than`` may not be
+        later than ``now``. A sweep bound in the future would delete rows
+        that are still inside their replay window (the retention worker's
+        clock is the authority on what "expired" means, and a bound ahead of
+        it is a caller defect), so it is refused with
+        :class:`AgentIdentityInvalid` — error code ``prune_in_future`` —
+        rather than deleting live nonces. ``now`` is the injected instant the
+        sweep is measured against: an optional caller argument that DEFAULTS
+        to the repository's own clock reading. The repository never reads the
+        clock for any stored value, but the sweep's own bound check is the
+        one place a clock reading is allowed, and passing ``now`` explicitly
+        keeps the sweep fully deterministic for the contract tests. An
+        injected ``now`` may NEVER be later than the repository's own clock
+        reading: a future ``now`` with a future ``older_than`` would delete
+        rows still inside their replay window — the same ``prune_in_future``
+        defect the default clock path refuses — so it is refused with
+        :class:`AgentIdentityInvalid` (error code ``prune_in_future``) too.
+        Every engine honors the same rule: an ``older_than`` later than
+        ``now``, and a ``now`` later than the repository clock, are typed
+        refusals on every engine.
+
+        Idempotency: repeating the prune with the same ``older_than`` deletes
+        nothing the second time and returns ``0`` — the sweep is safe to re-run
+        by the retention worker. Bounds: ``limit`` must be an ``int`` of at
+        least 0 and at most :data:`AGENT_IDENTITY_NONCE_PRUNE_MAX_LIMIT`; a
+        caller may sweep in several calls. A ``limit`` above the ceiling or a
+        negative ``limit`` both raise :class:`AgentIdentityInvalid` rather
+        than being clamped: a bound above the ceiling is a request the store
+        cannot bound, and a negative bound has no sensible zero-removal
+        reading here (it would silently turn a sweep request into a no-op).
+        ``older_than`` is a REQUIRED caller argument in the canonical form.
+
+        Raises: :class:`AgentIdentityInvalid` (a negative or wrongly-typed
+        ``limit``, a missing/malformed ``older_than``, a malformed ``now``,
+        an ``older_than`` later than ``now``, or a ``now`` later than the
+        repository clock reading — all with code ``prune_in_future``).
+        """
         ...
 
 
@@ -4262,11 +6389,200 @@ class MorpheusRepository(ABC):
         """
         ...
 
+    # ── Queued execution (lease-based) ─────────────────────────────────
+    #
+    # The queue contract is orchestrated by
+    # :mod:`mnemos.persistence.morpheus_queue`; each backend supplies the
+    # dialect-specific statements below inside the caller's ``tx``.
+    # ``supports_queue`` is the single capability flag: a backend that can
+    # claim a run can serve the queue, and the API gate reads only it.
+
+    #: Whether this engine implements the queued-execution methods below.
+    #: An engine that sets it implements every method in this section. An
+    #: engine that does not inherits the refusing bodies here, so a facade
+    #: without the queue can still be constructed; its calls answer
+    #: :class:`MorpheusQueueUnavailable` and the API maps that to 503.
+    supports_queue: bool = False
+
+    def _queue_unsupported(self) -> NoReturn:
+        raise MorpheusQueueUnavailable(f"{type(self).__name__} does not serve the queued MORPHEUS contract")
+
+    async def list_outstanding_runs(self, tx: Transaction) -> Sequence["OutstandingRun"]:
+        """Return every unfinished run row admission has to consider.
+
+        Each entry carries the run id, its namespace (``None`` when the run
+        covers all namespaces) and the already-parsed ``durable_queue``
+        flag. "Unfinished" is the engine's own notion of a live run row
+        (``status = 'running'`` on every engine today), so a terminated run
+        never consumes an admission slot.
+
+        MUST run inside the caller's write transaction: ``admit_run``
+        decides on this set and inserts into it in the same unit of work,
+        and the promise that two admissions cannot both pass the limit
+        rests on nothing changing between the read and the insert.
+        """
+        self._queue_unsupported()
+
+    async def fetch_run(self, tx: Transaction, run_id: str) -> Row | None:
+        """Return one run row in the canonical column shape, or ``None``.
+
+        The columns are exactly the ones the run read surface renders:
+        ``id, started_at, finished_at, status, phase, triggered_by,
+        window_started_at, window_ended_at, window_hours, cluster_min_size,
+        memories_scanned, clusters_found, summaries_created,
+        memories_consolidated, clusters_consolidated, triples_extracted,
+        memories_processed_for_extraction, error, config, namespace``.
+        The trigger route reads back the run it just admitted through this
+        method instead of reaching for a driver connection.
+        """
+        self._queue_unsupported()
+
+    async def begin_queued_run(
+        self,
+        tx: Transaction,
+        *,
+        triggered_by: str,
+        window_hours: int,
+        cluster_min_size: int,
+        config: dict,
+        namespace: str | None,
+    ) -> str:
+        """Create a run row through :meth:`begin_run` and mark it ``queued``.
+
+        Returns the new ``run_id``. ``config`` already carries the
+        ``durable_queue`` marker the caller merged in; the row is created
+        with the canonical shape and its phase stamped
+        :data:`~mnemos.persistence.morpheus_queue.QUEUED_PHASE`.
+        """
+        self._queue_unsupported()
+
+    async def claim_next_run(
+        self,
+        tx: Transaction,
+        *,
+        owner: str,
+        lease_seconds: float,
+    ) -> tuple[str, dict, str] | None:
+        """Lease the oldest queued run, or ``None`` when none waits.
+
+        Returns ``(run_id, config, token)``: the run this owner now holds,
+        its parsed config, and the lease token that fences every later
+        heartbeat and release.
+
+        Only runs still in phase ``queued`` are eligible. A run whose lease
+        expired keeps phase ``claimed`` and is NOT re-claimed — see the
+        module docstring on why partial destructive work is never replayed
+        implicitly.
+
+        The select-and-claim MUST be atomic with respect to a competing
+        claimer: either one statement group inside a transaction that
+        re-checks the phase, or a select taken under a write lock that
+        covers the following lease insert. Two processes claiming at once
+        must not both observe the same candidate as still queued.
+
+        Where the facade also enforces the one-execution-at-a-time
+        invariant with a liveness check ("is another lease live?"), that
+        check and the lease insert it gates MUST be covered by the same
+        lock: an unlocked check lets two concurrent claimers each observe
+        "no live lease" and take different runs, leaving two live leases
+        at once. A single lock row taken ``FOR UPDATE`` for the life of
+        the claim transaction is one way to provide it (the MySQL family
+        does exactly this with ``morpheus_claim_gate``).
+        """
+        self._queue_unsupported()
+
+    async def heartbeat_run(
+        self,
+        tx: Transaction,
+        run_id: str,
+        *,
+        owner: str,
+        token: str,
+        lease_seconds: float,
+    ) -> bool:
+        """Extend the lease ``(run_id, owner, token)`` and return success.
+
+        ``False`` means the lease is gone (released, expired, or never
+        held) — the caller should abort instead of continuing to write. An
+        expired lease is not revived: the fence closes at the deadline, not
+        when the worker next asks.
+        """
+        self._queue_unsupported()
+
+    async def release_run(self, tx: Transaction, run_id: str, *, owner: str, token: str) -> bool:
+        """Delete the lease row when ``(owner, token)`` still holds it.
+
+        Returns ``True`` when a row was removed. Releasing never touches
+        the run row's status; the run's terminal state is decided by
+        :meth:`finish_run` / :meth:`fail_run` / :meth:`rollback_run`.
+        """
+        self._queue_unsupported()
+
+    async def verify_execution_lease(self, tx: Transaction, run_id: str, *, owner: str, token: str) -> bool:
+        """Lock the lease row and report whether ``(owner, token)`` still holds it live.
+
+        This is the execution fence. A worker that claimed a run presents its
+        token at the top of every transaction it writes the run through; when
+        this answers ``False`` the caller raises
+        :class:`~mnemos.persistence.morpheus_queue.LeaseLost` and the
+        transaction aborts, so no write lands after the lease expired, was
+        released, or was superseded by another claim.
+
+        Liveness is judged with the **database clock at the check itself**,
+        not a timestamp captured when the transaction began. An engine that
+        opens the transaction with a start-time clock (Postgres ``NOW()``)
+        must read the clock again for this comparison, otherwise a
+        transaction that waited on a lock past the deadline would pass on a
+        stale reading.
+
+        The row must be read with a lock that is held until the caller's
+        transaction ends (Postgres ``FOR UPDATE``), so a concurrent release or
+        re-claim cannot commit between the check and the writes it guards. On
+        a single-writer engine the write lock the caller already holds serves
+        the same purpose.
+        """
+        self._queue_unsupported()
+
+    async def rollback_blocked_by_lease(self, tx: Transaction, run_id: str) -> bool:
+        """Whether a live, unexpired lease still owns ``run_id``.
+
+        Rollback refuses while this answers ``True`` so a live worker
+        cannot keep writing after its work was undone. An expired lease
+        does not block: the worker holding it can no longer heartbeat and
+        its writes are already fenced off by the failed heartbeat.
+
+        The check must run inside the same transaction as the rollback
+        (see :func:`~mnemos.domain.morpheus.runner.rollback_run`), and it
+        must lock the rows it inspects so a concurrent claim cannot pass its
+        own guard and commit a lease between this read and the rollback that
+        follows.
+        """
+        self._queue_unsupported()
+
+    async def rollback_blocked_by_live_lease(self, tx: Transaction, run_id: str) -> bool:
+        """Check the engine's lease fence for rollback when supported.
+
+        Normally this delegates to the queued-execution contract. Engines
+        that retain a separate queue admission mechanism may override it to
+        add the lease check without advertising the lease queue itself.
+        """
+        return await self.rollback_blocked_by_lease(tx, run_id)
+
+
+@dataclass(frozen=True, slots=True)
+class MorpheusConsolidationMemory:
+    id: str
+    content: str
+    category: str | None
+    subcategory: str | None
+    metadata: dict[str, Any] | None
+
 
 @dataclass(frozen=True, slots=True)
 class MorpheusConsolidationResult:
     memories_consolidated: int
     clusters_consolidated: int
+    changed_memories: tuple[MorpheusConsolidationMemory, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -4333,6 +6649,8 @@ CapabilityName: TypeAlias = Literal[
     "audit",
     "state",
     "acl",
+    "pinakes_review",
+    "pinakes_records",
 ]
 
 
@@ -4344,6 +6662,23 @@ FEDERATION_CAPABILITY: CapabilityName = "federation"
 AUDIT_CAPABILITY: CapabilityName = "audit"
 STATE_CAPABILITY: CapabilityName = "state"
 ACL_CAPABILITY: CapabilityName = "acl"
+# PINAKES review lifecycle (draft/verified/published + content-hash fence).
+# Delivered on every shipped engine through one adapter, so it is part of
+# the base capability set rather than a per-backend extra.
+PINAKES_REVIEW_CAPABILITY: CapabilityName = "pinakes_review"
+# Resumable MPF v0.3 export snapshots (CROSS-T29). Served through the
+# existing ``state`` table on every engine, so it joins the base set with
+# PINAKES rather than as a per-backend extra.
+EXPORT_SNAPSHOT_CAPABILITY: CapabilityName = "export_snapshot"
+# PINAKES compiled-record layer (ID_EGO_ARCHITECTURE section 3): one
+# structured, derived record per (namespace, slug) with claims, provenance,
+# a reverse index, and a permission never broader than the most restricted
+# source. The adapter is shared and engine-neutral; it is advertised only on
+# the engines whose migrations and facade ship with this slice (SQLite and
+# PostgreSQL today — the MySQL family, Oracle and Db2 follow with their own
+# migrations), so ``require_pinakes_records`` answers 503 everywhere else
+# rather than pointing at tables that do not exist.
+PINAKES_RECORDS_CAPABILITY: CapabilityName = "pinakes_records"
 ALL_CAPABILITIES: frozenset[CapabilityName] = frozenset(
     {
         CORE_CAPABILITY,
@@ -4353,6 +6688,9 @@ ALL_CAPABILITIES: frozenset[CapabilityName] = frozenset(
         FEDERATION_CAPABILITY,
         AUDIT_CAPABILITY,
         STATE_CAPABILITY,
+        PINAKES_REVIEW_CAPABILITY,
+        EXPORT_SNAPSHOT_CAPABILITY,
+        PINAKES_RECORDS_CAPABILITY,
     }
 )
 
@@ -4375,6 +6713,43 @@ CONSULTATIONS_DETAIL_CAPABILITY: DetailedCapabilityName = "consultations"
 FEDERATION_DETAIL_CAPABILITY: DetailedCapabilityName = "federation"
 STATE_DETAIL_CAPABILITY: DetailedCapabilityName = "state"
 AUDIT_DETAIL_CAPABILITY: DetailedCapabilityName = "audit"
+PINAKES_REVIEW_DETAIL_CAPABILITY: DetailedCapabilityName = "pinakes_review"
+# PINAKES compiled-record storage (``pinakes_records`` in base.py): the
+# detailed surface follows the coarse capability — only the engines that
+# advertise ``PINAKES_RECORDS_CAPABILITY`` serve it, and neither facade
+# names it in ``capability_details`` (SQLite's is the full-storage set,
+# Postgres derives from it), so the two stay in sync by construction.
+PINAKES_RECORDS_DETAIL_CAPABILITY: DetailedCapabilityName = "pinakes_records"
+# Bounded, engine-neutral recall-series read behind KRONOS analysis
+# (recall_series in ``mnemos.persistence.kronos_repository``). Advertised
+# only on backends that implement the read — SQLite, Postgres, MySQL,
+# MariaDB and Db2 in this slice. The KRONOS routes and MCP tools answer a
+# reason-bearing null on every engine that does not advertise the capability.
+KRONOS_SERIES_CAPABILITY: DetailedCapabilityName = "kronos_series"
+# Signed agent identity persistence (V8-O08 job J2a): the enrolled-public-key
+# and replay-nonce contract in ``AgentIdentityRepository``. Advertised ONLY by
+# backends that implement the repository; the default for every existing
+# backend is "not supported", so nothing changes until a later job wires an
+# engine. The in-memory reference implementation
+# (``mnemos.persistence.agent_identity_memory``) is not a backend facade and
+# does not advertise the capability.
+AGENT_IDENTITY_CAPABILITY: DetailedCapabilityName = "agent_identities"
+# Source-intake registration, per-source pull state, and the content-hash
+# index (V8-P11 job J1): the repository contract in ``SourceIntakeRepository``.
+# Advertised ONLY by backends that implement the repository; the default for
+# every existing backend is "not supported", so nothing changes until a later
+# job (design § 18 J2–J5) wires an engine. The in-memory reference
+# implementation (``mnemos.persistence.intake``) is not a backend facade and
+# does not advertise the capability.
+SOURCE_INTAKE_CAPABILITY: DetailedCapabilityName = "source_intake"
+# Retrieval-weight transition ledger (V8-O07, job J3): the ABC above plus the
+# six engine implementations of jobs J4-J7. Advertised ONLY by backends that
+# implement the repository; the default for every existing backend is "not
+# supported", so nothing changes until a later job wires an engine. The
+# in-memory reference implementation
+# (``mnemos.persistence.retrieval_weight_memory``) is not a backend facade
+# and does not advertise the capability.
+RETRIEVAL_WEIGHT_CAPABILITY: DetailedCapabilityName = "retrieval_weight"
 ROW_LEVEL_SECURITY_CAPABILITY: DetailedCapabilityName = "row_level_security"
 LISTEN_NOTIFY_CAPABILITY: DetailedCapabilityName = "listen_notify"
 ADVISORY_LOCKS_CAPABILITY: DetailedCapabilityName = "advisory_locks"
@@ -4398,6 +6773,11 @@ FULL_STORAGE_CAPABILITY_DETAILS: frozenset[DetailedCapabilityName] = frozenset(
         FEDERATION_DETAIL_CAPABILITY,
         STATE_DETAIL_CAPABILITY,
         AUDIT_DETAIL_CAPABILITY,
+        PINAKES_REVIEW_DETAIL_CAPABILITY,
+        PINAKES_RECORDS_DETAIL_CAPABILITY,
+        KRONOS_SERIES_CAPABILITY,
+        SOURCE_INTAKE_CAPABILITY,
+        RETRIEVAL_WEIGHT_CAPABILITY,
     }
 )
 
@@ -4407,6 +6787,7 @@ POSTGRES_CAPABILITY_DETAILS: frozenset[DetailedCapabilityName] = frozenset(
         ROW_LEVEL_SECURITY_CAPABILITY,
         LISTEN_NOTIFY_CAPABILITY,
         ADVISORY_LOCKS_CAPABILITY,
+        RETRIEVAL_WEIGHT_CAPABILITY,
     }
 )
 
@@ -4415,6 +6796,7 @@ MYSQL_CAPABILITY_DETAILS: frozenset[DetailedCapabilityName] = frozenset(
         MEMORY_CRUD_CAPABILITY,
         VECTOR_SEARCH_CAPABILITY,
         FTS_CAPABILITY,
+        WEBHOOKS_CAPABILITY,
         KG_CAPABILITY,
         VERSIONS_CAPABILITY,
         BRANCHES_CAPABILITY,
@@ -4423,6 +6805,2188 @@ MYSQL_CAPABILITY_DETAILS: frozenset[DetailedCapabilityName] = frozenset(
         STATE_DETAIL_CAPABILITY,
     }
 )
+
+
+class PinakesReviewRepository(ABC):
+    """PINAKES review lifecycle storage contract — backend-agnostic.
+
+    One row per ``(namespace, slug)`` in ``pinakes_review`` holds the letter's
+    review state, the ``content_hash`` the current content was compiled with,
+    a confidence score, a monotonic ``revision``, and the reviewer who last
+    touched it. Feedback lives in ``pinakes_review_rejections``, one row per
+    rejection of a revision. Both tables are created by the shipped schema
+    for every engine (``pinakes_review`` in each backend's core schema).
+
+    The state machine itself lives in :mod:`mnemos.domain.pinakes.review`;
+    this contract only stores the outcome and enforces the fences atomically,
+    inside the caller's :class:`Transaction`:
+
+    * :meth:`record_content_write` is a compare-and-set on
+      ``expected_content_hash`` and, when the caller supplies them, on the
+      observed ``expected_state`` and ``expected_revision``. A write whose
+      expected hash is no longer the stored hash, or whose row version moved
+      under it (a concurrent verify or publish does not change the hash),
+      raises :class:`StaleContentHash` and changes nothing — a stale compiler
+      pass cannot overwrite a hand edit or a newer review state.
+    * :meth:`transition` claims the row only while it is still in
+      ``expected_state`` *and* ``expected_revision`` is
+      unchanged. A lost transition returns ``None`` rather than applying the
+      new state, so two reviewers racing on the same revision cannot both
+      publish.
+    * :meth:`clear_rejection` removes feedback that a later revision should
+      no longer inherit.
+    * the feedback pair (``append_rejection`` / ``list_rejections``) is
+      bounded in both directions: a reason or detail longer than the columns
+      the shipped migrations declare is stored clipped, and every read window
+      is bounded, so one page's rejection history can never grow without
+      limit or be read back without limit (PINAKES feature 5.4).
+
+    A first creation (``create_only=True``) creates the row in the default
+    state, so an existing corpus starts from ``draft`` without a backfill; it
+    is a conflict-safe insert-if-absent, so a creator that loses the race
+    raises :class:`StaleContentHash` instead of replacing the row that won.
+    A write to a row that already exists must name the hash it was prepared
+    against and must not be ``create_only``.
+    """
+
+    @abstractmethod
+    async def get(self, tx: Transaction, *, namespace: str, slug: str) -> Row | None:
+        """Return the review row for ``slug`` in ``namespace``, or ``None``."""
+        ...
+
+    @abstractmethod
+    async def record_content_write(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        slug: str,
+        content_hash: str,
+        expected_content_hash: str | None,
+        confidence: float | None = None,
+        state: str | None = None,
+        author: str | None = None,
+        invalidate: bool = False,
+        expected_state: str | None = None,
+        expected_revision: int | None = None,
+        create_only: bool = False,
+        source_metadata: Mapping[str, Any] | None = None,
+    ) -> Row:
+        """Create or update the review row after content is written.
+
+        ``expected_content_hash`` is the fence: when the row exists and its
+        stored hash differs, raise :class:`StaleContentHash` and write
+        nothing. A write to an existing row must supply it — there is no
+        "unspecified" hash that matches whatever is stored. When
+        ``expected_state`` / ``expected_revision`` are supplied they join the
+        compare-and-set predicate, so a transition that changed the row
+        between the caller's read and its write (the hash does not change on
+        a verify or publish) loses the claim and raises
+        :class:`StaleContentHash`.
+
+        ``create_only=True`` is the first-creation path: it inserts the row
+        in a conflict-safe form and raises :class:`StaleContentHash` when a
+        row already exists. Without it, a missing row is also a lost claim.
+        ``state``/``confidence`` default to the row's current values (or the
+        lifecycle defaults for a new row). Every successful write bumps
+        ``revision`` by one. ``invalidate`` stamps ``invalidated_at`` with the
+        write timestamp, so a write that replaces already-reviewed content is
+        visibly stale until a reviewer verifies it again.
+        """
+        ...
+
+    @abstractmethod
+    async def record_source_metadata(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        slug: str,
+        source_metadata: Mapping[str, Any],
+        expected_source_metadata: object = PINAKES_UNSET,
+    ) -> Row | None:
+        """Atomically replace the source trust metadata on an existing row.
+
+        Only the ``source_metadata`` document changes -- the review state,
+        content hash, confidence and revision are untouched -- so a tier
+        attribution is not a content write and does not invalidate a
+        verification.
+
+        The write is a compare-and-set. ``expected_source_metadata`` defaults
+        to :data:`PINAKES_UNSET`,
+        which means "no fence: write unconditionally". Supplying a value --
+        a mapping, or an explicit ``None`` meaning "the column must be NULL"
+        -- turns the write into a guarded one: it applies only if the stored
+        document still equals that value. If another transaction changed the
+        metadata since the caller read it, no row matches and
+        :class:`StaleContentHash` is raised with nothing written. A caller that
+        wants to preserve a prior attribution must therefore take the fence,
+        not read-modify-write blindly.
+
+        Returns ``None`` when the review row does not exist -- there is no page
+        to attribute -- so the caller can refuse rather than create a review
+        row from an attribution.
+        """
+        ...
+
+    @abstractmethod
+    async def transition(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        slug: str,
+        expected_state: str,
+        target_state: str,
+        expected_revision: int | None = None,
+        confidence: float | None = None,
+        reviewer: str | None = None,
+        invalidate: bool = False,
+        clear_invalidation: bool = False,
+    ) -> Row | None:
+        """Claim a review-state transition.
+
+        Applies ``target_state`` only if the row is currently in
+        ``expected_state`` (and, when supplied, ``expected_revision`` matches).
+        Returns the updated row, or ``None`` when the claim was lost — the
+        caller decides how to report a lost race.
+
+        ``invalidate`` stamps ``invalidated_at``; ``clear_invalidation``
+        clears it (a ``verify`` re-attests to the content the marker said was
+        unreviewed). They are mutually exclusive.
+        """
+        ...
+
+    @abstractmethod
+    async def append_rejection(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        slug: str,
+        revision: int,
+        reason: str,
+        detail: str = "",
+        rejected_by: str | None = None,
+    ) -> Row:
+        """Record feedback against ``revision`` and return the new row.
+
+        The row is bounded: the reason and the detail are stored clipped to
+        the widths the shipped migrations declare for the columns, so a value
+        longer than the column cannot fail the write on any engine. The text
+        itself is stored as written — framing it as untrusted data is a
+        read-side decision (PINAKES 5.4), made by the lifecycle when the
+        feedback is turned into material for the next compile.
+        """
+        ...
+
+    @abstractmethod
+    async def list_rejections(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        slug: str,
+        revision: int | None = None,
+        limit: int | None = None,
+    ) -> list[Row]:
+        """Return feedback for ``slug``, newest first, optionally by revision.
+
+        Every read is bounded. ``limit`` defaults to a small window and is
+        capped at the contract's ceiling, so a call that names no window still
+        reads a bounded one; newest-first ordering makes that window the most
+        recent feedback rather than the oldest.
+        """
+        ...
+
+    @abstractmethod
+    async def clear_rejection(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        slug: str,
+        revision: int,
+    ) -> int:
+        """Delete feedback recorded against ``revision``; return the count."""
+        ...
+
+
+#: The lifecycle states a compiled record moves through (ID_EGO_ARCHITECTURE
+#: section 4): ``candidate`` -> ``compiled`` -> ``verified`` -> ``published``,
+#: with ``stale`` / ``quarantined`` meaning "not served as fresh".
+COMPILED_RECORD_STATES: frozenset[str] = frozenset(
+    {"candidate", "compiled", "verified", "published", "stale", "quarantined"}
+)
+
+#: The state a record is written in when the compiler has not attested it
+#: through the review lifecycle yet.
+COMPILED_RECORD_DEFAULT_STATE = "compiled"
+
+#: The default confidence score of a record the compiler did not score.
+COMPILED_RECORD_DEFAULT_CONFIDENCE = 0.5
+
+
+class CompiledRecordRepository(ABC):
+    """PINAKES compiled-record storage contract — backend-agnostic.
+
+    A compiled record (ID_EGO_ARCHITECTURE section 3) is a structured memory
+    in a per-corpus namespace: a subject, claims (each with its text, source
+    citation list, source span and hash), entities, a validity window, a
+    confidence score, three tiers (a one-line gist, a compact body, and
+    pointers to the verbatim sources), provenance, a permission that is
+    never broader than the most restricted source, and a stable slug plus a
+    monotonic revision so a reader can detect that a record was rebuilt.
+
+    Three tables carry one record:
+
+    * ``pinakes_records`` — one row per ``(namespace, slug)``: the header,
+      the tier texts, the entity list, the validity window, the confidence,
+      the lifecycle state, the stale marker, the revision, the record
+      content hash, the permission document and the compile provenance
+      (compiler version and compile time).
+    * ``pinakes_record_claims`` — one row per claim, in ordinal order, with
+      its source memory ids, the quoted span and the quote and source
+      hashes.
+    * ``pinakes_record_sources`` — provenance AND reverse index: one row per
+      ``(namespace, slug, source_memory_id)`` with the raw memory's version,
+      content hash and the permission / vault state the record's permission
+      was computed against. A changed or deleted source maps directly to the
+      records that cite it, which is what makes the stale marking
+      incremental (:meth:`mark_records_stale_for_sources`) and same-
+      transaction (the marker and the source change commit together).
+
+    The **raw memories are never written**. Records are derived data: the
+    compiler rebuilds them from the Id at any time, and nothing is authored
+    only in a compiled record.
+
+    Every method runs inside a caller-supplied :class:`Transaction`, so a
+    compile (header + claims + sources), a recompile (drop the old rows,
+    insert the new ones) or a source-change marking (update + reverse index)
+    commits or rolls back as one unit.
+
+    Fencing contract:
+
+    * :meth:`replace_record` is the single write path. A first creation
+      (``expected_revision=None``) inserts the row if, and only if, none
+      exists, in a conflict-safe form, and raises :class:`StaleContentHash`
+      when a row already exists — a creator that lost the race never read
+      the winning row, so it cannot claim it. A rebuild must name the
+      ``expected_revision`` it read; a write whose expected revision no
+      longer matches raises :class:`StaleContentHash` and writes nothing,
+      so two compilers racing on one record cannot interleave their rows
+      and a stale compiler pass cannot overwrite a newer build. Every
+      accepted write bumps the revision by one.
+    * :meth:`mark_records_stale_for_sources` stamps ``stale_at`` on exactly
+      the records whose sources changed, through the reverse index, so the
+      stale marking is one statement the caller's transaction commits with
+      the source change.
+    * :meth:`set_record_permission` recomputes the permission document
+      without touching the revision: a source's permission or vault state
+      changing narrows or re-widens the record's permission, and that is a
+      permission write, not a content rebuild.
+
+    The permission contract (never broader than the most restricted source)
+    is decided by the caller that computes it — this layer stores the
+    computed document and the per-source permission / vault state it was
+    computed from, and keeps the two consistent through the fenced writes.
+    """
+
+    @abstractmethod
+    async def get_record(self, tx: Transaction, *, namespace: str, slug: str) -> Row | None:
+        """Return the compiled record row for ``slug``, or ``None``.
+
+        The returned mapping carries the header columns plus the decoded
+        ``entities``, ``permission`` and JSON document columns; claims and
+        sources are read through :meth:`list_claims` /
+        :meth:`list_record_sources`.
+        """
+        ...
+
+    @abstractmethod
+    async def get_revision(self, tx: Transaction, *, namespace: str, slug: str) -> int | None:
+        """Return the stored revision of ``slug``, or ``None`` when no row exists."""
+        ...
+
+    @abstractmethod
+    async def list_records(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        state: str | None = None,
+        states: Sequence[str] | None = None,
+        limit: int | None = None,
+    ) -> list[Row]:
+        """Return record rows in ``namespace`` in slug order, optionally capped.
+
+        ``state`` narrows to one lifecycle state; ``states`` narrows to one
+        of a set of lifecycle states; ``None`` returns every state. When both
+        are given they must agree on the one state they name (a caller that
+        narrows to one state through both arguments cannot ask for two), and
+        every named state must be a known lifecycle state — an unknown one is
+        refused before any statement runs, so a misspelled state cannot
+        silently return an empty window. ``limit`` is a bound, never a promise
+        that the corpus was read whole — a caller that needs every record
+        pages, it does not widen the bound.
+
+        The state narrowing happens in the query itself, on every engine, so
+        a caller that reads a window of records in several states fills the
+        window with rows it can serve: rows in states it did not name are
+        never read into the window only to be dropped afterwards.
+        """
+        ...
+
+    @abstractmethod
+    async def list_claims(self, tx: Transaction, *, namespace: str, slug: str, limit: int | None = None) -> list[Row]:
+        """Return the claims of ``slug`` in ordinal order, optionally capped."""
+        ...
+
+    @abstractmethod
+    async def list_record_sources(
+        self, tx: Transaction, *, namespace: str, slug: str, limit: int | None = None
+    ) -> list[Row]:
+        """Return the provenance rows of ``slug`` in source-id order, optionally capped."""
+        ...
+
+    @abstractmethod
+    async def records_for_source(
+        self, tx: Transaction, *, source_memory_id: str, namespace: str | None = None
+    ) -> list[Row]:
+        """Reverse index: the records whose sources include ``source_memory_id``.
+
+        Each returned row names ``(namespace, slug)`` plus the source's
+        recorded version and content hash, so a caller deciding what to
+        recompile or mark stale does not have to re-read each record. When
+        ``namespace`` is given the search stays inside it.
+        """
+        ...
+
+    @abstractmethod
+    async def replace_record(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        slug: str,
+        subject: str | None,
+        gist: str | None,
+        body: str | None,
+        entities: Sequence[str],
+        valid_from: Any,
+        valid_until: Any,
+        confidence: float,
+        content_hash: str,
+        permission: Mapping[str, Any] | None,
+        compiler_version: str,
+        claims: Sequence[Mapping[str, Any]],
+        sources: Sequence[Mapping[str, Any]],
+        state: str | None = None,
+        expected_revision: int | None = None,
+        compiled_at: Any = None,
+    ) -> Row:
+        """Write one revision of ``slug``'s record: header, claims and sources.
+
+        ``claims`` entries carry ``claim_text`` and optionally
+        ``source_memory_ids``, ``quote``, ``source_span``, ``quote_hash``
+        and ``source_hashes``. ``sources`` entries carry
+        ``source_memory_id`` and optionally ``source_version``,
+        ``content_hash``, ``permission`` and ``vault_state``.
+
+        The existing claim and source rows of ``slug`` are deleted first, so
+        the result is exactly the rows passed in. Every claim and provenance
+        entry is validated (claim text, a non-empty unique
+        ``source_memory_id``) before the first write statement, so a
+        refused compile leaves the previously stored record — header,
+        claims and provenance — untouched instead of a half-written one.
+        The vault namespace and any source whose ``vault_state`` is not
+        ``open`` or ``clean`` (when present) are refused on this write path.
+        ``expected_revision`` is
+        the compare-and-set fence: ``None`` asserts no record exists yet (a
+        record that already exists raises :class:`StaleContentHash`), and
+        otherwise the stored revision must equal it. ``state`` defaults to
+        :data:`COMPILED_RECORD_DEFAULT_STATE`; ``compiled_at`` defaults to
+        the write timestamp. The returned row is the stored record header.
+        """
+        ...
+
+    @abstractmethod
+    async def set_record_permission(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        slug: str,
+        permission: Mapping[str, Any] | None,
+        expected_revision: int | None = None,
+    ) -> Row | None:
+        """Recompute-only permission write on an existing record.
+
+        Replaces the stored permission document (and, when ``sources`` were
+        re-attested through :meth:`replace_record`, the per-source
+        permission / vault state the document was computed from). The
+        revision is NOT bumped: a permission change is not a content rebuild,
+        and a reader's staleness fence keys on the revision.
+
+        When ``expected_revision`` is supplied it joins the predicate, so a
+        permission write prepared against an older revision is refused with
+        :class:`StaleContentHash` rather than applied to a newer build.
+        Returns ``None`` when the record does not exist.
+        """
+        ...
+
+    @abstractmethod
+    async def mark_records_stale_for_sources(
+        self,
+        tx: Transaction,
+        *,
+        source_memory_ids: Sequence[str],
+        stale_at: Any = None,
+    ) -> int:
+        """Stamp ``stale_at`` on every record that cites one of ``source_memory_ids``.
+
+        This is the same-transaction staleness write: the caller runs it
+        inside the transaction that changed the source (an update, delete,
+        permission or vault-state change), so the marker and the cause
+        commit together and there is no window in which a stale record is
+        served as fresh. ``stale_at`` defaults to the current timestamp.
+        Returns the number of record rows stamped.
+
+        Records already marked stale keep their original marker — the first
+        change is what a reader needs to know — so a repeat sweep is a
+        no-op rather than a refresh.
+        """
+        ...
+
+    @abstractmethod
+    async def clear_stale(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        slug: str,
+    ) -> int:
+        """Clear ``stale_at`` after a record was recompiled or re-verified.
+
+        Returns the number of rows cleared. A recompile that re-attests to
+        the current sources should run this in the same transaction, so the
+        record stops being reported stale the moment its rebuild lands.
+        """
+        ...
+
+    @abstractmethod
+    async def delete_record(self, tx: Transaction, *, namespace: str, slug: str) -> int:
+        """Delete the record with its claims and provenance rows.
+
+        Returns the number of record rows deleted. A record whose sources
+        are all gone is deleted rather than left empty; the reverse index
+        rows go with it, so the deleted record is never reported as a
+        dependant of its (now absent) sources.
+        """
+        ...
+
+
+class AdminLifecycleRepository(ABC):
+    """Operator lifecycle storage contract — backend-agnostic.
+
+    Covers the two operator-facing storage families that used to live
+    hand-rolled inside the admin routes: the PERSEPHONE
+    archive/restore/sweep path (``memories`` + ``memory_archive``) and the
+    GDPR deletion-request lifecycle (``deletion_requests`` +
+    ``deletion_log``). Every method runs inside a caller-supplied
+    :class:`Transaction`, so the route composes several of them in one
+    unit of work (e.g. lock the request row, restore its scope, then
+    flip its status) and the audit/restore coupling commits or rolls back
+    together.
+
+    Fencing contract (preserved exactly by every implementation):
+
+    * restore is scoped. A non-root caller passes ``expected_owner_id``
+      and/or ``expected_namespace``; a restore whose live row does not
+      match either bound records no change (``ValueError``) rather than
+      resurrecting a memory outside the caller's scope.
+    * live-row predicates always carry ``deleted_at IS NULL`` (and
+      ``archived_at IS NOT NULL`` / ``IS NULL`` where the step requires
+      the state transition). The sweeps never touch a tombstoned row.
+    * deletion-request overlap checks treat a blank / NULL namespace as
+      "whole user" (a request scoped to the user overlaps one scoped to
+      any specific namespace), so a second request cannot shadow an
+      in-flight erasure.
+    * status guards on the confirm/cancel/restore/purge transitions are
+      part of the UPDATE predicate, so two operators racing a request
+      cannot both move it out of the same source state.
+
+    Scope-to-namespace matching is dialect-neutral: NULL and blank
+    strings are erased together, and the comparison avoids a
+    parameter-only ``IS NULL`` (some drivers cannot infer that type).
+
+    Implementations live in ``mnemos.persistence.admin_lifecycle`` and are
+    exposed on every backend facade as ``backend.admin_lifecycle``.
+    """
+
+    @abstractmethod
+    async def sweep_for_archival(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        archive_after_days: int,
+        batch_size: int,
+    ) -> int:
+        """Archive up to ``batch_size`` cold memories in ``namespace``.
+
+        A memory is eligible when it is live (``deleted_at IS NULL``, never
+        archived, not consolidated into another row), has not been recalled
+        within ``archive_after_days``, and was created before the same
+        cutoff. Returns the number of rows archived in this call.
+
+        Raises ``ValueError`` when ``archive_after_days`` or ``batch_size``
+        is below 1.
+        """
+        ...
+
+    @abstractmethod
+    async def archive_memory(self, tx: Transaction, memory_id: str, archived_by: str) -> None:
+        """Move one live memory's body into ``memory_archive``.
+
+        Idempotent: an already-archived row is a no-op. Raises
+        ``ValueError`` when the memory does not exist (or is tombstoned),
+        and ``RuntimeError`` when the guarded state transition updates no
+        row. The audit entry is written inside the same transaction.
+        """
+        ...
+
+    @abstractmethod
+    async def fetch_memory_archive_state(self, tx: Transaction, memory_id: str) -> Row | None:
+        """Return ``id``/``owner_id``/``namespace``/``archived_at`` for a live row.
+
+        ``None`` when the memory is absent or tombstoned.
+        """
+        ...
+
+    @abstractmethod
+    async def fetch_memory_archive_snapshot(self, tx: Transaction, memory_id: str) -> Row | None:
+        """Return the pre-archive fields used for the audit hash.
+
+        ``content``, ``category``, ``subcategory``, ``metadata`` and
+        ``embedding`` for a live, not-yet-archived row; ``None`` otherwise.
+        """
+        ...
+
+    @abstractmethod
+    async def restore_memory(
+        self,
+        tx: Transaction,
+        memory_id: str,
+        restored_by: str,
+        *,
+        expected_owner_id: str | None = None,
+        expected_namespace: str | None = None,
+    ) -> None:
+        """Restore an archived memory back into the live table.
+
+        Raises ``ValueError`` when the memory is not archived, when the
+        stored archive format is unsupported, or when the live row does not
+        match a bound ``expected_owner_id``/``expected_namespace``;
+        ``RuntimeError`` when the guarded restore updates no row. The
+        archive row is removed and, when the audit chain is enabled, the
+        restore entry is written in the same transaction.
+        """
+        ...
+
+    @abstractmethod
+    async def fetch_persephone_status(self, tx: Transaction, *, namespace: str | None) -> tuple[int, Any, Any]:
+        """Return ``(archived_count, last_archive_at, oldest_unrecalled_at)``.
+
+        ``namespace`` scopes every read; ``None`` spans all namespaces.
+        """
+        ...
+
+    @abstractmethod
+    async def fetch_deletion_log(
+        self,
+        tx: Transaction,
+        *,
+        from_ts: Any,
+        to_ts: Any,
+        owner_id: str | None,
+        page: int,
+        page_size: int,
+    ) -> tuple[list[Row], int]:
+        """Return ``(rows, total)`` for one page of the deletion log.
+
+        Rows are newest-first by ``requested_at``, then ``executed_at``,
+        then ``id``. ``source`` is deserialised to a list when it was
+        stored as a JSON string.
+        """
+        ...
+
+    @abstractmethod
+    async def create_deletion_request(
+        self,
+        tx: Transaction,
+        *,
+        target_user_id: str,
+        target_namespace: str | None,
+        requested_by: str,
+        notes: str | None,
+    ) -> Row:
+        """Insert a ``requested`` deletion row and return it.
+
+        Refuses to create a second active request that overlaps an
+        existing one for the same user (``target_namespace`` NULL/blank
+        means "whole user"). Raises ``DeletionRequestOverlapError`` for an
+        overlap and ``DeletionRequestActiveDuplicateError`` when a
+        concurrent insert wins the race. ``overlap_classes`` names those
+        exception types so the route can map them without importing the
+        adapter's private error module.
+        """
+        ...
+
+    @classmethod
+    def overlap_classes(cls) -> tuple[type[BaseException], ...]:
+        """Exception types raised by :meth:`create_deletion_request` on overlap.
+
+        Default empty so a backend may implement the method without the
+        adapter's specific error classes; the shipped adapter overrides it.
+        """
+        return ()
+
+    @abstractmethod
+    async def list_deletion_requests(
+        self,
+        tx: Transaction,
+        *,
+        status: str | None,
+        target_user_id: str | None,
+        limit: int,
+    ) -> list[Row]:
+        """List deletion requests newest-first, filtered and bounded."""
+        ...
+
+    @abstractmethod
+    async def get_deletion_request(self, tx: Transaction, request_id: str) -> Row | None:
+        """Return one deletion request row, or ``None`` when absent."""
+        ...
+
+    @abstractmethod
+    async def confirm_deletion_request(self, tx: Transaction, request_id: str) -> Row | None:
+        """Move a ``requested``/``confirmed`` row to ``confirmed``; return it.
+
+        ``None`` when the row is absent or not in a confirmable state.
+        """
+        ...
+
+    @abstractmethod
+    async def cancel_deletion_request(self, tx: Transaction, request_id: str) -> Row | None:
+        """Move a ``requested``/``confirmed`` row to ``cancelled``; return it.
+
+        ``None`` when the row is absent or not in a cancellable state.
+        """
+        ...
+
+    @abstractmethod
+    async def fetch_deletion_request_status(self, tx: Transaction, request_id: str) -> Row | None:
+        """Return the ``status`` of one deletion request, or ``None``."""
+        ...
+
+    @abstractmethod
+    async def lock_deletion_request(self, tx: Transaction, request_id: str) -> Row | None:
+        """Lock and return one deletion request row for a state transition.
+
+        Backends without row locks use the transaction's own serialisation
+        (SQLite's write lock); server backends take a row lock.
+        """
+        ...
+
+    @abstractmethod
+    async def restore_soft_deleted_request(
+        self, tx: Transaction, *, request_id: str, existing: Row | Mapping[str, Any]
+    ) -> Row | None:
+        """Restore a ``soft_deleted`` request's scope to live rows.
+
+        Restores the target's rows and moves the request to ``restored`` in
+        one transaction. ``None`` when the row is not ``soft_deleted``.
+        """
+        ...
+
+    @abstractmethod
+    async def force_purge_soft_deleted_request(
+        self,
+        tx: Transaction,
+        *,
+        request_id: str,
+        existing: Row | Mapping[str, Any],
+        requested_by: str,
+        reason: str | None,
+    ) -> Row | None:
+        """Hard-delete a ``soft_deleted`` request's scope ahead of grace.
+
+        Deletes the target's rows, writes the ``admin_purge`` deletion-log
+        entry, and moves the request to ``hard_deleted`` in one
+        transaction. ``None`` when the row is not ``soft_deleted``.
+        """
+        ...
+
+
+#: Deletion-request statuses that mean "this scope is being erased right
+#: now". A write onto such a scope must be refused: the soft-delete sweep has
+#: already tombstoned the rows and the hard-delete phase only removes rows
+#: that already carry ``deleted_at IS NOT NULL``, so a row landed during the
+#: grace window is never swept again and survives past ``hard_deleted`` while
+#: the audit log records the scope as erased.
+#:
+#: ``hard_deleting`` is included deliberately: the backend-neutral hard-delete
+#: pass claims the request by moving it to that state BEFORE the resweep, so a
+#: write racing an in-flight (or crash-orphaned) hard delete must be refused
+#: too.
+DELETION_FENCE_ACTIVE_STATUSES: tuple[str, ...] = (
+    "sweep_verifying",
+    "soft_deleted",
+    "hard_deleting",
+)
+
+
+class DeletionFenceRepository(ABC):
+    """Non-memory deletion write fence — backend-agnostic.
+
+    Scope decision (see
+    ``docs/adr/ADR-CROSS-T33-non-memory-deletion-fences.md``): the fence unit
+    is the deletion request's own scope, ``(target_user_id, target_namespace)``,
+    where a NULL/blank ``target_namespace`` means "every namespace of that
+    principal". That is the scope the soft-delete and hard-delete sweeps
+    already erase with (``deletion_ops._OWNER_NAMESPACE_SOFT_DELETE_SQL`` and
+    ``worker_lifecycle._OWNER_TABLES``), so the fence and the sweep can never
+    disagree about which rows a confirmed deletion covers. A memory-id-shaped
+    fence cannot be the base unit: there is no object id to compare against
+    until the row exists, and the row we are trying to prevent is exactly that
+    row. Object scope is a refinement (a session that has been tombstoned is
+    no longer a live object to append to), never the base.
+
+    Surfaces that consult this before writing: knowledge-graph triples,
+    journal entries, state keys, entities and sessions. A refused write is
+    raised by the CALLER as 409 — this repository only answers the question,
+    so the same refusal shape reaches every route and every import path.
+
+    One implementation (``mnemos.persistence.deletion_fence``) serves all six
+    shipped engines; it is exposed on every facade as
+    ``backend.deletion_fence``.
+    """
+
+    @abstractmethod
+    async def active_for_scope(
+        self,
+        tx: Transaction,
+        *,
+        target_user_id: str,
+        target_namespace: str | None,
+    ) -> Row | None:
+        """Return the active deletion row for one scope, or ``None``.
+
+        A row is *active* when its status is one of
+        :data:`DELETION_FENCE_ACTIVE_STATUSES`. A request scoped to the whole
+        principal (``target_namespace`` NULL/blank) fences every namespace of
+        that principal; a request scoped to one namespace fences only that
+        namespace. Rows in ``requested``/``confirmed`` are NOT active — those
+        are pre-sweep states where the scope is still live and ordinary writes
+        are correct.
+
+        The read runs inside the caller's transaction, so a write path can
+        probe and then write in one unit of work and the two cannot be
+        separated by a concurrent confirmation.
+
+        Returns the newest matching row by ``(soft_deleted_at, confirmed_at)``
+        so the caller can report the restore deadline.
+        """
+        ...
+
+
+# ── PINAKES lifecycle shared policy (docs/design/PINAKES_LIFECYCLE.md §7 step 1) ─
+
+PINAKES_LIFECYCLE_ENABLED_ENV = "MNEMOS_PINAKES_LIFECYCLE_ENABLED"
+PINAKES_SCHEDULER_ENABLED_ENV = "MNEMOS_MORPHEUS_SCHEDULED_ENABLED"
+PINAKES_COMPILED_AUDIT_ENABLED_ENV = "MNEMOS_PINAKES_COMPILED_AUDIT_ENABLED"
+PINAKES_LIFECYCLE_KILL_SWITCH_ENV = "MNEMOS_PINAKES_LIFECYCLE_KILL_SWITCH"
+
+LIFECYCLE_BUDGET_ACCOUNTING_UNITS: tuple[str, ...] = ("provider_tokens", "write_batches", "attempts")
+LIFECYCLE_EVENT_NAMES: tuple[str, ...] = (
+    "schedule.decision",
+    "morpheus.run.transition",
+    "pinakes.record.mutation",
+    "pinakes.source.stale",
+    "pinakes.record.refresh",
+    "pinakes.review.rejection",
+)
+LIFECYCLE_DECISIONS: tuple[str, ...] = (
+    "admitted",
+    "deferred",
+    "skipped",
+    "started",
+    "completed",
+    "failed",
+    "cancelled",
+    "exhausted",
+    "rejected",
+)
+LIFECYCLE_BUDGET_MAX_TOKENS = 2**31 - 1
+LIFECYCLE_BUDGET_MAX_BATCHES = 2**31 - 1
+LIFECYCLE_BUDGET_MAX_ATTEMPTS = 2**31 - 1
+
+
+def _require_lifecycle_identifier(value: object, field_name: str) -> str:
+    if type(value) is not str or not value.strip() or len(value.encode("utf-8")) > 128:
+        raise ValueError(f"{field_name} must be a non-empty string of at most 128 UTF-8 bytes")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class LifecycleBudget:
+    """Validated envelope shared by every automated lifecycle task."""
+
+    deadline_at: datetime
+    reserved_tokens: int
+    consumed_tokens: int
+    accounting_unit: str
+    write_batch_limit: int
+    attempt_limit: int
+    remaining_batches: int | None = None
+    remaining_attempts: int | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.deadline_at) is not datetime
+            or self.deadline_at.tzinfo is None
+            or self.deadline_at.utcoffset() is None
+        ):
+            raise ValueError("deadline_at must be a timezone-aware datetime")
+        if self.accounting_unit not in LIFECYCLE_BUDGET_ACCOUNTING_UNITS:
+            raise ValueError("accounting_unit is outside the shared lifecycle vocabulary")
+        for field_name in ("reserved_tokens", "consumed_tokens", "write_batch_limit", "attempt_limit"):
+            value = getattr(self, field_name)
+            if type(value) is not int:
+                raise ValueError(f"{field_name} must be a non-bool int")
+        if not 0 <= self.reserved_tokens <= LIFECYCLE_BUDGET_MAX_TOKENS:
+            raise ValueError("reserved_tokens is outside the supported range")
+        if not 0 <= self.consumed_tokens <= LIFECYCLE_BUDGET_MAX_TOKENS:
+            raise ValueError("consumed_tokens is outside the supported range")
+        if self.consumed_tokens > self.reserved_tokens:
+            raise ValueError("consumed_tokens may not exceed reserved_tokens")
+        if not 0 <= self.write_batch_limit <= LIFECYCLE_BUDGET_MAX_BATCHES:
+            raise ValueError("write_batch_limit is outside the supported range")
+        if not 0 <= self.attempt_limit <= LIFECYCLE_BUDGET_MAX_ATTEMPTS:
+            raise ValueError("attempt_limit is outside the supported range")
+        if self.remaining_batches is None:
+            object.__setattr__(self, "remaining_batches", self.write_batch_limit)
+        elif type(self.remaining_batches) is not int:
+            raise ValueError("remaining_batches must be a non-bool int")
+        if self.remaining_attempts is None:
+            object.__setattr__(self, "remaining_attempts", self.attempt_limit)
+        elif type(self.remaining_attempts) is not int:
+            raise ValueError("remaining_attempts must be a non-bool int")
+        if not 0 <= self.remaining_batches <= LIFECYCLE_BUDGET_MAX_BATCHES:
+            raise ValueError("remaining_batches is outside the supported range")
+        if not 0 <= self.remaining_attempts <= LIFECYCLE_BUDGET_MAX_ATTEMPTS:
+            raise ValueError("remaining_attempts is outside the supported range")
+        if self.remaining_batches > self.write_batch_limit:
+            raise ValueError("remaining_batches may not exceed write_batch_limit")
+        if self.remaining_attempts > self.attempt_limit:
+            raise ValueError("remaining_attempts may not exceed attempt_limit")
+
+    @property
+    def tokens_remaining(self) -> int:
+        return max(0, self.reserved_tokens - self.consumed_tokens)
+
+    def can_reserve_tokens(self, requested: int) -> bool:
+        if type(requested) is not int or requested < 0:
+            raise ValueError("requested tokens must be a non-negative int")
+        return requested <= self.tokens_remaining
+
+    def charge_tokens(self, requested: int) -> "LifecycleBudget":
+        if not self.can_reserve_tokens(requested):
+            raise ValueError("requested tokens exceed the remaining reservation")
+        return replace(self, consumed_tokens=self.consumed_tokens + requested)
+
+    def can_write_batch(self, requested: int = 1) -> bool:
+        if type(requested) is not int or requested < 0:
+            raise ValueError("requested batches must be a non-negative int")
+        return requested <= self.remaining_batches
+
+    def charge_write_batch(self, requested: int = 1) -> "LifecycleBudget":
+        if not self.can_write_batch(requested):
+            raise ValueError("requested batches exceed the remaining allowance")
+        return replace(self, remaining_batches=self.remaining_batches - requested)
+
+    def can_attempt(self) -> bool:
+        return self.remaining_attempts > 0
+
+    def start_attempt(self) -> "LifecycleBudget":
+        if not self.can_attempt():
+            raise ValueError("the lifecycle attempt allowance is exhausted")
+        return replace(self, remaining_attempts=self.remaining_attempts - 1)
+
+
+@dataclass(frozen=True, slots=True)
+class LifecycleEvent:
+    """Canonical, bounded lifecycle audit record.
+
+    ``details`` is intentionally excluded from this first interface slice so an
+    implementation cannot carry source text, prompts, generated content, spans,
+    credentials, or filesystem paths.
+    """
+
+    event: str
+    decision: str | None
+    operation_id: str
+    task_id: str
+    revision: int
+    reason: str
+    budget: LifecycleBudget
+
+    def __post_init__(self) -> None:
+        if self.event not in LIFECYCLE_EVENT_NAMES:
+            raise ValueError("event is outside the canonical lifecycle vocabulary")
+        if self.decision is not None and self.decision not in LIFECYCLE_DECISIONS:
+            raise ValueError("decision is outside the canonical lifecycle vocabulary")
+        for field_name in ("operation_id", "task_id"):
+            _require_lifecycle_identifier(getattr(self, field_name), field_name)
+        if type(self.revision) is not int or self.revision < 0:
+            raise ValueError("revision must be a non-negative int")
+        if type(self.reason) is not str or len(self.reason.encode("utf-8")) > 256:
+            raise ValueError("reason must be a string of at most 256 UTF-8 bytes")
+
+
+def resolve_lifecycle_switch(
+    *,
+    global_enabled: bool = False,
+    scheduler_enabled: bool = False,
+    compiled_audit_enabled: bool = True,
+    kill_switch: bool = False,
+    global_override: bool | None = None,
+    scheduler_override: bool | None = None,
+    kill_switch_override: bool | None = None,
+) -> bool:
+    """Resolve lifecycle switches and return whether automation may run.
+
+    Every feature defaults off except compiled audit, which defaults on. A
+    global or explicit kill switch wins over every feature switch.
+
+    compiled_audit_enabled is accepted so the mapping returned by
+    lifecycle_switch_environment can be passed as keyword arguments; compiled
+    audit does not gate lifecycle automation, so it does not change the result.
+    """
+    resolved_global = global_enabled if global_override is None else global_override
+    resolved_scheduler = scheduler_enabled if scheduler_override is None else scheduler_override
+    resolved_kill = kill_switch if kill_switch_override is None else kill_switch_override
+    return not resolved_kill and resolved_global and resolved_scheduler
+
+
+def lifecycle_switch_environment(env: Mapping[str, str] | None = None) -> dict[str, bool]:
+    """Read the canonical lifecycle flags with their documented defaults."""
+    source = runtime_env_snapshot() if env is None else env
+    return {
+        "global_enabled": runtime_env_bool_from(source.get(PINAKES_LIFECYCLE_ENABLED_ENV), False),
+        "scheduler_enabled": runtime_env_bool_from(source.get(PINAKES_SCHEDULER_ENABLED_ENV), False),
+        "compiled_audit_enabled": runtime_env_bool_from(source.get(PINAKES_COMPILED_AUDIT_ENABLED_ENV), True),
+        "kill_switch": runtime_env_bool_from(source.get(PINAKES_LIFECYCLE_KILL_SWITCH_ENV), False),
+    }
+
+
+#: Upper bound on a lock identifier, in UTF-8 bytes. Lock identifiers are
+#: opaque caller-provided scope names rather than SQL fragments.
+LIFECYCLE_LOCK_SCOPE_MAX_BYTES = 128
+
+#: Upper bound on a lock-owner token, in UTF-8 bytes.
+LIFECYCLE_LOCK_OWNER_MAX_BYTES = 128
+
+
+def validate_lifecycle_lock(scope: object, owner: object) -> tuple[str, str]:
+    """Validate bounded, non-empty lock scope and owner strings."""
+    values = []
+    for value, field_name, maximum in (
+        (scope, "scope", LIFECYCLE_LOCK_SCOPE_MAX_BYTES),
+        (owner, "owner", LIFECYCLE_LOCK_OWNER_MAX_BYTES),
+    ):
+        if type(value) is not str or not value.strip() or len(value.encode("utf-8")) > maximum:
+            raise ValueError(f"{field_name} must be a non-empty string of at most {maximum} UTF-8 bytes")
+        values.append(value)
+    return values[0], values[1]
+
+
+class DistributedSharedLock(ABC):
+    """Cross-process write-lock ABC for shared lifecycle sections.
+
+    ``acquire`` is bounded by an explicit deadline and returns ``False`` when
+    another process holds the scope. ``release`` removes the caller's own
+    reservation. Server implementations own their connection or transaction
+    scope until ``release`` is called; cancellation of a caller that has not
+    released must not leave a lock held by a different owner.
+    """
+
+    @abstractmethod
+    async def acquire(
+        self,
+        tx: Transaction,
+        *,
+        scope: str,
+        owner: str,
+        deadline_at: datetime,
+    ) -> bool:
+        """Acquire ``scope`` for ``owner`` before its deadline; ``False`` on timeout."""
+
+    @abstractmethod
+    async def release(self, tx: Transaction, *, scope: str, owner: str) -> bool:
+        """Release a lock held by ``owner``; ``False`` if it was not held."""
+
+
+# ── Source-intake contract (V8-P11 job J1; docs/design/SOURCE_INTAKE.md) ──────
+
+#: Upper bound on ``limit`` for one ``list_sources`` page.
+SOURCE_INTAKE_LIST_MAX_LIMIT = 500
+
+#: Upper bound on ``limit`` for one ``prune_intake_history`` sweep.
+SOURCE_INTAKE_PRUNE_MAX_LIMIT = 10_000
+
+#: Ceiling a store may be configured with for registered sources.
+SOURCE_INTAKE_MAX_SOURCES = 10_000
+
+#: Ceiling a store may be configured with for content-hash rows.
+SOURCE_INTAKE_MAX_HASHES = 100_000
+
+#: Upper bounds on stored text fields, in UTF-8 bytes.
+SOURCE_INTAKE_SOURCE_ID_MAX_BYTES = 128
+SOURCE_INTAKE_CONNECTOR_MAX_BYTES = 64
+SOURCE_INTAKE_NAMESPACE_MAX_BYTES = 128
+SOURCE_INTAKE_OWNER_MAX_BYTES = 128
+SOURCE_INTAKE_STATUS_MAX_BYTES = 64
+SOURCE_INTAKE_ERROR_CLASS_MAX_BYTES = 128
+SOURCE_INTAKE_MEMORY_ID_MAX_BYTES = 64
+
+#: Upper bound on ``failure_count`` and ``schedule_minutes`` (signed 32-bit,
+#: the widest integer column all six engines agree on).
+SOURCE_INTAKE_FAILURE_COUNT_MAX = 2**31 - 1
+SOURCE_INTAKE_SCHEDULE_MINUTES_MAX = 2**31 - 1
+
+#: Upper bound on the serialized (compact JSON, UTF-8) size of ``config``.
+SOURCE_INTAKE_CONFIG_MAX_BYTES = 16_384
+
+#: Upper bound on nesting depth of ``config`` (a dict or list adds one level).
+SOURCE_INTAKE_CONFIG_MAX_DEPTH = 16
+
+#: The one canonical instant form: UTC, ``Z`` suffix, six fractional digits.
+#: String order is then instant order on every engine.
+_SOURCE_INTAKE_TIMESTAMP_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z")
+
+#: A content hash: exactly 64 lowercase hex characters (SHA-256).
+_SOURCE_INTAKE_CONTENT_HASH_RE = re.compile(r"[0-9a-f]{64}")
+
+
+class SourceIntakeError(Exception):
+    """Base of the typed source-intake repository errors.
+
+    Deliberately not a ``ValueError``: nothing catches these as value errors,
+    and a store-full or not-found refusal is not a malformed argument.
+    Driver exceptions never escape a repository; implementations translate
+    them into one of the subclasses below.
+    """
+
+
+class SourceIntakeInvalid(SourceIntakeError):
+    """An argument is malformed. The message names the field and the rule,
+    never the rejected value."""
+
+
+class SourceIntakeDuplicate(SourceIntakeError):
+    """The ``source_id`` is already registered."""
+
+
+class SourceIntakeNotFound(SourceIntakeError):
+    """No source matches the given ``source_id``."""
+
+
+class SourceIntakeFull(SourceIntakeError):
+    """A store is at its configured ceiling (``max_sources`` or
+    ``max_hashes``). Distinct from :class:`SourceIntakeInvalid` so the
+    pipeline can answer a capacity refusal differently from a validation
+    refusal."""
+
+
+def _si_exact(value: Any, expected: type, field_name: str) -> None:
+    """Accept only EXACTLY ``expected`` (no subclasses; ``bool`` is not ``int``)."""
+    if type(value) is not expected:
+        raise SourceIntakeInvalid(f"{field_name} must be exactly {expected.__name__}")
+
+
+def _si_text(value: Any, field_name: str, max_bytes: int) -> str:
+    """Validate a bounded, non-blank, NUL-free, UTF-8 encodable string."""
+    _si_exact(value, str, field_name)
+    if not value.strip():
+        raise SourceIntakeInvalid(f"{field_name} must not be blank")
+    if "\x00" in value:
+        raise SourceIntakeInvalid(f"{field_name} must not contain a NUL")
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise SourceIntakeInvalid(f"{field_name} must be UTF-8 encodable") from exc
+    if size > max_bytes:
+        raise SourceIntakeInvalid(f"{field_name} must not exceed {max_bytes} bytes")
+    return value
+
+
+def _si_timestamp(value: Any, field_name: str) -> str:
+    """Validate a canonical UTC instant and return it unchanged."""
+    _si_exact(value, str, field_name)
+    if not _SOURCE_INTAKE_TIMESTAMP_RE.fullmatch(value):
+        raise SourceIntakeInvalid(f"{field_name} must be 'YYYY-MM-DDTHH:MM:SS.ffffffZ' (UTC, Z suffix)")
+    try:
+        datetime(
+            int(value[0:4]),
+            int(value[5:7]),
+            int(value[8:10]),
+            int(value[11:13]),
+            int(value[14:16]),
+            int(value[17:19]),
+        )
+    except ValueError as exc:
+        raise SourceIntakeInvalid(f"{field_name} is not a real calendar instant") from exc
+    return value
+
+
+def _si_optional_timestamp(value: Any, field_name: str) -> str | None:
+    return None if value is None else _si_timestamp(value, field_name)
+
+
+def _si_content_hash(value: Any, field_name: str = "content_hash") -> str:
+    _si_exact(value, str, field_name)
+    if not _SOURCE_INTAKE_CONTENT_HASH_RE.fullmatch(value):
+        raise SourceIntakeInvalid(f"{field_name} must be a sha256 hex digest (64 lowercase hex characters)")
+    return value
+
+
+def _si_optional_content_hash(value: Any) -> str | None:
+    return None if value is None else _si_content_hash(value, "last_content_hash")
+
+
+def _si_memory_id(value: Any) -> bytes:
+    _si_exact(value, bytes, "memory_id")
+    if not value:
+        raise SourceIntakeInvalid("memory_id must not be empty")
+    if len(value) > SOURCE_INTAKE_MEMORY_ID_MAX_BYTES:
+        raise SourceIntakeInvalid(f"memory_id must not exceed {SOURCE_INTAKE_MEMORY_ID_MAX_BYTES} bytes")
+    return value
+
+
+def _si_int(value: Any, field_name: str, *, minimum: int, maximum: int) -> int:
+    _si_exact(value, int, field_name)
+    if value < minimum:
+        raise SourceIntakeInvalid(f"{field_name} must be at least {minimum}")
+    if value > maximum:
+        raise SourceIntakeInvalid(f"{field_name} must not exceed {maximum}")
+    return value
+
+
+def source_intake_validate_config(config: Any) -> dict[str, Any]:
+    """Validate a connector config and return a DEEP copy of it.
+
+    Accepted: a ``dict`` with ``str`` keys whose values are JSON-only
+    (``None``, ``bool``, ``int``, finite ``float``, ``str``, ``list``,
+    ``dict``), nested at most :data:`SOURCE_INTAKE_CONFIG_MAX_DEPTH` deep and
+    at most :data:`SOURCE_INTAKE_CONFIG_MAX_BYTES` serialized. Tuples, sets,
+    ``bytes``, NaN and infinities, non-``str`` keys and every subclass of
+    these types are refused with :class:`SourceIntakeInvalid`.
+    """
+    _si_exact(config, dict, "config")
+    _si_check_json(config, 1)
+    try:
+        serialized = json.dumps(config, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise SourceIntakeInvalid("config is not JSON-serializable") from exc
+    if len(serialized.encode("utf-8")) > SOURCE_INTAKE_CONFIG_MAX_BYTES:
+        raise SourceIntakeInvalid(f"config must not exceed {SOURCE_INTAKE_CONFIG_MAX_BYTES} bytes serialized")
+    return json.loads(serialized)
+
+
+def _si_json_text(value: str) -> None:
+    if "\x00" in value:
+        raise SourceIntakeInvalid("config text must not contain a NUL")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SourceIntakeInvalid("config text must be UTF-8 encodable") from exc
+
+
+def _si_check_json(value: Any, depth: int) -> None:
+    if depth > SOURCE_INTAKE_CONFIG_MAX_DEPTH:
+        raise SourceIntakeInvalid(f"config must not nest deeper than {SOURCE_INTAKE_CONFIG_MAX_DEPTH}")
+    kind = type(value)
+    if kind is str:
+        _si_json_text(value)
+        return
+    if value is None or kind is bool:
+        return
+    if kind is int:
+        return
+    if kind is float:
+        if value != value or value in (float("inf"), float("-inf")):
+            raise SourceIntakeInvalid("config must not contain NaN or infinity")
+        return
+    if kind is list:
+        for item in value:
+            _si_check_json(item, depth + 1)
+        return
+    if kind is dict:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise SourceIntakeInvalid("config keys must be str")
+            _si_json_text(key)
+            _si_check_json(item, depth + 1)
+        return
+    raise SourceIntakeInvalid("config values must be JSON-only (None, bool, int, float, str, list, dict)")
+
+
+@dataclass(frozen=True)
+class SourceRecord:
+    """One registered source and its per-source pull state (design § 5, § 12).
+
+    Construction validates every field and DEEP-copies ``config``, so a
+    record is never a live view of the caller's mapping. ``last_content_hash``
+    is ``None`` until a pull records one and a failed pull does not move it
+    (§ 9). ``last_error`` is an error class only, never raw exception text
+    (§ 11). ``failure_count`` is the transport-failure retry counter (§ 11).
+    """
+
+    source_id: str
+    connector: str
+    config: dict[str, Any]
+    namespace: str
+    owner_id: str
+    created_at: str
+    enabled: bool
+    schedule_minutes: int | None
+    last_pull_at: str | None
+    last_content_hash: str | None
+    last_status: str
+    failure_count: int
+    last_error: str | None
+
+    def __post_init__(self) -> None:
+        _set = object.__setattr__
+        _set(self, "source_id", _si_text(self.source_id, "source_id", SOURCE_INTAKE_SOURCE_ID_MAX_BYTES))
+        _set(self, "connector", _si_text(self.connector, "connector", SOURCE_INTAKE_CONNECTOR_MAX_BYTES))
+        _set(self, "config", source_intake_validate_config(self.config))
+        _set(self, "namespace", _si_text(self.namespace, "namespace", SOURCE_INTAKE_NAMESPACE_MAX_BYTES))
+        _set(self, "owner_id", _si_text(self.owner_id, "owner_id", SOURCE_INTAKE_OWNER_MAX_BYTES))
+        _set(self, "created_at", _si_timestamp(self.created_at, "created_at"))
+        _si_exact(self.enabled, bool, "enabled")
+        if self.schedule_minutes is not None:
+            _si_int(self.schedule_minutes, "schedule_minutes", minimum=1, maximum=SOURCE_INTAKE_SCHEDULE_MINUTES_MAX)
+        _set(self, "last_pull_at", _si_optional_timestamp(self.last_pull_at, "last_pull_at"))
+        _set(self, "last_content_hash", _si_optional_content_hash(self.last_content_hash))
+        _set(self, "last_status", _si_text(self.last_status, "last_status", SOURCE_INTAKE_STATUS_MAX_BYTES))
+        _si_int(self.failure_count, "failure_count", minimum=0, maximum=SOURCE_INTAKE_FAILURE_COUNT_MAX)
+        if self.last_error is not None:
+            _set(self, "last_error", _si_text(self.last_error, "last_error", SOURCE_INTAKE_ERROR_CLASS_MAX_BYTES))
+
+
+@dataclass(frozen=True)
+class HashHit:
+    """One row of the content-hash index (design § 8, § 12).
+
+    ``source_id`` and ``memory_id`` are the ORIGIN: the first source that
+    produced the hash. ``recorded_at`` is the first-seen instant and never
+    changes; ``last_seen_at`` is the latest instant any source saw the hash
+    and never moves backwards. ``prune_intake_history`` sweeps on
+    ``last_seen_at``.
+    """
+
+    content_hash: str
+    memory_id: bytes
+    source_id: str
+    recorded_at: str
+    last_seen_at: str
+
+    def __post_init__(self) -> None:
+        _set = object.__setattr__
+        _set(self, "content_hash", _si_content_hash(self.content_hash))
+        _set(self, "memory_id", _si_memory_id(self.memory_id))
+        _set(self, "source_id", _si_text(self.source_id, "source_id", SOURCE_INTAKE_SOURCE_ID_MAX_BYTES))
+        _set(self, "recorded_at", _si_timestamp(self.recorded_at, "recorded_at"))
+        _set(self, "last_seen_at", _si_timestamp(self.last_seen_at, "last_seen_at"))
+        if self.last_seen_at < self.recorded_at:
+            raise SourceIntakeInvalid("last_seen_at must not be earlier than recorded_at")
+
+
+@dataclass(frozen=True)
+class RecordHashResult:
+    """Outcome of :meth:`SourceIntakeRepository.record_hash`.
+
+    ``hit`` is the WINNING row (the origin), whether this call inserted it or
+    found it. ``inserted`` is True for exactly one caller per content hash
+    (until the row is released or pruned), decided atomically.
+    """
+
+    hit: HashHit
+    inserted: bool
+
+    def __post_init__(self) -> None:
+        if type(self.hit) is not HashHit:
+            raise SourceIntakeInvalid("hit must be a HashHit")
+        _si_exact(self.inserted, bool, "inserted")
+
+
+class SourceIntakeRepository(ABC):
+    """Source registration, per-source pull state and the content-hash index
+    (design § 5.1, § 8, § 12). Backend-agnostic; later jobs add one
+    implementation per engine family, exposed as ``backend.source_intake``.
+
+    Contract rules:
+
+    * **Typed records, fresh copies.** Reads and writes return frozen records
+      that are never live views of stored state, nested ``config`` included.
+    * **Instants are caller arguments** in the canonical form
+      ``YYYY-MM-DDTHH:MM:SS.ffffffZ``. The one place an implementation reads
+      a clock is :meth:`prune_intake_history`, to refuse a bound in the
+      future; implementations expose a clock seam so tests inject it.
+    * **Typed errors only** (:class:`SourceIntakeError` subclasses), and
+      refusals never echo rejected values.
+    * **Bounded.** Page and sweep ``limit`` are 1..ceiling; the source and
+      hash stores each have a configured ceiling and raise
+      :class:`SourceIntakeFull` rather than grow without bound.
+    * **Atomic where stated.** Each method is one atomic unit; a check and
+      its write never interleave with another caller's.
+    * **Origin source is the first source.** The hash index never lets a
+      later source overwrite the origin (§ 8).
+    * **No source lookup on hash writes.** ``source_id`` in the hash index is
+      an origin reference, not a foreign key: ``record_hash`` does not need
+      the source to be registered, and deleting a source leaves its hash
+      rows (the pruner reaps them).
+
+    Methods added beyond the design's first sketch, for job J6 (pipeline and
+    retries, § 9, § 10, § 11): ``set_source_enabled``, ``delete_source``,
+    ``record_source_failure`` (atomic counter increment), ``release_hash``,
+    and the ``enabled`` filter on ``list_sources``. There is no due-sources
+    query: the pipeline derives due sources from
+    ``list_sources(enabled=True)`` using ``last_pull_at``,
+    ``schedule_minutes`` and ``failure_count`` (§ 10, § 11), keeping the
+    contract engine-neutral.
+    """
+
+    @abstractmethod
+    async def register_source(
+        self,
+        tx: Transaction,
+        *,
+        source_id: str,
+        connector: str,
+        config: dict[str, Any],
+        namespace: str,
+        owner_id: str,
+        created_at: str,
+        enabled: bool,
+        schedule_minutes: int | None,
+    ) -> SourceRecord:
+        """Create one source with initial state (status ``registered``,
+        failure_count 0) and return it. The duplicate check, the store-full
+        check and the insert are one atomic unit.
+
+        ``config`` must be exactly a ``dict`` (other mappings are refused with
+        :class:`SourceIntakeInvalid`) and is stored as a deep copy; later mutation of the caller's
+        object does not change stored state.
+
+        Raises: :class:`SourceIntakeInvalid`, :class:`SourceIntakeDuplicate`,
+        :class:`SourceIntakeFull`.
+        """
+
+    @abstractmethod
+    async def get_source(self, tx: Transaction, source_id: str) -> SourceRecord | None:
+        """Return the source or ``None`` (an unknown id is not an error)."""
+
+    @abstractmethod
+    async def list_sources(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str | None = None,
+        after: tuple[str, str] | None = None,
+        limit: int = 100,
+        enabled: bool | None = None,
+    ) -> list[SourceRecord]:
+        """Return up to ``limit`` sources ordered by ``(created_at,
+        source_id)``, strictly after the keyset cursor ``after`` if given,
+        filtered by ``namespace`` and ``enabled`` when not ``None``.
+
+        ``limit`` must be 1..:data:`SOURCE_INTAKE_LIST_MAX_LIMIT`.
+        """
+
+    @abstractmethod
+    async def set_source_enabled(self, tx: Transaction, *, source_id: str, enabled: bool) -> SourceRecord:
+        """Flip the enabled flag only. Raises :class:`SourceIntakeNotFound`."""
+
+    @abstractmethod
+    async def delete_source(self, tx: Transaction, source_id: str) -> bool:
+        """Delete the source row; return True if it existed. Hash rows that
+        name the source stay (they are origin references)."""
+
+    @abstractmethod
+    async def update_source_state(
+        self,
+        tx: Transaction,
+        *,
+        source_id: str,
+        last_pull_at: str,
+        last_content_hash: str | None,
+        last_status: str,
+        failure_count: int,
+        last_error: str | None,
+    ) -> SourceRecord:
+        """Set the pull-state fields to the given absolute values (a success
+        passes ``failure_count=0``). Use :meth:`record_source_failure` for
+        failures so concurrent updates cannot lose an increment.
+
+        Raises: :class:`SourceIntakeNotFound`, :class:`SourceIntakeInvalid`.
+        """
+
+    @abstractmethod
+    async def record_source_failure(
+        self,
+        tx: Transaction,
+        *,
+        source_id: str,
+        last_pull_at: str,
+        last_status: str,
+        last_error: str | None,
+    ) -> SourceRecord:
+        """Atomically increment ``failure_count`` (saturating at
+        :data:`SOURCE_INTAKE_FAILURE_COUNT_MAX`) and set ``last_pull_at``,
+        ``last_status`` and ``last_error``. ``last_content_hash`` is left
+        unchanged (§ 9). The record returned carries the new count, which the
+        caller uses for backoff (§ 11).
+
+        Raises: :class:`SourceIntakeNotFound`, :class:`SourceIntakeInvalid`.
+        """
+
+    @abstractmethod
+    async def hash_seen(self, tx: Transaction, *, content_hash: str) -> HashHit | None:
+        """Return the index row for ``content_hash`` or ``None``. A read; it
+        does not refresh ``last_seen_at``. Dedup is global across sources
+        (§ 8), so there is no ``source_id`` argument."""
+
+    @abstractmethod
+    async def record_hash(
+        self,
+        tx: Transaction,
+        *,
+        content_hash: str,
+        memory_id: bytes,
+        source_id: str,
+        seen_at: str,
+    ) -> RecordHashResult:
+        """Atomically record that ``source_id`` saw ``content_hash`` at
+        ``seen_at`` for ``memory_id``.
+
+        * Unseen hash: insert with ``recorded_at = last_seen_at = seen_at``;
+          ``inserted=True``. Raises :class:`SourceIntakeFull` at the ceiling.
+        * Seen hash: the row's ``source_id`` and ``memory_id`` are NOT
+          changed (the origin is the first source), ``recorded_at`` is
+          unchanged, ``last_seen_at`` becomes ``max(existing, seen_at)`` (it
+          never moves backwards); ``inserted=False``. A repeat never raises
+          for a full store.
+
+        Exactly one concurrent caller per hash gets ``inserted=True``.
+        """
+
+    @abstractmethod
+    async def release_hash(self, tx: Transaction, *, content_hash: str, memory_id: bytes | None = None) -> bool:
+        """Delete the row for ``content_hash`` so a failed memory write does
+        not leave a dangling row blocking re-ingest. When ``memory_id`` is
+        given the row is deleted only if it still names that memory
+        (compare-and-delete). Returns True if a row was deleted."""
+
+    @abstractmethod
+    async def prune_intake_history(self, tx: Transaction, *, older_than: str, limit: int) -> int:
+        """Delete up to ``limit`` hash rows whose ``last_seen_at`` is strictly
+        earlier than ``older_than`` (a row at exactly the bound is kept).
+        A row still being re-seen is not pruned however old ``recorded_at``
+        is. ``older_than`` later than the implementation's clock is refused
+        with :class:`SourceIntakeInvalid` (``prune_in_future``). Returns the
+        number deleted. ``limit`` must be 1..:data:`SOURCE_INTAKE_PRUNE_MAX_LIMIT`.
+        """
+
+
+# ── Retrieval weight (V8-O07, job J3) ─────────────────────────────────────────
+#
+# The bounded, signed retrieval weight (docs/design/RETRIEVAL_WEIGHT.md): an
+# append-only ledger ``memory_retrieval_weight_transitions`` plus a
+# materialized head column ``memories.retrieval_weight``. J1 (configuration
+# parser, bound/step rules) and J2 (canonical payload, hash, verifier) are
+# pure domain code in ``mnemos/domain/retrieval_weight/``; this section adds
+# only the storage contract — the ABC, the frozen row dataclasses, the
+# capability name and the ``require_`` helper. The six engine
+# implementations and their migrations arrive in later jobs (J4–J7), which
+# is why every engine is unsupported until then: the capability is
+# advertised nowhere and the in-memory reference
+# (``mnemos.persistence.retrieval_weight_memory``) is not a backend facade.
+
+#: Storage operation names of :class:`RetrievalWeightRepository`. The tuple
+#: matches the abstract methods of the ABC exactly; the contract suite
+#: asserts that equality so the constant cannot drift from the ABC.
+RETRIEVAL_WEIGHT_OPERATIONS: tuple[str, ...] = (
+    "lock_memory_for_weight_update",
+    "get_current_weight",
+    "append_transition",
+    "latest_transition",
+    "list_transitions",
+    "transition_window",
+    "verify_head",
+)
+
+#: Backend ids that do not implement :class:`RetrievalWeightRepository`.
+#: Contract-suite arms skip on this set with a named reason; the tuple is
+#: contains only engines whose repository implementations have not shipped.
+RETRIEVAL_WEIGHT_UNSUPPORTED_BACKENDS: tuple[str, ...] = ("db2",)
+
+#: Nominal default weight text used when a memory carries no stored head.
+#: Informational only: the real default comes from the resolved
+#: retrieval-weight configuration, never from this constant.
+RETRIEVAL_WEIGHT_DEFAULT_TEXT = "1.0000"
+
+#: Largest ``limit`` a bounded list/window read accepts.
+RETRIEVAL_WEIGHT_LIST_MAX_LIMIT = 1000
+
+
+class RetrievalWeightError(Exception):
+    """Base error for retrieval-weight storage failures."""
+
+
+class RetrievalWeightInvalid(RetrievalWeightError):
+    """A caller-supplied argument failed validation (shape, bound, limit)."""
+
+
+class RetrievalWeightNotFound(RetrievalWeightError):
+    """The named memory or transition row does not exist (or is not visible)."""
+
+
+class RetrievalWeightDuplicate(RetrievalWeightError):
+    """The transition idempotency key is already recorded (replay fence)."""
+
+
+class RetrievalWeightConflict(RetrievalWeightError):
+    """A concurrent writer won the transition first (stale ``from_weight``)."""
+
+
+class RetrievalWeightUnavailable(RetrievalWeightError):
+    """The backend cannot serve retrieval-weight storage in this build."""
+
+
+def _rw_exact(value: Any, expected: type, field_name: str) -> None:
+    """Accept only EXACTLY ``expected`` (no subclasses; ``bool`` is not ``int``)."""
+    if type(value) is not expected:
+        raise RetrievalWeightInvalid(f"{field_name} must be exactly {expected.__name__}")
+
+
+def _rw_text(value: Any, field_name: str, max_bytes: int) -> str:
+    """Validate a bounded, non-blank, NUL-free, UTF-8 encodable string."""
+    _rw_exact(value, str, field_name)
+    if not value.strip():
+        raise RetrievalWeightInvalid(f"{field_name} must not be blank")
+    if "\x00" in value:
+        raise RetrievalWeightInvalid(f"{field_name} must not contain a NUL")
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise RetrievalWeightInvalid(f"{field_name} must be UTF-8 encodable") from exc
+    if size > max_bytes:
+        raise RetrievalWeightInvalid(f"{field_name} must not exceed {max_bytes} bytes")
+    return value
+
+
+def _rw_optional_text(value: Any, field_name: str, max_bytes: int) -> str | None:
+    if value is None:
+        return None
+    return _rw_text(value, field_name, max_bytes)
+
+
+def _rw_int(value: Any, field_name: str, *, minimum: int, maximum: int) -> int:
+    _rw_exact(value, int, field_name)
+    if value < minimum:
+        raise RetrievalWeightInvalid(f"{field_name} must be at least {minimum}")
+    if value > maximum:
+        raise RetrievalWeightInvalid(f"{field_name} must not exceed {maximum}")
+    return value
+
+
+def _rw_limit(value: Any, field_name: str = "limit") -> int:
+    return _rw_int(value, field_name, minimum=1, maximum=RETRIEVAL_WEIGHT_LIST_MAX_LIMIT)
+
+
+_HEX16_RE = re.compile(r"[0-9a-f]{32}\Z")
+
+
+def _rw_hex16(value: Any, field_name: str) -> bytes:
+    """Validate 16 bytes given as ``bytes`` (or lowercase hex ``str``)."""
+    if type(value) is bytes:
+        raw = value
+    elif type(value) is str:
+        if not _HEX16_RE.fullmatch(value):
+            raise RetrievalWeightInvalid(f"{field_name} must be 32 lowercase hex characters")
+        raw = bytes.fromhex(value)
+    else:
+        raise RetrievalWeightInvalid(f"{field_name} must be bytes or hex text")
+    if len(raw) != 16:
+        raise RetrievalWeightInvalid(f"{field_name} must be exactly 16 bytes")
+    return raw
+
+
+def _rw_hex32(value: Any, field_name: str) -> bytes:
+    """Validate 32 bytes given as ``bytes`` (or 64-char lowercase hex ``str``)."""
+    if type(value) is bytes:
+        raw = value
+    elif type(value) is str:
+        if not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise RetrievalWeightInvalid(f"{field_name} must be 64 lowercase hex characters")
+        raw = bytes.fromhex(value)
+    else:
+        raise RetrievalWeightInvalid(f"{field_name} must be bytes or hex text")
+    if len(raw) != 32:
+        raise RetrievalWeightInvalid(f"{field_name} must be exactly 32 bytes")
+    return raw
+
+
+def _rw_hex64(value: Any, field_name: str) -> bytes:
+    """Validate 64 bytes given as ``bytes`` (or 128-char lowercase hex ``str``)."""
+    if type(value) is bytes:
+        raw = value
+    elif type(value) is str:
+        if not re.fullmatch(r"[0-9a-f]{128}", value):
+            raise RetrievalWeightInvalid(f"{field_name} must be 128 lowercase hex characters")
+        raw = bytes.fromhex(value)
+    else:
+        raise RetrievalWeightInvalid(f"{field_name} must be bytes or hex text")
+    if len(raw) != 64:
+        raise RetrievalWeightInvalid(f"{field_name} must be exactly 64 bytes")
+    return raw
+
+
+_CANONICAL_WEIGHT_RE = re.compile(r"-?(0|[1-9][0-9]{0,2})\.[0-9]{4}\Z")
+
+_CANONICAL_INSTANT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{6})?\+00:00\Z")
+
+
+def _rw_weight_text(value: Any, field_name: str) -> str:
+    """Validate a canonical four-decimal weight spelling (design §4.5)."""
+    _rw_exact(value, str, field_name)
+    if value == "-0.0000" or not _CANONICAL_WEIGHT_RE.fullmatch(value):
+        raise RetrievalWeightInvalid(f"{field_name} must be canonical four-decimal text")
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise RetrievalWeightInvalid(f"{field_name} must be UTF-8 encodable") from exc
+    if size > 32:
+        raise RetrievalWeightInvalid(f"{field_name} must not exceed 32 bytes")
+    return value
+
+
+def _rw_optional_weight_text(value: Any, field_name: str) -> str | None:
+    if value is None or (type(value) is str and value == ""):
+        return None
+    return _rw_weight_text(value, field_name)
+
+
+def _rw_instant(value: Any, field_name: str) -> str:
+    """Validate a canonical UTC instant spelling and return it unchanged."""
+    _rw_exact(value, str, field_name)
+    if not _CANONICAL_INSTANT_RE.fullmatch(value):
+        raise RetrievalWeightInvalid(f"{field_name} must be a canonical UTC instant")
+    try:
+        datetime(
+            int(value[0:4]),
+            int(value[5:7]),
+            int(value[8:10]),
+            int(value[11:13]),
+            int(value[14:16]),
+            int(value[17:19]),
+        )
+    except ValueError as exc:
+        raise RetrievalWeightInvalid(f"{field_name} is not a real calendar instant") from exc
+    return value
+
+
+def _rw_optional_instant(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    return _rw_instant(value, field_name)
+
+
+@dataclass(frozen=True)
+class MemoryWeightRow:
+    """The locked ``memories`` row projected to the weight-writer fields.
+
+    Returned by
+    :meth:`RetrievalWeightRepository.lock_memory_for_weight_update`: the
+    memory the writer locked, with its nullable stored head plus the scope
+    fields the writer re-checks. ``weight`` is ``None`` until the first
+    materialized transition; it is never a float.
+    """
+
+    memory_id: str
+    owner_id: str
+    namespace: str
+    weight: str | None
+
+    def __post_init__(self) -> None:
+        _set = object.__setattr__
+        _set(self, "memory_id", _rw_text(self.memory_id, "memory_id", 128))
+        _set(self, "owner_id", _rw_text(self.owner_id, "owner_id", 128))
+        _set(self, "namespace", _rw_text(self.namespace, "namespace", 128))
+        if self.weight is not None:
+            _set(self, "weight", _rw_weight_text(self.weight, "weight"))
+
+
+@dataclass(frozen=True)
+class RetrievalWeightTransitionRecord:
+    """One proposed ledger row: the signed transition the writer stores.
+
+    Field-for-field with the canonical payload of design §4.4: weights are
+    canonical four-decimal strings, ``policy_version`` is an int carried as
+    canonical integer text in the signed bytes, and ``reverses_transition_id``
+    / ``target_weight`` are empty strings when the transition names no
+    reversed transition and no explicit target. ``signal_id`` is the
+    mandatory idempotency key of §11.2: it is part of the signed transition
+    but NOT part of the §4.4 evidence hash (the §4.4 list wins), and the
+    uniqueness fence is the per-``(memory_id, subject_id, signal_id)``
+    constraint the engine jobs install. Byte fields accept ``bytes`` (or
+    lowercase hex text) and normalize to ``bytes``.
+    """
+
+    transition_id: bytes
+    memory_id: str
+    audit_memory_key: bytes
+    owner_id: str
+    namespace: str
+    direction: str
+    signal_source: str
+    signal_id: str
+    subject_id: str
+    observed_at: str
+    effective_at: str
+    from_weight: str
+    to_weight: str
+    delta: str
+    policy_version: int
+    reason_code: str
+    reverses_transition_id: bytes | None
+    target_weight: str | None
+    evidence_hash: bytes
+    payload_hash: bytes
+    writer_id: str
+    writer_pubkey: bytes
+    signed_at: str
+
+    def __post_init__(self) -> None:
+        _set = object.__setattr__
+        _set(self, "transition_id", _rw_hex16(self.transition_id, "transition_id"))
+        _set(self, "memory_id", _rw_text(self.memory_id, "memory_id", 128))
+        _set(self, "audit_memory_key", _rw_hex16(self.audit_memory_key, "audit_memory_key"))
+        _set(self, "owner_id", _rw_text(self.owner_id, "owner_id", 128))
+        _set(self, "namespace", _rw_text(self.namespace, "namespace", 128))
+        _set(self, "direction", _rw_text(self.direction, "direction", 16))
+        _set(self, "signal_source", _rw_text(self.signal_source, "signal_source", 64))
+        _set(self, "signal_id", _rw_text(self.signal_id, "signal_id", 256))
+        _set(self, "subject_id", _rw_text(self.subject_id, "subject_id", 256))
+        _set(self, "observed_at", _rw_instant(self.observed_at, "observed_at"))
+        _set(self, "effective_at", _rw_instant(self.effective_at, "effective_at"))
+        _set(self, "from_weight", _rw_weight_text(self.from_weight, "from_weight"))
+        _set(self, "to_weight", _rw_weight_text(self.to_weight, "to_weight"))
+        _set(self, "delta", _rw_weight_text(self.delta, "delta"))
+        _set(self, "policy_version", _rw_int(self.policy_version, "policy_version", minimum=1, maximum=2**31 - 1))
+        _set(self, "reason_code", _rw_text(self.reason_code, "reason_code", 64))
+        if self.reverses_transition_id is not None:
+            _set(
+                self,
+                "reverses_transition_id",
+                _rw_hex16(self.reverses_transition_id, "reverses_transition_id"),
+            )
+        _set(self, "target_weight", _rw_optional_weight_text(self.target_weight, "target_weight"))
+        _set(self, "evidence_hash", _rw_hex32(self.evidence_hash, "evidence_hash"))
+        _set(self, "payload_hash", _rw_hex32(self.payload_hash, "payload_hash"))
+        _set(self, "writer_id", _rw_text(self.writer_id, "writer_id", 128))
+        _set(self, "writer_pubkey", _rw_hex32(self.writer_pubkey, "writer_pubkey"))
+        _set(self, "signed_at", _rw_instant(self.signed_at, "signed_at"))
+
+
+@dataclass(frozen=True)
+class RetrievalWeightTransitionRow:
+    """One stored ledger row: the committed transition plus its signature.
+
+    The fields mirror :class:`RetrievalWeightTransitionRecord` with the
+    server-recorded ``signature`` appended. ``transition_id`` doubles as
+    the linked audit-chain ``entry_id`` (design §4.3): one id, two rows,
+    one transaction.
+    """
+
+    transition_id: bytes
+    memory_id: str
+    audit_memory_key: bytes
+    owner_id: str
+    namespace: str
+    direction: str
+    signal_source: str
+    signal_id: str
+    subject_id: str
+    observed_at: str
+    effective_at: str
+    from_weight: str
+    to_weight: str
+    delta: str
+    policy_version: int
+    reason_code: str
+    reverses_transition_id: bytes | None
+    target_weight: str | None
+    evidence_hash: bytes
+    payload_hash: bytes
+    writer_id: str
+    writer_pubkey: bytes
+    signature: bytes
+    signed_at: str
+
+    def __post_init__(self) -> None:
+        _set = object.__setattr__
+        _set(self, "transition_id", _rw_hex16(self.transition_id, "transition_id"))
+        _set(self, "memory_id", _rw_text(self.memory_id, "memory_id", 128))
+        _set(self, "audit_memory_key", _rw_hex16(self.audit_memory_key, "audit_memory_key"))
+        _set(self, "owner_id", _rw_text(self.owner_id, "owner_id", 128))
+        _set(self, "namespace", _rw_text(self.namespace, "namespace", 128))
+        _set(self, "direction", _rw_text(self.direction, "direction", 16))
+        _set(self, "signal_source", _rw_text(self.signal_source, "signal_source", 64))
+        _set(self, "signal_id", _rw_text(self.signal_id, "signal_id", 256))
+        _set(self, "subject_id", _rw_text(self.subject_id, "subject_id", 256))
+        _set(self, "observed_at", _rw_instant(self.observed_at, "observed_at"))
+        _set(self, "effective_at", _rw_instant(self.effective_at, "effective_at"))
+        _set(self, "from_weight", _rw_weight_text(self.from_weight, "from_weight"))
+        _set(self, "to_weight", _rw_weight_text(self.to_weight, "to_weight"))
+        _set(self, "delta", _rw_weight_text(self.delta, "delta"))
+        _set(self, "policy_version", _rw_int(self.policy_version, "policy_version", minimum=1, maximum=2**31 - 1))
+        _set(self, "reason_code", _rw_text(self.reason_code, "reason_code", 64))
+        if self.reverses_transition_id is not None:
+            _set(
+                self,
+                "reverses_transition_id",
+                _rw_hex16(self.reverses_transition_id, "reverses_transition_id"),
+            )
+        _set(self, "target_weight", _rw_optional_weight_text(self.target_weight, "target_weight"))
+        _set(self, "evidence_hash", _rw_hex32(self.evidence_hash, "evidence_hash"))
+        _set(self, "payload_hash", _rw_hex32(self.payload_hash, "payload_hash"))
+        _set(self, "writer_id", _rw_text(self.writer_id, "writer_id", 128))
+        _set(self, "writer_pubkey", _rw_hex32(self.writer_pubkey, "writer_pubkey"))
+        _set(self, "signature", _rw_hex64(self.signature, "signature"))
+        _set(self, "signed_at", _rw_instant(self.signed_at, "signed_at"))
+
+    @classmethod
+    def from_record(
+        cls, record: RetrievalWeightTransitionRecord, *, signature: bytes
+    ) -> "RetrievalWeightTransitionRow":
+        """Build the stored row from the proposed record and its signature."""
+        if type(record) is not RetrievalWeightTransitionRecord:
+            raise RetrievalWeightInvalid("record must be a RetrievalWeightTransitionRecord")
+        return cls(
+            transition_id=record.transition_id,
+            memory_id=record.memory_id,
+            audit_memory_key=record.audit_memory_key,
+            owner_id=record.owner_id,
+            namespace=record.namespace,
+            direction=record.direction,
+            signal_source=record.signal_source,
+            signal_id=record.signal_id,
+            subject_id=record.subject_id,
+            observed_at=record.observed_at,
+            effective_at=record.effective_at,
+            from_weight=record.from_weight,
+            to_weight=record.to_weight,
+            delta=record.delta,
+            policy_version=record.policy_version,
+            reason_code=record.reason_code,
+            reverses_transition_id=record.reverses_transition_id,
+            target_weight=record.target_weight,
+            evidence_hash=record.evidence_hash,
+            payload_hash=record.payload_hash,
+            writer_id=record.writer_id,
+            writer_pubkey=record.writer_pubkey,
+            signature=_rw_hex64(signature, "signature"),
+            signed_at=record.signed_at,
+        )
+
+
+@dataclass(frozen=True)
+class RetrievalWeightVerification:
+    """The outcome of :meth:`RetrievalWeightRepository.verify_head`.
+
+    ``valid`` says whether the materialized head matches the latest signed
+    ledger row and that row verifies. ``reason_codes`` names every failure
+    in check order (empty when valid); ``skipped_checks`` names the checks
+    that did not run, so a partial check is never mistaken for a pass.
+    ``current_weight`` is the materialized head the ranking path reads, and
+    ``verified_weight`` is the latest ledger ``to_weight`` it is checked
+    against — the two agree exactly when valid.
+    """
+
+    valid: bool
+    reason_codes: tuple[str, ...] = ()
+    skipped_checks: tuple[str, ...] = ()
+    transition_id: bytes | None = None
+    memory_id: str = ""
+    from_weight: str | None = None
+    to_weight: str | None = None
+    delta: str | None = None
+    policy_version: int = 0
+    reason_code: str = ""
+    signal_source: str = ""
+    subject_id: str = ""
+    observed_at: str | None = None
+    effective_at: str | None = None
+    signed_at: str | None = None
+    payload_hash: bytes | None = None
+    evidence_hash: bytes | None = None
+    signature: bytes | None = None
+    writer_id: str = ""
+    current_weight: str | None = None
+    verified_weight: str | None = None
+
+    def __post_init__(self) -> None:
+        _set = object.__setattr__
+        _rw_exact(self.valid, bool, "valid")
+        if type(self.reason_codes) is not tuple or any(type(c) is not str for c in self.reason_codes):
+            raise RetrievalWeightInvalid("reason_codes must be a tuple of str")
+        if type(self.skipped_checks) is not tuple or any(type(c) is not str for c in self.skipped_checks):
+            raise RetrievalWeightInvalid("skipped_checks must be a tuple of str")
+        if self.transition_id is not None:
+            _set(self, "transition_id", _rw_hex16(self.transition_id, "transition_id"))
+        _rw_exact(self.memory_id, str, "memory_id")
+        if self.from_weight is not None:
+            _set(self, "from_weight", _rw_weight_text(self.from_weight, "from_weight"))
+        if self.to_weight is not None:
+            _set(self, "to_weight", _rw_weight_text(self.to_weight, "to_weight"))
+        if self.delta is not None:
+            _set(self, "delta", _rw_weight_text(self.delta, "delta"))
+        _rw_exact(self.policy_version, int, "policy_version")
+        _rw_exact(self.reason_code, str, "reason_code")
+        _rw_exact(self.signal_source, str, "signal_source")
+        _rw_exact(self.subject_id, str, "subject_id")
+        if self.observed_at is not None:
+            _set(self, "observed_at", _rw_instant(self.observed_at, "observed_at"))
+        if self.effective_at is not None:
+            _set(self, "effective_at", _rw_instant(self.effective_at, "effective_at"))
+        if self.signed_at is not None:
+            _set(self, "signed_at", _rw_instant(self.signed_at, "signed_at"))
+        if self.payload_hash is not None:
+            _set(self, "payload_hash", _rw_hex32(self.payload_hash, "payload_hash"))
+        if self.evidence_hash is not None:
+            _set(self, "evidence_hash", _rw_hex32(self.evidence_hash, "evidence_hash"))
+        if self.signature is not None:
+            _set(self, "signature", _rw_hex64(self.signature, "signature"))
+        _rw_exact(self.writer_id, str, "writer_id")
+        if self.current_weight is not None:
+            _set(self, "current_weight", _rw_weight_text(self.current_weight, "current_weight"))
+        if self.verified_weight is not None:
+            _set(self, "verified_weight", _rw_weight_text(self.verified_weight, "verified_weight"))
+
+    @property
+    def primary_reason(self) -> str:
+        """The first failure reason, or ``"ok"`` when valid."""
+        if self.valid:
+            return "ok"
+        return self.reason_codes[0] if self.reason_codes else "record_invalid"
+
+
+class UnsupportedRetrievalWeightRepository:
+    """Base for backends that do not implement the weight ledger yet.
+
+    Every operation raises :class:`RetrievalWeightUnavailable` naming the
+    backend. Nothing here returns ``None``, an empty list, or a zero
+    counter: a caller on an unsupported backend must see a raise, never a
+    plausible-looking empty result. Subclasses set ``backend_name``; the
+    contract suite skips them with exactly that named reason.
+    """
+
+    backend_name: str = "unsupported"
+
+    def _unsupported(self, operation: str) -> RetrievalWeightUnavailable:
+        return RetrievalWeightUnavailable(f"retrieval-weight {operation} is not supported on {self.backend_name}")
+
+    async def lock_memory_for_weight_update(self, tx: Transaction, *, memory_id: str) -> MemoryWeightRow:
+        raise self._unsupported("lock_memory_for_weight_update")
+
+    async def get_current_weight(self, tx: Transaction, *, memory_id: str) -> MemoryWeightRow | None:
+        raise self._unsupported("get_current_weight")
+
+    async def append_transition(
+        self, tx: Transaction, *, record: RetrievalWeightTransitionRecord, signature: bytes
+    ) -> RetrievalWeightTransitionRow:
+        raise self._unsupported("append_transition")
+
+    async def latest_transition(
+        self, tx: Transaction, *, audit_memory_key: bytes
+    ) -> RetrievalWeightTransitionRow | None:
+        raise self._unsupported("latest_transition")
+
+    async def list_transitions(
+        self,
+        tx: Transaction,
+        *,
+        audit_memory_key: bytes,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 100,
+    ) -> list[RetrievalWeightTransitionRow]:
+        raise self._unsupported("list_transitions")
+
+    async def transition_window(
+        self, tx: Transaction, *, namespace: str, since: str, until: str, limit: int = 100
+    ) -> list[RetrievalWeightTransitionRow]:
+        raise self._unsupported("transition_window")
+
+    async def verify_head(self, tx: Transaction, *, memory_id: str) -> RetrievalWeightVerification:
+        raise self._unsupported("verify_head")
+
+
+class RetrievalWeightRepository(ABC):
+    """Bounded, signed retrieval-weight transition storage (design §14).
+
+    The append-only ledger ``memory_retrieval_weight_transitions`` plus the
+    materialized head ``memories.retrieval_weight``. Every method runs
+    inside the caller's :class:`Transaction` and never reads the clock:
+    every timestamp arrives as a caller argument in canonical UTC text, so
+    the same call replays to the same stored state on every engine.
+
+    Contract rules:
+
+    * **Typed records, fresh copies.** Reads return frozen records that are
+      never live views of stored state; ``bytes`` fields are immutable.
+    * **Exact-type arguments.** Every argument is accepted only as the
+      exact ``str`` / ``bytes`` / ``int`` type named in its signature — a
+      subclass, a ``bool`` where an ``int`` is asked for, and any other
+      shape is refused with :class:`RetrievalWeightInvalid`. Bare
+      ``TypeError`` / ``ValueError`` / ``RuntimeError`` never escape.
+    * **Typed errors only** (:class:`RetrievalWeightError` subclasses), and
+      refusals never echo rejected values.
+    * **Bounded.** ``limit`` is 1..:data:`RETRIEVAL_WEIGHT_LIST_MAX_LIMIT`;
+      ``since``/``until`` windows are validated like the sibling ``UTC
+      window`` helpers (both set or both unset, ``since`` before ``until``).
+    * **Atomic where stated.** The memory-row lock, current-weight read,
+      ledger insert and materialized update are one transaction and one
+      critical section (§7.1). The ABC read used for a transition write is
+      the dedicated locking read :meth:`lock_memory_for_weight_update`;
+      the ordinary read :meth:`get_current_weight` is for readers only.
+    * **Deterministic order.** ``signed_at DESC, transition_id DESC``, so
+      equal timestamps still order deterministically (§4.2).
+    * **No engine rounding.** Implementations persist the quantized
+      canonical strings the caller signed; rounding is application-layer
+      Python ``Decimal`` only (design §4.5), never engine ``ROUND``.
+
+    .. note:: Engine notes an SQL implementation must honor
+
+       * **MySQL / MariaDB — no ``RETURNING``.** Neither engine supports a
+         ``RETURNING`` clause, so the ledger insert reads the row back by
+         primary key in the same transaction.
+       * **Oracle / Db2 — duplicate-key mapping.** Both engines signal a
+         unique-constraint violation as a driver error code, not as a row
+         count: ORA-00001 and Db2 SQLSTATE 23505. A
+         ``(memory_id, subject_id, signal_id)`` replay maps to
+         :class:`RetrievalWeightDuplicate`; a duplicate
+         ``transition_id`` maps to :class:`RetrievalWeightConflict`.
+       * **Oracle — named binds, ``FETCH FIRST``.** Oracle spells
+         parameters ``:name`` and pages with ``FETCH FIRST n ROWS ONLY``.
+       * **Db2 — positional binds, ``FETCH FIRST``.** Db2-native SQL uses
+         ``?`` positional binds and ``FETCH FIRST n ROWS ONLY``.
+    """
+
+    @abstractmethod
+    async def lock_memory_for_weight_update(self, tx: Transaction, *, memory_id: str) -> MemoryWeightRow:
+        """Lock the ``memories`` row for a transition write and return it.
+
+        The dedicated locking read of design §7.1 and §14 — the ONLY read
+        the transition writer may use for its step-3 current-weight read.
+        It locks the row for the caller's transaction (``FOR UPDATE``
+        where the engine supports row locks; SQLite's serialized writer
+        makes the same transaction exclusive) and returns the locked row
+        projected to the writer fields. It is never ``None``: a missing or
+        invisible memory raises :class:`RetrievalWeightNotFound`.
+        """
+
+    @abstractmethod
+    async def get_current_weight(self, tx: Transaction, *, memory_id: str) -> MemoryWeightRow | None:
+        """Return the current materialized head, or ``None`` when missing.
+
+        An ordinary non-locking read for ranking, verification and KRONOS.
+        The transition writer path never calls this; it calls
+        :meth:`lock_memory_for_weight_update`.
+        """
+
+    @abstractmethod
+    async def append_transition(
+        self, tx: Transaction, *, record: RetrievalWeightTransitionRecord, signature: bytes
+    ) -> RetrievalWeightTransitionRow:
+        """Insert one ledger row and update the materialized head atomically.
+
+        The caller signs ``record`` first; ``signature`` is the Ed25519
+        signature over the canonical bytes. The insert and the
+        ``memories.retrieval_weight`` update commit together or roll back
+        together — never one without the other. A ``signal_id`` replay
+        raises :class:`RetrievalWeightDuplicate` and writes nothing; a
+        stale ``from_weight`` (a concurrent writer won first) raises
+        :class:`RetrievalWeightConflict`.
+        """
+
+    @abstractmethod
+    async def latest_transition(
+        self, tx: Transaction, *, audit_memory_key: bytes
+    ) -> RetrievalWeightTransitionRow | None:
+        """Return the ledger head for ``audit_memory_key`` or ``None``.
+
+        Selected through the audit memory key and ordered by ``signed_at
+        DESC, transition_id DESC`` (§4.2), so equal timestamps still pick
+        one deterministic head.
+        """
+
+    @abstractmethod
+    async def list_transitions(
+        self,
+        tx: Transaction,
+        *,
+        audit_memory_key: bytes,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 100,
+    ) -> list[RetrievalWeightTransitionRow]:
+        """List ledger rows for one memory in deterministic head order.
+
+        ``since``/``until`` are an optional half-open ``[since, until)``
+        canonical-instant window (both set or both unset); ``limit`` is
+        1..:data:`RETRIEVAL_WEIGHT_LIST_MAX_LIMIT`.
+        """
+
+    @abstractmethod
+    async def transition_window(
+        self, tx: Transaction, *, namespace: str, since: str, until: str, limit: int = 100
+    ) -> list[RetrievalWeightTransitionRow]:
+        """List ledger rows for one namespace in a mandatory UTC window.
+
+        The bounded read behind KRONOS (§8.2, §10): ``since`` and ``until``
+        are both required canonical UTC instants with ``since`` before
+        ``until``; ``limit`` is 1..:data:`RETRIEVAL_WEIGHT_LIST_MAX_LIMIT`.
+        Rows come back in deterministic order (``signed_at``, then
+        ``transition_id``), never unbounded.
+        """
+
+    @abstractmethod
+    async def verify_head(self, tx: Transaction, *, memory_id: str) -> RetrievalWeightVerification:
+        """Compare the materialized head with the latest signed ledger row.
+
+        Reports agreement separately from signature failure: a materialized
+        mismatch is its own reason, never folded into the signature codes.
+        A memory with no ledger row verifies only when its materialized head
+        is ``None``; a non-NULL head with no ledger row is a
+        ``materialization_mismatch``. A missing or invisible memory raises
+        :class:`RetrievalWeightNotFound`.
+        """
 
 
 class BackendCapabilityMissing(HTTPException):
@@ -4436,6 +9000,28 @@ class BackendCapabilityMissing(HTTPException):
             status_code=status_code,
             detail=f"persistence backend does not support {capability!r}{suffix}",
         )
+
+
+def require_utc_window(
+    since: Any, until: Any, *, order: tuple[str, str] = ("since", "until")
+) -> tuple[datetime, datetime]:
+    """Validate a mandatory half-open ``[since, until)`` window.
+
+    Both bounds are required, both must be timezone-aware (a naive datetime
+    names no instant), and ``since`` must precede ``until``. A read whose
+    window is ambiguous or empty is a caller defect; reporting a fabricated
+    empty series instead would look like "no traffic".
+    """
+    for name, value in ((order[0], since), (order[1], until)):
+        if not isinstance(value, datetime):
+            raise TypeError(f"{name} must be a datetime")
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError(f"{name} must be timezone-aware")
+    start = since.astimezone(timezone.utc)
+    end = until.astimezone(timezone.utc)
+    if start >= end:
+        raise ValueError("window must be non-empty: since must precede until")
+    return start, end
 
 
 class PersistenceCapabilityBase(Protocol):
@@ -4677,6 +9263,31 @@ class CorePersistence(PersistenceCapabilityBase, Protocol):
     def nats_dispatch_log(self) -> NatsDispatchLogRepository: ...
 
     @property
+    def admin_lifecycle(self) -> AdminLifecycleRepository:
+        """Operator archive/restore and deletion-request lifecycle contract.
+
+        Every backend facade exposes this so the admin routes call
+        ``backend.admin_lifecycle.<method>(tx, ...)`` instead of holding a
+        module-level adapter that reaches for a raw driver pool. Default
+        :class:`NotImplementedError` so a facade that has not wired the
+        repository fails loudly at first call.
+        """
+        raise NotImplementedError("admin lifecycle repository is not implemented")
+
+    @property
+    def deletion_fence(self) -> DeletionFenceRepository:
+        """Non-memory deletion write fence (CROSS-T33).
+
+        Every backend facade exposes this so the KG / journal / state /
+        entities / sessions write paths probe the deletion scope through the
+        persistence ABC instead of reaching for a raw driver pool. Default
+        :class:`NotImplementedError` so a facade that has not wired the
+        repository fails loudly at first call rather than silently accepting
+        a write inside a GDPR deletion.
+        """
+        raise NotImplementedError("deletion fence repository is not implemented")
+
+    @property
     def consultations_audit(self) -> ConsultationAuditRepository: ...
 
 
@@ -4750,6 +9361,44 @@ class StatePersistence(PersistenceCapabilityBase, Protocol):
 
 
 @runtime_checkable
+class ExportSnapshotPersistence(PersistenceCapabilityBase, Protocol):
+    """Resumable MPF v0.3 export-snapshot persistence."""
+
+    _supports_export_snapshot_persistence: Literal[True]
+
+    @property
+    def export_snapshots(self) -> ExportSnapshotRepository: ...
+
+
+@runtime_checkable
+class PinakesReviewPersistence(PersistenceCapabilityBase, Protocol):
+    """PINAKES letter review lifecycle persistence."""
+
+    _supports_pinakes_review_persistence: Literal[True]
+
+    @property
+    def pinakes_review(self) -> "PinakesReviewRepository": ...
+
+
+@runtime_checkable
+class PinakesRecordsPersistence(PersistenceCapabilityBase, Protocol):
+    """PINAKES compiled-record layer persistence.
+
+    Advertised only where the layer is verified: today that is the engines
+    whose facade implements the repository and whose migrations create the
+    tables (SQLite and PostgreSQL in this slice). An engine that keeps the
+    tables but has no verified implementation does not advertise the
+    capability, so ``require_pinakes_records`` answers with the usual
+    capability error instead of a half-working record layer.
+    """
+
+    _supports_pinakes_records_persistence: Literal[True]
+
+    @property
+    def pinakes_records(self) -> "CompiledRecordRepository": ...
+
+
+@runtime_checkable
 class AclPersistence(PersistenceCapabilityBase, Protocol):
     """Per-principal memory ACL grant/revoke/list persistence.
 
@@ -4764,6 +9413,141 @@ class AclPersistence(PersistenceCapabilityBase, Protocol):
     def acl(self) -> AclRepository: ...
 
 
+@runtime_checkable
+class AgentIdentityPersistence(PersistenceCapabilityBase, Protocol):
+    """Signed agent identity and replay-nonce persistence (V8-O08 job J2a).
+
+    Advertised only by backends that implement :class:`AgentIdentityRepository`
+    and expose it through the ``agent_identities`` facade property. The
+    default for every existing backend is "not supported" — the capability is
+    absent from ``capabilities`` and the ``agent_identities`` property is not
+    wired — so nothing changes until a later job (design § 7 J2–J5) ships an
+    engine. A caller that reaches for the capability on an unsupported backend
+    uses :func:`require_agent_identities`, which raises
+    :class:`BackendCapabilityMissing` (the 503-mapped error) rather than an
+    ``AttributeError``.
+    """
+
+    _supports_agent_identities_persistence: Literal[True]
+
+    @property
+    def agent_identities(self) -> AgentIdentityRepository: ...
+
+
+@runtime_checkable
+class SourceIntakePersistence(PersistenceCapabilityBase, Protocol):
+    """Source-intake registration and content-hash index persistence (V8-P11 job J1).
+
+    Advertised only by backends that implement :class:`SourceIntakeRepository`
+    and expose it through the ``source_intake`` facade property. The default
+    for every existing backend is "not supported" — the capability is absent
+    from ``capabilities`` and the ``source_intake`` property is not wired — so
+    nothing changes until a later job (design § 18 J2–J5) ships an engine. A
+    caller that reaches for the capability on an unsupported backend uses
+    :func:`require_source_intake`, which raises :class:`BackendCapabilityMissing`
+    (the 503-mapped error) rather than an ``AttributeError``.
+    """
+
+    _supports_source_intake_persistence: Literal[True]
+
+    @property
+    def source_intake(self) -> SourceIntakeRepository: ...
+
+
+@runtime_checkable
+class RetrievalWeightPersistence(PersistenceCapabilityBase, Protocol):
+    """Retrieval-weight transition ledger persistence (V8-O07 job J3).
+
+    Advertised only by backends that implement
+    :class:`RetrievalWeightRepository` and expose it through the
+    ``retrieval_weights`` facade property. The default for every existing
+    backend is "not supported" — the capability is absent from
+    ``capabilities`` and the ``retrieval_weights`` property is not wired
+    — so nothing changes until a later job (design § 16 J4–J7) ships an
+    engine. A caller that reaches for the capability on an unsupported
+    backend uses :func:`require_retrieval_weights`, which raises
+    :class:`BackendCapabilityMissing` (the 503-mapped error) rather than an
+    ``AttributeError``.
+    """
+
+    _supports_retrieval_weight_persistence: Literal[True]
+
+    @property
+    def retrieval_weights(self) -> RetrievalWeightRepository: ...
+
+
+def require_pinakes_review(backend: object) -> PinakesReviewRepository:
+    """Return ``backend.pinakes_review`` or raise :class:`BackendCapabilityMissing`.
+
+    Domain code (``mnemos.domain.pinakes.lifecycle``) calls this instead of
+    reaching for the attribute directly, so a backend that has not advertised
+    the review capability fails with the same 503-mapped error as every other
+    storage capability rather than an ``AttributeError``.
+    """
+    require_capability(backend, PINAKES_REVIEW_CAPABILITY)
+    return backend.pinakes_review  # type: ignore[attr-defined]
+
+
+def require_export_snapshots(backend: object) -> ExportSnapshotRepository:
+    """Return ``backend.export_snapshots`` or raise :class:`BackendCapabilityMissing`.
+
+    The v0.3 resumable-export domain calls this instead of reaching for the
+    attribute directly, so a backend that has not advertised the snapshot
+    capability fails with the same 503-mapped error as every other storage
+    capability rather than an ``AttributeError``.
+    """
+    require_capability(backend, EXPORT_SNAPSHOT_CAPABILITY)
+    return backend.export_snapshots  # type: ignore[attr-defined]
+
+
+def require_pinakes_records(backend: object) -> CompiledRecordRepository:
+    """Return ``backend.pinakes_records`` or raise :class:`BackendCapabilityMissing`.
+
+    Compiler and read-path code calls this instead of reaching for the
+    attribute directly, so a backend that has not advertised the compiled-
+    record capability fails with the same 503-mapped error as every other
+    storage capability rather than an ``AttributeError``.
+    """
+    require_capability(backend, PINAKES_RECORDS_CAPABILITY)
+    return backend.pinakes_records  # type: ignore[attr-defined]
+
+
+def require_agent_identities(backend: object) -> AgentIdentityRepository:
+    """Return ``backend.agent_identities`` or raise :class:`BackendCapabilityMissing`.
+
+    Auth-path and admin-route code calls this instead of reaching for the
+    attribute directly, so a backend that has not advertised the agent-identity
+    capability fails with the same 503-mapped error as every other storage
+    capability rather than an ``AttributeError``.
+    """
+    require_capability(backend, AGENT_IDENTITY_CAPABILITY)
+    return backend.agent_identities  # type: ignore[attr-defined]
+
+
+def require_retrieval_weights(backend: object) -> RetrievalWeightRepository:
+    """Return ``backend.retrieval_weights`` or raise :class:`BackendCapabilityMissing`.
+
+    Writer, ranking, verification and KRONOS code calls this instead of
+    reaching for the attribute directly, so a backend that has not advertised
+    the retrieval-weight capability fails with the same 503-mapped error as
+    every other storage capability rather than an ``AttributeError``.
+    """
+    require_capability(backend, RETRIEVAL_WEIGHT_CAPABILITY)
+    return backend.retrieval_weights  # type: ignore[attr-defined]
+
+
+def require_source_intake(backend: object) -> SourceIntakeRepository:
+    """Return ``backend.source_intake`` or raise :class:`BackendCapabilityMissing`.
+
+    Pipeline and admin-route code calls this instead of reaching for the
+    attribute directly, so a backend that has not advertised the source-intake
+    capability fails with the same 503-mapped error as every other storage
+    capability rather than an ``AttributeError``.
+    """
+    require_capability(backend, SOURCE_INTAKE_CAPABILITY)
+    return backend.source_intake  # type: ignore[attr-defined]
+
+
 PersistenceBackend: TypeAlias = Union[
     CorePersistence,
     OAuthPersistence,
@@ -4772,7 +9556,13 @@ PersistenceBackend: TypeAlias = Union[
     FederationPersistence,
     AuditPersistence,
     StatePersistence,
+    ExportSnapshotPersistence,
+    PinakesReviewPersistence,
+    PinakesRecordsPersistence,
     AclPersistence,
+    AgentIdentityPersistence,
+    SourceIntakePersistence,
+    RetrievalWeightPersistence,
 ]
 
 
@@ -4869,6 +9659,10 @@ def capability_details_for_backend(backend: object) -> set[str]:
         out.add(STATE_DETAIL_CAPABILITY)
     if AUDIT_CAPABILITY in legacy:
         out.add(AUDIT_DETAIL_CAPABILITY)
+    if PINAKES_REVIEW_CAPABILITY in legacy:
+        out.add(PINAKES_REVIEW_DETAIL_CAPABILITY)
+    if PINAKES_RECORDS_CAPABILITY in legacy:
+        out.add(PINAKES_RECORDS_DETAIL_CAPABILITY)
     if getattr(backend, "supports_row_level_security", False):
         out.add(ROW_LEVEL_SECURITY_CAPABILITY)
     if getattr(backend, "supports_listen_notify", False):

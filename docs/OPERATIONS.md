@@ -1,6 +1,6 @@
 # MNEMOS Operations — Multi-Node Deployment & Maintenance
 
-**Status:** Canonical (v7.3.4 production line)
+**Status:** Canonical (v8.0.0 production line)
 **Audience:** Operators, SREs, release engineers
 **Scope:** Continuous operation and maintenance of MNEMOS production + staging + test clusters
 
@@ -474,7 +474,7 @@ Response (JSON):
 ```json
 {
   "status": "healthy",
-  "version": "7.3.4",
+  "version": "8.0.0",
   "profile": "server",
   "database_connected": true,
   "distillation_worker": "healthy"
@@ -859,6 +859,41 @@ The following three shell scripts codify operational patterns and reduce manual 
 
 ---
 
+## 16. Source intake
+
+Source intake pulls documents into the raw memory layer. SQLite, PostgreSQL,
+MySQL, MariaDB, Oracle and Db2 use the same registration, pull-state and
+content-hash contract. The shipped connectors are `local_directory` and
+`single_url`; git-path and feed connectors are a specified follow-up and are not
+available to register.
+
+Intake is disabled by default. Set `MNEMOS_SOURCE_INTAKE_ENABLED=on` in the
+service environment and restart MNEMOS before registering a source or making
+a manual pull. When disabled, scheduled work does not run and manual pulls
+are refused. The setting is a global kill switch; each source also has an
+`enabled` flag.
+
+Use the REST routes under `/v1/intake`, the MCP tools
+`intake_list_sources`, `intake_get_source`, `intake_pull_source`,
+`intake_register_source`, and `intake_unregister_source`, or the CLI:
+
+```bash
+mnemos intake status
+mnemos intake list
+mnemos intake register --connector local_directory --config '{"path":"/data/docs","glob":"*.md"}'
+mnemos intake pull <source_id>
+```
+
+Register only paths readable by the MNEMOS service account. Directory reads
+are bounded and reject traversal and symlinks. URL sources must be credential-
+free HTTP(S) URLs; the fetch applies the configured time, size, redirect and
+address-class bounds. Review the resulting source state and audit chain when
+investigating a pull. Unchanged content is deduplicated by content hash, and
+each ingested memory carries its source origin.
+
+**Status:** Delivered on all six persistence backends. Git-path and feed
+connectors remain specified follow-up work.
+
 ## Appendix: Command quick-reference
 
 ### Health and status
@@ -934,4 +969,4 @@ sudo journalctl -u mnemos -f
 ---
 
 **Maintained by:** Operations team
-**Status:** Active, current for the v7.3.2 production line
+**Status:** Active, current for the v8.0.0 production line

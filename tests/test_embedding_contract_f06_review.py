@@ -39,6 +39,30 @@ import pytest
 pytestmark = pytest.mark.asyncio
 
 
+def _sqlite_vec_installed() -> bool:
+    """True when the sqlite-vec wheel (the vec0 accelerator) is installed.
+
+    Without it the SQLite backend has no vec0 virtual table, so the live
+    column width is legitimately ``None`` — an environment gap, never a
+    broken contract. Mirrors the ``pytest.importorskip("sqlite_vec")``
+    gate the other vec0 suites use.
+    """
+    try:
+        import sqlite_vec  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+#: The two ABC-routing pins below need a real fixed-width column to read
+#: through the repository, so they gate on the wheel — a host without
+#: sqlite-vec has no vec0 table and the width is ``None`` by design.
+requires_sqlite_vec = pytest.mark.skipif(
+    not _sqlite_vec_installed(),
+    reason="sqlite-vec (vec0) wheel not installed; no fixed-width column exists to read",
+)
+
+
 # ─── helpers ────────────────────────────────────────────────────────────────
 
 
@@ -194,6 +218,7 @@ async def test_default_probe_imports_get_embedder_from_the_embedder_module():
 # ─── finding 2: the contract must call the persistence ABC ──────────────────
 
 
+@requires_sqlite_vec
 async def test_contract_reads_the_column_width_through_the_repository_abc(tmp_path):
     """``check_embedding_contract`` must ask the REPOSITORY for the width.
 
@@ -231,6 +256,7 @@ async def test_contract_reads_the_column_width_through_the_repository_abc(tmp_pa
         await backend.close()
 
 
+@requires_sqlite_vec
 async def test_contract_reads_the_column_width_through_the_repository_abc_without_a_tx(tmp_path):
     """The no-transaction path must also go through the repository ABC."""
     from mnemos.persistence.sqlite import SqliteBackend

@@ -9,7 +9,7 @@ Type=oneshot
 User=mnemos
 Group=mnemos
 WorkingDirectory=/opt/mnemos
-ExecStart=/opt/mnemos/venv/bin/python3 scripts/refresh_pantheon_catalog.py
+ExecStart=/opt/mnemos/venv/bin/refresh-pantheon-catalog
 Environment=DATABASE_URL=postgresql://mnemos_user@localhost/mnemos
 Environment=MNEMOS_CONFIG=/opt/mnemos/config.toml
 Environment=PANTHEON_CATALOG_CACHE=/var/lib/mnemos/pantheon-catalog.json

@@ -64,7 +64,7 @@ def test_resolve_export_version_accepts_0_2_variants():
 
 
 def test_resolve_export_version_rejects_unsupported():
-    for bad in ("0.3", "1.0", "v0.2", "garbage", "0.10.0"):
+    for bad in ("1.0", "v0.2", "garbage", "0.10.0"):
         with pytest.raises(HTTPException) as exc_info:
             _resolve_export_version(bad)
         assert exc_info.value.status_code == 400
@@ -1420,7 +1420,6 @@ def test_deletion_log_export_index_migration_is_wired():
     """The MPF v0.2 deletion_log export access path needs an index over
     (owner_id, namespace, executed_at, id). Source guard: the migration
     file exists and is in the canonical loader list."""
-    import inspect
     from pathlib import Path
     from mnemos.installer import db as installer_db
 
@@ -1440,9 +1439,10 @@ def test_deletion_log_export_index_migration_is_wired():
     assert "namespace" in text
     assert "executed_at" in text
 
-    # And run_migrations must include it in the canonical list.
-    src = inspect.getsource(installer_db.run_migrations)
-    assert "migrations_v5_3_3_deletion_log_export_index.sql" in src
+    # And the PostgreSQL bootstrap manifest run_migrations applies must list it.
+    from mnemos.db_migrations import postgres_bootstrap_paths
+
+    assert "migrations_v5_3_3_deletion_log_export_index.sql" in {p.name for p in postgres_bootstrap_paths()}
 
 
 # ── Keyset cursor (#142) ─────────────────────────────────────────────────

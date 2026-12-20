@@ -52,6 +52,95 @@ def _jcs(payload: Mapping[str, object]) -> bytes:
     ).encode("utf-8")
 
 
+# ---------- Payload versions ----------
+
+#: Version 1 (the original shape): the payload hash covers id, content,
+#: category, subcategory, metadata and the embedding hash. Entries signed
+#: before payload versions existed are version 1 and keep verifying
+#: unchanged: a version 1 entry's canonical bytes carry no version key.
+PAYLOAD_VERSION_CONTENT = 1
+
+#: Version 2: version 1 plus the access fields of the memory row (owner,
+#: namespace and permission mode). The version number is part of both the
+#: payload hash and the signed entry bytes, so a version 2 entry can never
+#: be replayed as a version 1 entry or the other way round.
+PAYLOAD_VERSION_ACCESS = 2
+
+#: Version 3: version 2 plus the acting agent id (``actor``) of the request
+#: that caused the mutation. ``actor`` is the empty string when no signed
+#: agent acted (API key, OAuth, daemon or federation path); the version 3
+#: canonical payload always carries the key so a version 2 entry can never
+#: be replayed as a version 3 entry.
+PAYLOAD_VERSION_ACTOR = 3
+
+#: The newest payload version this build writes.
+CURRENT_PAYLOAD_VERSION = PAYLOAD_VERSION_ACTOR
+
+#: Every payload version this build can verify, newest first. A verifier
+#: that reads an entry without knowing its version tries these in order
+#: (see ``mnemos.audit.route_helper.verified_audit_entry_from_row``).
+SUPPORTED_PAYLOAD_VERSIONS: tuple[int, ...] = (
+    PAYLOAD_VERSION_ACTOR,
+    PAYLOAD_VERSION_ACCESS,
+    PAYLOAD_VERSION_CONTENT,
+)
+
+#: Upper bound on the actor value carried in a version 3 payload, in
+#: characters. Bounds the work a verifier does on a stored value.
+ACTOR_MAX_LENGTH = 128
+
+
+def _check_actor(actor: object | None) -> str:
+    """The actor value as a plain ``str`` for the signed payload.
+
+    ``None`` means no signed agent acted and signs as the empty string.
+    A non-string, over-long, or non-UTF-8-encodable value is refused.
+    """
+    if actor is None:
+        return ""
+    if not isinstance(actor, str):
+        raise ValueError("actor must be a string or None")
+    try:
+        actor.encode("utf-8")
+    except (UnicodeEncodeError, ValueError) as exc:
+        raise ValueError("actor is not encodable") from exc
+    if len(actor) > ACTOR_MAX_LENGTH:
+        raise ValueError(f"actor exceeds {ACTOR_MAX_LENGTH} characters")
+    return actor
+
+
+def _check_payload_version(payload_version: object) -> int:
+    # ``bool`` is an ``int`` subclass; refuse it so ``True`` is never read as 1.
+    if type(payload_version) is not int or payload_version not in SUPPORTED_PAYLOAD_VERSIONS:
+        raise ValueError(
+            f"unsupported audit payload version {payload_version!r}; supported: {sorted(SUPPORTED_PAYLOAD_VERSIONS)}"
+        )
+    return payload_version
+
+
+def normalize_permission_mode(value: object) -> int | None:
+    """The permission mode as a plain ``int`` (or ``None``) for signing.
+
+    Drivers hand the column back as ``int``, ``Decimal`` or an integral
+    ``float``; the signed payload always carries a plain integer so the
+    same row hashes identically on every engine. A value that is not a
+    whole number is refused rather than rounded.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("permission_mode must be an integer, not a boolean")
+    if isinstance(value, int):
+        return int(value)
+    try:
+        as_int = int(value)  # Decimal, float, numeric text
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"permission_mode is not an integer: {value!r}") from exc
+    if as_int != value and str(as_int) != str(value).strip():
+        raise ValueError(f"permission_mode is not a whole number: {value!r}")
+    return as_int
+
+
 # ---------- Payload hash (used in payload_hash column) ----------
 
 
@@ -63,16 +152,34 @@ def canonical_payload_hash(
     subcategory: str | None,
     metadata: Mapping[str, object] | None,
     embedding: bytes | None,
+    payload_version: int = PAYLOAD_VERSION_CONTENT,
+    owner_id: str | None = None,
+    namespace: str | None = None,
+    permission_mode: object = None,
+    actor: str | None = None,
 ) -> bytes:
-    """SHA-256 over JCS({id, content, category, subcategory, metadata,
-    embedding_hash}). Returns 32 bytes.
+    """SHA-256 over the canonical payload of one memory. Returns 32 bytes.
+
+    Version 1 hashes JCS({id, content, category, subcategory, metadata,
+    embedding_hash}) and is byte-for-byte what every entry signed before
+    payload versions existed carries.
+
+    Version 2 adds ``payload_version``, ``owner_id``, ``namespace`` and
+    ``permission_mode``, so the signature also attests who owned the
+    memory, which namespace it lived in and its permission mode at the
+    time of the mutation.
+
+    Version 3 adds ``actor``: the acting agent id, or the empty string
+    when no signed agent acted. The actor is part of the signed bytes so
+    a stored row cannot be relabeled after the fact.
 
     Embedding goes in as SHA-256 of its raw float32 bytes (not the
     bytes themselves) so reshipping the same memory under copy_embeddings
     doesn't perturb the audit hash if the model is unchanged.
     """
+    payload_version = _check_payload_version(payload_version)
     embedding_hash = hashlib.sha256(embedding).hexdigest() if embedding else ""
-    payload = {
+    payload: dict[str, object] = {
         "id": memory_id,
         "content": content,
         "category": category,
@@ -80,6 +187,22 @@ def canonical_payload_hash(
         "metadata": dict(metadata or {}),
         "embedding_hash": embedding_hash,
     }
+    if payload_version == PAYLOAD_VERSION_CONTENT:
+        if owner_id is not None or namespace is not None or permission_mode is not None or actor is not None:
+            raise ValueError("payload version 1 does not cover owner, namespace, permission mode or actor")
+    elif payload_version == PAYLOAD_VERSION_ACCESS:
+        if actor is not None:
+            raise ValueError("payload version 2 does not cover actor")
+        payload["payload_version"] = payload_version
+        payload["owner_id"] = "" if owner_id is None else str(owner_id)
+        payload["namespace"] = "" if namespace is None else str(namespace)
+        payload["permission_mode"] = normalize_permission_mode(permission_mode)
+    else:
+        payload["payload_version"] = payload_version
+        payload["owner_id"] = "" if owner_id is None else str(owner_id)
+        payload["namespace"] = "" if namespace is None else str(namespace)
+        payload["permission_mode"] = normalize_permission_mode(permission_mode)
+        payload["actor"] = _check_actor(actor)
     return hashlib.sha256(_jcs(payload)).digest()
 
 
@@ -99,10 +222,36 @@ class AuditEntry:
     writer_id: str
     writer_pubkey: bytes  # 32 bytes
     signed_at: str  # ISO 8601 UTC; included in signed payload
+    #: Which canonical payload ``payload_hash`` was computed over. Version 1
+    #: entries (everything signed before payload versions existed) carry no
+    #: version key in their signed bytes, so they verify unchanged.
+    payload_version: int = PAYLOAD_VERSION_CONTENT
+    #: The acting agent id, signed as part of the payload from version 3.
+    #: The empty string means no signed agent acted. Never part of the
+    #: signed bytes for older versions.
+    actor: str = ""
+
+    def __post_init__(self) -> None:
+        _check_payload_version(self.payload_version)
+        if not isinstance(self.actor, str):
+            raise ValueError("actor must be a string")
+        if self.payload_version != PAYLOAD_VERSION_ACTOR and self.actor != "":
+            raise ValueError("actor is only carried by payload version 3")
+        _check_actor(self.actor)
 
     def _signing_payload(self) -> Mapping[str, object]:
         """Columns that are part of the signed bytes — every column
-        except ``signature``, ``global_root``, ``global_seq``."""
+        except ``signature``, ``global_root``, ``global_seq`` — plus the
+        payload version for every version after the first, plus the actor
+        from version 3."""
+        payload = self._signing_columns()
+        if self.payload_version != PAYLOAD_VERSION_CONTENT:
+            payload["payload_version"] = self.payload_version
+        if self.payload_version == PAYLOAD_VERSION_ACTOR:
+            payload["actor"] = self.actor
+        return payload
+
+    def _signing_columns(self) -> dict[str, object]:
         return {
             "entry_id": self.entry_id.hex(),
             "memory_id": self.memory_id.hex(),

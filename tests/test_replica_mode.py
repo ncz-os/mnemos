@@ -132,15 +132,10 @@ class FakeConn:
         return None
 
     async def execute(self, sql: str, *args: Any) -> None:
-        if sql.lstrip().lower().startswith(
-            ("insert", "update", "delete", "create", "drop", "alter")
-        ):
+        if sql.lstrip().lower().startswith(("insert", "update", "delete", "create", "drop", "alter")):
             self.write_statements.append(sql)
             if self.readonly:
-                raise Exception(
-                    "CREATE EXTENSION: cannot execute CREATE EXTENSION in a read-only "
-                    "transaction"
-                )
+                raise Exception("CREATE EXTENSION: cannot execute CREATE EXTENSION in a read-only transaction")
             return "OK"
         # non-write execute (SELECT 1, SET ...)
         self.read_statements.append(sql)
@@ -385,9 +380,7 @@ def test_ensure_schema_replica_skips_all_writes():
     conn.add_extension("vector")
 
     asyncio.run(backend.ensure_schema())
-    assert conn.write_statements == [], (
-        f"replica startup must not write; found: {conn.write_statements}"
-    )
+    assert conn.write_statements == [], f"replica startup must not write; found: {conn.write_statements}"
     # verification reads did happen
     assert any("pg_extension" in s for s in conn.read_statements)
     assert any("information_schema.tables" in s for s in conn.read_statements)
@@ -581,6 +574,8 @@ def test_mutating_routes_have_write_guards():
         "chat_completions",  # LLM read-through (no DB mutation in handler)
         "start_tunnel",  # opens a network tunnel; no DB write
         "stop_tunnel",  # tears down a network tunnel; no DB write
+        "audit_verify_receipt",  # stateless signature check; no DB access
+        "verify_agent_pack",  # stateless envelope check; no persistence access
     }
     # Mutating GETs: the OAuth callback provisions state despite being GET.
     mutating_get_handlers = {"oauth_callback"}
@@ -615,16 +610,16 @@ def test_mutating_routes_have_write_guards():
             k = def_line + 1
             while k < len(lines):
                 ln = lines[k]
-                if ln and not ln[0].isspace() and (
-                    ln.startswith("def ")
-                    or ln.startswith("async def ")
-                    or ln.startswith("@")
+                if (
+                    ln
+                    and not ln[0].isspace()
+                    and (ln.startswith("def ") or ln.startswith("async def ") or ln.startswith("@"))
                 ):
                     break
                 k += 1
             body = "\n".join(lines[def_line:k])
             if "require_write_allowed" not in body and "ReplicaReadOnlyError" not in body:
-                violations.append(f"{path.name}:{i+1} ({handler_name})")
+                violations.append(f"{path.name}:{i + 1} ({handler_name})")
 
     assert not violations, f"mutating routes missing require_write_allowed: {violations}"
 
@@ -696,18 +691,14 @@ def test_resolve_active_session_skips_write_in_replica_mode(monkeypatch):
 
         conn.fetchrow = fake_fetchrow
         try:
-            row = await backend.oauth.resolve_active_session(
-                tx, "sess-1", now=datetime.now(timezone.utc)
-            )
+            row = await backend.oauth.resolve_active_session(tx, "sess-1", now=datetime.now(timezone.utc))
         finally:
             conn.fetchrow = original_fetchrow
         return row
 
     row = asyncio.run(scenario())
     assert row is not None
-    assert conn.write_statements == [], (
-        f"auth must not write last_used_at; found: {conn.write_statements}"
-    )
+    assert conn.write_statements == [], f"auth must not write last_used_at; found: {conn.write_statements}"
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -716,9 +707,20 @@ def test_resolve_active_session_skips_write_in_replica_mode(monkeypatch):
 
 
 PG_STAT_WAL_RECEIVER_COLUMNS = {
-    "pid", "status", "receive_start_lsn", "receive_start_tli", "written_lsn",
-    "flushed_lsn", "received_tli", "last_msg_send_time", "last_msg_receipt_time",
-    "latest_end_lsn", "latest_end_time", "slot_name", "sender_host", "sender_port",
+    "pid",
+    "status",
+    "receive_start_lsn",
+    "receive_start_tli",
+    "written_lsn",
+    "flushed_lsn",
+    "received_tli",
+    "last_msg_send_time",
+    "last_msg_receipt_time",
+    "latest_end_lsn",
+    "latest_end_time",
+    "slot_name",
+    "sender_host",
+    "sender_port",
     "conninfo",
 }
 
@@ -729,7 +731,8 @@ def test_wal_receiver_selects_only_documented_columns():
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             for match in re.finditer(
                 r"\bSELECT\s+(.*?)\s+FROM\s+(?:pg_catalog\.)?pg_stat_wal_receiver\b",
-                node.value, re.IGNORECASE | re.DOTALL,
+                node.value,
+                re.IGNORECASE | re.DOTALL,
             ):
                 columns = [column.strip().lower() for column in match.group(1).split(",")]
                 assert set(columns) <= PG_STAT_WAL_RECEIVER_COLUMNS
@@ -905,6 +908,12 @@ def test_mcp_write_tools_cover_all_mutating_tools():
         "checkout_memory",
         "log_memory",
         "graeae_consult",
+        "import_agent_pack",
+        "intake_register_source",
+        "intake_unregister_source",
+        "intake_pull_source",
+        # Submits a Hive job; opt-in tool, refused on a replica like any write.
+        "hive_job_create",
     }
     assert _WRITE_TOOLS == expected_mutating, (
         f"_WRITE_TOOLS mismatch: missing {expected_mutating - _WRITE_TOOLS}; "

@@ -6,10 +6,13 @@ import json
 from typing import Any, Dict
 
 from mnemos.core.secret_detection import redact_content
+from mnemos.domain.memory_origin import extract_origin, validate_origin
+from mnemos.persistence.row_types import NonIntegralValueError, normalize_integer_row_value
 
 from .schemas import (
     MEMORY_PAYLOAD_VERSION,
     MPF_VERSION_PREFIX_V0_2,
+    MPF_VERSION_PREFIX_V0_3,
     MPFRecord,
 )
 from .timestamps import _iso
@@ -38,6 +41,26 @@ _REDACTABLE_MEMORY_TEXT_FIELDS = (
     "source_session",
     "source_agent",
 )
+
+
+def _int_field(field: str, value: Any) -> Any:
+    """Normalize an integer-typed export field, refusing a fractional value.
+
+    Oracle's ``NUMBER`` and Db2's ``DECIMAL`` columns reach this serializer
+    as :class:`decimal.Decimal` on the engines whose drivers return them;
+    the repository row boundary already normalizes integral Decimals to
+    ``int``, and this guard is the second line of defense for any producer
+    that hands the serializer a raw row. ``None`` passes through (the
+    envelope drops it); a non-integral value raises instead of being
+    rounded, so an unusable number is never emitted as if it were sound.
+    """
+    try:
+        return normalize_integer_row_value(field, value)
+    except NonIntegralValueError as exc:
+        raise ValueError(
+            f"{field} is not an integer (got {value!r}); refusing to round " "a fractional value into an integer field"
+        ) from exc
+
 
 # The memories schema has no columns for MPF's structured provenance or
 # bi-temporal fields.  Import stores those fields in this namespaced metadata
@@ -197,6 +220,28 @@ def _memory_to_record(
 
     if redact_secrets:
         metadata = _redact_secret_strings(metadata)
+        # The origin block's own string fields (ref, title, ...) were just
+        # redacted along with the rest of the metadata. Rebuild the block
+        # from the redacted values and re-validate it. Restoring a
+        # pre-redaction origin verbatim would reintroduce credential-shaped
+        # spans the generic redaction removed, leaking them through the
+        # origin block of a non-secret-inclusive export.
+        #
+        # The optional content_hash is always dropped here: it is a sha256
+        # hex digest, which the redactor masks as a credential-shaped span,
+        # so it cannot survive validation and is never emitted by a
+        # non-secret-inclusive export anyway. The rest of the block is
+        # re-validated; if redaction left it malformed (e.g. a ref that was
+        # entirely a secret), the block is dropped rather than emitted
+        # unredacted or invalid.
+        stored_origin = metadata.get("origin")
+        if isinstance(stored_origin, dict):
+            redacted_origin = {key: value for key, value in stored_origin.items() if key != "content_hash"}
+            validated = validate_origin(redacted_origin)
+            if validated is not None:
+                metadata["origin"] = validated
+            else:
+                metadata.pop("origin", None)
     content = row.get("content")
     if redact_secrets:
         content = redact_content(content)
@@ -217,14 +262,19 @@ def _memory_to_record(
         "updated": _iso(row.get("updated")),
         "owner_id": row.get("owner_id"),
         "namespace": row.get("namespace"),
-        "permission_mode": row.get("permission_mode"),
-        "quality_rating": row.get("quality_rating"),
+        "permission_mode": _int_field("permission_mode", row.get("permission_mode")),
+        "quality_rating": _int_field("quality_rating", row.get("quality_rating")),
         "source_model": text_fields["source_model"],
         "source_provider": text_fields["source_provider"],
         "source_session": text_fields["source_session"],
         "source_agent": text_fields["source_agent"],
         "metadata": metadata,
     }
+    # Emit the reserved metadata key ``origin`` as a first-class payload
+    # field so an MPF round trip carries the origin explicitly.
+    origin_block = extract_origin(metadata)
+    if origin_block is not None:
+        payload["origin"] = origin_block
     payload = {k: v for k, v in payload.items() if v is not None}
 
     provenance_row = row
@@ -242,7 +292,7 @@ def _memory_to_record(
     # metadata.valid_time.{start,end}; otherwise defaults to created /
     # null per the spec's "MNEMOS importers default valid_time_start to
     # transaction_time" guidance.
-    if mpf_version.startswith(MPF_VERSION_PREFIX_V0_2):
+    if mpf_version.startswith(MPF_VERSION_PREFIX_V0_2) or mpf_version.startswith(MPF_VERSION_PREFIX_V0_3):
         # Metadata is user-controlled, including the key used by older
         # import builds as a v0.2 record-field bridge.  It cannot authenticate
         # provenance.  Preserve it as payload metadata, but
@@ -311,7 +361,7 @@ def _kg_triple_to_entry(
     if redact_secrets:
         metadata = _redact_secret_strings(metadata)
 
-    is_v0_2 = mpf_version.startswith(MPF_VERSION_PREFIX_V0_2)
+    is_v0_2 = mpf_version.startswith(MPF_VERSION_PREFIX_V0_2) or mpf_version.startswith(MPF_VERSION_PREFIX_V0_3)
     if is_v0_2:
         norm_conf, raw_conf = _normalize_confidence_for_mpf(row.get("confidence"))
         if raw_conf is not None and (
@@ -399,7 +449,7 @@ def _memory_version_to_entry(
     if parent_version_id is not None:
         parent_version_id = str(parent_version_id)
     raw_change_type = row.get("change_type")
-    is_v0_2 = mpf_version.startswith(MPF_VERSION_PREFIX_V0_2)
+    is_v0_2 = mpf_version.startswith(MPF_VERSION_PREFIX_V0_2) or mpf_version.startswith(MPF_VERSION_PREFIX_V0_3)
     if is_v0_2:
         change_type_out = _normalize_change_type_for_mpf(raw_change_type)
         if raw_change_type is not None and raw_change_type != change_type_out:
@@ -421,7 +471,7 @@ def _memory_version_to_entry(
     entry: Dict[str, Any] = {
         "id": str(row["id"]),
         "record_id": row["memory_id"],
-        "version_num": row["version_num"],
+        "version_num": _int_field("version_num", row["version_num"]),
         "commit_hash": row.get("commit_hash"),
         "branch": row.get("branch"),
         "parent_version_id": parent_version_id,
@@ -433,7 +483,7 @@ def _memory_version_to_entry(
         "verbatim_content": verbatim_content,
         "owner_id": row.get("owner_id"),
         "namespace": row.get("namespace"),
-        "permission_mode": row.get("permission_mode"),
+        "permission_mode": _int_field("permission_mode", row.get("permission_mode")),
         "source_model": text_fields["source_model"],
         "source_provider": text_fields["source_provider"],
         "source_session": text_fields["source_session"],
@@ -485,7 +535,7 @@ def _deletion_log_to_entry(
     go in metadata for round-trip fidelity. v0.1 emission is a no-op
     since the v0.1 envelope has no deletion_log sidecar.
     """
-    if not mpf_version.startswith(MPF_VERSION_PREFIX_V0_2):
+    if not (mpf_version.startswith(MPF_VERSION_PREFIX_V0_2) or mpf_version.startswith(MPF_VERSION_PREFIX_V0_3)):
         return {}
 
     deleted_at = _iso(row.get("executed_at"))
@@ -536,7 +586,7 @@ def _compression_variant_to_entry(
     winner_id = row.get("winner_candidate_id")
     if winner_id is not None:
         winner_id = str(winner_id)
-    is_v0_2 = mpf_version.startswith(MPF_VERSION_PREFIX_V0_2)
+    is_v0_2 = mpf_version.startswith(MPF_VERSION_PREFIX_V0_2) or mpf_version.startswith(MPF_VERSION_PREFIX_V0_3)
     if is_v0_2:
         compressed_tokens_out = _clamp_non_negative_int(row.get("compressed_tokens"))
     else:

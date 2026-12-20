@@ -18,6 +18,12 @@ These legacy helpers are kept in place because:
   leases held by old code and the new ABC mutually exclude each other
   during a rolling deploy.
 
+This module is the single home of the chain-status and chain-abandon
+helpers. The legacy lease path imports them from here instead of
+carrying a second copy, so the lease path and the finalize path run
+the same helper bodies. The names stay importable from
+``mnemos.webhooks.lease`` for compatibility.
+
 When the test suite is migrated, this file can be deleted. New code
 should call ``backend.webhooks.*`` directly.
 """
@@ -25,6 +31,8 @@ from __future__ import annotations
 
 import hashlib
 from typing import Any, Optional
+
+from . import types as webhook_types
 
 
 async def _load_delivery_for_claim(conn: Any, delivery_id: str) -> Optional[Any]:
@@ -43,7 +51,7 @@ async def _load_delivery_for_claim(conn: Any, delivery_id: str) -> Optional[Any]
           AND d.status IN ('pending', 'retrying')
           AND (d.lease_token IS NULL OR d.lease_expires_at < clock_timestamp())
         """,
-        delivery_id, 4,
+        delivery_id, webhook_types.MAX_ATTEMPTS,
     )
 
 
@@ -361,6 +369,27 @@ async def _abandon_live_successor_attempt(conn: Any, successor_id: str) -> None:
         """,
         successor_id,
     )
+
+
+# The chain-status / chain-abandon helpers that have a single
+# implementation in this module. The legacy lease module re-exports them
+# and the dispatcher's legacy attribute shim registers them; both are
+# driven from this tuple, so the export surface cannot drift away from
+# the implementation. The tuple stays private: this module's public
+# surface (``__all__``) is the helper set alone.
+_CONSOLIDATED_CHAIN_HELPERS = (
+    "_load_delivery_for_claim",
+    "_lock_delivery_chain",
+    "_delivery_chain_lock_key",
+    "_is_sqlite_connection",
+    "_has_successor_attempt",
+    "_has_live_successor_attempt",
+    "_has_succeeded_chain_attempt",
+    "_abandon_owned_attempt_after_live_successor",
+    "_abandon_current_attempt_after_succeeded_chain_peer",
+    "_abandon_owned_attempt_after_succeeded_chain_peer",
+    "_record_value",
+)
 
 
 __all__ = (

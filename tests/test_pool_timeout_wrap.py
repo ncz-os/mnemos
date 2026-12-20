@@ -4,7 +4,7 @@ Corpus review #6 (CORPUS-REVIEW-2026-04-29) flagged that 86+ raw
 ``_lc._pool.acquire()`` call sites bypassed the configured acquire
 timeout, so under pool exhaustion they piled up indefinitely. The
 fix wraps the asyncpg pool at lifecycle creation with
-``mnemos.core.pool.TimeoutPool``, which injects the default timeout
+``mnemos.persistence.pool.TimeoutPool``, which injects the default timeout
 into every ``.acquire()`` call. These tests pin the wrapper's
 contract:
 
@@ -19,7 +19,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from mnemos.core.pool import (
+from mnemos.persistence.pool import (
     DEFAULT_ACQUIRE_TIMEOUT,
     PoolManager,
     TimeoutPool,

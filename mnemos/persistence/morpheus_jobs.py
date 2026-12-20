@@ -1,10 +1,20 @@
-"""Durable admission and claiming for the PostgreSQL MORPHEUS API."""
+"""Session-advisory-lock admission and claiming for the PostgreSQL MORPHEUS API.
+
+Postgres keeps exactly this pre-change path: a session advisory lock
+(:data:`_EXECUTION_LOCK`) for the single active execution slot, and a
+transaction-scoped advisory lock (:data:`_ADMISSION_LOCK`) for admission
+ordering. The lease-row queue contract (``morpheus_queue``) is served on
+every other engine; on Postgres it is left unsupported so this advisory-lock
+path remains the only queue entry point.
+"""
 
 import json
 from contextlib import asynccontextmanager
 from typing import Any
 
+#: Session advisory lock serialising admission (queue admission ordering).
 _ADMISSION_LOCK = 64824721939001
+#: Session advisory lock holding the single active execution slot.
 _EXECUTION_LOCK = 64824721939002
 
 

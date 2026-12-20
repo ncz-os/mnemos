@@ -1,0 +1,12 @@
+{
+  "id": "v8-d01-rust-persistence-proof-of-concept",
+  "title": "Rust persistence proof of concept",
+  "kind": "feature",
+  "status": "open",
+  "area": "deferred",
+  "refs": [
+    "V8-D01",
+    "deferred"
+  ],
+  "note": "V8 punch list item V8-D01 (deferred; engines: all). See ROADMAP: candidate."
+}

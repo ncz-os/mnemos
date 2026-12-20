@@ -8,6 +8,8 @@ import logging
 import time
 from typing import Any
 
+from fastapi import HTTPException
+
 from mnemos.api.dependencies import configure_auth
 from mnemos.core import lifecycle
 from mnemos.core.extras import EXTERNAL_EXTRA_DISTS, is_extra_installed
@@ -19,7 +21,7 @@ _registered = False
 
 def _audit_sealer_worker(_pool: Any):
     from mnemos.core.config import audit_chain_key_required, get_settings
-    from mnemos.workers.audit_sealer import AuditSealer, audit_chain_enabled
+    from mnemos.workers.audit_sealer import AuditSealer, audit_chain_enabled, sealer_options
 
     if not service_enabled(get_settings(), "audit_sealer_worker") or not audit_chain_enabled():
         lifecycle._worker_status["audit_sealer_worker"] = "disabled"
@@ -31,7 +33,7 @@ def _audit_sealer_worker(_pool: Any):
         logger.warning("Audit sealer unavailable: backend has no audit chain repository")
         return None
     try:
-        sealer = AuditSealer(backend)
+        sealer = AuditSealer(backend, **sealer_options())
     except (TypeError, ValueError) as exc:
         lifecycle._worker_status["audit_sealer_worker"] = "unavailable"
         logger.warning("Audit sealer unavailable: %s", exc)
@@ -41,10 +43,15 @@ def _audit_sealer_worker(_pool: Any):
 
     async def run():
         lifecycle._worker_status["audit_sealer_worker"] = "healthy"
+        task = sealer.run()
         try:
-            await sealer.run_forever()
+            await task
         finally:
+            # Cancelled by lifespan shutdown: stop the loop and drain it so
+            # no window is left half-applied and the task is awaited to
+            # completion before the backend closes.
             sealer.stop()
+            await sealer.aclose()
             lifecycle._worker_status["audit_sealer_worker"] = "idle"
 
     return run()
@@ -55,18 +62,114 @@ def _morpheus_queue_worker(_pool: Any):
         return None
     from mnemos.domain.morpheus.jobs import morpheus_job_worker
 
+    from mnemos.persistence.morpheus_queue import queue_served_by
+
     backend = lifecycle.get_persistence_backend()
-    if getattr(backend, "_pool", None) is None:
-        return None  # The current MORPHEUS HTTP surface is PostgreSQL-only.
+    # The lease queue is served by the backend itself (SQLite today); the
+    # PostgreSQL advisory-lock queue needs the connection pool. A backend with
+    # neither has no queue to drain.
+    if not queue_served_by(backend) and getattr(backend, "_pool", None) is None:
+        return None
     return morpheus_job_worker(backend)
 
 
-async def _reload_provider_manifest(pool: Any) -> None:
+def _source_intake_worker(_pool: Any):
+    from mnemos.workers.intake import intake_enabled, intake_worker_loop
+
+    if not intake_enabled():
+        lifecycle._worker_status["source_intake_worker"] = "disabled"
+        return None
+    backend = lifecycle.get_persistence_backend()
+    return intake_worker_loop(backend)
+
+
+def _pinakes_scheduler_worker(_pool: Any):
+    from mnemos.workers.pinakes_scheduler import (
+        PinakesScheduler,
+        SchedulerConfig,
+        pinakes_scheduler_loop,
+        scheduler_configured,
+    )
+
+    config = SchedulerConfig.from_settings()
+    if not scheduler_configured(config) or not PinakesScheduler.allowed():
+        lifecycle._worker_status["pinakes_scheduler_worker"] = "disabled"
+        return None
+    return pinakes_scheduler_loop(lifecycle.get_persistence_backend(), config=config)
+
+
+def _retention_worker(_pool: Any):
+    from mnemos.core.config import retention_enabled
+    from mnemos.workers.retention import retention_worker
+
+    if retention_enabled():
+        return retention_worker(lifecycle.get_persistence_backend())
+    return None
+
+
+def _federation_journal_compaction_worker(_pool: Any):
+    from mnemos.core.config import get_settings
+    from mnemos.workers.federation_journal_compaction import (
+        federation_journal_compaction_loop,
+        journal_compaction_scheduled,
+    )
+
+    settings = get_settings()
+    if not journal_compaction_scheduled(settings):
+        lifecycle._worker_status["federation_journal_compaction_worker"] = "disabled"
+        return None
+    if not service_enabled(settings, "federation_journal_compaction_worker"):
+        lifecycle._worker_status["federation_journal_compaction_worker"] = "disabled"
+        return None
+
+    backend = lifecycle.get_persistence_backend()
+
+    def success() -> None:
+        lifecycle._worker_status["federation_journal_compaction_worker"] = "healthy"
+        lifecycle._worker_status["federation_journal_compaction_worker_last_success"] = time.time()
+        lifecycle._worker_status["federation_journal_compaction_worker_last_error"] = None
+
+    def error(exc: Exception) -> None:
+        lifecycle._worker_status["federation_journal_compaction_worker"] = "error"
+        lifecycle._worker_status["federation_journal_compaction_worker_last_error"] = str(exc)
+        lifecycle._worker_status["federation_journal_compaction_worker_last_error_at"] = time.time()
+
+    lifecycle._worker_status["federation_journal_compaction_worker"] = "starting"
+    return federation_journal_compaction_loop(
+        backend,
+        settings=settings,
+        on_started=lambda: lifecycle._worker_status.__setitem__("federation_journal_compaction_worker", "starting"),
+        on_success=success,
+        on_error=error,
+    )
+
+
+async def _reload_provider_manifest(_pool: Any) -> None:
+    """Refresh the GRAEAE manifest from model_registry at startup.
+
+    The registry read goes through the persistence ABC
+    (``backend.model_registry`` on a backend transaction) and the engine
+    consumes those records — this hook never reaches into the pool it is
+    handed. ``_pool`` stays in the signature because the lifecycle
+    registers and invokes every manifest reloader with it.
+    """
     if not is_extra_installed("graeae"):
         return
+
+    try:
+        backend = lifecycle.get_persistence_backend()
+    except HTTPException:
+        # Startup ordering: no backend built yet. The manifest reload is
+        # retried on the next boot / explicit admin reload.
+        return
+    lifecycle_repo = getattr(backend, "admin_lifecycle", None)
+    if lifecycle_repo is None:
+        return
+    from mnemos.api.routes.admin import _graeae_registry_records
     from mnemos.domain.graeae.engine import get_graeae_engine
 
-    await get_graeae_engine().reload_from_registry(pool)
+    records = await _graeae_registry_records(backend)
+    await lifecycle_repo.reload_graeae_providers(get_graeae_engine(), records=records)
 
 
 async def _close_pantheon_http_client() -> None:
@@ -92,6 +195,25 @@ async def _close_public_tunnel() -> None:
     from mnemos.api.routes.tunnels import shutdown_active_tunnel
 
     await shutdown_active_tunnel()
+
+
+async def _export_snapshot_sweep_on_startup(_pool: Any, _settings: Any = None) -> None:
+    """Sweep expired export snapshots on startup.
+
+    Retention is enforced without depending on new traffic: expired
+    snapshots are cleaned up at process startup so an idle deployment does
+    not accumulate documents indefinitely.
+    """
+    try:
+        from mnemos.domain.portability.snapshots import sweep_expired_export_snapshots
+
+        backend = lifecycle.get_persistence_backend()
+        removed = await sweep_expired_export_snapshots(backend)
+        if removed:
+            logger.info("export snapshot sweep on startup removed %d expired snapshot(s)", removed)
+    except Exception as exc:
+        # Best-effort: do not fail startup if the sweep fails.
+        logger.warning("export snapshot sweep on startup failed: %s", exc)
 
 
 async def _run_distillation_worker(_pool: Any) -> None:
@@ -472,7 +594,13 @@ def register_lifespan_hooks() -> None:
     )
     lifecycle.register_lifespan_worker("persephone archival worker", _persephone_archival_worker)
     lifecycle.register_lifespan_worker("audit_sealer_worker", _audit_sealer_worker, honor_worker_enabled=True)
+    lifecycle.register_lifespan_worker(
+        "federation journal compaction worker", _federation_journal_compaction_worker, honor_worker_enabled=True
+    )
     lifecycle.register_lifespan_worker("morpheus queued runs", _morpheus_queue_worker)
+    lifecycle.register_lifespan_worker("retention_worker", _retention_worker, honor_worker_enabled=True)
+    lifecycle.register_lifespan_worker("source intake worker", _source_intake_worker)
+    lifecycle.register_lifespan_worker("pinakes scheduler", _pinakes_scheduler_worker)
     lifecycle.register_lifespan_worker("webhook retry repair worker", _webhook_repair_worker)
     lifecycle.register_lifespan_worker("webhook delivery recovery worker", _webhook_delivery_worker)
     lifecycle.register_lifespan_worker("federation sync worker", _federation_sync_worker)
@@ -482,4 +610,5 @@ def register_lifespan_hooks() -> None:
     lifecycle.register_post_db_startup_hook(
         "PANTHEON routing audit NATS consumer", _pantheon_routing_audit_post_db_hook
     )
+    lifecycle.register_post_db_startup_hook("export snapshot sweep", _export_snapshot_sweep_on_startup)
     _registered = True

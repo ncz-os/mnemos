@@ -41,26 +41,16 @@ backends (Db2 ↔ Postgres ↔ Oracle ↔ SQLite).
 PDF/DOCX/PPTX/HTML into clean structured Markdown with layout + table fidelity. Pipe that into
 mnemos and your agent can semantically recall your document corpus.
 
-`mif-tools/docling_ingest.py` (included) does exactly this: **document → Docling → chunks →
-mnemos** (Db2-backed, embedded, searchable).
+Install the Docling extra in your MNEMOS environment, then run the packaged
+importer to convert a directory and send its chunks to the API.
 
 ```bash
-pip install docling requests
-# ingest a file or a whole directory of docs:
-python mif-tools/docling_ingest.py ./whitepapers/ \
-    --mnemos-url http://localhost:5002 \
-    --category reference --source-tag whitepapers
+python -m mnemos.tools.docling_import --source ./whitepapers --recursive \
+    --endpoint http://localhost:5002 --category reference --tags whitepapers
 ```
 
-What it does:
-- Docling converts each document → Markdown (headings, tables, lists preserved).
-- Splits on headings into recall-sized chunks (keeps section context in each).
-- `POST`s chunks to mnemos `/v1/memories/bulk` → embedded on CPU → stored in Db2.
-- Then any agent (see [`AGENTS.md`](AGENTS.md)) can `search_memory` across the corpus.
-
-For a *portable* pipeline, emit MIF instead of posting directly (`--emit-mif out.mif.jsonld`)
-and `mnemos mif import` it — same result, but the intermediate is a vendor-neutral bundle you
-can inspect, store, or share.
+For a portable bundle, add `--emit-mif ./whitepapers-bundle` and import it
+with `mnemos import ./whitepapers-bundle --from mif --endpoint http://localhost:5002`.
 
 > Docling handles the *document→structure* problem; MIF handles the *structure→portable-memory*
 > contract; Db2 CE handles *durable vector storage + recall*. Each layer is swappable and open.

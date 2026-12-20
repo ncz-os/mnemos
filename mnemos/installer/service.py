@@ -7,7 +7,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .audit_default import preserved_env_lines
 from .wizard import Config
+
+#: The systemd EnvironmentFile and unit the installer manages.
+SYSTEMD_ENV_PATH = "/etc/mnemos/mnemos.env"
+SYSTEMD_UNIT_PATH = "/etc/systemd/system/mnemos.service"
+SYSTEM_CONFIG_PATH = "/etc/mnemos/config.toml"
 
 
 def _run(cmd: list[str], timeout: int = 30) -> tuple[int, str, str]:
@@ -51,6 +57,28 @@ def create_service_user(username: str) -> bool:
     return True
 
 
+def _read_existing_audit_lines(env_path: str) -> list[str]:
+    """Audit lines of the env file about to be rewritten (empty if none).
+
+    A rewrite must not drop the chain mode or signing key of an earlier
+    run. When the file exists but cannot be read, raise: the caller
+    refuses to rewrite rather than lose them.
+    """
+    try:
+        with open(env_path, encoding="utf-8") as fh:
+            return preserved_env_lines(fh.read())
+    except FileNotFoundError:
+        return []
+    except OSError:
+        pass
+    rc, out, _ = _run(["sudo", "cat", env_path])
+    if rc != 0:
+        if _run(["sudo", "test", "-e", env_path])[0] != 0:
+            return []
+        raise RuntimeError(f"cannot read existing {env_path} to preserve its audit settings")
+    return preserved_env_lines(out)
+
+
 def _write_env_file(config: Config, env_path: str) -> bool:
     """Write environment variables to /etc/mnemos/mnemos.env."""
     env_dir = Path(env_path).parent
@@ -91,6 +119,14 @@ def _write_env_file(config: Config, env_path: str) -> bool:
         ])
         for provider, key in config.graeae_providers.items():
             lines.append(f"{provider.upper()}_API_KEY={key}")
+        if config.audit_chain:
+            lines.append(f"MNEMOS_AUDIT_CHAIN={config.audit_chain}")
+        if config.audit_root_privkey:
+            lines.append(f"MNEMOS_AUDIT_ROOT_PRIVKEY={config.audit_root_privkey}")
+        if config.session_secret:
+            lines.append(f"MNEMOS_SESSION_SECRET={config.session_secret}")
+        if not (config.audit_chain or config.audit_root_privkey):
+            lines.extend(_read_existing_audit_lines(env_path))
 
         import tempfile
         _tmp = None
@@ -133,12 +169,18 @@ def _write_env_file(config: Config, env_path: str) -> bool:
         return False
 
 
-def install_systemd(config: Config, repo_path: str) -> bool:
+def install_systemd(
+    config: Config,
+    repo_path: str,
+    *,
+    env_path: str | None = None,
+    service_path: str | None = None,
+) -> bool:
     """Write systemd unit file and environment file. Return True on success."""
+    env_path = env_path or SYSTEMD_ENV_PATH
+    service_path = service_path or SYSTEMD_UNIT_PATH
     repo = Path(repo_path)
     venv_mnemos = repo / "venv" / "bin" / "mnemos"
-    service_path = "/etc/systemd/system/mnemos.service"
-    env_path = "/etc/mnemos/mnemos.env"
 
     print("[service] Installing systemd service...")
 
@@ -146,6 +188,7 @@ def install_systemd(config: Config, repo_path: str) -> bool:
     if not _write_env_file(config, env_path):
         return False
 
+    host = "0.0.0.0" if config.auth_enabled else "127.0.0.1"
     unit_content = f"""[Unit]
 Description=MNEMOS Memory System API
 Documentation=https://github.com/mnemos-os/mnemos
@@ -158,7 +201,7 @@ User={config.service_user}
 Group={config.service_user}
 WorkingDirectory={repo_path}
 EnvironmentFile={env_path}
-ExecStart={venv_mnemos} serve --profile ${{MNEMOS_PROFILE}}
+ExecStart={venv_mnemos} serve --profile ${{MNEMOS_PROFILE}} --host {host} --port {config.listen_port}
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
@@ -247,8 +290,11 @@ def install_launchd(config: Config, repo_path: str) -> bool:
 
     # Write env file with restrictive permissions
     try:
-        fd = os.open(str(env_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        if any("\n" in str(v) or "\r" in str(v) for v in env_vars.values()):
+            raise ValueError("Expected single-line environment values")
+        fd = os.open(str(env_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as fh:
+            os.fchmod(fh.fileno(), 0o600)
             fh.write("# MNEMOS environment — managed by installer\n")
             for k, v in env_vars.items():
                 fh.write(f"{k}={v}\n")
@@ -257,10 +303,32 @@ def install_launchd(config: Config, repo_path: str) -> bool:
         print(f"[service] ERROR writing env file: {exc}", file=sys.stderr)
         return False
 
+    # Read literal KEY=value pairs before importing application settings.
+    launcher = """
+import os, sys
+with open(os.environ["MNEMOS_ENV_FILE"], encoding="utf-8") as stream:
+    for line in stream:
+        if line.strip() and not line.startswith("#"):
+            key, value = line.rstrip("\\n").split("=", 1)
+            os.environ[key] = value
+os.execv(sys.argv[1], sys.argv[1:])
+"""
     # Build plist using plistlib (properly escapes all values)
     plist_data = {
         "Label": "ai.mnemos",
-        "ProgramArguments": [venv_python, "-m", "mnemos.api.main"],
+        "ProgramArguments": [
+            venv_python,
+            "-c",
+            launcher,
+            str(repo / "venv/bin/mnemos"),
+            "serve",
+            "--profile",
+            config.profile,
+            "--host",
+            "0.0.0.0" if config.auth_enabled else "127.0.0.1",
+            "--port",
+            str(config.listen_port),
+        ],
         "WorkingDirectory": repo_path,
         # Only non-secret env vars in plist; secrets in env_file
         "EnvironmentVariables": {

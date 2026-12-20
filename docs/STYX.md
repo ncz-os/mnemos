@@ -1,291 +1,413 @@
-# STYX — daily encrypted MNEMOS backup, off-fleet
+# STYX — encrypted per-host backup of MNEMOS data
 
-STYX is mnemos-core's fail-safe backup feature: once a day, per host, it exports
-that host's own MNEMOS store, encrypts it, uploads it to a destination of
-your choice, and prunes old copies to a grandfather-father-son retention
-schedule. It exists because the fleet's previous generic NFS backup job
-failed *silently* for five weeks — STYX is built so a failure is loud
-instead: it exits non-zero on any failed integrity gate and never reports a
-partial success (see `mnemos/tools/styx/__main__.py`'s module docstring).
+STYX is a backup tool that ships with `mnemos-core`. On each host it exports
+that host's own MNEMOS store, encrypts the export, uploads it to a destination
+the operator configures, and prunes older artifacts on a
+grandfather-father-son schedule. A run exits non-zero on any failed check and
+never reports a partial success.
 
-Code: `mnemos/tools/styx/` (`config.py`, `crypto.py`, `destination.py`,
-`drive.py`, `errors.py`, `retention.py`, `runner.py`, `source.py`). Deploy
-assets: `deploy/styx/{mnemos-styx.service,mnemos-styx.timer,styx.env.example}`.
-CI-green (unit-tested with mocked destinations/age/retention fakes —
-`tests/test_styx_*.py`), and **proven end-to-end in production** on the
-fleet's authoritative Oracle-backed instance against both the `r2`
-and `rclone` destinations with a real, complete 18,651-record export — see
-"Status as of 2026-09-18" below.
+This page is the single entry point for STYX. It covers:
 
-## Design, in short
+- [Install](#install)
+- [The age keypair](#the-age-keypair)
+- [Configure a destination](#configure-a-destination)
+- [Choose a source mode](#choose-a-source-mode)
+- [Schedule it with systemd](#schedule-it-with-systemd)
+- [Run it by hand](#run-it-by-hand)
+- [What a run checks](#what-a-run-checks)
+- [Verify a destination](#verify-a-destination)
+- [Restore](#restore)
+- [Alerting](#alerting)
+- [Running two destinations from one host](#running-two-destinations-from-one-host)
 
-- **Per-host, not centralized.** Each host runs its own STYX against its own
-  local store. A single centralized puller was explicitly rejected — it has
-  the same failure shape as a past incident where one central job failed
-  silently and nobody caught it for weeks. Per-host means one broken host
-  loses one host's backups, not the fleet's.
-- **Asymmetric encryption (`age`).** The bundle is encrypted to a public
-  `age1...` recipient. The private identity that can decrypt it is generated
-  **offline, by a human, off the fleet** — STYX's own config validation
-  (`mnemos/tools/styx/config.py::StyxConfig.__post_init__`) refuses to start
-  if handed a private `AGE-SECRET-KEY-1...` value where a recipient is
-  expected. This is deliberate: a total fleet loss must not also take away
-  the ability to read the backups.
-- **Whole-bundle encryption**, not per-field.
-- **Grandfather-father-son retention**: 14 daily / 8 weekly / 12 monthly
-  (`DEFAULT_RETAIN_*` in `config.py`).
-- **Success is gated on all of**: record floor met, non-empty archive, an
-  `age` header present in the ciphertext, size floor met, AND a post-upload
-  re-read from the destination confirming the uploaded object's size+digest
-  match before any pruning happens. Only then does the receipt report `ok`.
-  Every destination (Drive, R2, rclone) implements this re-read honestly —
-  see `mnemos/tools/styx/destination.py`'s module docstring for why each one
-  can.
+Code: `mnemos/tools/styx/` — `config.py`, `crypto.py`, `destination.py`,
+`drive.py`, `errors.py`, `retention.py`, `runner.py`, `source.py`,
+`__main__.py`. Deploy assets: `deploy/styx/` —
+`styx.env.example`, `mnemos-styx.service`, `mnemos-styx.timer`,
+`mnemos-styx-alert@.service`. There is also a short deployment note in
+`deploy/styx/README.md`.
 
-## Choosing a destination
+STYX is part of the base `mnemos-core` distribution; it is not an optional
+extra. The enterprise container image includes it. Its Python dependencies
+(`pyrage` for encryption, `boto3` for the R2 destination, the Google client
+libraries for the Drive destinations) are resolved at call time and report a
+clear error when missing.
 
-`MNEMOS_STYX_DESTINATION` selects one of three, each with its own
-`mnemos/tools/styx/` module. Pick whichever matches your actual setup —
-none is "more correct" than another, the tradeoff is setup ceremony vs.
-credential isolation:
+## Install
 
-| Destination | `MNEMOS_STYX_DESTINATION` | Setup | Good fit |
-|---|---|---|---|
-| Cloudflare R2 | `r2` | One scoped API token + one bucket, no OAuth | You already use Cloudflare (see prerequisite 2a) — the lowest-ceremony option |
-| Personal Google Drive via rclone | `rclone` | `rclone config`, once, interactively | You want a plain personal Drive account and don't want this process to ever hold a Drive credential at all |
-| Google Drive, GCP service account | `gdrive-service-account` (default) | GCP Console: enable API, create service account, download key, share a folder | You want a fully independent per-host identity with IAM-manageable revocation, e.g. for a business/managed Google Workspace deployment |
+STYX ships with `mnemos-core`, so a host that already runs `mnemos serve`
+has the code. Two things still have to be provided per host:
 
-The default is `gdrive-service-account` so an already-deployed host's config
-keeps working unchanged if you don't set `MNEMOS_STYX_DESTINATION` at all.
+1. The Python interpreter that runs STYX must be able to import `mnemos`.
+   The shipped unit calls `/opt/mnemos/venv/bin/python -m mnemos.tools.styx
+   backup`; change `ExecStart` if the install lives elsewhere.
+2. The `rclone` binary, only when `MNEMOS_STYX_DESTINATION=rclone`. Get it
+   from your distribution package or from <https://rclone.org/install/>.
+   STYX reports a config error when the destination is `rclone` and the
+   binary is not on `PATH`.
 
-## Prerequisites — one or two things only a human can supply
+Copy the configuration template and the units:
 
-Every destination needs the `age` keypair (prerequisite 1). Which of the
-other two you also need depends on which destination you picked above.
-
-### 1. An `age` keypair, generated offline (needed for every destination)
-
+```bash
+install -m 0640 -o root -g mnemos deploy/styx/styx.env.example /etc/mnemos/styx.env
+$EDITOR /etc/mnemos/styx.env
+install -m 0644 deploy/styx/mnemos-styx.service \
+                  deploy/styx/mnemos-styx.timer \
+                  deploy/styx/mnemos-styx-alert@.service \
+                  /etc/systemd/system/
+systemctl daemon-reload
 ```
+
+The configuration file holds destination credentials, so keep it readable by
+the service user only (`chown root:mnemos`, `chmod 0640`). The age value in
+it is a public recipient and is not itself sensitive.
+
+## The age keypair
+
+STYX encrypts with `age` through `pyrage`. Only the **public** recipient is
+ever present on a host; the private identity is generated once, offline, and
+kept off any host that runs STYX.
+
+Generate a keypair on a machine that is not a MNEMOS host:
+
+```bash
 python -m mnemos.tools.styx keygen
 ```
 
-Run this **off the fleet**, ideally air-gapped. It prints:
-- a **private identity** (`AGE-SECRET-KEY-1...`) — store it in at least two
-  physically separate places the fleet cannot reach (a password manager not
-  synced to any fleet host, a printed copy in a safe, etc.). This is the
-  only thing that can ever decrypt a STYX backup. It must never be written
-  to a fleet host, a repo, or any destination.
-- a **public recipient** (`age1...`) — safe to commit, safe to deploy to
-  every host. This is the value that goes into every host's
-  `MNEMOS_STYX_AGE_RECIPIENT`.
+It prints two values:
 
-Run this once for the whole fleet (one keypair, deployed as the same public
-recipient everywhere) unless you have a specific reason to want per-host
-decryption boundaries.
+- `AGE-SECRET-KEY-1...` — the private identity. Store it in at least two
+  physically separate places. It is the only thing that can decrypt a STYX
+  artifact; without it the artifacts cannot be restored.
+- `age1...` — the public recipient. Set it as
+  `MNEMOS_STYX_AGE_RECIPIENT` in `styx.env` on every host.
 
-### 2a. Cloudflare R2 (for `MNEMOS_STYX_DESTINATION=r2`)
+Configuration validation refuses to start if
+`MNEMOS_STYX_AGE_RECIPIENT` is set to an `AGE-SECRET-KEY-1...` value or to
+anything that does not begin with `age1`
+(`mnemos/tools/styx/config.py`, `StyxConfig.__post_init__`).
 
-No OAuth flow at all — a scoped API token is the whole setup. In the
-Cloudflare dashboard:
+Check the round trip before trusting the pair:
 
-1. **R2 → Create bucket.** Give it a name dedicated to STYX backups, e.g.
-   `mnemos-styx-backups`. **Do not reuse a bucket that already serves
-   another purpose** (this fleet has an existing `ncz-apt` bucket for its
-   apt repo — that one is off-limits for STYX; a shared bucket makes it
-   easy for an unrelated cleanup of one purpose to prune the other).
-2. **R2 → Manage API tokens → Create API token.** Scope it to **Object
-   Read & Write** on the one bucket from step 1 only — not account-wide.
-   This gives you an access key id + secret access key pair.
-3. Note your **Cloudflare account id** (shown on the R2 overview page, or
-   in the dashboard URL) — this is `MNEMOS_STYX_R2_ACCOUNT_ID`.
-
-That's it — three values (`MNEMOS_STYX_R2_ACCOUNT_ID`,
-`MNEMOS_STYX_R2_BUCKET`, plus the access key id/secret pair) and you're
-done. No consent screen, no service-account JSON to distribute.
-
-### 2b. rclone remote (for `MNEMOS_STYX_DESTINATION=rclone`)
-
-rclone owns the entire OAuth flow and token storage for a personal Google
-Drive account — this process never sees, stores, or can leak that
-credential. One-time setup, on whichever host will actually run STYX (the
-consent flow needs a browser, so either run this on a machine with one and
-then copy `~/.config/rclone/rclone.conf` to the fleet host, or use
-`rclone authorize` for a headless flow):
-
-```
-rclone config
+```bash
+echo canary | age -e -r age1YOUR_RECIPIENT | age -d -i identity.txt
 ```
 
-Walk through: `n` (new remote) → name it (e.g. `gdrive-personal`) → storage
-type `drive` (Google Drive) → leave client id/secret blank to use rclone's
-own → scope `drive.file` if offered (same narrow-scope reasoning as the
-service-account path: it only ever sees what it created) → complete the
-browser consent flow when prompted → `n` to "configure as team drive" unless
-you actually want that.
+If that does not print `canary`, fix the keypair before scheduling anything.
 
-Then create a folder for backups in that Drive account (via the web UI or
-`rclone mkdir gdrive-personal:mnemos-backups`) and set
-`MNEMOS_STYX_RCLONE_REMOTE=gdrive-personal:mnemos-backups`.
+## Configure a destination
 
-### 2c. Google Cloud service-account credential (for `MNEMOS_STYX_DESTINATION=gdrive-service-account`, the default)
+`MNEMOS_STYX_DESTINATION` selects the upload target. Three values are
+accepted; the default is `gdrive-service-account`.
 
-STYX only supports service-account auth (`google.oauth2.service_account`,
-scope `drive.file` — see `mnemos/tools/styx/drive.py`), not an interactive
-OAuth2 consent flow. `drive.file` is deliberately narrow: it only grants
-access to files the service account itself created, not your whole Drive.
+| Destination | `MNEMOS_STYX_DESTINATION` | Required settings | One-time setup |
+|---|---|---|---|
+| Google Drive with a GCP service account | `gdrive-service-account` (default) | `MNEMOS_STYX_GDRIVE_FOLDER_ID`, `MNEMOS_STYX_GDRIVE_CREDENTIALS_JSON` | GCP project, Drive API enabled, service account key, folder shared with the service account |
+| Cloudflare R2 (S3-compatible) | `r2` | `MNEMOS_STYX_R2_ACCOUNT_ID`, `MNEMOS_STYX_R2_BUCKET`, `MNEMOS_STYX_R2_ACCESS_KEY_ID`, `MNEMOS_STYX_R2_SECRET_ACCESS_KEY`; optional `MNEMOS_STYX_R2_PREFIX` | R2 bucket plus a scoped API token |
+| An existing `rclone` remote | `rclone` | `MNEMOS_STYX_RCLONE_REMOTE` (for example `gdrive-personal:mnemos-backups`) | `rclone config`, run once |
 
-Steps (Google Cloud Console, one-time):
+`MNEMOS_STYX_GDRIVE_CREDENTIALS_JSON` accepts either the JSON document or a
+path to a file that contains it. Prefer the path form so the credential does
+not appear in `systemctl show` output.
 
-1. Create or pick a GCP project.
-2. **APIs & Services → Library** — enable the **Google Drive API**.
-3. **APIs & Services → Credentials → Create Credentials → Service account.**
-   Name it something like `mnemos-styx-backup`. No roles need to be granted
-   at the project/IAM level — Drive access is granted later via the folder
-   share, not IAM.
-4. Open the new service account → **Keys → Add key → Create new key → JSON.**
-   This downloads the credential file STYX needs
-   (`MNEMOS_STYX_GDRIVE_CREDENTIALS_JSON`). Treat it as a secret — it's a
-   long-lived bearer credential for that service account's Drive access.
-5. In Google Drive (your own account), create a folder to hold backups
-   (e.g. "MNEMOS STYX Backups"). Share that folder with the service
-   account's email address (`...@<project>.iam.gserviceaccount.com`, found
-   on the service account's detail page), Editor access.
-6. Get the folder's id from its URL
-   (`https://drive.google.com/drive/folders/<THIS PART>`) — this is
-   `MNEMOS_STYX_GDRIVE_FOLDER_ID`.
+### Google Drive with a service account
 
-A service account has no meaningful "My Drive" of its own, which is why the
-folder-share step is required rather than optional — an upload with no
-explicit destination folder is the silent-failure mode again, wearing a
-different hat (see `config.py`'s comment on `ENV_GDRIVE_FOLDER_ID`). This is
-real setup overhead compared to 2a/2b — reach for it specifically when you
-want an independently revocable, IAM-manageable per-host identity (e.g. a
-managed Google Workspace deployment), not by default.
+STYX uses service-account credentials with the `drive.file` scope
+(`mnemos/tools/styx/drive.py`, `DRIVE_SCOPES`). `drive.file` limits access to
+files the service account itself created.
 
-## Install (per host)
+1. Create or choose a GCP project and enable the Google Drive API.
+2. Create a service account and add a JSON key. No project-level IAM role is
+   needed; access is granted by sharing the folder.
+3. Create a folder in the target Drive and share it with the service
+   account's address with edit access.
+4. Copy the folder id from the folder URL into `MNEMOS_STYX_GDRIVE_FOLDER_ID`.
 
-1. Copy `deploy/styx/styx.env.example` to `/etc/mnemos/styx.env`
-   (`chown root:mnemos`, `chmod 0640`) and fill in:
-   - `MNEMOS_STYX_DESTINATION` — `r2`, `rclone`, or leave unset for the
-     default `gdrive-service-account`.
-   - The destination-specific values from whichever prerequisite (2a/2b/2c)
-     you completed above.
-   - `MNEMOS_STYX_AGE_RECIPIENT` — the `age1...` public recipient from
-     prerequisite 1.
-   - `MNEMOS_STYX_SOURCE_MODE` + the matching path/endpoint: `backend` +
-     `MNEMOS_STYX_SQLITE_PATH` for a SQLite host (cerberus/proteus/achilles);
-     `http` + `MNEMOS_STYX_HTTP_ENDPOINT=http://127.0.0.1:5002/v1/export` +
-     `MNEMOS_STYX_HTTP_TOKEN` for a pooled backend such as Oracle.
-   - Raise `MNEMOS_STYX_MIN_RECORDS` close to the real record count on the
-     authoritative host so a truncated export fails loud instead of
-     looking like a small-but-valid backup.
-2. Install the units:
-   ```
-   sudo cp deploy/styx/mnemos-styx.service deploy/styx/mnemos-styx.timer /etc/systemd/system/
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now mnemos-styx.timer
-   ```
-3. **First run: dry-run it.** Set `MNEMOS_STYX_DRY_RUN=1` in `styx.env`,
-   then `sudo systemctl start mnemos-styx.service && journalctl -u
-   mnemos-styx.service -f`. This exercises export + encrypt without touching
-   the destination or pruning anything. Once it reports `ok`, remove the
-   dry-run flag and run it for real once by hand before trusting the daily
-   timer: `sudo -u mnemos python -m mnemos.tools.styx backup`.
+A folder id is required, not defaulted: a service account has no useful
+"My Drive" of its own, so an upload with no explicit folder is a config
+error.
 
-## Operating it
+### Cloudflare R2
 
-- **Check what the destination holds for this host**: `python -m
-  mnemos.tools.styx verify` — lists what would be kept vs pruned under the
-  current retention settings without changing anything.
-- **Restore**: `age -d -i <identity-file> backup.mif.tar.gz.age | tar xzf -`
-  then import the resulting MIF bundle the normal way
-  according to its source mode. `backend` mode produces a MIF bundle for
-  `mnemos.portability.charon.import_bundle_to_backend`; `http` mode produces
-  an MPF envelope for `python -m mnemos.tools.memory_import json`. Use
-  `preserve_owner=true`/`--preserve-metadata` only for an authorized same-owner
-  administrative restore.
-- **Alerting**: `mnemos-styx.service`'s `OnFailure=status-email@%n.service`
-  is a placeholder — wire it to whatever this fleet actually uses for
-  alerting before relying on the timer unattended.
+1. Create a bucket dedicated to STYX backups. Do not point STYX at a bucket
+   that serves another purpose; a shared bucket makes it easy to prune the
+   wrong objects.
+2. Create an R2 API token scoped to object read and write on that one bucket.
+   Note the access key id and secret access key.
+3. Set `MNEMOS_STYX_R2_ACCOUNT_ID` to the Cloudflare account id and
+   `MNEMOS_STYX_R2_BUCKET` to the bucket name.
+4. Optionally set `MNEMOS_STYX_R2_PREFIX` to keep STYX artifacts under a key
+   prefix. Listing and pruning stay inside that prefix.
 
-## Running multiple destinations from one host
+STYX uploads each bundle with a single-part `PUT` and compares the returned
+object's `ETag` against the local MD5 of the artifact it sent
+(`CloudflareR2Destination` in `mnemos/tools/styx/destination.py`).
 
-STYX's own service/timer pair (above) assumes one destination per host, a
-native venv install, and `User=mnemos` reading the store directly. The
-authoritative instance runs `mnemos-api` as a container instead, and deliberately backs up to
-**both** `r2` and `rclone` in parallel rather than picking one — belt and
-suspenders for the fleet's single authoritative Oracle-backed instance. The
-pattern that took (two independent env files, two independent
-service/timer pairs, staggered so they don't contend for the same export):
+### rclone remote
 
-- `/etc/mnemos/styx-r2.env` and `/etc/mnemos/styx-rclone.env` — same keys as
-  `styx.env.example`, one file per destination, `root:root 0600`.
-- `mnemos-styx-r2.service` / `.timer` (02:40 UTC) and
-  `mnemos-styx-rclone.service` / `.timer` (03:10 UTC) — each `Type=oneshot`,
-  `EnvironmentFile=` pointing at its own env file, `Persistent=true`,
-  `RandomizedDelaySec=300`, `After=`/`Requisite=mnemos-api.service`.
-- Instead of a native `ExecStart`, each service runs STYX **inside the
-  running container**: `ExecStart=/usr/bin/podman exec -e VAR1 -e VAR2 ...
-  mnemos-api python3 -m mnemos.tools.styx backup` — every `MNEMOS_STYX_*`
-  variable the destination needs is named with a bare `-e VARNAME` (no
-  value), so `podman exec` forwards it from the unit's own
-  `EnvironmentFile=` into the container rather than needing it duplicated
-  in the quadlet's own `Environment=` lines.
-- For the `rclone` destination specifically, the container also needs
-  `rclone.conf` itself: the quadlet mounts
-  `/etc/mnemos/rclone.conf:/root/.config/rclone/rclone.conf:ro`
-  (`Volume=` line in `mnemos-api.container`) so the containerized `rclone`
-  binary can see the already-authorized remote without the OAuth token ever
-  being baked into the image.
+`rclone` owns the OAuth flow and token storage for the remote. STYX never
+reads that configuration itself; it shells out to the `rclone` binary with a
+fixed argument list.
 
-This is a per-host customization, not a repo-shipped template — build it
-from `styx.env.example` + the generic unit above, split per destination as
-shown, when a host needs more than one destination or runs its MNEMOS
-instance in a container.
+1. Run `rclone config` on a machine that has a browser (or use
+   `rclone authorize` for a headless flow) and create a remote.
+2. Copy `rclone.conf` to the host if you configured it elsewhere.
+3. Create a folder for the backups, for example
+   `rclone mkdir gdrive-personal:mnemos-backups`.
+4. Set `MNEMOS_STYX_RCLONE_REMOTE=gdrive-personal:mnemos-backups`.
 
-## Status as of 2026-09-18
+STYX reads the artifact back with `rclone lsjson --hash` and compares the
+remote md5 with the local one (`RcloneDestination` in the same module).
 
-STYX ships in every base `mnemos-core` install (`boto3`, `pyrage`, and
-pinned `rclone` binaries for amd64/arm64 are unconditional
-`mnemos-enterprise` image dependencies, not optional extras — the whole
-mnemos-charon repo, including STYX, was merged into mnemos-core as
-first-party code this date; docling ingestion is the one part that stayed
-optional). Its HTTP source consumes the API's paged streaming frames via
-the export route's keyset cursor, verifies the completion marker and
-declared record total, and materializes a restorable MPF envelope before
-encryption — an earlier version of this source miscounted NDJSON protocol
-frames as individual records, which looked like data truncation; that is
-fixed.
+## Choose a source mode
 
-**Proven end-to-end in production, not just CI-green.** On the
-fleet's authoritative Oracle-backed instance, STYX ran against real,
-complete data — 18,651 records, not a truncated test — to both `r2` and
-`rclone`/Google Drive simultaneously (see "Running multiple destinations
-from one host" above). Both destinations were independently verified
-outside STYX itself: R2 via direct S3 `ListObjects` (size + ETag matched),
-Drive via `rclone lsl` (size matched). Both destinations' retention logic
-correctly pruned earlier partial-test artifacts once the real backup
-landed. Daily timers are installed and armed on the authoritative instance:
-`mnemos-styx-r2.timer` (02:40 UTC) and `mnemos-styx-rclone.timer` (03:10
-UTC). The `age` keypair for the authoritative instance's backups was generated off-fleet per
-the design above; only the public recipient exists anywhere on the fleet.
+`MNEMOS_STYX_SOURCE_MODE` selects how the host's data is exported. Both modes
+export only the host's own store.
 
-**Not yet done**: cerberus/proteus/achilles (the SQLite-backed satellites)
-don't have their own STYX timers yet — only the authoritative instance
-is backed up on a schedule so far. `OnFailure=status-email@%n.service` in
-the generic unit is still a placeholder pending real alerting wiring.
-rclone's shared `client_id` deprecation (retiring during 2026) is a known,
-non-urgent follow-up — re-run the `rclone config` ceremony with a
-dedicated client id before then.
+| Value | Use it for | Settings |
+|---|---|---|
+| `backend` (default) | A host whose store is SQLite | `MNEMOS_STYX_SQLITE_PATH` — path to the store file |
+| `http` | A host running a pooled backend (Oracle, PostgreSQL, Db2, MySQL, MariaDB) | `MNEMOS_STYX_HTTP_ENDPOINT` — the host's own `/v1/export`; optional `MNEMOS_STYX_HTTP_TOKEN` |
 
-## Completion count and keyset-seam duplicates
+- **`backend`** opens the SQLite store in process and exports it through
+  `mnemos.portability.charon.export_bundle_from_backend` with the vault
+  namespace included. The export refuses to continue if the manifest reports
+  `vault_included: false`.
+- **`http`** streams this host's own export route. The endpoint must be
+  loopback (`127.0.0.1`, `::1`, or `localhost`); a non-loopback endpoint is
+  rejected unless `backup --allow-remote-http` is passed. The client requests
+  the streaming export, validates every page against the completion marker,
+  and writes a restorable MPF envelope before encryption.
 
-The streaming export's completion marker must equal either the unique record
-identity count or the received wire count, after every repeated identity has
-been proven byte-identical (a divergent repeat fails the backup). Deployed
-servers up to 7.0.5 count wire frames, seam repeats included; servers with the
-seam guard in `mnemos/domain/portability/stream.py` never repeat an identity.
-The STYX validator and `write_export` share one rule
-(`mnemos.tools.export_stream.completion_count_matches`) and both return the
-unique count, so the materialized envelope is checked against the same set.
-Production-host operations and manual recovery: `docs/DEPLOY_PYTHIA.md`.
+The endpoint is required to be loopback by default so that a mistyped
+address cannot turn a per-host backup into a pull of another instance. Set
+`MNEMOS_STYX_HTTP_TOKEN` to the local API token the export route requires.
+
+## Schedule it with systemd
+
+The shipped units are:
+
+| Unit | Role |
+|---|---|
+| `mnemos-styx.service` | `Type=oneshot`; runs `python -m mnemos.tools.styx backup` as `User=mnemos` with `EnvironmentFile=/etc/mnemos/styx.env` |
+| `mnemos-styx.timer` | `OnCalendar=*-*-* 02:40:00`, `Persistent=true`, `RandomizedDelaySec=600` |
+| `mnemos-styx-alert@.service` | Instanced unit fired by `OnFailure=` on the service |
+
+Enable the timer:
+
+```bash
+systemctl enable --now mnemos-styx.timer
+systemctl list-timers mnemos-styx.timer
+```
+
+The service unit already sets the hardening STYX relies on:
+`PrivateTmp=true`, `StateDirectory=styx` with mode `0700`,
+`RuntimeDirectory=styx`, `MNEMOS_STYX_WORK_DIR=/run/styx`,
+`MNEMOS_STYX_RECEIPT_DIR=/var/lib/styx`, `ProtectSystem=strict`,
+`ProtectHome=true`, `UMask=0077`, and `NoNewPrivileges=true`. The work
+directory holds the cleartext bundle between export and encryption, which is
+why it lives under `/run`.
+
+`Persistent=true` means a host that was powered off at the scheduled time
+runs one backup after it comes back instead of skipping the day.
+
+To change the schedule for one host, use a drop-in rather than editing the
+packaged unit:
+
+```bash
+systemctl edit mnemos-styx.timer
+```
+
+## Run it by hand
+
+The CLI is `python -m mnemos.tools.styx` with three subcommands:
+
+| Subcommand | What it does |
+|---|---|
+| `backup` | Runs one full backup (export, encrypt, upload, verify, prune) |
+| `keygen` | Prints a new age keypair |
+| `verify` | Lists the artifacts the destination holds for this host and shows what retention would keep and prune |
+
+Options:
+
+- `-v` / `--verbose` — debug-level logging.
+- `backup --keep-workdir` — leave the cleartext work directory in place.
+  It contains secrets; remove it once you are done.
+- `backup --allow-remote-http` — permit a non-loopback http source endpoint.
+
+Process exit codes are the interface the scheduler reads: `0` only for a
+fully verified backup (or a completed dry run), `1` for any failure. A `backup`
+prints its JSON receipt to standard output.
+
+A first run should be a dry run. In `styx.env` set `MNEMOS_STYX_DRY_RUN=1`;
+the run then exports and encrypts but never uploads or prunes. Check the
+journal, and when the receipt reports `ok`, remove the flag and run once by
+hand:
+
+```bash
+systemctl start mnemos-styx.service
+journalctl -u mnemos-styx.service -f
+```
+
+## What a run checks
+
+`run_backup` (`mnemos/tools/styx/runner.py`) performs these steps in order,
+and each gate must pass before the next step starts:
+
+1. The export produced at least `MNEMOS_STYX_MIN_RECORDS` records.
+2. The archive is not zero bytes.
+3. The encrypted artifact begins with the age header (`age-encryption.org/v1`).
+   This proves the artifact is ciphertext, not the cleartext bundle.
+4. The encrypted artifact is at least `MNEMOS_STYX_MIN_BYTES` bytes.
+5. After upload, a re-read of the destination reports a non-zero size equal
+   to the bytes sent, a digest is present, and the digest equals the local
+   MD5.
+
+Pruning runs only after gate 5 passes, so a failed run leaves the existing
+backup set untouched. Every run, successful or not, writes
+`styx-last-run.json` into `MNEMOS_STYX_RECEIPT_DIR` (or the work directory
+when that is unset). A failed receipt records `ok: false` and
+`error: backup_failed`.
+
+Setting `MNEMOS_STYX_MIN_RECORDS` close to the host's real record count is
+the check that catches a truncated export. An export that suddenly returns a
+handful of records instead of thousands is a broken export, and only the
+floor will fail it.
+
+### Retention
+
+Retention keeps the newest artifact in each of the most recent day, week, and
+month buckets (`mnemos/tools/styx/retention.py`, `plan_retention`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MNEMOS_STYX_RETAIN_DAILY` | 14 | Day buckets kept |
+| `MNEMOS_STYX_RETAIN_WEEKLY` | 8 | ISO-week buckets kept |
+| `MNEMOS_STYX_RETAIN_MONTHLY` | 12 | Month buckets kept |
+
+Bucketing by day, week, and month rather than counting files means several
+runs on one day still use one daily slot. Artifacts whose names carry no
+recognisable timestamp are always kept. Only objects named
+`mnemos-<host>-<timestamp>.mif.tar.gz.age` are counted and pruned.
+
+## Verify a destination
+
+`verify` reads the destination, plans retention with the configured limits,
+and prints a JSON object with `host_label`, `destination`, `total`,
+`would_keep`, and `would_prune`. It changes nothing. When the destination is
+Google Drive, the output keeps the top-level `folder_id` field.
+
+```bash
+python -m mnemos.tools.styx verify
+```
+
+It exits `1` and prints a message on standard error when it finds no
+artifacts for this host. A container deployment can run it inside the
+container with the same environment variables the service uses.
+`docs/DEPLOY_PYTHIA.md` has a worked example.
+
+## Restore
+
+A STYX artifact is an age file wrapping a gzipped tar. Create the destination
+with mode 700 so the decrypted tree is private, then decrypt and extract it:
+
+```bash
+install -d -m 700 restored
+age -d -i identity.txt mnemos-example-host-2026-12-01T020000.mif.tar.gz.age | tar xzf - -C ./restored
+find restored -maxdepth 2 -type f
+```
+
+A restore can contain vault data, so the destination directory must not be
+world-readable.
+
+What the archive contains depends on the source mode that produced it.
+
+- **`backend` mode** produces a MIF bundle: concept Markdown files grouped by
+  type plus a `mif-manifest.json` index. The manifest records
+  `vault_included` and `vault_redacted`. Import it with
+  `mnemos.portability.charon.import_bundle_to_backend`, which takes a backend
+  object and the extracted directory:
+
+  ```python
+  from mnemos.portability import charon
+
+  await charon.import_bundle_to_backend(backend, "./restored", preserve_ids=True)
+  ```
+
+  `preserve_ids=True` keeps the original ids. A re-import of the same bundle
+  skips rows that already exist instead of failing.
+
+- **`http` mode** produces `export.mpf.json`, an MPF envelope. Import it with
+  the standard portability tool:
+
+  ```bash
+  python -m mnemos.tools.memory_import json \
+    --file ./restored/export.mpf.json \
+    --preserve-metadata \
+    --endpoint http://mnemos-target:5002 \
+    --api-key "$MNEMOS_API_TOKEN"
+  ```
+
+  Replace `http://mnemos-target:5002` with the base URL of the instance you
+  are importing into. Keep it one shell word: if the URL contains characters
+  such as `&`, `<`, `>`, or `?`, wrap the whole value in single quotes
+  (`--endpoint 'https://...'`).
+
+  `--preserve-metadata` keeps ids, owners, namespaces, and timestamps, and
+  needs a root token.
+
+Do a restore drill against a non-production target before you need one in
+earnest. `docs/RESTORE-DRILL.md` is the runbook for importing an export into
+a target instance, checking counts, spot-checking records, and cleaning up
+test imports.
+
+## Alerting
+
+`mnemos-styx.service` declares `OnFailure=mnemos-styx-alert@%n.service`. The
+shipped `mnemos-styx-alert@.service` is a minimal unit: it writes one line to
+the system log with `logger -p daemon.err`. Wire it to the alerting the host
+already uses (mail, a webhook, a monitoring system) before you rely on the
+timer unattended. Replace its `ExecStart` and keep the `%i` instance name so
+the failing unit is named in the alert.
+
+Two other signals are available without changing the unit:
+
+- `systemctl list-timers mnemos-styx.timer` shows the last and next run.
+- The receipt file named in the previous section records whether the last run
+  succeeded and, on failure, that it failed.
+
+`mnemos-styx.service` also carries `After=mnemos-api.service` for hosts in
+`http` source mode. `After=` only orders startup; it does not start the API or
+prove it is ready. Ensure the API is running and healthy before the backup
+runs.
+
+## Running two destinations from one host
+
+The packaged service and timer assume one destination per host. To back up
+to two destinations from one host, run two independent pairs:
+
+- two environment files, for example `/etc/mnemos/styx-r2.env` and
+  `/etc/mnemos/styx-rclone.env`, each using the same keys as
+  `styx.env.example` with one `MNEMOS_STYX_DESTINATION` value;
+- two service and timer pairs with different `OnCalendar` times so the runs
+  do not overlap, each pointing `EnvironmentFile=` at its own file.
+
+If MNEMOS runs in a container on that host, the service can run STYX inside
+the container with `podman exec`. Pass each required variable as a bare
+`-e VARNAME` so the value comes from the unit's `EnvironmentFile=`. For the
+`rclone` destination, mount the host's `rclone.conf` into the container so
+the container's `rclone` binary can see the configured remote.
+
+`docs/DEPLOY_PYTHIA.md` documents a concrete two-destination layout and the
+one-shot `podman run` form used for a manual backup of a containerized
+instance.
+
+## Related pages
+
+- `deploy/styx/README.md` — short deployment note: key ceremony, install
+  commands, restore commands.
+- `docs/DEPLOY_PYTHIA.md` — container deployment notes, including STYX
+  recovery steps and per-destination timers.
+- `docs/RESTORE-DRILL.md` — import, validation, and cleanup procedure for
+  restoring an export into a target instance.
+- `docs/MEMORY_EXPORT_FORMAT.md` — MIF and MPF format reference.

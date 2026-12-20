@@ -46,11 +46,13 @@ from .dag import (
     tool_get_memory_version,
     tool_list_memory_versions,
     tool_log_memory,
+    tool_verify_memory_lineage,
 )
 from .deletions import (
     TOOLS as DELETION_TOOLS,
     tool_list_deletions,
 )
+from .intake import TOOLS as INTAKE_TOOLS
 from .kg import (
     TOOLS as KG_TOOLS,
     tool_delete_triple,
@@ -67,8 +69,30 @@ from .memory import (
     tool_get_memory,
     tool_get_stats,
     tool_list_memories,
+    tool_read_article,
     tool_search_memories,
     tool_update_memory,
+)
+from .pinakes import (
+    TOOLS as PINAKES_TOOLS,
+    tool_answer_question,
+    tool_attribute_source,
+    tool_get_concept,
+    tool_get_source_trust,
+    tool_list_articles,
+    tool_list_sources,
+    tool_read_records,
+    tool_export_agent_pack,
+    tool_import_agent_pack,
+    tool_search_articles,
+    tool_trace_lineage,
+)
+from .hive import (
+    TOOLS as HIVE_TOOLS,
+    hive_tools_enabled,
+    tool_hive_job_create,
+    tool_hive_job_get,
+    tool_hive_job_list,
 )
 from .models import (
     TOOLS as MODEL_TOOLS,
@@ -110,12 +134,15 @@ else:
 _DOMAIN_TOOLS: dict[str, dict[str, Any]] = {}
 for _domain_tools in (
     MEMORY_TOOLS,
+    PINAKES_TOOLS,
     KG_TOOLS,
     DAG_TOOLS,
     MODEL_TOOLS,
     GRAEAE_TOOLS,
     DELETION_TOOLS,
+    INTAKE_TOOLS,
     KRONOS_TOOLS,
+    HIVE_TOOLS,
 ):
     _DOMAIN_TOOLS.update(_domain_tools)
 
@@ -126,6 +153,18 @@ _TOOL_ORDER = [
     "create_memory",
     "delete_memory",
     "list_memories",
+    "read_article",
+    "list_articles",
+    "search_articles",
+    "get_concept",
+    "trace_lineage",
+    "list_sources",
+    "answer_question",
+    "read_records",
+    "export_agent_pack",
+    "import_agent_pack",
+    "get_source_trust",
+    "attribute_source",
     "get_stats",
     "kg_create_triple",
     "kg_search",
@@ -139,12 +178,18 @@ _TOOL_ORDER = [
     "checkout_memory",
     "list_memory_versions",
     "get_memory_version",
+    "verify_memory_lineage",
     "recommend_model",
     "pantheon_list_models",
     "pantheon_route_explain",
     "graeae_consult",
     "graeae_get_consultation",
     "list_deletions",
+    "intake_list_sources",
+    "intake_get_source",
+    "intake_pull_source",
+    "intake_register_source",
+    "intake_unregister_source",
     "kronos_anomalies",
     "kronos_forecast",
 ]
@@ -169,6 +214,12 @@ def _filter_unavailable_tools(order: list[str]) -> list[str]:
 
 _TOOL_ORDER = _filter_unavailable_tools(_TOOL_ORDER)
 
+# Opt-in Hive job tools (MNEMOS_MCP_HIVE_TOOLS). Kept out of the canonical
+# _TOOL_ORDER literal: they are listed only on deployments that enable them.
+_HIVE_TOOL_ORDER = ["hive_job_list", "hive_job_get", "hive_job_create"]
+if hive_tools_enabled():
+    _TOOL_ORDER = [*_TOOL_ORDER, *_HIVE_TOOL_ORDER]
+
 _WRITE_TOOLS = {
     "update_memory",
     "create_memory",
@@ -181,6 +232,11 @@ _WRITE_TOOLS = {
     "checkout_memory",
     "log_memory",
     "graeae_consult",
+    "import_agent_pack",
+    "intake_register_source",
+    "intake_unregister_source",
+    "intake_pull_source",
+    "hive_job_create",
 }
 # NOTE: ``diff_memory_commits`` is deliberately NOT a write tool. Its
 # handler only reads two commit rows (``fetch_diff_commit_pair`` is two
@@ -222,8 +278,18 @@ async def execute_tool(
     ``user`` is provided when an MCP transport authenticated the caller;
     tools that branch on ``user is None`` must fall back to REST-loopback
     only when transport context is unauthenticated.
+
+    The principal is snapshotted here, once, and that snapshot is what the
+    tool receives: the caller's ``UserContext`` is mutable and is shared
+    across a request, so a mutation landing after admission (role, tenant,
+    or user id) would otherwise run the tool under a wider identity than
+    the one the audit record and rate-limit bucket were keyed on.
     """
+    from dataclasses import replace as _dataclass_replace
+
     audit_parameters = parameters if isinstance(parameters, dict) else {}
+    if user is not None:
+        user = _dataclass_replace(user, group_ids=list(user.group_ids))
     context_caller_id = current_mcp_backend_user_id()
     caller_id = user.user_id if user is not None else context_caller_id
     caller_role = user.role if user is not None else current_mcp_backend_role()

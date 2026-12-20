@@ -12,7 +12,7 @@ Scope (Phase 1):
 - vectors: MOCK, not real embeddings. We generate deterministic random
   float vectors of the configured embedding dim, mirroring the
   ``random.Random(0)`` seeding pattern already used in
-  ``scripts/embed_throughput_bench.py``.
+  ``scripts/archive/embed_throughput_bench.py``.
 - runtime budget: ~30 minutes for the full 2 x 3 = 6 matrix.
 
 Architectural note (not a benchmark artifact):
@@ -55,6 +55,7 @@ fresh artifact pair on every run):
 from __future__ import annotations
 
 import argparse
+from array import array
 import asyncio
 import datetime
 import json
@@ -97,6 +98,37 @@ def _parse_int_list(raw: str, name: str) -> list[int]:
         if out[-1] < 1:
             raise SystemExit(f"FATAL: --{name} values must be >= 1, got {out[-1]}")
     return out
+
+
+class _PackedRecords:
+    """Deterministic mock records with vectors packed as float32; built per index on access."""
+
+    def __init__(self, corpus_size: int, rid: str, dim: int) -> None:
+        self._n = corpus_size
+        self._rid = rid
+        self._dim = dim
+        rng = random.Random(corpus_size)
+        self._vec = array("f")
+        for _ in range(corpus_size):
+            self._vec.extend(rng.random() for _ in range(dim))
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(self._n))]
+        if i < 0:
+            i += self._n
+        if not 0 <= i < self._n:
+            raise IndexError(i)
+        return {
+            "memory_id": f"b_{self._rid}_{i:08d}",
+            "content": f"bench memory {i} for corpus={self._n}",
+            "category": "bench",
+            "subcategory": "phase1",
+            "embedding": self._vec[i * self._dim : (i + 1) * self._dim].tolist(),
+        }
 
 
 def _mock_embedding(rng: random.Random, dim: int) -> list[float]:
@@ -177,18 +209,10 @@ async def _run_one(
         # Deterministic per-corpus seed: corpus_size itself is enough to keep
         # the mock vector stream stable across runs of the same cell, mirroring
         # the random.Random(0) seeding convention already in this repo.
-        rng = random.Random(corpus_size)
-        records: list[dict[str, Any]] = []
-        for i in range(corpus_size):
-            records.append(
-                {
-                    "memory_id": f"b_{rid}_{i:08d}",
-                    "content": f"bench memory {i} for corpus={corpus_size}",
-                    "category": "bench",
-                    "subcategory": "phase1",
-                    "embedding": _mock_embedding(rng, embedding_dim),
-                }
-            )
+        # Vectors are generated up front (outside the timed region) but stored as
+        # packed float32 arrays: a list of Python floats needs about 32 bytes per
+        # value and exhausts the host at 1M records of 768 dimensions.
+        records = _PackedRecords(corpus_size, rid, embedding_dim)
 
         now = datetime.datetime.now(datetime.timezone.utc)
         insert_kwargs = {

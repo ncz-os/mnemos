@@ -26,7 +26,7 @@ def auth(monkeypatch):
         cache_ttl_seconds=30,
         touch_interval_seconds=60,
     )
-    monkeypatch.setattr(config, "get_settings", lambda: SimpleNamespace(auth=settings))
+    monkeypatch.setattr(config, "get_settings", lambda: SimpleNamespace(auth=settings, server=SimpleNamespace()))
     for name in (
         "_auth_enabled",
         "_default_namespace",

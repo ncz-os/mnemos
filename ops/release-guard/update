@@ -7,8 +7,15 @@
 ref="$1"; old="$2"; new="$3"
 zero=0000000000000000000000000000000000000000
 MASTER=refs/heads/master
+# Only tags at or above `git config releaseguard.minTag` are enforced (older lines predate the single line).
+MIN=$(git config --get releaseguard.minTag 2>/dev/null || true)
+enforced() {
+  [ -z "$MIN" ] && return 0
+  [ "$(printf '%s\n%s\n' "$MIN" "$1" | sort -V | head -1)" = "$MIN" ]
+}
 case "$ref" in
   refs/tags/v[0-9]*)
+    enforced "${ref#refs/tags/}" || exit 0
     [ "$old" != "$zero" ] && { echo "release-guard: tag ${ref#refs/tags/} already exists; tags are immutable" >&2; exit 1; }
     [ "$new" = "$zero" ] && { echo "release-guard: deleting release tags is not allowed" >&2; exit 1; }
     tgt=$(git rev-parse "$new^{commit}") || exit 1
@@ -23,6 +30,7 @@ case "$ref" in
     fi
     missing=""
     for t in $(git for-each-ref --format='%(refname)' 'refs/tags/v[0-9]*'); do
+      enforced "${t#refs/tags/}" || continue
       c=$(git rev-parse "$t^{commit}" 2>/dev/null) || continue
       git merge-base --is-ancestor "$c" "$new" || missing="$missing ${t#refs/tags/}"
     done

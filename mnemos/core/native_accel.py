@@ -7,6 +7,39 @@ from logging import Logger
 from types import ModuleType
 
 
+_FALLBACK_WARNINGS_EMITTED: set[tuple[str, str, int]] = set()
+
+
+def log_hot_rs_fallback(
+    logger: Logger,
+    component: str,
+    operation: str,
+    native: object,
+) -> None:
+    """Log a native accelerator fallback once per site and accelerator object.
+
+    Call this from inside the ``except`` block so ``exc_info=True`` records
+    the active exception. The first failure logs at warning level; later
+    failures for the same accelerator and operation log at debug.
+    """
+    key = (component, operation, id(native))
+    if key not in _FALLBACK_WARNINGS_EMITTED:
+        _FALLBACK_WARNINGS_EMITTED.add(key)
+        logger.warning(
+            "%s native accelerator failed in %s; falling back to pure-Python implementation",
+            component,
+            operation,
+            exc_info=True,
+        )
+        return
+    logger.debug(
+        "%s native accelerator failed in %s; using pure-Python fallback",
+        component,
+        operation,
+        exc_info=True,
+    )
+
+
 def load_hot_rs(logger: Logger, component: str) -> ModuleType | None:
     """Load the opt-in Rust accelerator under either supported module name.
 

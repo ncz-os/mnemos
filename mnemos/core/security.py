@@ -43,6 +43,11 @@ def is_root(user: UserContext) -> bool:
     return user.role == "root"
 
 
+def should_frame_data(*, caller_is_root: bool, operational: bool = False) -> bool:
+    """Frame reads unless a root caller explicitly requests operational output."""
+    return not (caller_is_root and operational)
+
+
 def scope_owner(user: UserContext, override: Optional[str]) -> str:
     if override and override != user.user_id:
         if not is_root(user):

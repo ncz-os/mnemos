@@ -92,7 +92,6 @@ ALTER TABLE memories ALTER COLUMN permission_mode SET NOT NULL;
 -- ---------------------------------------------------------------------------
 -- 6. Indexes on memories
 -- ---------------------------------------------------------------------------
-CREATE INDEX IF NOT EXISTS idx_memories_owner_id  ON memories(owner_id);
 CREATE INDEX IF NOT EXISTS idx_memories_namespace ON memories(namespace);
 CREATE INDEX IF NOT EXISTS idx_memories_group_id  ON memories(group_id) WHERE group_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_memories_owner_cat ON memories(owner_id, category);

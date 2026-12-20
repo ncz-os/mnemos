@@ -44,8 +44,8 @@ sys.stdout = sys.stderr
 import httpx  # noqa: E402
 import mcp.types as types  # noqa: E402
 from mnemos.core.config import get_settings  # noqa: E402
+from mnemos.mcp._sdk_compat import build_tool_server  # noqa: E402
 from mnemos.mcp.tools._runtime import _safe_path_segment, _safe_path_value  # noqa: E402
-from mcp.server import Server  # noqa: E402
 from mcp.server.stdio import stdio_server  # noqa: E402
 
 logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
@@ -71,8 +71,6 @@ if WING_AXIS not in ("owner_id", "namespace"):
 # #181: removed `TUNNEL_PREDICATE_PREFIX = "tunnel:"` — defined
 # but never referenced. The MemPalace tunnel projection uses the
 # literal "tunnel:" prefix inline where needed.
-
-server = Server("knossos")
 
 
 # ─── HTTP helpers ───────────────────────────────────────────────────────────
@@ -587,7 +585,6 @@ TOOLS: Dict[str, Dict[str, Any]] = {
 # ─── MCP server wiring ──────────────────────────────────────────────────────
 
 
-@server.list_tools()
 async def list_tools() -> List[types.Tool]:
     return [
         types.Tool(
@@ -599,7 +596,6 @@ async def list_tools() -> List[types.Tool]:
     ]
 
 
-@server.call_tool()
 async def call_tool(name: str, arguments: Dict[str, Any]) -> List[types.TextContent]:
     spec = TOOLS.get(name)
     if spec is None:
@@ -620,6 +616,17 @@ async def call_tool(name: str, arguments: Dict[str, Any]) -> List[types.TextCont
         logger.exception("tool %s failed", name)
         result = {"error": "exception", "type": type(e).__name__, "message": str(e)}
     return [types.TextContent(type="text", text=json.dumps(result))]
+
+
+# Wired through build_tool_server so the module imports cleanly on both
+# mcp 1.x and mcp 2.x (mcp 2.x removed the Server.list_tools()/call_tool()
+# convenience decorators). The server object is created here, after the
+# handlers above are defined.
+server = build_tool_server(
+    "knossos",
+    list_tools=list_tools,
+    call_tool=call_tool,
+)
 
 
 async def main() -> None:

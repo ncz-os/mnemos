@@ -17,7 +17,7 @@ There are two ways to deploy: **pre-built container images** (turnkey) or
 
 | Image | Contains | Arch | Pull |
 |---|---|---|---|
-| `ghcr.io/ncz-os/mnemos-enterprise` | **Everything**: core (including CHARON/STYX) + GRAEAE + PANTHEON + KNEMON in one API process, plus rclone and the Oracle / MySQL / MariaDB / Db2 drivers | `amd64` + `arm64` (Db2 driver on the amd64 layer only) | `docker pull ghcr.io/ncz-os/mnemos-enterprise:7.3.4` |
+| `ghcr.io/ncz-os/mnemos-enterprise` | **Everything**: core (including CHARON/STYX) + GRAEAE + PANTHEON + KNEMON in one API process, plus rclone and the Oracle / MySQL / MariaDB / Db2 drivers | `amd64` + `arm64` (Db2 driver on the amd64 layer only) | `docker pull ghcr.io/ncz-os/mnemos-enterprise:8.0.0` |
 
 The build is still OCI-layered internally -- `Dockerfile.core` and
 `Dockerfile.everything` are separate BuildKit Bake targets built `FROM` one
@@ -42,7 +42,7 @@ removed from the registry; `ghcr.io/ncz-os/mnemos-enterprise` is the only image.
 ### Run the everything image (SQLite, zero config)
 
 ```bash
-docker run --rm -p 5002:5002 -v mnemos-data:/data ghcr.io/ncz-os/mnemos-enterprise:7.3.4
+docker run --rm -p 5002:5002 -v mnemos-data:/data ghcr.io/ncz-os/mnemos-enterprise:8.0.0
 # → http://localhost:5002/health
 ```
 
@@ -54,12 +54,12 @@ The backend is chosen by `MNEMOS_DATABASE_DSN` at runtime — no rebuild:
 # PostgreSQL + pgvector
 docker run -p 5002:5002 \
   -e MNEMOS_DATABASE_DSN='postgres://user:pass@host:5432/mnemos' \
-  ghcr.io/ncz-os/mnemos-enterprise:7.3.4
+  ghcr.io/ncz-os/mnemos-enterprise:8.0.0
 
 # Oracle Database 26ai (thin mode — no extra driver install needed)
 docker run -p 5002:5002 \
   -e MNEMOS_DATABASE_DSN='oracle://MNEMOS:pass@host:1521/ORCLPDB1' \
-  ghcr.io/ncz-os/mnemos-enterprise:7.3.4
+  ghcr.io/ncz-os/mnemos-enterprise:8.0.0
 
 # IBM Db2 — amd64 layer only (the ibm_db driver has no arm64 wheel)
 docker run -p 5002:5002 \
@@ -101,6 +101,42 @@ Create a user with `POST /admin/users` and `{"id":"dashboard","display_name":"Da
 Monitor credentials have aggregate status access only. They cannot use MCP
 tools or memory access. The legacy `operator` role remains accepted for
 existing users and API keys; its HTTP route permissions remain unchanged.
+
+### Optional signed agent identities
+
+Signed agent authentication is off by default. To enable it, set
+`MNEMOS_AGENT_IDENTITY_ENABLED=true` on the MNEMOS API process and choose a
+deployment-specific `MNEMOS_AGENT_AUDIENCE` (the default is `mnemos`). Keep
+the audience value the same on the server and each signer. A signed request
+uses an enrolled Ed25519 public key, a timestamp, a unique nonce, and a
+signature over the method, decoded path, canonical query, body hash, and
+audience. The private key stays on the agent host.
+
+Use a bearer-authenticated root account to manage identities through the
+admin API. `POST /admin/agents` enrolls an identity; `GET /admin/agents`
+lists identities for a principal; `PUT /admin/agents/{agent_id}` rotates its
+key; and `DELETE /admin/agents/{agent_id}` revokes it. Enrollment and rotation
+require a proof signed by the corresponding private key. Follow the request
+schemas in the OpenAPI document for the wire fields. A signed agent, even one
+acting as root, cannot call these credential-management routes.
+
+An identity acts as its enrolled principal, with optional `read`, `write`,
+`delete`, and `admin` scopes narrowing that principal's rights. Start with
+only the scopes the agent needs. Revoked identities cannot be reused; enroll
+a new id when replacing one. A missing or invalid signature, expired or
+revoked identity, stale timestamp, or replayed nonce is refused without
+falling back to a bearer credential.
+
+The shipped MCP stdio bridge can sign its REST requests when
+`MNEMOS_AGENT_IDENTITY_ENABLED=true` is set in both the bridge process and
+MNEMOS server environments, and `MNEMOS_AGENT_ID` and
+`MNEMOS_AGENT_KEY_FILE` identify its enrolled identity and owner-only private
+key file. The bridge setting is required because the bridge checks it before
+signing; the server setting enables verification. See the [connector
+notes](connectors/README.md#signed-agent-credentials).
+The HTTP/SSE service accepts signed requests from clients that implement the
+same protocol. ChatGPT's built-in connector does not sign requests and
+continues to use the documented OAuth or bearer setup.
 
 ### Run the STIPHOS hive service (separate process)
 
@@ -308,7 +344,9 @@ valid bearer get 401.
 
 Turn it on explicitly (`MNEMOS_MCP_AUTH_ENABLED=true`) before you publish
 port 5004 through a tunnel, reverse proxy or port forward. Off means anyone
-who can reach the port can read and write memories.
+who can reach the port can read and write memories. See
+[docs/REMOTE_ACCESS.md](REMOTE_ACCESS.md) for tunnel, VPN/Tailscale, and
+reverse-proxy exposure patterns.
 
 Upgrading: an `edge`/`personal`/`dev` deployment that relied on
 `MNEMOS_MCP_TOKEN(S)` while REST auth was off now runs the MCP edge without

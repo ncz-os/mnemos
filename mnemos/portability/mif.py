@@ -23,14 +23,22 @@ ADR: MNEMOS ``mem_1782679514682_85c817`` (GRAEAE consult e3f81616, 2026-06-28).
 from __future__ import annotations
 
 import json
+import logging
+import math
+import re
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from mnemos.persistence.row_types import decimal_as_int
+
 _SCHEMA_DIR = Path(__file__).parent / "mif_schemas"
+
+logger = logging.getLogger(__name__)
 
 #: Canonical MIF JSON-LD context (a resolvable URI; consumers fetch the term
 #: definitions from here). Update in lock-step with the pinned schema release.
@@ -127,8 +135,11 @@ def _iso(value: Any) -> str | None:
     s = str(value).strip()
     if not s:
         return None
-    # Accept a trailing Z; keep as-is otherwise (already ISO).
-    return s
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return s
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).isoformat()
 
 
 def _coerce_meta(metadata: Any) -> dict[str, Any]:
@@ -141,6 +152,40 @@ def _coerce_meta(metadata: Any) -> dict[str, Any]:
         except json.JSONDecodeError:
             return {}
     return {}
+
+
+def _mif_scalar(value: Any, field: str) -> Any:
+    """Normalize one MNEMOS-native property value to a MIF-schema scalar.
+
+    The MIF property channel accepts only string/number/boolean. Oracle's
+    ``NUMBER`` and Db2's ``DECIMAL`` columns arrive as :class:`Decimal`; an
+    integral value becomes ``int``, a fractional value is refused (the
+    property is dropped so the concept stays schema-valid) instead of being
+    rounded or serialized as a string the schema rejects.
+
+    The Decimal branch gates on the EXACT type (``type(value) is Decimal``),
+    not ``isinstance``: a Decimal subclass can override ``__int__`` to raise
+    an untyped exception, and only the exact base class guarantees the
+    conversion below is safe. A subclass is dropped like a non-scalar value
+    (the concept stays schema-valid); it is never coerced through its own
+    overrides.
+    """
+    if type(value) is Decimal:
+        as_int = decimal_as_int(value)
+        if as_int is None:
+            logger.warning("MIF property %s carries a non-integral value %r; dropped", field, value)
+            return None
+        return as_int
+    if isinstance(value, Decimal):
+        # A Decimal subclass: dropped, never coerced through its overrides.
+        logger.warning("MIF property %s carries a non-Decimal value %r; dropped", field, value)
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        # A float that JSON cannot represent (NaN / +/-Inf) is not a valid
+        # MIF scalar; drop it rather than emit a value the schema rejects.
+        logger.warning("MIF property %s carries a non-finite value %r; dropped", field, value)
+        return None
+    return value
 
 
 def memory_to_concept(memory: dict[str, Any], *, redact_vault: bool = True) -> dict[str, Any]:
@@ -194,8 +239,11 @@ def memory_to_concept(memory: dict[str, Any], *, redact_vault: bool = True) -> d
     elif memory.get("source_session"):
         prov["sourceRef"] = str(memory["source_session"])
     qr = memory.get("quality_rating")
-    if isinstance(qr, (int, float)):
-        prov["confidence"] = round(max(0.0, min(100.0, float(qr))) / 100.0, 4)
+    if isinstance(qr, (int, float, Decimal)) and not isinstance(qr, bool):
+        try:
+            prov["confidence"] = round(max(0.0, min(100.0, float(qr))) / 100.0, 4)
+        except (TypeError, ValueError, ArithmeticError):
+            pass
     if len(prov) > 1:  # more than just @type
         concept["provenance"] = prov
 
@@ -216,13 +264,28 @@ def memory_to_concept(memory: dict[str, Any], *, redact_vault: bool = True) -> d
 
     # MNEMOS-native fields with no MIF home → properties (a flat scalar map per
     # the MIF schema), namespaced under a `mnemos:` key prefix. Lossless and
-    # schema-valid (values are string/number/boolean only).
+    # schema-valid (values are string/number/boolean only). Oracle's NUMBER and
+    # Db2's DECIMAL columns reach this mapper as decimal.Decimal on the engines
+    # whose drivers return them; the MIF property channel accepts only
+    # string/number/boolean, so an integral Decimal is normalized to int here
+    # and a fractional one is refused (the concept stays valid without it)
+    # rather than serialized as a value the schema rejects.
     props: dict[str, Any] = {"mnemos:id": mem_id}
     for key in ("category", "subcategory", "owner_id", "group_id", "permission_mode"):
         if memory.get(key) is not None:
-            props[f"mnemos:{key}"] = memory[key]
+            props[f"mnemos:{key}"] = _mif_scalar(memory[key], f"mnemos:{key}")
     if is_vault:
         props["mnemos:redacted"] = True
+    # Preserve only a valid origin through the MIF property channel. Foreign
+    # or malformed metadata stays out of the first-class MIF carrier.
+    from mnemos.domain.memory_origin import validate_origin
+
+    try:
+        origin_block = validate_origin(meta.get("origin"))
+    except Exception:
+        origin_block = None
+    if origin_block is not None:
+        props["mnemos:origin"] = json.dumps(origin_block, separators=(",", ":"))
     concept["properties"] = props
 
     return concept
@@ -246,11 +309,46 @@ def concept_to_memory(concept: dict[str, Any]) -> dict[str, Any]:
     for key in ("category", "subcategory", "owner_id", "group_id", "permission_mode"):
         if props.get(f"mnemos:{key}") is not None:
             memory[key] = props[f"mnemos:{key}"]
+    # Restore only a validated origin from the MIF property channel. A
+    # malformed carrier is not accepted into memory metadata.
+    origin_json = props.get("mnemos:origin")
+    if isinstance(origin_json, str):
+        from mnemos.domain.memory_origin import OriginValidationError, validate_origin
+
+        try:
+            origin_data = json.loads(origin_json)
+            validated_origin = validate_origin(origin_data)
+        except (TypeError, ValueError, OriginValidationError) as exc:
+            logger.warning("Failed to parse mnemos:origin property: %s", exc)
+        else:
+            existing_meta = memory.get("metadata")
+            if isinstance(existing_meta, dict):
+                meta = dict(existing_meta)
+            elif isinstance(existing_meta, str):
+                try:
+                    parsed_meta = json.loads(existing_meta)
+                    meta = parsed_meta if isinstance(parsed_meta, dict) else {}
+                except Exception:
+                    meta = {}
+            else:
+                meta = {}
+            meta["origin"] = validated_origin
+            memory["metadata"] = meta
     # Fall back to tags for category when the mnemos extension is absent
     # (foreign concept import).
     if "category" not in memory and concept.get("tags"):
         memory["category"] = concept["tags"][0]
+    concept_type = memory["mif_type"]
+    if isinstance(concept_type, str) and concept_type in _VALID_TYPES:
+        memory.setdefault("metadata", {})["mif_type"] = concept_type
+    taxonomy = (memory.get("category"), memory.get("subcategory"))
+    tags = [tag for tag in concept.get("tags") or [] if tag not in taxonomy]
+    if tags:
+        memory.setdefault("metadata", {})["tags"] = tags
     prov = concept.get("provenance") or {}
+    confidence = prov.get("confidence")
+    if type(confidence) in (float, int) and 0 <= confidence <= 1:
+        memory["quality_rating"] = round(confidence * 100)
     if prov.get("agent"):
         memory["source_agent"] = prov["agent"]
     if prov.get("sourceRef") and prov["sourceRef"] != VAULT_REDACTED_REF:
@@ -359,7 +457,7 @@ def _split_frontmatter(md: str) -> tuple[dict[str, Any], str]:
     fm = yaml.safe_load(yaml_block) or {}
     if not isinstance(fm, dict):
         raise ValueError("MIF frontmatter must be a YAML mapping")
-    return fm, body.rstrip("\n")
+    return fm, body.removesuffix("\n")
 
 
 # ── Schema validation ────────────────────────────────────────────────────────
@@ -371,7 +469,7 @@ def _build_validator():
     global _VALIDATOR
     if _VALIDATOR is not None:
         return _VALIDATOR
-    from jsonschema import Draft202012Validator
+    from jsonschema import Draft202012Validator, FormatChecker
     from referencing import Registry, Resource
 
     resources = []
@@ -381,7 +479,19 @@ def _build_validator():
             resources.append((schema["$id"], Resource.from_contents(schema)))
     registry = Registry().with_resources(resources)
     root = json.loads((_SCHEMA_DIR / "mif.schema.json").read_text())
-    _VALIDATOR = Draft202012Validator(root, registry=registry)
+    checker = FormatChecker()
+    if "date-time" not in checker.checkers:
+        # jsonschema's RFC3339 dependency is optional.
+
+        @checker.checks("date-time", raises=ValueError)
+        def valid_datetime(value):
+            if not isinstance(value, str):
+                return True
+            if not re.fullmatch(r"\d{4}-\d\d-\d\d[Tt]\d\d:\d\d:\d\d(?:\.\d+)?(?:[Zz]|[+-]\d\d:[0-5]\d)", value):
+                return False
+            return datetime.fromisoformat(value.upper().replace("Z", "+00:00")).tzinfo is not None
+
+    _VALIDATOR = Draft202012Validator(root, registry=registry, format_checker=checker)
     return _VALIDATOR
 
 

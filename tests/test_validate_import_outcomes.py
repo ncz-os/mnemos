@@ -48,5 +48,13 @@ async def test_import_skips_existing_rows_and_sidecars(tmp_path, monkeypatch, du
     )
     report = await charon.import_bundle_to_backend(backend, tmp_path)
     assert report["memories_inserted"] == 1 and report["memories_skipped"] == 1
+    # The post-insert update applies only to the genuinely inserted row.
     assert [call.args[1] for call in backend.memories.update_memory.await_args_list] == ["new"]
-    assert [call.kwargs["memory_id"] for call in backend.kg_triples.insert_kg_triple.await_args_list] == ["new"]
+    # The skipped row's identity mapping is recorded BEFORE the insert
+    # (charon.py import_bundle_to_backend), so its KG sidecar is resolved
+    # and replayed through the duplicate-guarded insert path rather than
+    # being silently dropped: both triples are awaited, 'existing' first.
+    assert [call.kwargs["memory_id"] for call in backend.kg_triples.insert_kg_triple.await_args_list] == [
+        "existing",
+        "new",
+    ]

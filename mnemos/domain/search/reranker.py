@@ -23,6 +23,7 @@ from threading import Lock
 from typing import Any
 
 from mnemos.core.config import reranker_model_env, reranker_timeout_secs_env, reranker_url_env
+from mnemos.core.safe_http import PROVIDER_POLICY, ResponseBodyLimit, read_bounded_json
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,25 @@ DEFAULT_RERANKER_MODEL = "bge-reranker-v2-m3"
 DEFAULT_RERANKER_TIMEOUT = 5.0
 DEFAULT_CB_THRESHOLD = 5
 DEFAULT_CB_COOLDOWN = 60.0
+# Decoded-body cap applied to the streamed reranker answer; kept as a
+# module constant so tests can tighten it without rebuilding the policy.
+DEFAULT_BODY_LIMIT_BYTES = 1 * 1024 * 1024
+
+
+async def _read_provider_answer(response: Any, limit: ResponseBodyLimit | None = None) -> Any:
+    """Parse the reranker provider's answer under a ``PROVIDER_POLICY`` bound.
+
+    The request is streamed (``client.stream``) and the answer is read
+    through the shared bounded reader, so the DECODED bytes are counted
+    as they arrive: a compressed answer cannot expand past the cap, and
+    an oversized error body is refused rather than held in memory. The
+    caller supplies the explicit ``ResponseBodyLimit`` (typically
+    ``PROVIDER_POLICY.body_limit(max_bytes, decoded=True)``) so the bound
+    applies to whatever status code came back.
+    """
+    if limit is None:
+        limit = PROVIDER_POLICY.body_limit(DEFAULT_BODY_LIMIT_BYTES, decoded=True)
+    return await read_bounded_json(response, limit)
 
 
 class Reranker:
@@ -104,9 +124,12 @@ class Reranker:
         # silently build an httpx client with an empty base URL.
         if not self.url:
             return
-        import httpx
+        from mnemos.core.safe_http import make_provider_client
 
-        self._client = httpx.AsyncClient(timeout=self.timeout)
+        # ``self.url`` is operator configuration (MNEMOS_RERANKER_URL),
+        # so this is a provider endpoint rather than an untrusted peer:
+        # provider policy applies, and the answer is read under its bound.
+        self._client = make_provider_client(timeout=self.timeout)
         logger.info(
             "[RERANK] backend ready url=%s model=%s timeout=%.1fs",
             self.url,
@@ -211,37 +234,46 @@ class Reranker:
             return []
         t0 = _t.monotonic()
         try:
-            r = await self._client.post(
+            # ``client.stream`` keeps the body open until it is read (or
+            # abandoned on a non-200), so the answer is counted under the
+            # provider-policy bound as it arrives: a compressed answer
+            # cannot expand past the cap, and an oversized error body is
+            # refused rather than held in memory.
+            async with self._client.stream(
+                "POST",
                 self.url,
                 json={
                     "model": self.model,
                     "query": query,
                     "documents": documents,
                 },
-            )
-            dt_ms = (_t.monotonic() - t0) * 1000.0
-            if r.status_code != 200:
-                logger.warning(
-                    "[RERANK] status=%d latency_ms=%.1f url=%s",
-                    r.status_code,
-                    dt_ms,
-                    self.url,
+            ) as response:
+                dt_ms = (_t.monotonic() - t0) * 1000.0
+                if response.status_code != 200:
+                    logger.warning(
+                        "[RERANK] status=%d latency_ms=%.1f url=%s",
+                        response.status_code,
+                        dt_ms,
+                        self.url,
+                    )
+                    self._record_failure()
+                    return []
+                body = await _read_provider_answer(
+                    response,
+                    PROVIDER_POLICY.body_limit(DEFAULT_BODY_LIMIT_BYTES, decoded=True),
                 )
-                self._record_failure()
-                return []
-            body = r.json()
-            # llama.cpp returns results=[{"index": i, "relevance_score": s}, ...]
-            # ordered by index (per server impl); we sort defensively
-            results = body.get("results", [])
-            scores = [0.0] * len(documents)
-            for r_item in results:
-                idx = r_item.get("index")
-                score = r_item.get("relevance_score")
-                if isinstance(idx, int) and 0 <= idx < len(documents) and score is not None:
-                    scores[idx] = float(score)
-            self._record_success()
-            logger.debug("[RERANK] OK n=%d latency_ms=%.1f", len(documents), dt_ms)
-            return scores
+                # llama.cpp returns results=[{"index": i, "relevance_score": s}, ...]
+                # ordered by index (per server impl); we sort defensively
+                results = body.get("results", [])
+                scores = [0.0] * len(documents)
+                for r_item in results:
+                    idx = r_item.get("index")
+                    score = r_item.get("relevance_score")
+                    if isinstance(idx, int) and 0 <= idx < len(documents) and score is not None:
+                        scores[idx] = float(score)
+                self._record_success()
+                logger.debug("[RERANK] OK n=%d latency_ms=%.1f", len(documents), dt_ms)
+                return scores
         except Exception as exc:
             dt_ms = (_t.monotonic() - t0) * 1000.0
             logger.warning(

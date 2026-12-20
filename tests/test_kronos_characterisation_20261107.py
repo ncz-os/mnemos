@@ -1,6 +1,6 @@
-"""Characterisation tests (FB1119) for ``mnemos/api/routes/kronos.py``.
+"""Characterisation tests for ``mnemos/api/routes/kronos.py``.
 
-Pins the three admin routes as implemented in ``mnemos/api/routes/kronos.py``:
+Pins the three admin routes:
 
 - the router is mounted at ``/admin/kronos`` with three GETs, each gated by
   ``require_root``;
@@ -10,23 +10,25 @@ Pins the three admin routes as implemented in ``mnemos/api/routes/kronos.py``:
   (``503`` with a **plain string** ``"KRONOS disabled in this profile"``);
 - the two failure shapes differ on purpose and are pinned separately, because
   a caller parsing ``detail`` sees a dict in one case and a string in the other;
-- each handler passes the profile defaults through to the domain function
-  (``default_lookback_hours`` / ``default_sensitivity`` / ``default_baseline_days``),
-  asks ``require_postgres_pool_or_503`` for the pool with a route-specific
-  label, and returns ``asdict(...)`` of the domain result;
+- each handler reads one bounded series through
+  ``read_recall_series`` (the persistence ABC) and passes the profile defaults
+  to the matching ``…_series`` analysis function, then returns ``asdict`` of
+  the result plus the series' ``truncated`` flag;
+- a backend that does not serve the series answers 503 with the
+  ``kronos_series`` capability detail — never an empty or zero result;
 - ``hours_ahead`` defaults to 24 and is bounded to 1..720 by the query schema.
 
-No database, no network, no domain maths: the pool, the extra probe, the
-settings and the three domain functions are all fakes.
+No database, no network, no domain maths: the series read, the extra probe,
+the settings and the three analysis functions are all fakes.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
-import sys
-from dataclasses import asdict, dataclass
-from types import ModuleType, SimpleNamespace
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -35,26 +37,13 @@ from fastapi.testclient import TestClient
 
 from mnemos.api.dependencies import require_root
 from mnemos.api.routes import kronos
-
-
-@dataclass
-class _Anomaly:
-    namespace: str
-    kind: str
-    score: float
-
-
-@dataclass
-class _Drift:
-    namespace: str
-    baseline_days: int
-
-
-@dataclass
-class _Forecast:
-    namespace: str
-    hours_ahead: int
-    expected: list[int]
+from mnemos.persistence import kronos_series as kronos_series_mod
+from mnemos.persistence.kronos_series import (
+    KronosBackendUnavailable,
+    RecallSeriesWindow,
+    default_recall_series_window,
+    forecast_recall_series_window,
+)
 
 
 def _settings(*, enabled: bool = True, lookback: int = 168, sensitivity: float = 2.5, baseline: int = 30):
@@ -68,29 +57,83 @@ def _settings(*, enabled: bool = True, lookback: int = 168, sensitivity: float =
     )
 
 
+class _FakeBackend:
+    """Holds the series the routes read; only its identity and attribute matter."""
+
+    kronos_series = object()
+
+
+#: The one instant every fixture row is built from. The analysis functions
+#: take it as ``now`` through the route's series window, so the bucketing is
+#: deterministic without patching a clock.
+NOW = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _series(*rows):
+    """A real ``RecallSeries`` over ``(memory_id, recalled_at, recall_count)``."""
+    from mnemos.persistence.kronos_repository import RecallObservation, RecallSeries
+
+    return RecallSeries(
+        namespace="team-a",
+        # 30 days back: enough for the drift detector's default baseline, so
+        # the newly surfaced completeness check does not flag this fixture.
+        since=NOW - timedelta(days=30),
+        until=NOW + timedelta(seconds=1),
+        limit=10_000,
+        truncated=False,
+        source="counters",
+        rows=[RecallObservation(memory_id=m, recalled_at=t, recall_count=c) for m, t, c in rows],
+    )
+
+
+def _stable_series(memory_id: str, baseline_count: int, current_count: int):
+    """A per-day series whose current day is either a spike or a drop."""
+    current_day = (NOW - timedelta(days=1)).replace(hour=12, minute=0)
+    rows = [(memory_id, current_day - timedelta(days=offset), baseline_count) for offset in range(7, 0, -1)]
+    rows.append((memory_id, current_day, current_count))
+    return _series(*rows)
+
+
 @pytest.fixture()
 def enabled(monkeypatch: pytest.MonkeyPatch):
-    """KRONOS installed and switched on; the pool is a sentinel object."""
+    """KRONOS installed and switched on; the backend and series are sentinels."""
     monkeypatch.setattr(kronos, "is_extra_installed", lambda name: True)
     monkeypatch.setattr(kronos, "get_settings", lambda: _settings())
-    pool = object()
-    monkeypatch.setattr(kronos, "require_postgres_pool_or_503", lambda **kwargs: pool)
-    return pool
+    backend = _FakeBackend()
+    series = _clear_series()
+    calls = []
+
+    async def _read(bck, *, namespace, window, limit=10_000):
+        calls.append({"backend": bck, "namespace": namespace, "window": window})
+        return series
+
+    monkeypatch.setattr(kronos, "backend_or_503", lambda: backend)
+    monkeypatch.setattr(kronos, "read_recall_series", _read)
+    monkeypatch.setattr(kronos, "default_recall_series_window", lambda **_kwargs: _window())
+    backend.calls = calls
+    backend.series = series
+    return backend
 
 
-def _patch_domain(monkeypatch: pytest.MonkeyPatch, **functions) -> ModuleType:
-    """Replace ``mnemos.domain.kronos`` in ``sys.modules`` with a fake.
+def _clear_series():
+    return _series()
 
-    The handlers import the domain function lazily, at call time, so a
-    ``sys.modules`` entry is what they see. That keeps these tests free of
-    the KRONOS domain's numpy dependency and of whatever else another test
-    left in that module.
+
+def _window():
+    return RecallSeriesWindow(since=NOW - timedelta(days=7), until=NOW + timedelta(seconds=1))
+
+
+class _FrozenDatetime(datetime):
+    """``datetime`` whose ``now()`` returns :data:`NOW`.
+
+    The forecast route builds its read window from ``datetime.now`` in
+    ``mnemos.persistence.kronos_series``; pinning that seam keeps the window
+    and the fixture rows in exact agreement without racing the wall clock.
     """
-    module = ModuleType("mnemos.domain.kronos")
-    for name, fn in functions.items():
-        setattr(module, name, fn)
-    monkeypatch.setitem(sys.modules, "mnemos.domain.kronos", module)
-    return module
+
+    @classmethod
+    def now(cls, tz=None):
+        return NOW if tz is None else NOW.astimezone(tz)
 
 
 def _run(coro):
@@ -125,6 +168,12 @@ def test_every_route_is_gated_by_require_root() -> None:
         "/admin/kronos/forecast",
     }
     assert all(seen.values()), f"routes missing require_root: {seen}"
+
+
+def test_the_routes_do_not_ask_for_a_postgres_pool() -> None:
+    # The recall-series read is engine-neutral; reaching for a pool would
+    # re-introduce the Postgres-only coupling this route shed.
+    assert not hasattr(kronos, "require_postgres_pool_or_503")
 
 
 # ── _require_enabled: the two 503 shapes ─────────────────────────────────
@@ -185,11 +234,11 @@ def test_the_profile_switch_is_a_truthiness_test(monkeypatch: pytest.MonkeyPatch
     assert kronos._require_enabled() is None
 
 
-def test_the_gate_runs_before_the_pool_is_resolved(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_gate_runs_before_the_series_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kronos, "is_extra_installed", lambda name: True)
     monkeypatch.setattr(kronos, "get_settings", lambda: _settings(enabled=False))
     asked = []
-    monkeypatch.setattr(kronos, "require_postgres_pool_or_503", lambda **kwargs: asked.append(kwargs))
+    monkeypatch.setattr(kronos, "backend_or_503", lambda: asked.append(True))
 
     with pytest.raises(HTTPException):
         _run(kronos.recall_anomalies(namespace="default", _=None))
@@ -200,118 +249,128 @@ def test_the_gate_runs_before_the_pool_is_resolved(monkeypatch: pytest.MonkeyPat
 # ── recall_anomalies ─────────────────────────────────────────────────────
 
 
-def test_anomalies_passes_the_profile_defaults_and_the_pool(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
-    calls = {}
-
-    async def _detect(pool, namespace, *, lookback_hours, sensitivity):
-        calls.update(pool=pool, namespace=namespace, lookback_hours=lookback_hours, sensitivity=sensitivity)
-        return []
-
-    _patch_domain(monkeypatch, detect_recall_anomalies=_detect)
+def test_anomalies_reads_one_series_and_passes_the_profile_defaults(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
     monkeypatch.setattr(kronos, "get_settings", lambda: _settings(lookback=24, sensitivity=1.5))
-
-    _run(kronos.recall_anomalies(namespace="team-a", _=None))
-
-    assert calls == {"pool": enabled, "namespace": "team-a", "lookback_hours": 24, "sensitivity": 1.5}
-
-
-def test_anomalies_returns_namespace_count_and_asdicts(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
-    async def _detect(pool, namespace, *, lookback_hours, sensitivity):
-        return [_Anomaly(namespace=namespace, kind="spike", score=3.5), _Anomaly(namespace, "drop", 2.0)]
-
-    _patch_domain(monkeypatch, detect_recall_anomalies=_detect)
 
     result = _run(kronos.recall_anomalies(namespace="team-a", _=None))
 
+    # One bounded read, over the module's UTC window, for this namespace.
+    assert enabled.calls == [{"backend": enabled, "namespace": "team-a", "window": _window()}]
     assert result["namespace"] == "team-a"
-    assert result["count"] == 2
-    assert result["anomalies"] == [
-        {"namespace": "team-a", "kind": "spike", "score": 3.5},
-        {"namespace": "team-a", "kind": "drop", "score": 2.0},
-    ]
+
+
+def test_anomalies_returns_namespace_count_and_asdicts(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
+    monkeypatch.setattr(kronos, "default_recall_series_window", lambda **_kwargs: _window())
+    enabled_reads = []
+
+    async def _read(bck, *, namespace, window, limit=10_000):
+        enabled_reads.append(namespace)
+        return _stable_series("mem_spike", 100, 500)
+
+    monkeypatch.setattr(kronos, "read_recall_series", _read)
+
+    # No clock patch: the analysis anchors on the series' own ``until`` bound
+    # (``NOW + 1s`` less the read nudge), so ``NOW`` alone fixes the bucket
+    # window. That is the determinism this route relied on a patched clock
+    # for before the series carried it.
+    result = _run(kronos.recall_anomalies(namespace="team-a", _=None))
+
+    assert enabled_reads == ["team-a"]
+    assert result["namespace"] == "team-a"
+    assert result["count"] == 1
+    assert result["anomalies"][0]["memory_id"] == "mem_spike"
+    assert result["anomalies"][0]["anomaly_type"] == "spike"
+    assert result["anomalies"][0]["observed_count"] == 500
+    assert result["truncated"] is False
 
 
 def test_anomalies_count_is_the_list_length_when_empty(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
-    async def _detect(pool, namespace, *, lookback_hours, sensitivity):
-        return []
-
-    _patch_domain(monkeypatch, detect_recall_anomalies=_detect)
-
     result = _run(kronos.recall_anomalies(namespace="team-a", _=None))
 
     assert result["count"] == 0
     assert result["anomalies"] == []
 
 
-def test_anomalies_names_its_route_in_the_pool_503(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_anomalies_says_so_when_the_series_was_truncated(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
+    import dataclasses
+
+    truncated = dataclasses.replace(_clear_series(), truncated=True)
+
+    async def _read(bck, *, namespace, window, limit=10_000):
+        return truncated
+
+    monkeypatch.setattr(kronos, "read_recall_series", _read)
+
+    result = _run(kronos.recall_anomalies(namespace="team-a", _=None))
+
+    assert result["truncated"] is True
+
+
+def test_an_engine_without_the_series_answers_a_capability_503(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
     monkeypatch.setattr(kronos, "is_extra_installed", lambda name: True)
     monkeypatch.setattr(kronos, "get_settings", lambda: _settings())
-    # The handler imports the domain function lazily; replace it with a stub
-    # so the import resolves without the (absent) KRONOS domain package. The
-    # pool fails before the domain is ever called.
-    _patch_domain(monkeypatch, detect_recall_anomalies=None)
-    labels = []
 
-    def _no_pool(*, route_label):
-        labels.append(route_label)
-        raise HTTPException(status_code=503, detail="Database pool not available")
+    async def _unsupported(bck, *, namespace, window, limit=10_000):
+        raise KronosBackendUnavailable(type("MysqlBackend", (), {})())
 
-    monkeypatch.setattr(kronos, "require_postgres_pool_or_503", _no_pool)
+    monkeypatch.setattr(kronos, "read_recall_series", _unsupported)
 
     with pytest.raises(HTTPException) as exc:
         _run(kronos.recall_anomalies(namespace="team-a", _=None))
 
     assert exc.value.status_code == 503
-    assert labels == ["GET /admin/kronos/anomalies"]
+    assert "kronos_series" in exc.value.detail
+    assert "MysqlBackend" in exc.value.detail
 
 
 # ── namespace_drift ──────────────────────────────────────────────────────
 
 
 def test_drift_passes_the_baseline_days_and_returns_asdict(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
-    calls = {}
-
-    async def _drift(pool, namespace, *, baseline_days):
-        calls.update(pool=pool, namespace=namespace, baseline_days=baseline_days)
-        return _Drift(namespace=namespace, baseline_days=baseline_days)
-
-    _patch_domain(monkeypatch, detect_namespace_drift=_drift)
     monkeypatch.setattr(kronos, "get_settings", lambda: _settings(baseline=45))
+    # The fixture series spans 30 days; a 45-day baseline needs 46, so serve a
+    # series read over a wide-enough window to keep the completeness check out
+    # of this test.
+    wide = dataclasses.replace(_clear_series(), since=NOW - timedelta(days=46))
+
+    async def _read(bck, *, namespace, window, limit=10_000):
+        enabled.calls.append({"backend": bck, "namespace": namespace, "window": window})
+        return wide
+
+    monkeypatch.setattr(kronos, "read_recall_series", _read)
 
     result = _run(kronos.namespace_drift(namespace="team-b", _=None))
 
-    assert calls == {"pool": enabled, "namespace": "team-b", "baseline_days": 45}
-    assert result == asdict(_Drift(namespace="team-b", baseline_days=45))
+    assert enabled.calls[0]["namespace"] == "team-b"
+    assert result["namespace"] == "team-b"
+    assert result["baseline_days"] == 45
+    assert result["truncated"] is False
 
 
 def test_drift_returns_the_top_level_asdict_not_a_wrapper(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
-    async def _drift(pool, namespace, *, baseline_days):
-        return _Drift(namespace=namespace, baseline_days=baseline_days)
-
-    _patch_domain(monkeypatch, detect_namespace_drift=_drift)
-
     result = _run(kronos.namespace_drift(namespace="team-b", _=None))
 
-    assert set(result) == {"namespace", "baseline_days"}
+    assert "distance" not in result
     assert "drift" not in result
+    assert "namespace" in result and "baseline_days" in result and "truncated" in result
 
 
-def test_drift_names_its_route_in_the_pool_503(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_drift_answers_a_capability_503_on_an_engine_without_the_series(
+    monkeypatch: pytest.MonkeyPatch, enabled
+) -> None:
     monkeypatch.setattr(kronos, "is_extra_installed", lambda name: True)
     monkeypatch.setattr(kronos, "get_settings", lambda: _settings())
-    _patch_domain(monkeypatch, detect_namespace_drift=None)
-    labels = []
 
-    def _no_pool(*, route_label):
-        labels.append(route_label)
-        raise HTTPException(status_code=503, detail="Database pool not available")
+    async def _unsupported(bck, *, namespace, window, limit=10_000):
+        raise KronosBackendUnavailable(object())
 
-    monkeypatch.setattr(kronos, "require_postgres_pool_or_503", _no_pool)
+    monkeypatch.setattr(kronos, "read_recall_series", _unsupported)
 
-    with pytest.raises(HTTPException):
+    with pytest.raises(HTTPException) as exc:
         _run(kronos.namespace_drift(namespace="team-b", _=None))
 
-    assert labels == ["GET /admin/kronos/drift"]
+    assert exc.value.status_code == 503
+    assert "kronos_series" in exc.value.detail
 
 
 # ── recall_forecast ──────────────────────────────────────────────────────
@@ -328,48 +387,105 @@ def test_the_forecast_default_is_declared_on_the_parameter(monkeypatch: pytest.M
 
 
 def test_forecast_applies_twenty_four_hours_through_the_route(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
-    seen = {}
-
-    async def _forecast(pool, namespace, *, hours_ahead):
-        seen.update(pool=pool, namespace=namespace, hours_ahead=hours_ahead)
-        return _Forecast(namespace=namespace, hours_ahead=hours_ahead, expected=[])
-
-    _patch_domain(monkeypatch, forecast_recall_load=_forecast)
-
     response = _client().get("/admin/kronos/forecast?namespace=team-c")
 
     assert response.status_code == 200
-    assert seen == {"pool": enabled, "namespace": "team-c", "hours_ahead": 24}
-    assert response.json()["hours_ahead"] == 24
+    assert enabled.calls[0]["namespace"] == "team-c"
+    assert response.json()["forecast_window_hours"] == 24
+    assert response.json()["truncated"] is False
 
 
 def test_forecast_passes_an_explicit_horizon_through(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
-    async def _forecast(pool, namespace, *, hours_ahead):
-        return _Forecast(namespace=namespace, hours_ahead=hours_ahead, expected=[1, 2])
-
-    _patch_domain(monkeypatch, forecast_recall_load=_forecast)
-
     result = _run(kronos.recall_forecast(namespace="team-c", hours_ahead=720, _=None))
 
-    assert result == {"namespace": "team-c", "hours_ahead": 720, "expected": [1, 2]}
+    assert result["namespace"] == "team-c"
+    assert result["forecast_window_hours"] == 720
 
 
-def test_forecast_names_its_route_in_the_pool_503(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_forecast_answers_a_capability_503_on_an_engine_without_the_series(
+    monkeypatch: pytest.MonkeyPatch, enabled
+) -> None:
     monkeypatch.setattr(kronos, "is_extra_installed", lambda name: True)
     monkeypatch.setattr(kronos, "get_settings", lambda: _settings())
-    _patch_domain(monkeypatch, forecast_recall_load=None)
-    labels = []
 
-    def _no_pool(*, route_label):
-        labels.append(route_label)
-        raise HTTPException(status_code=503, detail="Database pool not available")
+    async def _unsupported(bck, *, namespace, window, limit=10_000):
+        raise KronosBackendUnavailable(object())
 
-    monkeypatch.setattr(kronos, "require_postgres_pool_or_503", _no_pool)
+    monkeypatch.setattr(kronos, "read_recall_series", _unsupported)
 
-    with pytest.raises(HTTPException):
+    with pytest.raises(HTTPException) as exc:
         _run(kronos.recall_forecast(namespace="team-c", _=None))
 
-    assert labels == ["GET /admin/kronos/forecast"]
+    assert exc.value.status_code == 503
+    assert "kronos_series" in exc.value.detail
+
+
+def test_forecast_reads_the_window_the_forecast_buckets(
+    monkeypatch: pytest.MonkeyPatch, enabled
+) -> None:
+    """The forecast route sizes its read to the seven-day hourly window.
+
+    The forecast buckets ``HOURLY_FORECAST_WINDOW_HOURS`` and discards every
+    row outside it, so reading the drift baseline's wider window would spend
+    the row cap on history the forecast throws away — and a capped read
+    reports ``truncated``, which can refuse a forecast the seven days it
+    needed would have served. The route must hand the read
+    :func:`forecast_recall_series_window`, not the shared detector window.
+
+    The route builds the window from ``datetime.now`` at call time, so the
+    clock seam in ``mnemos.persistence.kronos_series`` is pinned to ``NOW``
+    and the expected window is the one ``NOW`` produces.
+    """
+    monkeypatch.setattr(kronos, "get_settings", lambda: _settings())
+    monkeypatch.setattr(kronos_series_mod, "datetime", _FrozenDatetime)
+
+    _run(kronos.recall_forecast(namespace="team-a", hours_ahead=24, _=None))
+
+    assert len(enabled.calls) == 1, enabled.calls
+    call = enabled.calls[0]
+    assert call["namespace"] == "team-a"
+    expected = forecast_recall_series_window(now=NOW)
+    assert call["window"] == expected, (call["window"], expected)
+    # The shared detector window (the drift baseline's) is wider; the forecast
+    # must NOT use it — that over-read is what this window exists to avoid.
+    detector_window = default_recall_series_window(now=NOW)
+    assert call["window"] != detector_window
+    assert call["window"].since > detector_window.since
+
+
+def test_forecast_route_serves_the_seven_day_window_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, enabled
+) -> None:
+    """Through HTTP, the forecast route reads and serves the hourly window.
+
+    Pins the whole route — query parsing, the forecast-sized read, the
+    analysis, and the payload — against a real ``RecallSeries`` whose rows
+    sit inside the seven-day window the read asks for. The clock seam is
+    pinned to ``NOW`` so the window and the fixture rows agree exactly.
+    """
+    monkeypatch.setattr(kronos, "get_settings", lambda: _settings())
+    monkeypatch.setattr(kronos_series_mod, "datetime", _FrozenDatetime)
+    # Rows one per hour across the last two days of the window: the forecast
+    # buckets them and reports a non-zero prediction.
+    rows = [("mem-hourly", NOW - timedelta(hours=offset), 3) for offset in range(1, 49)]
+    series = _series(*rows)
+
+    async def _read(bck, *, namespace, window, limit=10_000):
+        enabled.calls.append({"backend": bck, "namespace": namespace, "window": window})
+        return series
+
+    monkeypatch.setattr(kronos, "read_recall_series", _read)
+
+    response = _client().get("/admin/kronos/forecast?namespace=team-a&hours_ahead=24")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert enabled.calls[0]["window"] == forecast_recall_series_window(now=NOW)
+    assert body["namespace"] == "team-a"
+    assert body["forecast_window_hours"] == 24
+    assert body["available"] is True
+    assert body["truncated"] is False
+    assert body["predicted_total_recalls"] > 0
 
 
 # ── query schema (through a real app, so FastAPI's own 422s are pinned) ──
@@ -383,31 +499,21 @@ def _client() -> TestClient:
 
 
 def test_a_missing_namespace_is_a_422(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
-    _patch_domain(monkeypatch, detect_recall_anomalies=None)
-
     assert _client().get("/admin/kronos/anomalies").status_code == 422
 
 
 def test_an_empty_namespace_is_a_422(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
-    _patch_domain(monkeypatch, detect_recall_anomalies=None)
-
     assert _client().get("/admin/kronos/anomalies?namespace=").status_code == 422
 
 
 @pytest.mark.parametrize("hours", ["0", "721", "-1"])
 def test_an_out_of_range_horizon_is_a_422(monkeypatch: pytest.MonkeyPatch, enabled, hours) -> None:
-    _patch_domain(monkeypatch, forecast_recall_load=None)
-
     response = _client().get(f"/admin/kronos/forecast?namespace=ns&hours_ahead={hours}")
 
     assert response.status_code == 422
 
 
 def test_the_horizon_boundaries_are_accepted(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
-    async def _forecast(pool, namespace, *, hours_ahead):
-        return _Forecast(namespace=namespace, hours_ahead=hours_ahead, expected=[])
-
-    _patch_domain(monkeypatch, forecast_recall_load=_forecast)
     client = _client()
 
     assert client.get("/admin/kronos/forecast?namespace=ns&hours_ahead=1").status_code == 200
@@ -415,8 +521,6 @@ def test_the_horizon_boundaries_are_accepted(monkeypatch: pytest.MonkeyPatch, en
 
 
 def test_a_non_integer_horizon_is_a_422(monkeypatch: pytest.MonkeyPatch, enabled) -> None:
-    _patch_domain(monkeypatch, forecast_recall_load=None)
-
     response = _client().get("/admin/kronos/forecast?namespace=ns&hours_ahead=1.5")
 
     assert response.status_code == 422

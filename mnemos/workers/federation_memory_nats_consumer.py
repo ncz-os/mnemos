@@ -70,11 +70,12 @@ def configured_peers(settings: Settings | None = None) -> list[FederationMemoryP
     """Return v0.3 federation NATS peers from existing federation settings."""
     settings = settings or get_settings()
     peers: list[FederationMemoryPeer] = []
-    for raw in settings.federation.nats_peers:
+    for index, raw in enumerate(settings.federation.nats_peers):
         name = raw.name.strip()
         url = raw.nats_url.strip()
         if not name or not url:
-            logger.warning("federation memory nats peer missing name or nats_url: %r", raw)
+            missing = [field for field, value in (("name", name), ("nats_url", url)) if not value]
+            logger.warning("federation memory nats peer %d missing %s", index, ", ".join(missing))
             continue
         subjects = tuple(
             subject for subject in raw.subjects if subject.startswith(FEDERATION_MEMORY_SUBJECT_PREFIX)
@@ -515,7 +516,7 @@ async def main() -> None:
     import asyncpg as _asyncpg
 
     from mnemos.core.config import PG_CONFIG as _PG_CONFIG
-    from mnemos.core.pool import wrap_pool_with_timeout
+    from mnemos.persistence.pool import wrap_pool_with_timeout
     from mnemos.persistence.postgres import PostgresBackend
 
     raw_pool = await _asyncpg.create_pool(

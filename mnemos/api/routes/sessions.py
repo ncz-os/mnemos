@@ -12,7 +12,8 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from mnemos.api.dependencies import UserContext, get_current_user
-from mnemos.api.persistence_helpers import require_sessions_backend, require_write_allowed
+from mnemos.api.persistence_helpers import assert_scope_not_deleting, require_sessions_backend, require_write_allowed
+from mnemos.persistence.base import SessionNotFound, Transaction
 from mnemos.core.security import scope_namespace
 from mnemos.domain.openai_compat.router import search_memory_context as _search_mnemos_context
 from mnemos.domain.openai_compat.providers import _route_to_provider
@@ -41,6 +42,14 @@ async def create_session(
 
     try:
         async with backend.transactional() as tx:
+            await assert_scope_not_deleting(
+                backend,
+                owner_id=user.user_id,
+                namespace=user.namespace,
+                tx=tx,
+                skip_root_scope=(user.role == "root"),
+                user_role=user.role,
+            )
             row = await backend.sessions.create_session(
                 tx,
                 user_id=user.user_id,
@@ -59,8 +68,12 @@ async def create_session(
             model=row["model"],
         )
 
+    except HTTPException:
+        raise
     except Exception:
-        logger.error("Session creation failed")
+        # Log the underlying cause server-side; the client still gets a
+        # generic detail so internal exception text is never disclosed.
+        logger.error("Session creation failed", exc_info=True)
         raise HTTPException(status_code=500, detail="Session creation failed")
 
 
@@ -118,15 +131,21 @@ async def add_session_message(
     backend = require_sessions_backend()
     target_ns = scope_namespace(user, namespace)
 
-    # Verify session ownership
+    async def check_write_scope(tx: Transaction) -> None:
+        await assert_scope_not_deleting(
+            backend,
+            owner_id=user.user_id,
+            namespace=target_ns,
+            tx=tx,
+            skip_root_scope=(user.role == "root" and target_ns == user.namespace),
+            user_role=user.role,
+        )
+
     async with backend.transactional() as tx:
+        await check_write_scope(tx)
         session = await backend.sessions.get_session(tx, session_id, user.user_id, target_ns)
-
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
-
-    # Store user message
-    async with backend.transactional() as tx:
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
         message_id = await backend.sessions.add_message(
             tx,
             session_id=session_id,
@@ -171,16 +190,25 @@ async def add_session_message(
 
     try:
         mnemos_docs = await _search_mnemos_context(request.content, user, limit=3)
+    except SessionNotFound:
+        raise HTTPException(status_code=404, detail="Session not found")
+    except Exception:
+        logger.warning("Memory search unavailable; continuing without context", exc_info=True)
+        mnemos_docs = []
 
+    try:
         if mnemos_docs:
             # Store injection record for each memory.
             memory_ids = [doc.get("id", f"doc_{i}") for i, doc in enumerate(mnemos_docs)]
             async with backend.transactional() as tx:
+                await check_write_scope(tx)
                 await backend.sessions.add_memory_injections(
                     tx,
                     session_id=session_id,
                     message_id=message_id,
                     memory_ids=memory_ids,
+                    user_id=user.user_id,
+                    namespace=target_ns,
                 )
 
             mnemos_context = "\n\n".join([f"[Memory]\n{doc['content'][:500]}" for doc in mnemos_docs])
@@ -189,8 +217,14 @@ async def add_session_message(
 
             logger.info(f"[SESSIONS] Injected {memories_injected} memories into session {session_id}")
 
+    except HTTPException:
+        raise
+    except SessionNotFound:
+        # The session was deleted concurrently while injecting context; the
+        # turn cannot proceed against a session that no longer exists.
+        raise HTTPException(status_code=404, detail="Session not found")
     except Exception:
-        logger.warning("Memory search unavailable; continuing without context")
+        logger.warning("Memory search unavailable; continuing without context", exc_info=True)
 
     # Build messages for provider (include session history + injected context)
     messages = [{"role": msg["role"], "content": msg["content"]} for msg in history]
@@ -229,27 +263,36 @@ async def add_session_message(
         tokens_used = len(response_text) // 4
 
     except Exception:
-        logger.error("Provider routing failed")
+        # Log the underlying cause server-side; the client still gets a
+        # generic detail so internal exception text is never disclosed.
+        logger.error("Provider routing failed", exc_info=True)
         raise HTTPException(status_code=503, detail="Provider unavailable")
 
-    # Store assistant response
-    async with backend.transactional() as tx:
-        assistant_message_id = await backend.sessions.add_message(
-            tx,
-            session_id=session_id,
-            role="assistant",
-            content=response_text,
-            model=model,
-            tokens_used=tokens_used,
-            memories_injected=memories_injected,
-        )
-        await backend.sessions.update_metrics(
-            tx,
-            session_id=session_id,
-            user_id=user.user_id,
-            namespace=target_ns,
-            tokens_used=tokens_used,
-        )
+    # Recheck after the provider call before storing the assistant response. A scoped miss on the metrics update (the
+    # session was deleted concurrently, or the caller is out of scope) is
+    # surfaced explicitly by the repository and mapped to 404 here rather
+    # than being reported as a successful turn.
+    try:
+        async with backend.transactional() as tx:
+            await check_write_scope(tx)
+            assistant_message_id = await backend.sessions.add_message(
+                tx,
+                session_id=session_id,
+                role="assistant",
+                content=response_text,
+                model=model,
+                tokens_used=tokens_used,
+                memories_injected=memories_injected,
+            )
+            await backend.sessions.update_metrics(
+                tx,
+                session_id=session_id,
+                user_id=user.user_id,
+                namespace=target_ns,
+                tokens_used=tokens_used,
+            )
+    except SessionNotFound:
+        raise HTTPException(status_code=404, detail="Session not found")
 
     logger.info(
         f"[SESSIONS] Added message to session {session_id}: "

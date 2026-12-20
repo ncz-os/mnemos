@@ -1,0 +1,14 @@
+{
+  "description": "Outbound-policy guard baseline: per-file counts of httpx.AsyncClient constructions outside a make_* factory and of redirect-following/fence violations. Maintained by scripts/check_outbound_policy_guard.py; a count may fall, never rise.",
+  "files": {
+    "mnemos/domain/mcp_audit_repo.py": 1,
+    "mnemos/mcp/http.py": 1,
+    "mnemos/mcp/tools/_runtime.py": 1,
+    "mnemos/tools/knossos_mcp.py": 4,
+    "mnemos/tunnels/ngrok_bridge.py": 1,
+    "mnemos/webhooks/sender.py": 1
+  },
+  "pruned": [
+    "mnemos/mcp/tools/hive.py"
+  ]
+}

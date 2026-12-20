@@ -137,8 +137,7 @@ async def handle_message(
     """
     subject = str(getattr(msg, "subject", ""))
     payload = _decode_payload(getattr(msg, "data", b""))
-    if not _valid_payload(payload):
-        raise PoisonMessageError(f"missing required fields payload={payload!r}")
+    _validate_payload(payload)
     if payload.get("source_node") == get_node_name():
         logger.debug("webhooks outbox skipped self-loop event subject=%s", subject)
         return
@@ -152,7 +151,9 @@ async def handle_message(
     delivery_id = str(payload["delivery_id"])
     attempt = attempt or _attempt_delivery
     schedule = schedule or _schedule_attempt
-    schedule(_attempt_once(delivery_id, backend, attempt))
+    if schedule(_attempt_once(delivery_id, backend, attempt)) is None:
+        # The lifecycle scheduler closes the coroutine when its queue is full.
+        await _attempt_once(delivery_id, backend, attempt)
 
 
 async def _consume_subscription(backend: Any, sub: Any) -> None:
@@ -236,7 +237,7 @@ def _schedule_attempt(coro: Awaitable[bool]) -> Any:
 async def _attempt_delivery(delivery_id: str, *, backend: Any) -> bool:
     from mnemos.webhooks.sender import _attempt_delivery as sender_attempt
 
-    return await sender_attempt(delivery_id, pool=backend)
+    return await sender_attempt(delivery_id, backend=backend)
 
 
 async def _connect(settings: Settings):
@@ -317,11 +318,17 @@ def _decode_payload(data: bytes | bytearray | memoryview | str) -> dict[str, Any
     return payload
 
 
-def _valid_payload(payload: Mapping[str, Any]) -> bool:
+def _validate_payload(payload: Mapping[str, Any]) -> None:
     required = ("event_id", "delivery_id", "event_type", "payload_hash", "outbox_table")
-    if not all(isinstance(payload.get(field), str) and payload.get(field) for field in required):
-        return False
-    return payload.get("outbox_table") == "webhook_deliveries"
+    invalid = [
+        field
+        for field in required
+        if not isinstance(payload.get(field), str)
+        or not payload[field]
+        or (field == "outbox_table" and payload[field] != "webhook_deliveries")
+    ]
+    if invalid:
+        raise PoisonMessageError(f"invalid required fields: {', '.join(invalid)}")
 
 
 async def _ack(msg: Any) -> None:
@@ -350,7 +357,7 @@ async def main() -> None:
     import asyncpg as _asyncpg
 
     from mnemos.core.config import PG_CONFIG as _PG_CONFIG
-    from mnemos.core.pool import wrap_pool_with_timeout
+    from mnemos.persistence.pool import wrap_pool_with_timeout
     from mnemos.persistence.postgres import PostgresBackend
 
     raw_pool = await _asyncpg.create_pool(

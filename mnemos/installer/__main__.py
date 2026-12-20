@@ -46,10 +46,42 @@ def _profile_uses_sqlite(profile: str) -> bool:
 
 
 def _resolved_path_within_base(path: str | os.PathLike, base: str | os.PathLike):
+    """Return the fully resolved path if it stays inside ``base``, else ``None``.
+
+    The return value is always a resolved (absolute, symlink-free) ``Path`` or
+    ``None`` — never a mixed resolved/unresolved object — so callers can rely
+    on a single contract.
+
+    Containment is enforced on the *resolved* location, not just lexically:
+    a path whose symlink target lands outside ``base`` would let a link
+    planted inside a service directory redirect the caller's root-owned
+    write (``_patch_service_env_embedding_dim`` reads, chmods and replaces
+    the returned path) to an arbitrary file such as
+    ``~/.ssh/authorized_keys``. Such a target is rejected, exactly like a
+    ``..`` traversal. A symlink that resolves to a path still inside ``base``
+    keeps working — the resolved target is returned and written, never the
+    link itself.
+
+    A relative ``path`` is anchored to ``base`` (never to the process CWD) so
+    containment is decided against the same location the caller means.
+    """
     from pathlib import Path
 
     resolved_base = Path(base).resolve(strict=False)
-    resolved_path = Path(path).resolve(strict=False)
+    # Anchor a relative path to ``base`` (never to the process CWD) so the
+    # lexical check and the resolved result describe the same location.
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        candidate = resolved_base / candidate
+    # Lexical check first: reject ``..`` escapes regardless of symlinks.
+    lexical_parent = candidate.parent.resolve(strict=False)
+    try:
+        lexical_parent.relative_to(resolved_base)
+    except ValueError:
+        return None
+    # Re-apply containment to the resolved target so an in-base symlink whose
+    # target escapes ``base`` is rejected rather than silently followed.
+    resolved_path = candidate.resolve(strict=False)
     try:
         resolved_path.relative_to(resolved_base)
     except ValueError:
@@ -389,6 +421,17 @@ def _resolve_runtime_backend(cfg, repo_path: str | None = None) -> str:
         # them after stripping. Match that fail-closed behavior.
         backend_toml_present = "backend" in raw_db_toml
         backend_toml_raw = raw_db_toml.get("backend") if backend_toml_present else None
+        if backend_toml_present and not isinstance(backend_toml_raw, str):
+            # A TOML integer/float/boolean/array/table is not a backend
+            # name. Reject it with a clear message instead of failing on
+            # a missing str method.
+            raise ValueError(
+                f"Unsupported [database].backend = {backend_toml_raw!r} "
+                f"in config.toml: expected a string "
+                f"(got {type(backend_toml_raw).__name__}); one of: "
+                f"postgres, sqlite, auto. Fix config.toml or unset the "
+                f"field."
+            )
         backend_toml = (backend_toml_raw or "").strip().lower()
         if backend_toml in ("pg", "postgres", "postgresql"):
             return "postgres"
@@ -1125,6 +1168,14 @@ def _apply_embedding_dim_from_env(cfg) -> None:
         )
 
 
+def _upgrade_sqlite_path(port: int, value=None) -> str:
+    from mnemos.core.config import _DatabaseSettings
+
+    fields = {} if value is None or value == "" else {"sqlite_path": value}
+    settings = _DatabaseSettings(port=port, **fields)
+    return str(settings.sqlite_path)
+
+
 def _config_from_env_runtime_parity() -> "Config":
     """Build a Config from env strictly mirroring runtime selection.
 
@@ -1238,7 +1289,7 @@ def _config_from_env_runtime_parity() -> "Config":
     # preserving. Empty allowed (peer auth / sudo psql shapes).
     cfg.db_password = os.environ.get("MNEMOS_DB_PASSWORD") or os.environ.get("PG_PASSWORD", "")
 
-    cfg.sqlite_path = os.environ.get("MNEMOS_SQLITE_PATH", "~/.mnemos/mnemos.db")
+    cfg.sqlite_path = _upgrade_sqlite_path(cfg.db_port)
     _apply_embedding_dim_from_env(cfg)
     cfg.listen_port = int(os.environ.get("MNEMOS_LISTEN_PORT", "5002"))
     cfg.service_user = os.environ.get("MNEMOS_SERVICE_USER", "mnemos")
@@ -1375,6 +1426,15 @@ def _resolve_config_write_target(repo_path: str) -> str:
     return os.path.join(repo_path, "config.toml")
 
 
+def _toml_value(value):
+    if isinstance(value, str):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
 def _write_config_toml(cfg, repo_path: str) -> None:
     """Write (or update) config.toml with installer-collected values.
 
@@ -1422,7 +1482,10 @@ def _write_config_toml(cfg, repo_path: str) -> None:
 
     if not os.path.exists(config_path):
         # No example either — write a minimal config
+        import tomllib
+
         content = _render_minimal_config(cfg, profile_defaults)
+        tomllib.loads(content)
         # Write with restricted permissions (contains DB password)
         import tempfile as _tf
 
@@ -1443,14 +1506,6 @@ def _write_config_toml(cfg, repo_path: str) -> None:
         return
 
     content = open(config_path).read()
-
-    def _toml_value(value):
-        if isinstance(value, str):
-            escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-            return f'"{escaped}"'
-        if isinstance(value, bool):
-            return "true" if value else "false"
-        return str(value)
 
     def _set(section_active, key, value):
         """Replace or append key = ... inside a TOML section.
@@ -1612,26 +1667,26 @@ def _render_minimal_config(cfg, profile_defaults: dict) -> str:
     audit_token = _resolve_internal_audit_token(None)
     lines = [
         "[server]",
-        f'profile = "{cfg.profile}"',
+        f"profile = {_toml_value(cfg.profile)}",
         f"port = {cfg.listen_port}",
-        f'internal_audit_token = "{audit_token}"',
+        f"internal_audit_token = {_toml_value(audit_token)}",
         "",
         "[deployment]",
-        f'profile = "{cfg.profile}"',
+        f"profile = {_toml_value(cfg.profile)}",
         "",
         "[database]",
-        f'backend = "{profile_defaults["backend"]}"',
+        f'backend = {_toml_value(profile_defaults["backend"])}',
     ]
     if sqlite:
-        lines.append(f'sqlite_path = "{cfg.sqlite_path}"')
+        lines.append(f"sqlite_path = {_toml_value(cfg.sqlite_path)}")
     else:
         lines.extend(
             [
-                f'host = "{cfg.db_host}"',
+                f"host = {_toml_value(cfg.db_host)}",
                 f"port = {cfg.db_port}",
-                f'database = "{cfg.db_name}"',
-                f'user = "{cfg.db_user}"',
-                f'password = "{cfg.db_password}"',
+                f"database = {_toml_value(cfg.db_name)}",
+                f"user = {_toml_value(cfg.db_user)}",
+                f"password = {_toml_value(cfg.db_password)}",
             ]
         )
     lines.append(f"embedding_dim = {cfg.embedding_dim}")
@@ -1642,13 +1697,13 @@ def _render_minimal_config(cfg, profile_defaults: dict) -> str:
             f"port = {cfg.listen_port}",
             "",
             "[rate_limit]",
-            f'storage_uri = "{profile_defaults["rate_limit_storage"]}"',
+            f'storage_uri = {_toml_value(profile_defaults["rate_limit_storage"])}',
             "",
             "[graeae]",
-            f'mode_default = "{profile_defaults["graeae_mode_default"]}"',
+            f'mode_default = {_toml_value(profile_defaults["graeae_mode_default"])}',
             "",
             "[logging]",
-            f'level = "{profile_defaults["log_level"]}"',
+            f'level = {_toml_value(profile_defaults["log_level"])}',
             "",
             "[compression]",
             f"workers = {profile_defaults['compression_workers']}",
@@ -1661,7 +1716,7 @@ def _render_minimal_config(cfg, profile_defaults: dict) -> str:
                 "",
                 "[services]",
                 "managed = true",
-                f'selected_components = "{selected_components}"',
+                f"selected_components = {_toml_value(selected_components)}",
             ]
         )
     if cfg.profile == "dev":
@@ -1693,6 +1748,58 @@ def _project_install_spec(cfg) -> str:
     from .wizard import pip_extra_spec
 
     return pip_extra_spec(getattr(cfg, "selected_components", ()))
+
+
+def _default_repo_path() -> str:
+    import pathlib
+
+    return str(pathlib.Path(__file__).resolve().parents[2])
+
+
+def _install_is_fresh(cfg, repo_path: str) -> bool:
+    """Decide, before anything is written, whether this is a NEW install.
+
+    Fresh only when no config, service env, unit or database from an
+    earlier install is found. Any trace, any unreadable state and any
+    externally managed database count as an existing install.
+    """
+    from pathlib import Path
+
+    from .audit_default import is_fresh_install
+    from .service import SYSTEM_CONFIG_PATH, SYSTEMD_ENV_PATH, SYSTEMD_UNIT_PATH
+
+    try:
+        home = str(Path.home())
+        markers = [
+            _resolve_config_write_target(repo_path),
+            os.path.join(repo_path, "config.toml"),
+            # The runtime also reads a config.toml in its working directory.
+            os.path.join(os.getcwd(), "config.toml"),
+            os.path.join(repo_path, ".env"),
+            SYSTEM_CONFIG_PATH,
+            SYSTEMD_ENV_PATH,
+            SYSTEMD_UNIT_PATH,
+            os.path.join(home, ".mnemos", "mnemos.env"),
+            os.path.join(home, "Library", "LaunchAgents", "ai.mnemos.plist"),
+            str(Path(cfg.sqlite_path).expanduser()),
+        ]
+        if not cfg.create_new_db or _has_dsn_config(repo_path):
+            return False
+    except Exception:
+        return False
+
+    def postgres_database_exists():
+        from .db import _is_local_postgres_host, _psql_superuser
+
+        if not _is_local_postgres_host(cfg.db_host):
+            return None
+        rc, out, _ = _psql_superuser(f"SELECT 1 FROM pg_database WHERE datname='{cfg.db_name}'")
+        if rc != 0:
+            return None
+        return bool(out.strip())
+
+    probe = None if _profile_uses_sqlite(cfg.profile) else postgres_database_exists
+    return is_fresh_install(markers, database_exists=probe)
 
 
 def main() -> int:
@@ -1740,9 +1847,7 @@ def main() -> int:
         return 0
 
     # Determine repo path (directory containing this package)
-    import pathlib
-
-    repo_path = str(pathlib.Path(__file__).resolve().parents[2])
+    repo_path = _default_repo_path()
 
     # ------------------------------------------------------------------ #
     # Step 4: --upgrade = migrations only
@@ -2042,6 +2147,16 @@ def main() -> int:
         print("ERROR: No configuration obtained.", file=sys.stderr)
         return 1
 
+    # Decide new-vs-existing now, before any file is written.
+    from .audit_default import plan_audit_chain
+
+    systemd_service = bool(cfg.create_service and sys.platform != "darwin" and info.systemd)
+    audit_planned = plan_audit_chain(
+        cfg,
+        fresh=_install_is_fresh(cfg, repo_path),
+        service_wired=systemd_service,
+    )
+
     # ------------------------------------------------------------------ #
     # Step 6: Create virtual environment
     # ------------------------------------------------------------------ #
@@ -2120,6 +2235,9 @@ def main() -> int:
     if cfg.auth_enabled:
         print("\n[installer] Creating API key...")
         api_key = create_api_key(cfg)
+        if not api_key:
+            print("ERROR: API key creation failed.", file=sys.stderr)
+            return 1
 
     # ------------------------------------------------------------------ #
     # Step 10: Install service (optional)
@@ -2157,6 +2275,8 @@ def main() -> int:
                 if not enable_service(service_name):
                     print("[service] ERROR: service enable failed.", file=sys.stderr)
                     return 1
+                if audit_planned:
+                    print("[installer] Audit chain is on for this new install (signing key stored in the service env file).")
                 if not start_service(service_name):
                     print("[service] ERROR: service start failed.", file=sys.stderr)
                     return 1
@@ -2170,7 +2290,8 @@ def main() -> int:
     if verify_connection(cfg):
         print("[installer] Database connection: OK")
     else:
-        print("[installer] WARNING: Could not verify database connection.")
+        print("[installer] ERROR: Could not verify database connection.", file=sys.stderr)
+        return 1
 
     # ------------------------------------------------------------------ #
     # Final summary
@@ -2228,6 +2349,9 @@ def _load_existing_config(repo_path: str):
             # Profile signals (any non-empty value triggers).
             "MNEMOS_PROFILE_OVERRIDE",
             "MNEMOS_PROFILE",
+            "MNEMOS_SQLITE_PATH",
+            "SQLITE_DB_PATH",
+            "PG_SQLITE_PATH",
             # Backend env aliases.
             "MNEMOS_PERSISTENCE_BACKEND",
             "PERSISTENCE_BACKEND",
@@ -2345,7 +2469,6 @@ def _load_existing_config(repo_path: str):
             cfg.profile = _canonical_profile("personal")  # edge
         else:
             cfg.profile = _canonical_profile("personal")  # legacy default → edge
-    cfg.sqlite_path = db.get("sqlite_path", "~/.mnemos/mnemos.db")
 
     # Empty-string TOML fields fall through to env (mirrors the runtime
     # contract in _build_settings: documented production shape is
@@ -2492,6 +2615,7 @@ def _load_existing_config(repo_path: str):
             f"valid integer (typically 5432). Refusing to dispatch "
             f"migrations under a port runtime would reject."
         )
+    cfg.sqlite_path = _upgrade_sqlite_path(cfg.db_port, db.get("sqlite_path"))
     # Key is "database" (matches runtime _DatabaseSettings.database).
     # Round-29 HIGH: dropped the legacy `db.get("name")` fallback —
     # runtime ignores extra TOML keys, so a config with `name = "old_db"`

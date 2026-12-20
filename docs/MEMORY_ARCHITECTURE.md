@@ -121,6 +121,33 @@ short stable string per-tool (`zeroclaw`, `openclaw`, `hermes`,
 `mnemos-desktop`, etc.). Tool names are shorter than full URLs
 and stable across version bumps.
 
+### 3.4 Origin (where the content came from)
+
+`source_*` records **who** wrote the memory; `origin` records
+**where** the content came from. It is a small validated object
+stored under the reserved metadata key `origin` (no schema change,
+engine-neutral on every shipped backend):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `kind` | string | yes | One of: `url`, `document`, `tool`, `conversation`, `manual` |
+| `ref` | string | yes | Max 2048 chars, no control characters |
+| `title` | string | no | Max 256 chars |
+| `retrieved_at` | string | no | ISO 8601 timestamp |
+| `content_hash` | string | no | SHA-256 hex digest of the source bytes |
+
+Origin is **optional** and **bounded**. Malformed values are
+rejected with a clear 4xx at every write surface (REST, MCP,
+federation replication), never silently dropped. The shared
+validator in `mnemos/domain/memory_origin.py` is the single writer
+of the shape.
+
+Origin is preserved through version history and revert (each
+snapshot carries the metadata including origin), exported as a
+first-class field in MPF records, and re-validated on federation
+replication so a peer cannot push a malformed block under the
+reserved key.
+
 ---
 
 ## 4. DAG versioning
@@ -272,7 +299,7 @@ fleet without bloating the install.
 ### 5.4 Hot-path expansion
 
 The compression read paths preferring compressed variants over raw
-content is incremental. As of v7.3.4:
+content is incremental. As of v8.0.0:
 
 * `/v1/memories/search` honors `include_compressed` to swap
   variants into the response.
@@ -614,4 +641,4 @@ round-trip on the native subset.
 
 ---
 
-*v1.0 — 2026-05-08. Tracks MNEMOS server v7.3.4*
+*v1.0 — 2026-05-08. Tracks MNEMOS server v8.0.0*

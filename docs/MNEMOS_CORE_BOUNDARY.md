@@ -140,3 +140,32 @@ These define `mnemos-core`. Rules for the extracted packages:
 Net: **Phase-1, Phase-2 and Phase-3 are complete** — `mnemos-core` is carved and the add-ons
 ship as separate `ncz-os` distributions. The one open item is the cleanup-hook inversion
 above, which is a tidiness fix rather than a functional gap.
+
+## Public add-on API
+
+- `mnemos.domain.providers` exposes provider registry lookup through
+  `load_provider_registry`, `get_provider_config`, and `get_key`.
+- `mnemos.llm.Task` and `mnemos.llm.call` route add-on requests through
+  PANTHEON and GRAEAE. Usage ledger outcomes are `ok` for provider success,
+  `timeout` for a routing timeout, and `err` for other routing failures.
+- `mnemos.api.extra_guards.require_extra` returns a FastAPI dependency for
+  add-on routers. An absent extra produces HTTP 503 with installation details.
+
+## Add-on public API
+
+- `mnemos/domain/providers.py` is the shared provider-key API: the single
+  neutral home for LLM provider API-key and non-secret provider-metadata
+  resolution (`load_provider_registry`, `get_provider_config`, `get_key`).
+  GRAEAE consensus, PANTHEON routing, and every other add-on depend on it.
+- `mnemos/llm.py` is the ledger-recording call wrapper: `Task` and `call`
+  route an add-on request through PANTHEON and GRAEAE and always record
+  usage in the usage ledger.
+- `mnemos/api/extra_guards.py` is the add-on gating seam: `require_extra`
+  returns the FastAPI dependency that turns an absent extra into HTTP 503
+  with installation details.
+
+These three modules are consumed by the add-on packages (GRAEAE, KNEMON,
+PANTHEON, STIPHOS). They must not be removed, and their public signatures must
+not change, without grepping the add-on packages for callers and adding a
+CHANGELOG entry. The contract tests pinning them are
+`tests/test_mnemos_llm_contract.py` and `tests/test_extra_guards_contract.py`.

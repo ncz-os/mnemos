@@ -407,6 +407,39 @@ async def tool_list_memory_versions(
         return {"success": False, "error": str(e)}
 
 
+async def tool_verify_memory_lineage(
+    memory_id: str,
+    entries: bool = False,
+    user: UserContext | None = None,
+) -> dict[str, Any]:
+    """Verify one memory's lineage end to end (read-only structured report)."""
+    _safe_path_segment(memory_id, label="memory_id")
+    include_entries = entries is True
+    if user is None:
+        report = await _rest_get(
+            "/v1/audit/lineage",
+            params={"memory_id_str": memory_id, "entries": "true" if include_entries else "false"},
+        )
+        return {"success": True, **report}
+
+    try:
+        user = _mcp_user_required(user)
+    except PermissionError as e:
+        return {"success": False, "error": str(e)}
+    from fastapi import HTTPException
+
+    from mnemos.api.audit_lineage import read_audit_lineage
+
+    try:
+        report = await read_audit_lineage(memory_id_str=memory_id, entries=include_entries, user=user)
+    except HTTPException as e:
+        return {"success": False, "error": str(e.detail), "status": e.status_code}
+    except Exception as e:
+        logger.error(f"[MCP] verify_memory_lineage failed: {e}", exc_info=True)
+        return {"success": False, "error": str(e)}
+    return {"success": True, **report}
+
+
 async def tool_get_memory_version(
     memory_id: str,
     version_num: int,
@@ -534,6 +567,21 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
         ["memory_id"],
         tool_list_memory_versions,
+    ),
+    "verify_memory_lineage": _tool(
+        "Verify the lineage of one memory end to end: audit chain signatures and links, "
+        "Merkle inclusion in sealed windows, signed origin, and version contiguity. "
+        "Read-only; returns a structured report with `verified`, `failures` and `warnings`.",
+        {
+            "memory_id": {"type": "string", "description": "Memory ID"},
+            "entries": {
+                "type": "boolean",
+                "default": False,
+                "description": "Also list every chain entry (default: summary only)",
+            },
+        },
+        ["memory_id"],
+        tool_verify_memory_lineage,
     ),
     "get_memory_version": _tool(
         "Fetch one version snapshot by version number.",

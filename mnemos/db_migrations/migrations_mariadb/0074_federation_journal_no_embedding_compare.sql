@@ -19,7 +19,7 @@
 -- file can be applied whether or not the inline provisioning path in
 -- MariadbBackend.open() has already done the work.
 
-ALTER TABLE federation_changes ADD COLUMN IF NOT EXISTS event_kind VARCHAR(16) DEFAULT 'content';
+ALTER TABLE federation_changes ADD COLUMN IF NOT EXISTS event_kind VARCHAR(16) COLLATE utf8mb4_unicode_ci DEFAULT 'content';
 
 CREATE INDEX IF NOT EXISTS idx_fed_changes_memory_event ON federation_changes(memory_id, event_id);
 

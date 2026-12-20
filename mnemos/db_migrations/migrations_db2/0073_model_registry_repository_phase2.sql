@@ -12,7 +12,7 @@
 -- / CREATE INDEX via the object-exists SQLSTATE.
 --
 -- Translation choices that cannot be verified without a live Db2 instance:
---   * ALTER COLUMN ... DROP DEFAULT inside the 42703 / 428D-guarded blocks:
+--   * ALTER COLUMN ... DROP DEFAULT inside the 42703 / 42837-guarded blocks:
 --     legal in Db2 12.1, but the guard swallows every failure in those
 --     families, so on a shape that never carried a default the DROP is a
 --     silent no-op rather than a verified apply.
@@ -74,24 +74,25 @@ END@
 -- Migration 0044 supplied zero defaults on live shapes. Only timestamped
 -- legacy prices represent an observation, including explicit zero prices; the
 -- DROP removes any residual zero-defaults so NULL means "unpriced". The guard
--- keeps replay benign on shapes that carry no default: 42703 is the
--- undefined-column family and 428D is the column-state family for a DROP
--- DEFAULT on a column with no default.
+-- keeps replay benign: 42703 is the undefined-column family and 42837
+-- (SQL0190N) is what Db2 12.1 raises for a DROP DEFAULT on a column that has no
+-- default (verified on a live server). An earlier 428D handler was not a valid
+-- five-character SQLSTATE, which Db2 rejects outright (SQL0435N).
 BEGIN
   DECLARE CONTINUE HANDLER FOR SQLSTATE '42703' BEGIN END;
-  DECLARE CONTINUE HANDLER FOR SQLSTATE '428D' BEGIN END;
+  DECLARE CONTINUE HANDLER FOR SQLSTATE '42837' BEGIN END;
   EXECUTE IMMEDIATE 'ALTER TABLE model_registry ALTER COLUMN price_in DROP DEFAULT';
 END@
 
 BEGIN
   DECLARE CONTINUE HANDLER FOR SQLSTATE '42703' BEGIN END;
-  DECLARE CONTINUE HANDLER FOR SQLSTATE '428D' BEGIN END;
+  DECLARE CONTINUE HANDLER FOR SQLSTATE '42837' BEGIN END;
   EXECUTE IMMEDIATE 'ALTER TABLE model_registry ALTER COLUMN price_out DROP DEFAULT';
 END@
 
 BEGIN
   DECLARE CONTINUE HANDLER FOR SQLSTATE '42703' BEGIN END;
-  DECLARE CONTINUE HANDLER FOR SQLSTATE '428D' BEGIN END;
+  DECLARE CONTINUE HANDLER FOR SQLSTATE '42837' BEGIN END;
   EXECUTE IMMEDIATE 'ALTER TABLE model_registry ALTER COLUMN price_cached DROP DEFAULT';
 END@
 
@@ -242,7 +243,7 @@ BEGIN
   DECLARE CONTINUE HANDLER FOR SQLSTATE '42710' BEGIN END;
   EXECUTE IMMEDIATE '
     CREATE TABLE model_registry_health (
-      backend         VARCHAR(50) PRIMARY KEY,
+      backend         VARCHAR(50) NOT NULL PRIMARY KEY,
       model_count     INTEGER NOT NULL WITH DEFAULT 0,
       priced_count    INTEGER NOT NULL WITH DEFAULT 0,
       unpriced_count  INTEGER NOT NULL WITH DEFAULT 0,
@@ -294,25 +295,25 @@ END@
 -- ``health_read`` / ``curated_routing_get`` do not silently report version 0
 -- after the migration.
 --
--- The MERGE is emitted only when the catalog (SYSCAT.TABLES) confirms the
--- legacy table exists. A static ``FROM curated_routing_versions`` inside a
--- compound statement is validated at COMPILE time (SQL0204N) on clusters that
--- never carried it, so a CONTINUE HANDLER for SQLSTATE 42704 cannot swallow
--- it; the catalog gate makes the block a true no-op there.
+-- The MERGE runs only when the catalog (SYSCAT.TABLES) confirms the legacy
+-- table exists, and it is dynamic SQL: a static ``FROM curated_routing_versions``
+-- inside a compound statement is validated at COMPILE time (SQL0204N) even
+-- when the IF branch never runs, and a CONTINUE HANDLER cannot swallow that.
 BEGIN
   FOR c AS
     SELECT COUNT(*) AS has_tbl FROM SYSCAT.TABLES
      WHERE TABSCHEMA = CURRENT SCHEMA AND TABNAME = 'CURATED_ROUTING_VERSIONS'
   DO
     IF c.has_tbl > 0 THEN
-      MERGE INTO curated_routing dst
-      USING (
-          SELECT version, rules, note, created_at FROM curated_routing_versions
-      ) AS src(version, rules, note, created_at)
-      ON dst.version = src.version
-      WHEN NOT MATCHED THEN
-          INSERT (version, rules, note, created_at)
-          VALUES (src.version, src.rules, src.note, src.created_at);
+      EXECUTE IMMEDIATE '
+        MERGE INTO curated_routing dst
+        USING (
+            SELECT version, rules, note, created_at FROM curated_routing_versions
+        ) AS src(version, rules, note, created_at)
+        ON dst.version = src.version
+        WHEN NOT MATCHED THEN
+            INSERT (version, rules, note, created_at)
+            VALUES (src.version, src.rules, src.note, src.created_at)';
     END IF;
   END FOR;
 END@

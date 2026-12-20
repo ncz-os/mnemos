@@ -66,6 +66,8 @@ async def _finalize_delivery(
     delivery: Any,
     lease_token: str,
     result: _DeliveryResult,
+    *,
+    backend: Any = None,
 ) -> bool:
     """Finalize the delivery row before post-header body capture or cleanup.
 
@@ -86,7 +88,8 @@ async def _finalize_delivery(
     """
     delivery_id = _delivery_id_str(delivery)
     finalized = False
-    backend = _lc._persistence_backend
+    if backend is None:
+        backend = _lc._persistence_backend
     if backend is not None:
         try:
             if isinstance(result, _LeaseExpiredBeforeSend):
@@ -120,6 +123,7 @@ async def _finalize_delivery(
                 await _run_post_finalize_delivery_work(
                     result,
                     finalized=finalized,
+                    backend=backend,
                 )
 
     # F-06 slice 3: legacy arm — the raw-pool fallback (the migration
@@ -421,6 +425,7 @@ async def _persist_response_body_for_audit(
     *,
     delivery_id: Any,
     response_body: str,
+    backend: Any = None,
 ) -> None:
     """Post-finalize audit body capture.
 
@@ -430,7 +435,8 @@ async def _persist_response_body_for_audit(
     when no backend is installed we run the same UPDATE statement
     against that pool's asyncpg conn.
     """
-    backend = _lc._persistence_backend
+    if backend is None:
+        backend = _lc._persistence_backend
     if backend is not None:
         try:
             async with backend.transactional() as tx:
@@ -479,6 +485,7 @@ async def _run_post_finalize_delivery_work(
     result: _PostHeaderDeliveryResult,
     *,
     finalized: bool,
+    backend: Any = None,
 ) -> None:
     """Capture audit body and close HTTP resources after the DB result is durable."""
     try:
@@ -490,6 +497,7 @@ async def _run_post_finalize_delivery_work(
             if response_body is not None:
                 await _persist_response_body_for_audit(
                     None,
+                    backend=backend,
                     delivery_id=result.delivery_id,
                     response_body=response_body,
                 )

@@ -237,6 +237,8 @@ CREATE TABLE IF NOT EXISTS federation_peers (
     peer_embed_model VARCHAR2(200),
     peer_embed_dim NUMBER,
     embedding_status VARCHAR2(1000),
+    -- Power-managed (sleeping) peer flag; see 0081. Wording/level only.
+    power_managed NUMBER(1) DEFAULT 0 NOT NULL,
     created TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
     updated TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
     CONSTRAINT federation_peer_interval_min CHECK (sync_interval_secs >= 30)

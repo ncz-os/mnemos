@@ -20,6 +20,8 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Optional
 
+from fastapi import HTTPException
+
 import mnemos.core.lifecycle as _lc
 from mnemos.api.dependencies import UserContext
 from mnemos.api.read_policy import _redacted_for_webhook
@@ -28,11 +30,40 @@ from mnemos.domain.deletion_fence import (
     assert_no_active_deletion,
     assert_no_active_deletion_for_scopes,
 )
+from mnemos.domain.memory_origin import (
+    OriginValidationError,
+    origin_metadata_update,
+    validate_origin,
+)
 from mnemos.persistence.nats_events import safe_subject_segment
 
 logger = logging.getLogger(__name__)
 
 NatsPublishIntent = tuple[str, dict, str]
+
+
+def _origin_http_error(exc: OriginValidationError) -> HTTPException:
+    """Map a malformed ``origin`` to a clear 422 naming the offending field.
+
+    Shared by every write surface that accepts an ``origin`` (REST create,
+    bulk create, PATCH, and the write-side helpers below) so a malformed
+    block is rejected at the edge with an actionable message — never
+    silently dropped, and never a generic 500.
+    """
+    return HTTPException(status_code=422, detail=f"origin.{exc.field}: {exc}")
+
+
+def _merge_validated_origin(metadata: dict | None, origin: dict | None) -> dict | None:
+    """Validate ``origin`` through the shared helper and merge it into metadata.
+
+    Returns the merged metadata mapping (the reserved ``origin`` key set to
+    the validated block), or ``metadata`` unchanged when no origin was
+    supplied. Raises :class:`OriginValidationError` for a malformed block.
+    """
+    block = validate_origin(origin)
+    if block is None:
+        return metadata
+    return origin_metadata_update(metadata, block)
 
 
 async def _write_memory_mutation_audit_entry(
@@ -47,8 +78,17 @@ async def _write_memory_mutation_audit_entry(
     metadata: dict | None,
     writer_id: str,
     embedding=None,
+    access: dict | None = None,
+    actor: str | None = None,
 ) -> None:
     """Append a route-side audit-chain entry for one memory mutation.
+
+    ``access`` carries the owner, namespace and permission mode to sign
+    when the caller already holds them (a delete passes the locked
+    pre-image, since the row may be gone by the time the entry is
+    written). Anything it omits is read from the row inside the same
+    transaction by the audit helper. ``actor`` names the acting agent;
+    ``None`` means no signed agent acted.
 
     This keeps the single create/update/delete and bulk-create paths on the
     same helper so new write paths do not accidentally bypass the Ed25519
@@ -69,9 +109,20 @@ async def _write_memory_mutation_audit_entry(
             "subcategory": subcategory,
             "metadata": metadata,
             "embedding": embedding,
+            **_access_for_audit(access),
         },
         writer_id=writer_id,
+        actor=actor,
     )
+
+
+def _access_for_audit(row) -> dict:
+    """The access columns present on ``row``, for the signed audit payload."""
+    if not row:
+        return {}
+    from mnemos.audit.route_helper import ACCESS_FIELDS
+
+    return {name: row[name] for name in ACCESS_FIELDS if name in row}
 
 
 def _metadata_for_audit(value) -> dict | None:
@@ -178,21 +229,49 @@ async def _reembed_memory_after_patch(
     memory_id: str,
     *,
     embed_text: str,
+    expected_revision: str,
 ) -> None:
-    """Refresh the stored vector for a just-PATCHed memory (NG-MN-13).
+    """Refresh the stored vector for a just-PATCHed memory (NG-MN-13, CROSS-T02).
 
     Runs AFTER the update transaction commits (like the create path
     computes its embedding before opening the transaction): the model
     round trip must not hold a Postgres pool connection or the SQLite
     global lock, and the content write must already be durable when
-    the vector lands. On embedder failure the stale vector is cleared
-    (embedding NULL) with a WARNING so the embedding backfill
-    (``embedding IS NULL`` rows) picks the row up instead of semantic
-    search silently matching the previous text. DB write errors on the
-    upsert/clear propagate — the content is already committed, so a
+    the vector lands. Whether the embedder RAISES or RETURNS NO VECTOR,
+    the stale vector is cleared (embedding NULL) with a WARNING so the
+    embedding backfill (``embedding IS NULL`` rows) picks the row up
+    instead of semantic search silently matching the previous text.
+    Both failure causes share ONE fenced-clear branch (CROSS-T02 r9
+    review: the falsy-vector case is live code, handled separately
+    from a successful embed, and the clear logic exists exactly once);
+    a successful embed is the only path that writes. DB write errors on
+    the upsert/clear propagate — the content is already committed, so a
     lost vector write must surface loudly rather than degrade to a
     half-state.
+
+    Both the write and the failure-path clear are fenced by
+    ``expected_revision`` (the committed content revision): a slower
+    re-embed for an older PATCH cannot overwrite a newer committed
+    vector, an older failure cannot clear it, and a row deleted and
+    recreated during embedding cannot receive the old vector. The fence
+    is applied by the backend's conditional ABC mutation inside the short
+    write transaction — never by holding a lock across the embedder call.
+
+    A fence miss (``False``) is the expected outcome when a newer
+    revision has already claimed the row, but it is logged at DEBUG so a
+    dropped vector write stays distinguishable in the logs from an
+    applied one — otherwise a genuinely lost vector refresh is
+    invisible.
     """
+    # Control-flow contract (CROSS-T02 r9 review): the ``try:`` wraps ONLY
+    # the embedder call. An exception is recorded in ``embed_error`` and
+    # FALLS THROUGH — the except block never clears and returns, so there
+    # is exactly one failure branch below and the falsy-vector case can
+    # never be mistaken for dead code. A falsy vector (the embedder raised,
+    # or it returned no vector) and a successful embed are handled
+    # separately, as intended.
+    vec: Optional[list] = None
+    embed_error: Optional[Exception] = None
     try:
         # Layer-correct embedder call: the canonical implementation lives
         # in mnemos.core.lifecycle (below mnemos.api in the layered
@@ -203,26 +282,52 @@ async def _reembed_memory_after_patch(
         # (NG-MN-13 regression, 2026-11). routes.memories itself binds the
         # same function, so patching either binding fakes the same model.
         vec = await _lc._get_embedding(embed_text)
-    except Exception:
-        logger.warning(
-            "[update_memory] post-PATCH embed generation failed for %s; "
-            "clearing stale vector so the backfill re-embeds the row",
-            memory_id,
-        )
+    except Exception as exc:
+        embed_error = exc
+
+    if embed_error is not None or not vec:
+        # Shared failure path: the embedder raised, or it produced no
+        # vector. Either way the stored vector is stale (or absent) and
+        # must be cleared so the backfill re-embeds the row.
+        if embed_error is not None:
+            logger.warning(
+                "[update_memory] post-PATCH embed generation failed for %s (%s: %s); "
+                "clearing stale vector so the backfill re-embeds the row",
+                memory_id,
+                type(embed_error).__name__,
+                embed_error,
+            )
+        else:
+            logger.warning(
+                "[update_memory] post-PATCH embed generation returned empty for %s; "
+                "clearing stale vector so the backfill re-embeds the row",
+                memory_id,
+            )
         async with backend.transactional() as tx:
-            await backend.memories.clear_memory_embedding(tx, memory_id)
-        return
-    if not vec:
-        logger.warning(
-            "[update_memory] post-PATCH embed generation returned empty for %s; "
-            "clearing stale vector so the backfill re-embeds the row",
-            memory_id,
-        )
-        async with backend.transactional() as tx:
-            await backend.memories.clear_memory_embedding(tx, memory_id)
+            cleared = await backend.memories.clear_memory_embedding_if_revision(
+                tx, memory_id, expected_revision=expected_revision
+            )
+        if not cleared:
+            logger.debug(
+                "[update_memory] post-PATCH stale-vector clear fenced out "
+                "for %s: revision %s no longer matches, a newer revision "
+                "owns the row's vector",
+                memory_id,
+                expected_revision,
+            )
         return
     async with backend.transactional() as tx:
-        await backend.memories.upsert_memory_embedding(tx, memory_id, vec)
+        applied = await backend.memories.set_memory_embedding_if_revision(
+            tx, memory_id, vec, expected_revision=expected_revision
+        )
+    if not applied:
+        logger.debug(
+            "[update_memory] post-PATCH re-embed fenced out for %s: "
+            "revision %s no longer matches, the newer revision's vector "
+            "stands",
+            memory_id,
+            expected_revision,
+        )
 
 
 async def _invalidate_caches_after_mutation() -> None:
@@ -272,8 +377,17 @@ async def _insert_memory_with_created_webhook(
     source_session: Optional[str] = None,
     source_agent: Optional[str] = None,
     audit_writer_id: Optional[str] = None,
+    audit_actor: Optional[str] = None,
+    tx: Optional[object] = None,
 ):
-    """Insert a canonical memory row and enqueue memory.created in the same txn."""
+    """Insert a canonical memory row and enqueue memory.created in the same txn.
+
+    ``tx`` is the caller's backend transaction wrapper when one exists; it
+    joins the audit-chain write and the webhook fan-out so both run inside
+    the caller's open transaction. Raw connections without it fall back to
+    the ``_mnemos_transaction`` marker or a bare wrapper for the audit chain
+    only — the webhook dispatch below keys off ``tx``, never the fallback.
+    """
     verbatim = verbatim_content if verbatim_content is not None else content
     await conn.execute(
         "INSERT INTO memories "
@@ -296,16 +410,30 @@ async def _insert_memory_with_created_webhook(
         source_agent,
     )
     if audit_writer_id:
+        from mnemos.audit.route_helper import AuditActorUnattestableError
+
+        # ``audit_tx`` is local to the audit chain: when the caller holds no
+        # transaction of its own, the audit helper still needs a
+        # transaction-like handle, so fall back to the connection's
+        # ``_mnemos_transaction`` marker or a bare wrapper. Never assign it
+        # back to ``tx`` — that leaks the fallback wrapper into the webhook
+        # dispatch below, which must see whether the CALLER had an open
+        # transaction and answer with ``tx=`` or ``conn=`` accordingly.
+        audit_tx = tx if tx is not None else getattr(conn, "_mnemos_transaction", None)
+        if audit_tx is None:
+            from mnemos.persistence.postgres import PostgresTransaction
+
+            # PostgresTransaction takes (conn, tx): tx is the driver
+            # transaction handle used by commit()/rollback(). Raw pool
+            # connections have no open driver transaction (each statement
+            # autocommits), so the wrapper carries None and its
+            # commit/rollback short-circuit.
+            audit_tx = PostgresTransaction(conn, None)
         try:
             backend = _lc.get_persistence_backend()
-            tx = getattr(conn, "_mnemos_transaction", None)
-            if tx is None:
-                from mnemos.persistence.postgres import PostgresTransaction
-
-                tx = PostgresTransaction(conn)
             await _write_memory_mutation_audit_entry(
                 backend,
-                tx,
+                audit_tx,
                 op="create",
                 memory_id=mem_id,
                 content=content,
@@ -313,7 +441,12 @@ async def _insert_memory_with_created_webhook(
                 subcategory=subcategory,
                 metadata=metadata,
                 writer_id=audit_writer_id,
+                actor=audit_actor,
             )
+        except AuditActorUnattestableError:
+            # An agent write is never recorded without its actor: refuse it in
+            # every audit mode, not only when the chain is required.
+            raise
         except Exception:
             from mnemos.core.config import audit_chain_required_flag
 
@@ -332,13 +465,24 @@ async def _insert_memory_with_created_webhook(
 
     from mnemos.webhooks.dispatcher import dispatch as _dispatch_webhook
 
-    await _dispatch_webhook(
-        "memory.created",
-        event_payload,
-        conn=conn,
-        owner_id=owner_id,
-        namespace=namespace,
-    )
+    # Webhook dispatch joins the caller's open transaction when one exists
+    # (``tx=``); otherwise the dispatcher opens its own (``conn=``).
+    if tx is None:
+        await _dispatch_webhook(
+            "memory.created",
+            event_payload,
+            conn=conn,
+            owner_id=owner_id,
+            namespace=namespace,
+        )
+    else:
+        await _dispatch_webhook(
+            "memory.created",
+            event_payload,
+            tx=tx,
+            owner_id=owner_id,
+            namespace=namespace,
+        )
 
     from mnemos.nats.client import get_node_name as _nats_get_node_name
 

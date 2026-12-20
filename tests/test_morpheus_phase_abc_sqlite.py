@@ -286,3 +286,24 @@ async def test_sqlite_extract_dead_letter_and_atomic_store_contract(tmp_path):
         assert next_batch is not None and next_batch.candidates == ()
     finally:
         await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_rollback_tombstone_ids(tmp_path):
+    backend = SqliteBackend(tmp_path / "rollback.sqlite3", SimpleNamespace())
+    run_id = str(uuid4())
+    try:
+        async with backend.transactional() as tx:
+            await _seed_run(tx, run_id, config={})
+            for mid in ("one", "two"):
+                await _seed_memory(backend, tx, mid, created=datetime(2026, 1, 1))
+                await _sqlite_execute(
+                    tx.conn,
+                    "UPDATE memories SET morpheus_run_id = ?, provenance = 'morpheus_local' WHERE id = ?",
+                    (run_id, mid),
+                )
+            assert await backend.morpheus.rollback_run(tx, run_id, requested_by="test") == (2, 1)
+            rows = await _sqlite_fetch_all(tx.conn, "SELECT id FROM deletion_log")
+            assert len({row["id"] for row in rows if row["id"]}) == 2
+    finally:
+        await backend.close()

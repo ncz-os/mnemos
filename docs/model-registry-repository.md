@@ -22,17 +22,19 @@ declares its non-conformance by name.
 | Backend | Status | Notes |
 |---|---|---|
 | **SQLite** | **Conforming** | Full implementation; the CI reference. Always runs in the contract suite. |
-| **Postgres** | **Partial** | Implements the operations its existing schema supports (including `export_snapshot` / `snapshot_digest`); the rest raise a named error. Runs in the suite when `MNEMOS_TEST_POSTGRES_DSN` is set; the export operations also run DSN-free. |
-| Oracle | Not yet | `unsupported backend: oracle — phase 2` |
-| MySQL | Not yet | `unsupported backend: mysql — phase 2` |
-| MariaDB | Not yet | `unsupported backend: mariadb — phase 2` |
-| DB2 | Not yet | `unsupported backend: db2 — phase 2` |
+| **Postgres** | **Conforming** | Full implementation (phase 2 landed the missing tables and operations). Runs in the suite when `MNEMOS_TEST_POSTGRES_DSN` is set. |
+| **Oracle** | **Conforming** | Full implementation (`oracle_model_registry`); stub suite in `tests/persistence/test_model_registry_oracle.py`. |
+| **MySQL** | **Conforming** | Full implementation (`mysql_model_registry`); stub suite in `tests/persistence/test_model_registry_mysql.py`. |
+| **MariaDB** | **Conforming** | Inherits the MySQL implementation; same stub suite. |
+| **DB2** | **Conforming** | Full implementation (`db2_model_registry`); stub suite in `tests/persistence/test_model_registry_db2.py`. The contract suite's `db2` arm runs when `MNEMOS_TEST_DB2_DSN` is set. |
 
 A backend that does not conform does **not** get a silent stub. Its
 repository class inherits `UnsupportedModelRegistryRepository`, every operation
 raises `ModelRegistryNotSupported("<backend>", "<operation>")`, and the
 contract suite skips it with the reason string above. Nothing returns an empty
-list or a zero counter that could be mistaken for a real answer.
+list or a zero counter that could be mistaken for a real answer. Every shipped
+backend now conforms, so the named-skip path is exercised only by the base
+placeholder class in tests.
 
 ### Postgres: what is implemented, and what is not
 
@@ -246,17 +248,20 @@ string fails if those backends ever start silently passing.
 
 ## What remains for phase 2
 
-1. **Oracle** — land the `model_prices`, `model_field_obs`, `model_benchmarks`
-   and versioned `curated_routing` DDL, and translate the existing Oracle
-   `ROWNUM`/`:named` write path onto the ABC. Phase 1.5 deliberately makes no
-   Oracle DDL change and no behaviour change to the existing path.
-2. **Postgres** — add the four missing tables and implement the five
-   operations listed in `MISSING_OPERATIONS`.
-3. **MySQL / MariaDB / DB2** — implement once the Oracle port establishes the
-   physical shape; MariaDB rides the MySQL implementation.
-4. Delete each `*ModelRegistryRepository` class in
-   `mnemos/persistence/model_registry_unsupported.py` as its backend lands, and
-   drop the name from the suite's phase-2 list.
+Nothing. Phase 2 is complete on every shipped backend:
+
+1. **Oracle** — landed: `model_prices`, `model_registry_field_obs`,
+   `model_benchmarks` and versioned `curated_routing` DDL, and the Oracle
+   `ROWNUM`/`:named` write path translated onto the ABC.
+2. **Postgres** — landed: the four missing tables and the five operations
+   listed in `MISSING_OPERATIONS`.
+3. **MySQL / MariaDB / DB2** — landed: MySQL and MariaDB share one
+   implementation; DB2 has its own native-SQL implementation
+   (`db2_model_registry`) against the `migrations_db2/0073` + `0074` shape.
+4. The `*ModelRegistryRepository` classes in
+   `mnemos/persistence/model_registry_unsupported.py` are gone; the module
+   keeps only the base placeholder class the contract suite documents the
+   named-skip path with.
 
 Non-goals for phase 1.5, by design: no Oracle DDL, no Oracle behaviour change,
 no live migrations, no live database connections in CI.

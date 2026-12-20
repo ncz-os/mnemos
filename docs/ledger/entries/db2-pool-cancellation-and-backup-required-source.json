@@ -1,0 +1,12 @@
+{
+  "id": "db2-pool-cancellation-and-backup-required-source",
+  "title": "Cancel Db2 pool work and require a backup source",
+  "kind": "fix",
+  "status": "open",
+  "area": "persistence",
+  "refs": [
+    "forward-port",
+    "db2"
+  ],
+  "note": "Queued for forward-port: Db2 pool operations cancel cleanly, and the backup path requires an explicit source."
+}

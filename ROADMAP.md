@@ -9,9 +9,9 @@ list wishlist items, speculative features, or aspirational claims.
 
 ---
 
-## Current status — v7.3.4
+## Current status — v8.0.0
 
-The 7.0 line is current.
+The 8.0 line is current.
 
 What v7.0.0 itself delivered — a consolidation release, not a feature release:
 
@@ -142,12 +142,16 @@ Shipped:
 
 Planned:
 
-- 📋 **P1 — reachability:** a `namespace` parameter on the `search_memory` MCP
-  tool plus `read_article(slug)`. This is the smallest change that lets an agent
-  query a corpus end to end through the existing MNEMOS MCP.
-- 📋 **P2 — wiki verb set:** `list_articles`, `search_articles`, `get_concept`,
+- ✅ **P1 — reachability:** a `namespace` parameter on the `search_memories`
+  and `list_memories` MCP tools, fenced to the caller's principal scope, plus
+  `read_article(slug, namespace)` for a slug lookup inside one corpus. This is
+  the smallest change that lets an agent query a corpus end to end through the
+  existing MNEMOS MCP; both transports serve the same registry.
+- ✅ **P2 — wiki verb set:** `list_articles`, `search_articles`, `get_concept`,
   `trace_lineage`, `list_sources`, and `answer_question`, each a thin wrapper
-  over `/v1/memories?namespace=` and `/v1/kg/triples`.
+  over `/v1/memories?namespace=` and `/v1/kg/triples`, resolved to exactly one
+  corpus scope. `answer_question` cites only the page rows it read, and reports
+  `found: false` when the corpus does not cover the question.
 - 📋 **P3 — review lifecycle:** enforce hand-edit protection through the
   existing `content_hash`, then `draft → verified → published` with confidence
   scores and rejection feedback.

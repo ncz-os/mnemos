@@ -246,6 +246,7 @@ class FakeReplicaBackend:
             "get_feed_memory",
             "list_due_peers",
             "list_federated_missing_embeddings",
+            "purge_peer_state",
             "redispatch_federation_journal",
             "update_peer",
             "upsert_peer",
@@ -278,6 +279,11 @@ class FakeReplicaBackend:
 
             async def get_sync_peer(self, tx, peer_id):
                 return dict(self.peer)
+
+            async def lock_peer_for_sync(self, tx, peer_id):
+                # The double holds exactly one peer, and it is never
+                # removed while a sync is in flight.
+                return True
 
             async def update_peer_schema_check(self, tx, peer_id, peer_version, embed_model=None, embed_dim=None):
                 self.peer["peer_mnemos_version"] = peer_version
@@ -350,6 +356,26 @@ class FakeReplicaBackend:
             async def record_consecutive_failures(self, tx, peer_id, value):
                 self.trailing_updates.append({"consecutive_failures": value})
                 self.peer["consecutive_failures"] = value
+
+            async def record_unreachable_peer(self, tx, peer_id, *, reason):
+                # Sleeping-peer runtime: the reachability sample only. The
+                # fault surface (last_error, consecutive_failures) is left
+                # exactly where it was — see docs/federation-sleeping-peers.md.
+                self.peer["last_unreachable_at"] = datetime.now(timezone.utc)
+                self.peer["last_unreachable_reason"] = reason
+
+            async def list_peer_reachability(self, tx):
+                return [
+                    {
+                        "id": self.peer["id"],
+                        "name": self.peer["name"],
+                        "sync_interval_secs": self.peer.get("sync_interval_secs", 300),
+                        "last_sync_at": self.peer.get("last_sync_at"),
+                        "last_unreachable_at": self.peer.get("last_unreachable_at"),
+                        "last_unreachable_reason": self.peer.get("last_unreachable_reason"),
+                        "power_managed": bool(self.peer.get("power_managed", False)),
+                    }
+                ]
 
             async def fetch_federated_memory_marker(self, tx, local_id):
                 row = self.rows.get(local_id)
@@ -1184,10 +1210,7 @@ class TestAntiEntropyDigest:
                 break
         assert pair is not None
         a, b = pair
-        other = next(
-            f"mem-o{k}" for k in range(256)
-            if bucket_index(f"mem-o{k}", 2) != bucket_index(a, 2)
-        )
+        other = next(f"mem-o{k}" for k in range(256) if bucket_index(f"mem-o{k}", 2) != bucket_index(a, 2))
 
         source_rows = [
             _remote_row(a, t0),
@@ -1208,9 +1231,7 @@ class TestAntiEntropyDigest:
         source_doc = feed.digest(params={"namespace": ""}, ids=repair_ids)
 
         # The replica folds the same set over its own rows via the route.
-        replica_doc = await handler.federation_digest(
-            None, namespace=None, bucket_size=2, ids=",".join(repair_ids)
-        )
+        replica_doc = await handler.federation_digest(None, namespace=None, bucket_size=2, ids=",".join(repair_ids))
 
         # Both sides must agree: same buckets, same counts, same roots.
         source_b = {e["bucket"]: e for e in source_doc["buckets"]}
@@ -1218,12 +1239,12 @@ class TestAntiEntropyDigest:
         assert set(source_b) == set(replica_b)
         for bucket, src_entry in source_b.items():
             rep_entry = replica_b[bucket]
-            assert src_entry["count"] == rep_entry["count"], (
-                f"bucket {bucket}: source count {src_entry['count']} != replica {rep_entry['count']}"
-            )
-            assert src_entry["ids"] == rep_entry["ids"], (
-                f"bucket {bucket}: source ids {src_entry['ids']} != replica {rep_entry['ids']}"
-            )
+            assert (
+                src_entry["count"] == rep_entry["count"]
+            ), f"bucket {bucket}: source count {src_entry['count']} != replica {rep_entry['count']}"
+            assert (
+                src_entry["ids"] == rep_entry["ids"]
+            ), f"bucket {bucket}: source ids {src_entry['ids']} != replica {rep_entry['ids']}"
             if src_entry["count"] > 0:
                 assert src_entry["merkle_root"] == rep_entry["merkle_root"], (
                     f"bucket {bucket}: roots differ (source {src_entry['merkle_root']!r} vs "

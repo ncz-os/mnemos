@@ -110,7 +110,10 @@ def test_memory_versions_trigger_is_one_complete_statement() -> None:
     path = _REPO_ROOT / "mnemos" / "db_migrations" / "migrations_db2" / "0048_memory_versions_visibility.sql"
     statements = split_db2_statements(path.read_text())
 
-    assert len(statements) == 4
+    assert len(statements) == 3
+    assert "ALTER TABLE memory_versions" in statements[0]
+    assert "UPDATE memory_versions" in statements[0]
+    assert "CREATE INDEX idx_mv_group" in statements[1]
     trigger = statements[-1].upper()
     assert trigger.startswith("CREATE TRIGGER")
     assert "BEGIN ATOMIC" in trigger
@@ -133,3 +136,146 @@ def test_model_registry_sync_log_is_provisioned_for_db2() -> None:
         "ERROR",
     ):
         assert column in sql
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# 0083_webhook_repository.sql — the Db2 webhook delivery-lifecycle migration.
+# These are driver-free, DB-free structural probes: they pin the migration's
+# shape (terminator, idempotency guards, column set, duplicate-repair form) so
+# a regression that reintroduces a syntax error, a non-idempotent statement, or
+# an over-broad duplicate update is caught without a live Db2.
+# ────────────────────────────────────────────────────────────────────────────
+
+_WEBHOOK_0083 = _REPO_ROOT / "mnemos" / "db_migrations" / "migrations_db2" / "0083_webhook_repository.sql"
+
+#: The lease-aware delivery-lifecycle columns 0083 must add to
+#: ``webhook_deliveries`` (mirrors Oracle 0066 / MySQL 0040).
+_WEBHOOK_0083_REQUIRED_COLUMNS = (
+    "payload_hash",
+    "attempt_num",
+    "status",
+    "response_status",
+    "response_body",
+    "error",
+    "scheduled_at",
+    "delivered_at",
+    "lease_token",
+    "lease_expires_at",
+    "writer_revision",
+    "status_updated_at",
+    "superseded",
+)
+
+
+def _webhook_0083_executable_sql() -> str:
+    """0083 with ``--`` comment lines removed.
+
+    The migration's header carries a dialect-notes block that legitimately
+    names Oracle tokens (VARCHAR2, NVL, SYSDATE) and RAWTOHEX to document
+    what was deliberately NOT used. Those mentions are comments, not
+    executable SQL, so the structural probes below run against the
+    comment-stripped text.
+    """
+    lines = _WEBHOOK_0083.read_text().splitlines()
+    return "\n".join(line for line in lines if not line.strip().startswith("--"))
+
+
+def test_webhook_0083_uses_at_terminator_and_is_db2_native() -> None:
+    """0083 declares the Db2 CLP ``@`` terminator and carries no Oracle tokens
+    in its executable SQL."""
+    sql = _WEBHOOK_0083.read_text()
+    assert "--#SET TERMINATOR @" in sql
+    executable = _webhook_0083_executable_sql()
+    assert "VARCHAR2" not in executable
+    assert "NVL(" not in executable
+    assert "SYSDATE" not in executable
+    assert "FROM DUAL" not in executable
+
+
+def test_webhook_0083_parses_with_db2_runner_splitter() -> None:
+    """0083 splits into executable statements with the production splitter, and
+    every statement is ``@``-terminated (no bare ``%`` terminators, no stray
+    trailing ``@`` inside a statement body)."""
+    sql = _WEBHOOK_0083.read_text()
+    statements = split_db2_statements(sql)
+
+    assert statements, "0083 produced no statements"
+    # No statement may end with a bare '@' once split (the terminator is consumed).
+    assert all(not stmt.rstrip().endswith("@") for stmt in statements)
+    # The backfill / duplicate-repair statements are plain SQL, not '@'-terminated
+    # mid-statement; every statement must be executable (no comment-only fragments).
+    for stmt in statements:
+        assert any(line.strip() and not line.lstrip().startswith("--") for line in stmt.splitlines())
+
+
+def test_webhook_0083_adds_required_delivery_columns_idempotently() -> None:
+    """Every lease-aware column is added behind a 42710-guarded
+    ``ALTER TABLE ... ADD COLUMN`` so a replay is a no-op."""
+    sql = _webhook_0083_executable_sql().upper()
+
+    for column in _WEBHOOK_0083_REQUIRED_COLUMNS:
+        assert f"ADD COLUMN {column.upper()}" in sql, f"0083 does not add {column}"
+
+    # Each guarded DDL block swallows SQLSTATE 42710 (object already exists).
+    assert sql.count("DECLARE CONTINUE HANDLER FOR SQLSTATE '42710'") >= len(_WEBHOOK_0083_REQUIRED_COLUMNS)
+
+
+def test_webhook_0083_backfill_is_coalesce_idempotent() -> None:
+    """The legacy backfill only fills columns that are still NULL: every SET is
+    a COALESCE(existing, fallback) and the WHERE targets exactly the rows with a
+    NULL new column, so a replay cannot overwrite live state."""
+    sql = _webhook_0083_executable_sql()
+    collapsed = " ".join(sql.split())
+
+    # The backfill UPDATE must be COALESCE-driven and NULL-gated.
+    assert "UPDATE webhook_deliveries" in collapsed
+    assert "payload_hash = COALESCE(" in collapsed
+    assert "WHERE payload_hash IS NULL" in collapsed
+    # The backfill must NOT use RAWTOHEX in executable SQL (payload is a
+    # character CLOB, not BLOB); it digests via a SHA-256 HASH so the value
+    # fits payload_hash VARCHAR(64).
+    assert "RAWTOHEX" not in collapsed
+    assert "LOWER(HEX(HASH(" in collapsed
+
+
+def test_webhook_0083_duplicate_repair_keeps_one_row_per_partition() -> None:
+    """The duplicate repair is a MERGE ranked by ROW_NUMBER() that terminalizes
+    only the redundant members (duplicate_rank > 1), never the whole group."""
+    sql = _webhook_0083_executable_sql().upper()
+
+    assert "MERGE INTO WEBHOOK_DELIVERIES" in sql
+    assert "ROW_NUMBER() OVER" in sql
+    assert "DUPLICATE_RANK > 1" in sql
+
+
+def test_webhook_0083_installs_chain_uniqueness_and_repository_indexes() -> None:
+    """0083 installs the claim/due/repair indexes and the two functional unique
+    indexes that fence the live chain and the succeeded chain."""
+    sql = _webhook_0083_executable_sql().upper()
+
+    for index in (
+        "idx_webhook_deliveries_pending",
+        "idx_webhook_deliveries_lease_expires_at",
+        "idx_webhook_deliveries_subscription",
+        "uq_webhook_deliveries_live_chain_attempt",
+        "uq_webhook_deliveries_succeeded_chain",
+    ):
+        assert index.upper() in sql, f"0083 does not create {index}"
+    # The subscription index orders by the real created_at column (the
+    # repository's list_deliveries orders by d.created_at), not a legacy name.
+    assert "CREATED_AT DESC" in sql
+
+
+def test_0083_payload_hash_backfill_is_a_sha256_digest() -> None:
+    """The legacy backfill must fit payload_hash VARCHAR(64): a SHA-256 hex digest, not a hex dump."""
+    from pathlib import Path
+
+    sql = (
+        Path(__file__).resolve().parents[1]
+        / "mnemos"
+        / "db_migrations"
+        / "migrations_db2"
+        / "0083_webhook_repository.sql"
+    ).read_text()
+    assert "LOWER(HEX(HASH(" in sql
+    assert "HEX(SUBSTR(" not in sql

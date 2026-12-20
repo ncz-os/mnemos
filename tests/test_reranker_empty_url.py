@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -77,18 +76,32 @@ async def test_rerank_with_url_posts_and_parses_results_in_input_order():
     # that merely echoed the wire order (or sorted descending by score
     # instead of mapping by ``index``) could still produce the expected
     # list — so the fixture must make the two orderings differ.
-    mock_response = MagicMock()
-    mock_response.status_code = 200
-    mock_response.json.return_value = {
+    import json
+
+    import httpx
+
+    payload_out = {
         "results": [
             {"index": 2, "relevance_score": 0.3},
             {"index": 0, "relevance_score": 0.7},
             {"index": 1, "relevance_score": 0.9},
         ]
     }
-    mock_client = MagicMock()
-    mock_client.post = AsyncMock(return_value=mock_response)
-    r._client = mock_client
+    seen: dict[str, object] = {}
+
+    class _Streamed:
+        async def __aenter__(self):
+            return httpx.Response(200, stream=httpx.ByteStream(json.dumps(payload_out).encode()))
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    class _Client:
+        def stream(self, method, url, **kwargs):
+            seen["method"], seen["url"], seen["kwargs"] = method, url, kwargs
+            return _Streamed()
+
+    r._client = _Client()
 
     docs = [
         "doc-A: unrelated tax form",
@@ -103,12 +116,11 @@ async def test_rerank_with_url_posts_and_parses_results_in_input_order():
 
     assert scores == [0.7, 0.9, 0.3], f"scores must be re-ordered to match input positions, got {scores}"
     # Verify the URL was actually the configured one (not the empty-guard path).
-    mock_client.post.assert_awaited_once()
-    call_args = mock_client.post.call_args
-    assert call_args.args[0] == "http://reranker.example/v1/rerank", (
-        f"reranker must POST to the configured URL, got {call_args.args[0]!r}"
+    assert seen["method"] == "POST"
+    assert seen["url"] == "http://reranker.example/v1/rerank", (
+        f"reranker must POST to the configured URL, got {seen['url']!r}"
     )
-    payload = call_args.kwargs["json"]
+    payload = seen["kwargs"]["json"]
     assert payload["model"] == r.model
     assert payload["query"] == "query"
     assert payload["documents"] == docs

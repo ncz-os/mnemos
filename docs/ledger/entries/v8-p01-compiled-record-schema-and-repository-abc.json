@@ -1,0 +1,12 @@
+{
+  "id": "v8-p01-compiled-record-schema-and-repository-abc",
+  "title": "Compiled-record schema and repository: ABC, SQLite, PostgreSQL",
+  "kind": "feature",
+  "status": "open",
+  "area": "pinakes",
+  "refs": [
+    "V8-P01",
+    "pinakes"
+  ],
+  "note": "V8 punch list item V8-P01 (pinakes; engines: sqlite, postgres). See CROSS-T26a, docs/ID_EGO_ARCHITECTURE.md section 3."
+}

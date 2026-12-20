@@ -1,0 +1,12 @@
+{
+  "id": "retrieval-weight-configuration-parser-and-pure-bound-step-ru",
+  "title": "Retrieval weight configuration parser and pure bound/step rules",
+  "kind": "feature",
+  "status": "open",
+  "area": "provenance",
+  "refs": [
+    "V8-O07",
+    "provenance"
+  ],
+  "note": "Job J1 of docs/design/RETRIEVAL_WEIGHT.md section 16: the configuration parser (environment and config.toml sources, off by default) and the pure bound and step rules with decimal-exact arithmetic, under mnemos/domain/retrieval_weight. No persistence, routes or schema."
+}

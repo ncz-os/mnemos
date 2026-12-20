@@ -1,83 +1,35 @@
-"""Regression guard for the canonical installer migration list.
-
-The v4 package layout removes the root install.py wrapper, so
-mnemos/installer/db.py is the single source of truth. These tests
-extract its `migration_files` list via AST and ensure compose files
-stay in sync.
-"""
+"""Check bootstrap manifests, migration files, and Compose order."""
 
 from __future__ import annotations
 
-import ast
+import hashlib
 import sqlite3
 from pathlib import Path
 
 import pytest
 
-EXPECTED_MIGRATIONS = [
-    "migrations.sql",
-    "migrations_v1_multiuser.sql",
-    "migrations_v2_versioning.sql",
-    "migrations_v2_sessions.sql",
-    "migrations_model_registry.sql",
-    "migrations_v3_dag.sql",
-    "migrations_v3_graeae_unified.sql",
-    "migrations_v3_webhooks.sql",
-    "migrations_v3_oauth.sql",
-    "migrations_v3_federation.sql",
-    "migrations_v3_ownership.sql",
-    "migrations_v3_1_compression.sql",
-    "migrations_v3_1_versioning_fix.sql",
-    "migrations_v3_1_2_kg_tenancy.sql",
-    "migrations_v3_1_2_audit_log_columns.sql",
-    "migrations_v3_2_user_namespace.sql",
-    "migrations_v3_2_entities_namespace.sql",
-    "migrations_v3_2_2_version_snapshot_new_values.sql",
-    "migrations_v3_3_morpheus.sql",
-    "migrations_v3_3_morpheus_namespace.sql",
-    "migrations_v3_3_recall_tracking.sql",
-    "migrations_charon_trigger_guard.sql",
-    "migrations_v3_4_federation_compat.sql",
-    "migrations_v3_5_trigger_same_memory_parent.sql",
-    "migrations_v3_5_rls_group_select_unix_bits.sql",
-    "migrations_v3_5_webhook_retry_terminal_state.sql",
-    "migrations_v3_5_webhook_attempt_lease.sql",
-    "migrations_v3_5_webhook_writer_revision.sql",
-    "migrations_v3_5_webhook_status_updated_at.sql",
-    "migrations_v3_5_webhook_superseded_marker.sql",
-    "migrations_v3_5_webhook_attempt_unique.sql",
-    "migrations_v3_5_webhook_succeeded_unique.sql",
-    "migrations_v3_5_webhook_succeeded_terminal_trigger.sql",
-    "migrations_v3_5_entities_namespace_unique.sql",
-    "migrations_v3_5_state_journal_namespace.sql",
-    "migrations_v3_5_session_compression_ratio_drop.sql",
-    "migrations_v3_5_session_compression_legacy_drop.sql",
-    "migrations_v3_5_sessions_consultations_namespace.sql",
-    "migrations_v4_2_users_username.sql",
-    "migrations_v4_2_compression_candidates_nullable_tokens.sql",
-    "migrations_v4_2_state_value_text.sql",
-    "migrations_v4_2_document_import_chunk_idempotency.sql",
-    "migrations_v4_2_deletion_requests.sql",
-    "migrations_v4_2_deletion_requests_blank_namespace_cleanup.sql",
-    "migrations_v4_2_deletion_requests_soft_delete_columns.sql",
-    "migrations_v4_2_deletion_requests_sweep_verifying.sql",
-    "migrations_v4_2_compression_dag.sql",
-    "migrations_v4_2_morpheus_consolidate.sql",
-    "migrations_v4_2_morpheus_extract.sql",
-    "migrations_v4_2_persephone.sql",
-    "migrations_v4_2_pantheon_routing_audit.sql",
-    "migrations_v5_0_consolidated_at.sql",
-    "migrations_v5_0_morpheus_extract_run_memories.sql",
-    "migrations_v5_0_2_artemis_dedup.sql",
-    "migrations_v5_0_3_timestamp_tz_upgrade.sql",
-    "migrations_v5_1_0_deletion_log.sql",
-    "migrations_v5_2_0_nats_outbox_idempotency.sql",
-    "migrations_v5_2_2_fts_gin_index.sql",
-    "migrations_v5_3_3_deletion_log_export_index.sql",
-    "migrations_v5_3_4_mcp_audit_log.sql",
-    "migrations_v5_3_5_model_registry_capabilities_gin.sql",
-    "migrations_v5_4_0_mcp_oauth.sql",
-    "migrations_v5_4_1_morpheus_extract_failures.sql",
+from mnemos.db_migrations import postgres_bootstrap_paths
+from mnemos.persistence.sqlite import SQLITE_MIGRATION_FILES
+
+
+def _bootstrap_names():
+    return [path.name for path in postgres_bootstrap_paths()]
+
+
+EXPECTED_MIGRATIONS = _bootstrap_names()
+EXPECTED_SQLITE_MIGRATIONS = SQLITE_MIGRATION_FILES
+
+
+def test_historical_migration_order():
+    # Digest the original prefix so new entries can be appended.
+    for names, count, digest in (
+        (_bootstrap_names(), 84, "40e0484b899457ae26ad98c2db74f4bb8679233799447e1e38a4e33c9c31d756"),
+        (SQLITE_MIGRATION_FILES, 83, "cd93c28b8a45bf47482b6aabd33f8ab87b08a475ac47a719e8a0adf9a1848a16"),
+    ):
+        assert hashlib.sha256("\n".join(names[:count]).encode()).hexdigest() == digest
+
+
+MASTER_POSTGRES_NUMBERED_ORDER = [
     "0021_hive_agents.sql",
     "0032_usage_ledger.sql",
     "0033_subscription_plans.sql",
@@ -93,135 +45,28 @@ EXPECTED_MIGRATIONS = [
     "0054_memory_tags.sql",
     "0065_api_keys_key_prefix.sql",
     "0067_memory_index_hygiene.sql",
-]
-
-EXPECTED_SQLITE_MIGRATIONS = [
-    "migrations.sql",
-    "migrations_v1_multiuser.sql",
-    "migrations_v2_versioning.sql",
-    "migrations_v2_sessions.sql",
-    "migrations_model_registry.sql",
-    "migrations_v3_dag.sql",
-    "migrations_v3_graeae_unified.sql",
-    "migrations_v3_webhooks.sql",
-    "migrations_v3_oauth.sql",
-    "migrations_v3_federation.sql",
-    "migrations_v3_ownership.sql",
-    "migrations_v3_1_compression.sql",
-    "migrations_v3_1_versioning_fix.sql",
-    "migrations_v3_1_2_kg_tenancy.sql",
-    "migrations_v3_1_2_audit_log_columns.sql",
-    "migrations_v3_2_user_namespace.sql",
-    "migrations_v3_2_entities_namespace.sql",
-    "migrations_v3_2_2_version_snapshot_new_values.sql",
-    "migrations_v3_3_morpheus.sql",
-    "migrations_v3_3_morpheus_namespace.sql",
-    "migrations_v3_3_recall_tracking.sql",
-    "migrations_charon_trigger_guard.sql",
-    "migrations_v3_4_federation_compat.sql",
-    "migrations_v3_5_trigger_same_memory_parent.sql",
-    "migrations_v3_5_rls_group_select_unix_bits.sql",
-    "migrations_v3_5_webhook_retry_terminal_state.sql",
-    "migrations_v3_5_webhook_attempt_lease.sql",
-    "migrations_v3_5_webhook_writer_revision.sql",
-    "migrations_v3_5_webhook_status_updated_at.sql",
-    "migrations_v3_5_webhook_superseded_marker.sql",
-    "migrations_v3_5_webhook_attempt_unique.sql",
-    "migrations_v3_5_webhook_succeeded_unique.sql",
-    "migrations_v3_5_webhook_succeeded_terminal_trigger.sql",
-    "migrations_v3_5_entities_namespace_unique.sql",
-    "migrations_v3_5_state_journal_namespace.sql",
-    "migrations_v3_5_session_compression_ratio_drop.sql",
-    "migrations_v3_5_session_compression_legacy_drop.sql",
-    "migrations_v3_5_sessions_consultations_namespace.sql",
-    "migrations_v4_2_deletion_requests.sql",
-    "migrations_v4_2_compression_candidates_reject_reason.sql",
-    "migrations_v4_2_morpheus_consolidate_sqlite.sql",
-    "migrations_v4_2_morpheus_extract_sqlite.sql",
-    "migrations_v4_2_persephone.sql",
-    "migrations_v4_2_pantheon_routing_audit_sqlite.sql",
-    "migrations_v5_0_consolidated_at_sqlite.sql",
-    "migrations_v5_0_morpheus_extract_run_memories_sqlite.sql",
-    "migrations_v5_0_2_artemis_dedup_sqlite.sql",
-    "migrations_v5_0_3_timestamp_tz_upgrade_sqlite.sql",
-    "migrations_v5_1_0_deletion_log_sqlite.sql",
-    "migrations_v5_2_0_nats_outbox_idempotency_sqlite.sql",
-    "migrations_v5_3_4_mcp_audit_log_sqlite.sql",
-    "migrations_v5_4_1_morpheus_extract_failures_sqlite.sql",
-    "migrations_v6_2_audit_chain_sqlite.sql",
-    "migrations_v6_2_category_decay_sqlite.sql",
-    "migrations_v6_3_api_keys_last_used_sqlite.sql",
-    "migrations_v6_3_mcp_oauth_sqlite.sql",
-    "migrations_v6_3_morpheus_runs_parity_sqlite.sql",  # item 11a: morpheus_runs canonical shape
-    "migrations_v6_3_morpheus_phase_parity_sqlite.sql",  # item 11c: source_memories parity
-    "0038_oauth_sessions_consultations.sql",
-    "0039_subscription_plan_current_limits.sql",
-    "0043_memory_acl.sql",
-    "0048_memory_versions_visibility.sql",
-    "0054_memory_tags.sql",
-    "0062_federation_journal.sql",
-    "0064_federation_journal_dialects.sql",
-    "0067_federation_sync_counters.sql",
-    "migrations_v7_0_api_keys_key_prefix_sqlite.sql",
-    "migrations_v7_0_default_user_seed_sqlite.sql",
-    # phase 1.5: ModelRegistryRepository tables (model_prices, field obs,
-    # benchmarks, curated_routing, health) + nullable price columns.
-    "migrations_v7_1_model_registry_repository_sqlite.sql",
-    "migrations_v7_2_federation_journal_narrow_trigger_sqlite.sql",  # F-4: narrowed journal trigger
-    "0069_federation_sync_skipped_deleted.sql",  # F-2: soft-deleted replica skip counter
-    "migrations_v7_3_memory_metadata_eq_index_sqlite.sql",  # FB103: job_id metadata index
-    "migrations_v7_4_federation_replica_health_sqlite.sql",  # M12: replica health columns
-    # 0072: recall bookkeeping stops appending journal events.
-    "migrations_v7_5_federation_journal_metadata_only_sqlite.sql",
+    "0075_pinakes_review_lifecycle.sql",
+    "0082_pinakes_compiled_records.sql",
+    "0083_morpheus_run_leases.sql",
+    "0084_agent_identities.sql",
+    "0090_agent_identity_agent_id_collation.sql",
+    "0091_source_intake.sql",
+    "0092_retrieval_weight.sql",
 ]
 
 
-def _extract_migration_list(source_path: Path, func_name: str) -> list[str]:
-    """Parse the .py file, find `def <func_name>`, return the list of
-    basenames assigned to `migration_files` inside that function.
-
-    The installer builds the list with `repo_path / "mnemos" / "db_migrations" / "<file>.sql"`.
-    We walk the AST, find the `migration_files = [...]` assignment,
-    and collect the final string literal from each element.
-    """
-    tree = ast.parse(source_path.read_text())
-
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
-            for stmt in ast.walk(node):
-                if (
-                    isinstance(stmt, ast.Assign)
-                    and len(stmt.targets) == 1
-                    and isinstance(stmt.targets[0], ast.Name)
-                    and stmt.targets[0].id == "migration_files"
-                    and isinstance(stmt.value, ast.List)
-                ):
-                    names: list[str] = []
-                    for elt in stmt.value.elts:
-                        # Walk backwards through the call/binop to find
-                        # the last string constant (the .sql filename).
-                        last_str: str | None = None
-                        for sub in ast.walk(elt):
-                            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                                if sub.value.endswith(".sql"):
-                                    last_str = sub.value
-                        if last_str is None:
-                            raise AssertionError(f"could not find .sql filename in list element: {ast.dump(elt)}")
-                        names.append(last_str)
-                    return names
-    raise AssertionError(f"no migration_files list found in {source_path}::{func_name}")
-
-
-def test_installer_db_migration_list_matches_expected_order():
-    repo_root = Path(__file__).resolve().parents[1]
-    installer_db_list = _extract_migration_list(repo_root / "mnemos" / "installer" / "db.py", "run_migrations")
-
-    assert installer_db_list == EXPECTED_MIGRATIONS
+def test_manifest_numbered_order_matches_master():
+    actual = [name for name in _bootstrap_names() if name[0].isdigit()]
+    assert actual == MASTER_POSTGRES_NUMBERED_ORDER, (
+        "manifest loader numbered order differs from origin/master: "
+        f"missing {set(MASTER_POSTGRES_NUMBERED_ORDER) - set(actual)}, "
+        f"extra {set(actual) - set(MASTER_POSTGRES_NUMBERED_ORDER)}\n"
+        f"expected: {MASTER_POSTGRES_NUMBERED_ORDER}\nactual: {actual}"
+    )
 
 
 def test_installer_db_migration_list_includes_usage_ledger():
-    repo_root = Path(__file__).resolve().parents[1]
-    installer_db_list = _extract_migration_list(repo_root / "mnemos" / "installer" / "db.py", "run_migrations")
+    installer_db_list = _bootstrap_names()
 
     assert "0032_usage_ledger.sql" in installer_db_list
     assert installer_db_list.index("0032_usage_ledger.sql") > installer_db_list.index(
@@ -403,53 +248,16 @@ def test_sqlite_subscription_plan_current_limits_final_state():
     assert {"session_id", "request_count", "plan_window_id", "path_kind", "subscription_amortized"} <= usage_columns
 
 
-def test_sqlite_migration_list_matches_expected_order():
-    repo_root = Path(__file__).resolve().parents[1]
-    tree = ast.parse((repo_root / "mnemos" / "persistence" / "sqlite.py").read_text())
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == "SQLITE_MIGRATION_FILES"
-            and isinstance(node.value, ast.List)
-        ):
-            names = [
-                elt.value for elt in node.value.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-            ]
-            assert names == EXPECTED_SQLITE_MIGRATIONS
-            return
-    raise AssertionError("SQLITE_MIGRATION_FILES not found")
-
-
 def test_every_migration_list_entry_exists_on_disk():
-    """Catches the other common mistake: adding a migration to one
-    of the lists without the corresponding SQL file actually existing
-    in db/. A fresh install would skip silently per mnemos/installer/db.py:243
-    (warn + continue) — this test makes the omission a CI failure."""
-    repo_root = Path(__file__).resolve().parents[1]
-    installer_db_list = _extract_migration_list(repo_root / "mnemos" / "installer" / "db.py", "run_migrations")
-
-    missing = []
-    for name in installer_db_list:
-        migration_path = (
-            repo_root / "mnemos" / "db_migrations" / "migrations" / name
-            if name[0].isdigit()
-            else repo_root / "mnemos" / "db_migrations" / name
-        )
-        if not migration_path.exists():
-            missing.append(name)
-    assert not missing, (
-        f"Migration entries reference files that don't exist in db/: {missing}. "
-        "Either remove the entry or add the SQL file."
-    )
+    missing = [path for path in postgres_bootstrap_paths() if not path.is_file()]
+    assert not missing, f"Missing PostgreSQL migration files: {missing}"
 
 
 def test_every_sqlite_migration_list_entry_exists_on_disk():
     repo_root = Path(__file__).resolve().parents[1]
     missing = [
         name
-        for name in EXPECTED_SQLITE_MIGRATIONS
+        for name in SQLITE_MIGRATION_FILES
         if not (repo_root / "mnemos" / "db_migrations" / "migrations_sqlite" / name).exists()
     ]
     assert not missing, f"SQLite migration entries reference files that don't exist: {missing}."
@@ -551,35 +359,12 @@ def _extract_docker_compose_migrations(compose_path: Path) -> list[str]:
 
 
 def test_docker_compose_migration_lists_match_installer():
-    """Codex round-26 finding: docker-compose*.yml maintained their
-    own migration init lists and drifted behind mnemos/installer/db.py
-    (stopped at v3_1_versioning_fix while CHARON v0.2 added 9
-    more migrations through migrations_charon_trigger_guard.sql).
-    Fresh `docker compose up` databases would have kg_triples
-    without owner_id/namespace and no trigger guard, breaking
-    /v1/export?include_sidecars=true.
-
-    The Docker init list must be a (possibly proper) prefix of
-    the mnemos/installer/db.py list — never strictly less if a newer
-    migration is required by shipped code paths. We assert exact
-    equality so a future drift is caught immediately."""
+    """Both Compose stacks must mount the bootstrap manifest in order."""
     repo_root = Path(__file__).resolve().parents[1]
-    installer_list = _extract_migration_list(
-        repo_root / "mnemos" / "installer" / "db.py",
-        "run_migrations",
-    )
+    installer_list = _bootstrap_names()
     for compose_name in ("docker-compose.yml", "docker-compose.staging.yml"):
         compose_list = _extract_docker_compose_migrations(repo_root / compose_name)
-        assert installer_list == compose_list, (
-            f"{compose_name} migration list has drifted from mnemos/installer/db.py.\n"
-            f"  mnemos/installer/db.py ({len(installer_list)} entries): "
-            f"{installer_list}\n"
-            f"  {compose_name} ({len(compose_list)} entries): "
-            f"{compose_list}\n"
-            "When adding a new migration, append to ALL THREE: "
-            "mnemos/installer/db.py, docker-compose.yml, "
-            "AND docker-compose.staging.yml."
-        )
+        assert installer_list == compose_list, f"{compose_name} differs from the PostgreSQL bootstrap manifest"
 
 
 def test_compose_files_run_v3_5_upgrades_for_existing_volumes():
@@ -820,7 +605,7 @@ def test_gitlab_ci_no_longer_references_stale_db_top_level_dir():
             continue
         # Match any executable reference that prefixes a known
         # migration basename with ``db/`` (the old layout).
-        for name in EXPECTED_MIGRATIONS:
+        for name in _bootstrap_names():
             if f"db/{name}" in stripped:
                 stale_references.append((lineno, stripped))
 
@@ -952,12 +737,8 @@ def test_postgres_upgrade_psql_command_is_well_formed(compose_path: str) -> None
     )
     inner = body[1:-1]
     last_f = inner.rsplit("-f ", 1)[-1].strip()
-    assert last_f.endswith(".sql"), (
-        f"{compose_path}: last -f argument {last_f!r} should end in .sql"
-    )
-    assert '"' not in last_f, (
-        f"{compose_path}: a double quote leaked into the migration filename {last_f!r}"
-    )
+    assert last_f.endswith(".sql"), f"{compose_path}: last -f argument {last_f!r} should end in .sql"
+    assert '"' not in last_f, f"{compose_path}: a double quote leaked into the migration filename {last_f!r}"
 
 
 def test_compose_image_embedding_width_matches_bundled_model(monkeypatch):
@@ -1005,9 +786,7 @@ def _canonical_initdb_mounts(source: str, source_name: str, root: Path) -> list[
     import re
 
     mounts: dict[str, str] = {}
-    for path, target in re.findall(
-        r"^\s*- \./(\S+):/docker-entrypoint-initdb.d/([^:\s]+)", source, re.M
-    ):
+    for path, target in re.findall(r"^\s*- \./(\S+):/docker-entrypoint-initdb.d/([^:\s]+)", source, re.M):
         assert (root / path).is_file()
         assert target not in mounts, (
             f"{source_name}: container target {target!r} mounted more than once "
@@ -1040,7 +819,7 @@ def test_multi_worker_uses_canonical_postgres_bootstrap():
 
     root = Path(__file__).resolve().parents[1]
     migration_dir = root / "mnemos/db_migrations/migrations"
-    installer = _extract_migration_list(root / "mnemos/installer/db.py", "run_migrations")
+    installer = _bootstrap_names()
     expected = ["0_init_roles_staging.sql", *installer]
 
     base = _canonical_initdb_mounts((root / "docker-compose.yml").read_text(), "docker-compose.yml", root)
@@ -1079,8 +858,30 @@ def test_multi_worker_uses_canonical_postgres_bootstrap():
     ddl = re.sub(r"--[^\n]*", "", sql)
     tables = set(re.findall(r"CREATE TABLE (?:IF NOT EXISTS )?(\w+)", ddl, re.I))
     assert {
-        "memories", "memory_versions", "memory_branches", "memory_acl", "memory_tags",
-        "webhook_subscriptions", "webhook_deliveries", "memory_audit_chain", "usage_ledger",
+        "memories",
+        "memory_versions",
+        "memory_branches",
+        "memory_acl",
+        "memory_tags",
+        "webhook_subscriptions",
+        "webhook_deliveries",
+        "memory_audit_chain",
+        "usage_ledger",
         "federation_changes",
     } <= tables
     assert re.search(r"CREATE TRIGGER fed_journal_insert\s+AFTER INSERT ON memories", ddl, re.I)
+
+
+def test_postgres_runtime_order_runs_legacy_then_every_numbered_migration_in_order():
+    """Numbered migrations listed in the bootstrap manifest must not run
+    ahead of 0001: the runtime order is the legacy manifest entries, then
+    every numbered file in filename order."""
+    from mnemos.db_migrations import postgres_bootstrap_paths
+    from mnemos.persistence.schema import postgres_migration_paths
+
+    names = [path.name for path in postgres_migration_paths()]
+    legacy = [path.name for path in postgres_bootstrap_paths() if not path.name[:1].isdigit()]
+    assert names[: len(legacy)] == legacy
+    numbered = names[len(legacy) :]
+    assert numbered and all(name[:1].isdigit() for name in numbered)
+    assert numbered == sorted(numbered)

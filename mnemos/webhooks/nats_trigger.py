@@ -42,7 +42,7 @@ async def consumer_loop(
     # Exponential backoff with full jitter capped at the existing
     # retry_seconds tuning so operator-set ceilings still apply.
     # Audit Finding 8 / mnemos.nats.backoff.ReconnectBackoff.
-    backoff = ReconnectBackoff(base_seconds=1.0, cap_seconds=retry_seconds)
+    backoff = ReconnectBackoff(base_seconds=min(1.0, retry_seconds), cap_seconds=retry_seconds)
 
     while True:
         nc = None

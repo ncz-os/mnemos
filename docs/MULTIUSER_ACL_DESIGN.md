@@ -1,7 +1,7 @@
 # Multiuser ACL + delegated group-admin
 
-Status: implemented (PostgreSQL, Oracle, Db2); SQLite read-honors-only;
-**not implemented on MySQL or MariaDB**.
+Status: implemented (PostgreSQL, MySQL, MariaDB, Oracle, Db2); SQLite
+read-honors-only.
 Slice: per-principal `memory_acl` escape hatch + `user_groups.is_admin` tier.
 
 ## Problem
@@ -28,29 +28,23 @@ never grants write/admin and never narrows.
   silently does nothing or misleads operators. `ACL_WRITE_BIT` is retained as a
   constant for a future write-delegation slice.
 - Read predicates honor a grant via an `EXISTS` disjunct, added to the
-  visibility OR-group on PostgreSQL, Oracle, Db2, and SQLite. The disjunct is
+  visibility OR-group on PostgreSQL, MySQL, MariaDB, Oracle, Db2, and SQLite. The disjunct is
   **pinned to the caller's namespace**: a grant widens read only *within* the
-  caller's namespace, never across tenants. MySQL and MariaDB build no such
-  disjunct — see the backend-support note below.
+  caller's namespace, never across tenants.
 
 ### Capability-gated management surface
 
 Grant/revoke/list ACL is an ABC sub-repo (`AclRepository`) advertised via the
-`acl` capability (`ACL_CAPABILITY`). PostgreSQL, Oracle, and Db2 advertise it;
+`acl` capability (`ACL_CAPABILITY`). PostgreSQL, MySQL, MariaDB, Oracle, and Db2 advertise it;
 the single-user SQLite laptop tier does **not** — its management routes degrade
 to 503 rather than pretend to manage rows it cannot enforce. SQLite's read
 predicate still honors pre-existing `memory_acl` rows (so a workgroup DB
 migrated down to SQLite keeps its grants readable).
 
-**MySQL and MariaDB have no ACL support at all.** They advertise only `core`,
-`state`, `federation`, and `oauth`; there is no `memory_acl` table, no
-`AclRepository`, and no ACL disjunct in their read predicates. Management routes
-degrade to 503 as they do on SQLite, but unlike SQLite the read path does not
-honor existing grants either. A workgroup migrated to MySQL or MariaDB loses
-every ACL grant: memories shared through `memory_acl` become invisible to their
-grantees, falling back to `group_id` plus mode bits alone. Plan that migration
-by re-expressing each grant as group membership before the cutover, or stay on a
-backend that advertises the `acl` capability.
+MySQL and MariaDB provision `memory_acl`, add `user_groups.is_admin`, expose
+the `AclRepository`, and apply the same namespace-pinned live-memory read
+predicate. Their schema declares collations explicitly; MariaDB's `memory_id`
+uses ASCII to match the parent key.
 
 ### Delegated group-admin authorization
 
@@ -102,6 +96,8 @@ schema migration the codebase explicitly defers) and is tracked as a follow-up
   dialect-aware `_is_unique_violation` retry-once to honor the "repeat grant
   never raises duplicate-key" contract under a concurrent first-grant race.
 - **SQLite** schema column is `created_at`; no management API.
+- **MySQL / MariaDB** use `created_at`; duplicate-key upsert is followed by a
+  read-back of the persisted grant row.
 
 ## Cache coherency
 

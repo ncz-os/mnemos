@@ -22,7 +22,7 @@
 -- and constraints included, idempotent — the same convention as
 -- 0040_webhook_repository.sql and 0054_memory_tags.sql.
 CREATE TABLE IF NOT EXISTS memory_acl (
-  memory_id  VARCHAR(256) NOT NULL,
+  memory_id  VARCHAR(64)  NOT NULL,
   principal  VARCHAR(512) NOT NULL,
   perm       INT NOT NULL DEFAULT 4,
   granted_by VARCHAR(256),

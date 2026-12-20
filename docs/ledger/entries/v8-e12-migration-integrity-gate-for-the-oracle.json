@@ -1,0 +1,12 @@
+{
+  "id": "v8-e12-migration-integrity-gate-for-the-oracle",
+  "title": "Migration integrity gate for the Oracle to PostgreSQL cutover",
+  "kind": "hardening",
+  "status": "open",
+  "area": "engine-parity",
+  "refs": [
+    "V8-E12",
+    "engine-parity"
+  ],
+  "note": "V8 punch list item V8-E12 (engine-parity; engines: oracle, postgres). See CROSS-T03."
+}

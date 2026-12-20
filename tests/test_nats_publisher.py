@@ -514,3 +514,18 @@ def test_ensure_streams_drift_detector_reports_field_drift():
     assert "max_bytes" in drift
     assert "max_age" in drift
     assert "duplicate_window" not in drift  # this field matched
+
+
+@pytest.mark.parametrize("failure", [None, RuntimeError, asyncio.CancelledError])
+def test_close_uninitialized_connection(monkeypatch, failure):
+    from unittest.mock import AsyncMock, Mock
+
+    nc = Mock(close=AsyncMock())
+    monkeypatch.setitem(sys.modules, "nats", SimpleNamespace(connect=AsyncMock(return_value=nc)))
+    monkeypatch.setattr(nats_client, "ensure_streams", AsyncMock(return_value=False, side_effect=failure))
+    if failure:
+        with pytest.raises(failure):
+            asyncio.run(nats_client.connect_nats("nats://example:4222", None))
+    else:
+        assert asyncio.run(nats_client.connect_nats("nats://example:4222", None)) is None
+    nc.close.assert_awaited_once_with()

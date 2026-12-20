@@ -1,0 +1,12 @@
+{
+  "id": "v8-e02-session-and-consultation-facade-coverage-on",
+  "title": "Session and consultation facade coverage on the MySQL family",
+  "kind": "port",
+  "status": "open",
+  "area": "engine-parity",
+  "refs": [
+    "V8-E02",
+    "engine-parity"
+  ],
+  "note": "V8 punch list item V8-E02 (engine-parity; engines: mysql, mariadb)."
+}

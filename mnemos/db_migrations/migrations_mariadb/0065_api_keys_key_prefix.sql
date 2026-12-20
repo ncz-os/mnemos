@@ -16,6 +16,9 @@
 --            which tolerates MySQL error 1060 (duplicate column) so
 --            replay on an already-migrated database is a no-op.
 
-ALTER TABLE api_keys ADD COLUMN key_prefix VARCHAR(16);
-ALTER TABLE api_keys ADD COLUMN label VARCHAR(255);
+-- Explicit utf8mb4_bin collation matches 0052 (OAuth identity columns are
+-- binary-collated there); without it the column inherits the database
+-- default and joins/unique keys against binary-collated columns fail.
+ALTER TABLE api_keys ADD COLUMN key_prefix VARCHAR(16) COLLATE utf8mb4_bin;
+ALTER TABLE api_keys ADD COLUMN label VARCHAR(255) COLLATE utf8mb4_bin;
 ALTER TABLE api_keys ADD COLUMN created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6);

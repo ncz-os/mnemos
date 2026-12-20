@@ -86,7 +86,7 @@ For each pair, MNEMOS use case + priority.
 **Probes:**
 - Primary INSERT memory rows
 - Standby `SELECT COUNT(*) FROM memories` reflects new rows within MRP lag window
-- Cobol-style mnemos read load: run `scripts/oracle_proof_run.py` read-only probes against standby DSN
+- Cobol-style mnemos read load: run `scripts/archive/oracle_proof_run.py` read-only probes against standby DSN
 
 
 
@@ -577,7 +577,7 @@ CREATE TABLE vec_bit (id NUMBER, embedding VECTOR(384, BINARY));
 
 **Goal:** Side-by-side benchmark on pg-host Meteor Lake hardware (Oracle vs PG vs Db2) for 13-probe workload + HNSW.
 
-**Setup:** Already have `scripts/oracle_vs_postgres_bench.py`. Add Db2 leg.
+**Setup:** Already have `scripts/archive/oracle_vs_postgres_bench.py`. Add Db2 leg.
 
 **Artifact:** `<future-bench-output>`.
 
@@ -587,7 +587,7 @@ CREATE TABLE vec_bit (id NUMBER, embedding VECTOR(384, BINARY));
 
 ### 4.3 GPU-accelerated embed throughput on gpu-host [PENDING] — P2
 
-**Goal:** Run `scripts/embed_throughput_bench.py` on RTX 4500 ADA. Quote embeddings/sec for published benchmark material.
+**Goal:** Run `scripts/archive/embed_throughput_bench.py` on RTX 4500 ADA. Quote embeddings/sec for published benchmark material.
 
 **Effort:** 20 min, already scripted.
 

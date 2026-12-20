@@ -19,6 +19,11 @@ Sealer worker + route wiring follow in later commits.
 from __future__ import annotations
 
 from .crypto import (
+    CURRENT_PAYLOAD_VERSION,
+    PAYLOAD_VERSION_ACCESS,
+    PAYLOAD_VERSION_ACTOR,
+    PAYLOAD_VERSION_CONTENT,
+    SUPPORTED_PAYLOAD_VERSIONS,
     AuditEntry,
     canonical_entry_bytes,
     canonical_payload_hash,
@@ -30,12 +35,24 @@ from .crypto import (
     sign_entry,
     verify_entry,
 )
-from .route_helper import AuditChainContinuityError, memory_id_to_audit_bytes, write_audit_entry
+from .route_helper import (
+    AuditChainContinuityError,
+    memory_id_to_audit_bytes,
+    verified_audit_entry_from_row,
+    write_audit_entry,
+)
 from .writer import build_entry, latest_hash
+from .intake import INTAKE_AUDIT_OPS
 
 __all__ = [
     "AuditChainContinuityError",
     "AuditEntry",
+    "INTAKE_AUDIT_OPS",
+    "CURRENT_PAYLOAD_VERSION",
+    "PAYLOAD_VERSION_ACCESS",
+    "PAYLOAD_VERSION_ACTOR",
+    "PAYLOAD_VERSION_CONTENT",
+    "SUPPORTED_PAYLOAD_VERSIONS",
     "build_entry",
     "canonical_entry_bytes",
     "canonical_payload_hash",
@@ -47,6 +64,7 @@ __all__ = [
     "merkle_leaf",
     "merkle_root",
     "sign_entry",
+    "verified_audit_entry_from_row",
     "verify_entry",
     "write_audit_entry",
 ]

@@ -40,12 +40,14 @@ class _Server:
         def decorator(fn):
             self._list_tools_handler = fn
             return fn
+
         return decorator
 
     def call_tool(self):
         def decorator(fn):
             self._call_tool_handler = fn
             return fn
+
         return decorator
 
     def create_initialization_options(self):
@@ -282,11 +284,7 @@ async def _post_message(
 
     await module.handle_post_message(scope, _empty_receive, send)
     status = next(event["status"] for event in events if event["type"] == "http.response.start")
-    body = b"".join(
-        event.get("body", b"")
-        for event in events
-        if event["type"] == "http.response.body"
-    ).decode()
+    body = b"".join(event.get("body", b"") for event in events if event["type"] == "http.response.body").decode()
     return status, body
 
 
@@ -432,9 +430,7 @@ def test_http_post_rejects_ambiguous_session_id_parameters(monkeypatch):
             status, _body = await _post_message(
                 mcp_http_server,
                 "bob-token",
-                query_string=(
-                    f"session_id={bob_session_id}&session_id={alice_session_id}"
-                ),
+                query_string=(f"session_id={bob_session_id}&session_id={alice_session_id}"),
             )
             assert status in {400, 403}
             assert mcp_http_server.sse.accepted_posts == []
@@ -442,9 +438,7 @@ def test_http_post_rejects_ambiguous_session_id_parameters(monkeypatch):
             status, _body = await _post_message(
                 mcp_http_server,
                 "bob-token",
-                query_string=(
-                    f"sessionId={alice_session_id}&session_id={bob_session_id}"
-                ),
+                query_string=(f"sessionId={alice_session_id}&session_id={bob_session_id}"),
             )
             assert status in {400, 403}
             assert mcp_http_server.sse.accepted_posts == []
@@ -466,9 +460,7 @@ def test_http_post_rejects_ambiguous_session_id_parameters(monkeypatch):
             )
             assert status == 202
             assert body == "Accepted"
-            assert mcp_http_server.sse.accepted_posts == [
-                f"session_id={bob_session_id}".encode()
-            ]
+            assert mcp_http_server.sse.accepted_posts == [f"session_id={bob_session_id}".encode()]
         finally:
             alice_release.set()
             bob_release.set()

@@ -1,0 +1,12 @@
+{
+  "id": "session-system-row-append",
+  "title": "Attach context to the system row of a session",
+  "kind": "fix",
+  "status": "merged",
+  "area": "core",
+  "refs": [
+    "v8-cross",
+    "backport-review"
+  ],
+  "note": "Merged: session context attaches to the actual system message."
+}

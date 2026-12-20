@@ -228,3 +228,43 @@ mode = "bearer"
 rls_enabled = false
 namespaces_enabled = false
 max_keys_per_user = 10
+
+# ── Retrieval weight (off by default) ──────────────────────────────────────────
+# A per-memory ranking weight that moves only through signed, audited
+# transitions. The feature is OFF until an operator turns it on; a
+# deployment that does not name it behaves exactly as before.
+#
+# The environment variable of each setting wins over this table.
+#
+# A weight is a four-decimal-place value: "0.20" and "0.2" are the same
+# weight, and the canonical form is what gets signed. A weight written
+# with more than four decimal places is refused rather than rounded,
+# so write the value with exactly four places.
+#
+# An invalid value in this table never aborts the settings build: it
+# logs a warning and the documented default for that setting takes its
+# place, so one bad key cannot take every process in the deployment
+# down. The whole-number settings accept a whole number only; a value
+# like 7.5 is refused and the default takes its place.
+#
+# enabled  — off | on | required. "required" makes a transition roll back
+#            when signing or persistence fails. The mode is a three-value
+#            vocabulary: a boolean like `true` or an integer like `1` is
+#            NOT a mode, is refused with a warning, and leaves the
+#            feature off.
+# min_weight / max_weight — the interval a weight may occupy.
+# default_weight          — the weight assumed when a memory carries none.
+# step                    — the largest movement one transition may make.
+# decay_halflife_days     — how long evidence stays fresh.
+# max_per_day             — accepted transitions per memory per UTC day.
+# signal_cooldown_seconds — the minimum gap between two signals from the
+#                            same subject and source.
+[retrieval_weight]
+enabled = "off"
+min_weight = "0.20"
+max_weight = "1.00"
+default_weight = "1.00"
+step = "0.08"
+decay_halflife_days = 90
+max_per_day = 10
+signal_cooldown_seconds = 30

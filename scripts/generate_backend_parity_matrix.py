@@ -24,7 +24,8 @@ Rows (capabilities) come from two sources:
   ``row_level_security``, ``listen_notify``, ``advisory_locks``) and
 * subsystem-specific routes/repos that are runtime-gated
   (``federation_journal`` distinct table journal, ``morpheus_http_trigger``
-  HTTP path, ``kronos_routes`` Postgres-only admin routes).
+  HTTP path, ``kronos_routes`` recall series served where the
+  ``kronos_series`` capability is advertised).
 
 Columns are the six concrete persistence backends.
 
@@ -138,14 +139,16 @@ BACKEND_CLASSES: dict[str, tuple[str, str]] = {
 _NON_PG = frozenset({"sqlite", "mysql", "mariadb", "oracle", "db2"})
 
 # Postgres-only rows: each non-Postgres backend is correctly absent.
-# RLS / LISTEN-NOTIFY / advisory locks are Postgres server features; the
-# HTTP-trigger and kronos routes both call require_postgres_pool_or_503.
+# RLS / LISTEN-NOTIFY / advisory locks are Postgres server features and the
+# HTTP-trigger route calls require_postgres_pool_or_503. ``kronos_routes``
+# left this set when the recall-series read moved behind the persistence ABC:
+# every shipped engine now advertises the capability through its own
+# repository (Oracle and Db2 through the Oracle-derived implementations).
 _PG_ONLY_ROWS = (
     "row_level_security",
     "listen_notify",
     "advisory_locks",
     "morpheus_http_trigger",
-    "kronos_routes",
 )
 
 _CORRECTLY_ABSENT_CELLS: frozenset[tuple[str, str]] = frozenset(
@@ -153,23 +156,46 @@ _CORRECTLY_ABSENT_CELLS: frozenset[tuple[str, str]] = frozenset(
 )
 
 # Real backlog: surface should exist but does not.
-_REAL_BACKLOG_CELLS: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("sessions", "mysql"),
-        ("sessions", "mariadb"),
-        ("consultations", "mariadb"),
-        ("acl", "mysql"),
-        ("acl", "mariadb"),
-        ("ledger", "mysql"),
-        ("ledger", "mariadb"),
-    }
-)
+#
+# ``journal``/``ledger`` on mysql and mariadb used to live here: the coarse
+# capability is unadvertised, so the rows read "absent" until the detector
+# learned to resolve the *inherited* facade methods. ``create_journal_entry``
+# and friends (journal) and ``record_usage_ledger`` (ledger) are real SQL
+# bodies on ``MysqlBackend``, inherited unchanged by ``MariadbBackend``; the
+# matrix now credits that inherited code as a present surface and reports the
+# missing capability claim separately (``operation_support`` /
+# ``delivery_ready``). The four cells therefore left this backlog set by
+# re-classification, not by implementing anything — the capability flags are
+# unchanged.
+#
+# ``sessions`` on mysql and mariadb left this set when MysqlSessionsRepository
+# was wired (MariaDB inherits the facade).
+#
+# ``consultations`` on mariadb left this set when the MySQL family gained its
+# user-facing ConsultationsRepository facade (inherited by MariaDB).
+#
+# ``acl`` on mysql and mariadb left this set when MysqlAclRepository was
+# wired (``ON DUPLICATE KEY UPDATE`` upsert, ``%s`` placeholders, no
+# ``RETURNING``; MariaDB inherits the repository and the facade). The
+# ``memory_acl`` table already shipped in ``migrations_mysql/0073`` and
+# ``migrations_mariadb/0073``, so no new migration was needed — startup
+# also provisions the inline ``_DDL_MEMORY_ACL`` schema on open.
+_REAL_BACKLOG_CELLS: frozenset[tuple[str, str]] = frozenset()
 
-assert not (_CORRECTLY_ABSENT_CELLS & _REAL_BACKLOG_CELLS), (
-    "correctly-absent and real-backlog cells must be disjoint"
-)
-assert len(_CORRECTLY_ABSENT_CELLS) + len(_REAL_BACKLOG_CELLS) == 32, (
-    f"32-cell split must sum to 32, got "
+assert not (_CORRECTLY_ABSENT_CELLS & _REAL_BACKLOG_CELLS), "correctly-absent and real-backlog cells must be disjoint"
+# Was 32 (25 correctly-absent + 7 real-backlog) before the journal/ledger
+# mysql+mariadb cells were re-classified as present-surface above, and 29
+# (25 + 4) before the kronos recall series moved behind the persistence ABC.
+# The split was then 20 + 4 = 24: the engines that do not serve
+# ``recall_series`` are no longer "Postgres-only features", they are backlog
+# cells waiting on their repositories. ``kronos_routes`` on
+# mysql/mariadb/oracle/db2 was the only surface-less kronos cell then;
+# all six engines serve the read now, and the row is excluded from the
+# real-backlog enumeration (the capability row documents the split). It
+# was 20 + 2 = 22 once the MySQL family served the sessions repository,
+# and 20 + 0 = 20 once the MySQL family served the ACL repository.
+assert len(_CORRECTLY_ABSENT_CELLS) + len(_REAL_BACKLOG_CELLS) == 20, (
+    f"correctly-absent + real-backlog split must sum to 20, got "
     f"{len(_CORRECTLY_ABSENT_CELLS)} + {len(_REAL_BACKLOG_CELLS)}"
 )
 
@@ -188,7 +214,7 @@ class Capability:
     # Logical key used to grep tests. Lower-case, ASCII.
     test_keyword: str
     # Where the implementation lives.
-    impl_kind: str  # one of: "repo_property", "capability_details", "route_gate", "federation_journal", "webhook_repo", "flag"
+    impl_kind: str  # of: "repo_property", "capability_details", "route_gate", "federation_journal", "webhook_repo", "flag", "inherited_contract", "version_history"
     # The facade property or attribute name to inspect for ``implemented``.
     # Multiple names are tried in order; the first that resolves wins.
     impl_property: tuple[str, ...]
@@ -199,6 +225,24 @@ class Capability:
     forbidden_on: frozenset[str] = frozenset()
     # If non-empty, only these backends are inspected; others get ❌.
     only_on: frozenset[str] = frozenset()
+    # Repository ABC whose per-operation contract the ``inherited_contract``
+    # rule enumerates. Empty for rows decided some other way.
+    repository_class: str = ""
+    # Key into ``OPERATION_GROUPS`` for rows that resolve several ABCs'
+    # operations at once (``version_history`` spans the version rows and the
+    # snapshot-suppression fence). Empty for single-ABC rows.
+    operation_group: str = ""
+    # Facade methods whose body is a no-op (``return None``) on this backend.
+    # Their presence is runtime-risk evidence, never a support claim.
+    no_op_methods: tuple[str, ...] = ()
+    # Accessor properties that collapse to a stub when wired that way.
+    stub_properties: tuple[str, ...] = ()
+    # Facade methods that implement this capability directly on the facade
+    # (not a repository accessor). Used by ``capability_details`` rows to
+    # name *where* the inherited code lives even when the capability is not
+    # advertised: MariaDB inherits ``create_journal_entry`` from
+    # ``MysqlBackend`` and the matrix says so instead of reading "absent".
+    facade_methods: tuple[str, ...] = ()
 
 
 def _capabilities() -> tuple[Capability, ...]:
@@ -240,9 +284,17 @@ def _capabilities() -> tuple[Capability, ...]:
             id="versions",
             label="versions (VersionRepository)",
             test_keyword="memory_version",
-            impl_kind="repo_property",
+            impl_kind="version_history",
             impl_property=("memory_versions",),
-            note="Per-memory version history (HEAD/branches).",
+            operation_group="version_history",
+            no_op_methods=("set_suppress_version_snapshot",),
+            note=(
+                "Per-memory version history (HEAD/branches). Enumerates the "
+                "version-snapshot suppression fence: a backend whose "
+                "``set_suppress_version_snapshot`` is a bare ``return None`` "
+                "no-op inherits trigger semantics it does not enforce, so it "
+                "is reported as partial with that method named, not as support."
+            ),
         ),
         Capability(
             id="branches",
@@ -321,9 +373,18 @@ def _capabilities() -> tuple[Capability, ...]:
             id="sessions",
             label="sessions (SessionsRepository)",
             test_keyword="session",
-            impl_kind="repo_property",
+            impl_kind="inherited_contract",
             impl_property=("sessions",),
-            note="Stateful chat session persistence.",
+            repository_class="SessionsRepository",
+            stub_properties=("sessions",),
+            note=(
+                "Stateful chat session persistence. A facade that declares the "
+                "``sessions`` accessor but whose body collapses to a stub "
+                "(return None / raise) is reported as stubbed, not supported. "
+                "The row resolves every ``SessionsRepository`` operation on the "
+                "wired repository, so a session method that renders nothing is "
+                "named as a no-op/stub rather than counted as support."
+            ),
         ),
         Capability(
             id="consultations",
@@ -365,6 +426,47 @@ def _capabilities() -> tuple[Capability, ...]:
             impl_property=("acl",),
             note="Per-principal memory ACL grant/revoke/list.",
         ),
+        Capability(
+            id="compiled_records",
+            label="compiled_records (CompiledRecordRepository)",
+            test_keyword="compiled_record",
+            impl_kind="repo_property",
+            impl_property=("pinakes_records",),
+            note="PINAKES compiled-record layer (ID_EGO_ARCHITECTURE section 3): header, claims, provenance + reverse index.",
+        ),
+        Capability(
+            id="pinakes_review",
+            label="pinakes_review (PinakesReviewRepository: review lifecycle + bounded rejection feedback)",
+            test_keyword="pinakes_review",
+            impl_kind="repo_property",
+            impl_property=("pinakes_review",),
+            note=(
+                "PINAKES review lifecycle (PINAKES 5.1-5.4): the review state, "
+                "the content-hash fence, the confidence score and the rejection "
+                "feedback loop. One adapter serves all six engines, so the "
+                "surface is the wired ``pinakes_review`` accessor. The feedback "
+                "pair is bounded in both directions — the reason and detail are "
+                "stored clipped to the widths the shipped migrations declare, "
+                "and every read window is bounded — and the compile context "
+                "built from them is framed as untrusted data."
+            ),
+        ),
+        Capability(
+            id="model_registry",
+            label="model_registry (ModelRegistryRepository, per-operation)",
+            test_keyword="model_registry",
+            impl_kind="inherited_contract",
+            impl_property=("model_registry",),
+            repository_class="ModelRegistryRepository",
+            note=(
+                "Model-registry contract, one operation at a time. An inherited "
+                "``capability_details`` claim is not support for an operation: "
+                "each method of ``MODEL_REGISTRY_OPERATIONS`` is resolved on the "
+                "backend's repository class, and the row names the operations "
+                "that are inherited stubs or absent instead of crediting the "
+                "facade."
+            ),
+        ),
         # ── KNEMON extras on CorePersistence ───────────────────────────────
         Capability(
             id="journal",
@@ -372,6 +474,7 @@ def _capabilities() -> tuple[Capability, ...]:
             test_keyword="journal",
             impl_kind="capability_details",
             impl_property=("JOURNAL_CAPABILITY",),
+            facade_methods=("create_journal_entry", "list_journal_entries", "delete_journal_entry"),
             note="Per-namespace journal entries (KNEMON MVP).",
         ),
         Capability(
@@ -380,6 +483,7 @@ def _capabilities() -> tuple[Capability, ...]:
             test_keyword="ledger",
             impl_kind="capability_details",
             impl_property=("LEDGER_CAPABILITY",),
+            facade_methods=("record_usage_ledger",),
             note="Model-token usage ledger + cost recording.",
         ),
         Capability(
@@ -411,6 +515,14 @@ def _capabilities() -> tuple[Capability, ...]:
         ),
         # ── subsystem-specific routes / repos ──────────────────────────────
         Capability(
+            id="replica_reads",
+            label="replica_reads (replica read barrier)",
+            test_keyword="replica_read",
+            impl_kind="repo_property",
+            impl_property=("replica_consistency",),
+            note="Opt-in read-your-writes barrier for hot-standby replicas (WAIT FOR LSN on Postgres 19).",
+        ),
+        Capability(
             id="federation_journal",
             label="federation_journal (distinct journal table)",
             test_keyword="federation_journal",
@@ -429,12 +541,83 @@ def _capabilities() -> tuple[Capability, ...]:
         ),
         Capability(
             id="kronos_routes",
-            label="kronos routes (POSTGRES-only)",
+            label="kronos recall series (all six shipped engines)",
             test_keyword="kronos",
-            impl_kind="route_gate",
+            impl_kind="capability_details",
+            impl_property=("KRONOS_SERIES_CAPABILITY",),
+            facade_methods=("recall_series",),
+            note=(
+                "``/admin/kronos/{anomalies,drift,forecast}`` read one bounded "
+                "recall series through the repository ABC and bucket it in "
+                "Python wherever ``kronos_series`` is advertised. Every "
+                "shipped engine serves the read: SQLite, Postgres, MySQL, "
+                "MariaDB, Oracle (``OracleKronosRepository``) and Db2 "
+                "(``Db2KronosRepository``, a native ``?``-bind spelling "
+                "used by both the compat and the native backend)."
+            ),
+        ),
+        Capability(
+            id="retention",
+            label="retention (RetentionRepository: bounded log pruning)",
+            test_keyword="retention",
+            impl_kind="retention_backend",
             impl_property=(),
-            note="/admin/kronos/{anomalies,drift,forecast} — Postgres-only.",
-            only_on=frozenset({"postgres"}),
+            note=(
+                "Bounded, oldest-first pruning of the durable logs "
+                "(federation_sync_log, webhook_deliveries, "
+                "nats_dispatch_log, oauth_mcp_tokens) behind the shared "
+                "``RetentionRepository`` ABC. The worker reads the "
+                "repository from the backend's ``_retention`` attribute, so "
+                "the surface is the wired repository, not a capability flag."
+            ),
+        ),
+        Capability(
+            id="agent_identities",
+            label="agent_identities (AgentIdentityRepository)",
+            test_keyword="agent_identity",
+            impl_kind="repo_property",
+            impl_property=("agent_identities",),
+            note=(
+                "Signed agent identity and replay-nonce persistence "
+                "(V8-O08): the enrolled public key per agent, the bounded "
+                "history of superseded key generations, and the replay "
+                "nonces the request gate consumes. Oracle serves it through "
+                "``OracleAgentIdentityRepository`` and Db2 through "
+                "``Db2AgentIdentityRepository`` (Db2-native SQL on both Db2 "
+                "cursors); the duplicate-key vocabulary is engine-native "
+                "(ORA-00001 / SQLSTATE 23505 SQL0803N) and the nonce "
+                "first-use claim is a plain INSERT with the primary key as "
+                "the fence on both."
+            ),
+        ),
+        Capability(
+            id="source_intake",
+            label="source_intake (SourceIntakeRepository)",
+            test_keyword="source_intake",
+            impl_kind="repo_property",
+            impl_property=("source_intake",),
+            note=(
+                "Source-intake registration, per-source pull state and the "
+                "content-hash dedup index (V8-P11): registered sources with "
+                "bounded pull state, and exactly one winning origin row per "
+                "content hash. Only SQLite and PostgreSQL ship it so far; "
+                "the MySQL family, Oracle and Db2 join in follow-up jobs."
+            ),
+        ),
+        Capability(
+            id="retrieval_weight",
+            label="retrieval_weight (RetrievalWeightRepository)",
+            test_keyword="retrieval_weight",
+            impl_kind="repo_property",
+            impl_property=("retrieval_weights",),
+            note=(
+                "Signed retrieval-weight transition ledger (V8-O07): "
+                "SQLite and PostgreSQL are delivered in the other engine "
+                "jobs; MySQL and MariaDB share the MySQL-family repository "
+                "and numbered migration; Oracle has its own repository and "
+                "migration. Db2 opts out explicitly. The feature remains "
+                "off by default."
+            ),
         ),
     )
 
@@ -452,6 +635,17 @@ class _ClassView:
     property_fget_bodies: dict[str, str] = field(default_factory=dict)
     class_attrs: dict[str, str] = field(default_factory=dict)
     raw_source: str = ""
+    #: The class that supplies the binding that wins under the C3 MRO.
+    #: Equal to the facade's own name for locally-defined members; a
+    #: different name means the facade *inherits* the member from that class
+    #: (``MariadbBackend.capability_details`` comes from ``MysqlBackend``).
+    #: Detection results are unchanged by it — it is what lets the matrix
+    #: say "inherited" instead of silently crediting a subclass.
+    member_owner: dict[str, str] = field(default_factory=dict)
+    #: Source text of each class visited while linearising the MRO, keyed by
+    #: class name, so a caller can read the *declaring* class body for a
+    #: member instead of guessing which same-named class to parse.
+    class_sources: dict[str, str] = field(default_factory=dict)
 
 
 def _load_module_text(path: Path) -> str:
@@ -525,12 +719,15 @@ def _view_for_class(path: Path, class_name: str) -> _ClassView:
     shadowed = set()
     for file, name in linearize((path.resolve(), class_name)):
         cls = next(n for n in module(file).body if isinstance(n, ast.ClassDef) and n.name == name)
+        if name not in view.class_sources:
+            view.class_sources[name] = _load_module_text(file)
         for stmt in cls.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if stmt.name in shadowed:
                     continue
                 shadowed.add(stmt.name)
                 view.method_names.add(stmt.name)
+                view.member_owner[stmt.name] = name
                 if any(isinstance(d, ast.Name) and d.id == "property" for d in stmt.decorator_list):
                     view.property_fget_bodies[stmt.name] = ast.unparse(stmt)
             elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
@@ -538,6 +735,7 @@ def _view_for_class(path: Path, class_name: str) -> _ClassView:
                 for target in targets:
                     if isinstance(target, ast.Name) and target.id not in shadowed:
                         shadowed.add(target.id)
+                        view.member_owner[target.id] = name
                         view.class_attrs[target.id] = ast.unparse(stmt.value) if stmt.value else ""
 
     return view
@@ -582,6 +780,168 @@ def _class_attr_implemented(view: _ClassView, attr_names: tuple[str, ...]) -> bo
             # Anything else (False / 0 / a computed expression) counts as
             # "not advertised"; we err on the conservative side.
     return False
+
+
+def _merge_unique(*groups: tuple[str, ...]) -> tuple[str, ...]:
+    """Concatenate ``groups`` in order, keeping the first occurrence of each entry.
+
+    ``Cell.inherited`` is rendered as a comma-separated note, so a duplicate
+    would read as two pieces of evidence for one binding. Building the tuple
+    through a seen-set (rather than filtering one group against another)
+    keeps it unique even when an input group repeats a name.
+    """
+    merged: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        for entry in group:
+            if entry not in seen:
+                seen.add(entry)
+                merged.append(entry)
+    return tuple(merged)
+
+
+def _property_owner(view: _ClassView, prop_names: tuple[str, ...]) -> str | None:
+    """Class that supplies the first of ``prop_names``, or ``None`` if absent."""
+    for name in prop_names:
+        if name in view.property_fget_bodies:
+            return view.member_owner.get(name)
+    return None
+
+
+def _is_docstring(stmt: ast.stmt) -> bool:
+    """True for a standalone string-literal statement (a docstring)."""
+    return isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)
+
+
+def _is_none_literal(node: ast.expr | None) -> bool:
+    """True for a literal ``None`` (``return`` with no value included)."""
+    if node is None:
+        return True
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _raised_name(stmt: ast.Raise) -> str:
+    """Name of the exception a ``raise`` statement raises, or ``""``.
+
+    Handles both spellings the repo uses: ``raise NotImplementedError``
+    (the exception is an :class:`ast.Name`) and
+    ``raise self._unsupported("op")`` (an :class:`ast.Call` whose ``func`` is
+    an :class:`ast.Attribute`). Reading ``.func`` off an ``ast.Name`` would
+    be an ``AttributeError``, so the two shapes are checked separately.
+    """
+    exc = stmt.exc
+    if exc is None:  # a bare ``raise`` re-raises; not a named unsupported
+        return ""
+    target = exc.func if isinstance(exc, ast.Call) else exc
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    return ""
+
+
+def _is_placeholder_raise(stmt: ast.stmt) -> bool:
+    """True for the exception shapes that mean "this operation is not here".
+
+    Only ``NotImplementedError`` (the ABC/placeholder shape) and the named
+    ``self._unsupported(...)`` contract count. Every other raise is ordinary
+    control flow — a guard clause in a real implementation.
+    """
+    if not isinstance(stmt, ast.Raise):
+        return False
+    return _raised_name(stmt) in {"NotImplementedError", "_unsupported"}
+
+
+def _is_stub_body(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """True iff ``func``'s body renders nothing.
+
+    A member is a stub when its body — docstring removed — is:
+
+    * empty, or a lone ``pass`` / ``...``;
+    * a lone literal ``return`` / ``return None``;
+    * a lone placeholder raise (``NotImplementedError`` or the named
+      ``self._unsupported(...)``).
+
+    Anything longer is a real body. This is the single definition of "stub"
+    used by both the method check and the property check; a guard raise
+    followed by the work is a real implementation and is never a stub.
+    """
+    body = [s for s in func.body if not _is_docstring(s)]
+    if not body:
+        return True
+    if len(body) > 1:
+        return False
+    stmt = body[0]
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis:
+        return True
+    if isinstance(stmt, ast.Pass):
+        return True
+    if isinstance(stmt, ast.Return):
+        return _is_none_literal(stmt.value)
+    return _is_placeholder_raise(stmt)
+
+
+def _property_implemented_in(view: _ClassView, prop_names: tuple[str, ...], owner: str) -> bool:
+    """True iff ``owner`` supplies a real (non-stub) property named in ``prop_names``.
+
+    A subclass that *inherits* a stub must not be credited with a surface:
+    ``MysqlBackend.sessions`` and ``MariadbBackend.sessions`` resolve to the
+    same absent accessor and are unsupported for the same reason. Checking
+    the resolved C3 winner — wherever it was declared — is what makes
+    inherited absence reportable as absence.
+
+    "Real" is decided by :func:`_is_stub_body`, the same rule the method
+    check uses, so an empty body or a literal ``return None`` is a stub while
+    a guard raise followed by the work is not.
+    """
+    for name in prop_names:
+        if name not in view.property_fget_bodies:
+            continue
+        if view.member_owner.get(name) != owner:
+            continue
+        parsed = ast.parse(view.property_fget_bodies[name]).body
+        # ``property_fget_bodies`` stores the unparsed ``FunctionDef``, so
+        # ``body[0]`` is that definition. Guard the shape anyway: a bare
+        # statement block (a future caller storing only the fget body) must
+        # not crash the scan, and an unrecognised node means "not proven a
+        # stub", so the accessor is left counted as present.
+        if not parsed or not isinstance(parsed[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not _is_stub_body(parsed[0]):
+            return True
+    return False
+
+
+def _class_nodes(tree: ast.AST, class_name: str):
+    """Yield class definitions named ``class_name`` anywhere in ``tree``.
+
+    Shared by every source scanner so they agree on what "declared in this
+    source" means: ``ast.walk`` pre-order, nested classes included.
+    """
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            yield node
+
+
+def _stub_methods_in_source(source: str, class_name: str) -> set[str]:
+    """Methods declared on ``class_name`` whose body is a stub.
+
+    Delegates to :func:`_is_stub_body` so "stub" means exactly one thing
+    across the generator. An empty set means "no stub found", never "class
+    not found" — membership in the class is answered by
+    :func:`_methods_in_source`. Uses the same :func:`_class_nodes` walk as
+    that function so the two never disagree about which class they read.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:  # pragma: no cover - source comes from a module file
+        return set()
+    out: set[str] = set()
+    for node in _class_nodes(tree, class_name):
+        for stmt in node.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and _is_stub_body(stmt):
+                out.add(stmt.name)
+    return out
 
 
 def _capability_details_implemented(view: _ClassView, detail: str) -> bool:
@@ -873,6 +1233,33 @@ def _federation_journal_implemented(backend: str) -> bool:
     # the canonical signal the journal table is in scope.
     if "from mnemos.persistence.federation_journal import feed_query" in src:
         return True
+    return False
+
+
+def _retention_backend_implemented(backend: str) -> bool:
+    """True iff the facade wires a ``RetentionRepository`` in ``__init__``.
+
+    The worker reads ``backend._retention``, so the surface is the
+    ``self._retention = ...RetentionRepository(self)`` assignment in the
+    backend module — a property is not required.
+    """
+    src_path = _backend_source_path(backend)
+    src = _load_module_text(src_path)
+    if "RetentionRepository(" not in src:
+        return False
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if isinstance(target, ast.Attribute) and target.attr == "_retention":
+                value = ast.unparse(node.value) if node.value is not None else ""
+                if "RetentionRepository(" in value:
+                    return True
     return False
 
 
@@ -1352,14 +1739,50 @@ _CAPABILITY_SYNONYMS: dict[str, tuple[str, ...]] = {
     "state": ("state_kv", "state_repo", "state"),
     "audit_chain": ("audit_chain", "memory_audit", "audit"),
     "acl": ("acl_repo", "memory_acl", "acl"),
+    "compiled_records": (
+        "compiled_record",
+        "compiled_records",
+        "pinakes_record",
+        "first_creation",
+        "rebuild",
+        "reverse_index",
+        "source_change",
+        "permission_write",
+        "validity_window",
+        "invalid_inputs",
+        "fake",
+    ),
+    "pinakes_review": (
+        "pinakes_review",
+        "pinakes_reject",
+        "reject_feedback",
+        "rejection",
+        "review_lifecycle",
+        "compile_context",
+        "stale_compile",
+        "publish",
+    ),
     "journal": ("knemon_journal", "journal_entry", "memory_journal"),
     "ledger": ("usage_ledger", "knemon_ledger", "ledger"),
     "row_level_security": ("row_level_security",),
+    "replica_reads": ("replica_read", "replica_consistency", "wait_for_lsn", "replica"),
     "listen_notify": ("listen_notify",),
     "advisory_locks": ("advisory_lock",),
     "federation_journal": ("federation_journal",),
     "morpheus_http_trigger": ("admin_morpheus",),
     "kronos_routes": ("kronos_route",),
+    "retention": ("retention",),
+    # ``agent_identity`` matches the shipped test modules
+    # (``test_agent_identity_contract.py``, ``test_agent_identity_oracle.py``,
+    # ``test_agent_identity_db2.py``) and their test function names, which
+    # all lead with the ``agent_identity`` token.
+    "agent_identities": ("agent_identity",),
+    # ``source_intake`` matches the shipped test modules
+    # (``test_source_intake_contract.py``,
+    # ``test_source_intake_sqlite_fake.py``) and their test function
+    # names, which all lead with the ``source_intake`` token.
+    "source_intake": ("source_intake",),
+    "retrieval_weight": ("retrieval_weight",),
 }
 
 
@@ -1877,10 +2300,61 @@ def _test_file_matches_inner(
 
 @dataclass
 class Cell:
+    """One (capability, backend) cell, split into its independent facts.
+
+    The four coarse questions the matrix must keep apart are:
+
+    * ``repository_present`` — does the facade wire a repository (or expose
+      the accessor) at all?
+    * ``operation_support`` — are the *operations* behind it real, or are
+      some of them inherited, missing, stubbed, or no-op?
+    * ``delivery_ready`` — would the delegated surface actually deliver end
+      to end at runtime (the runtime flag, not just the accessor)?
+    * ``tested`` / ``live_evidence`` — is there a test candidate, and (only
+      then) live execution evidence? A skipped test never becomes evidence.
+
+    ``implemented`` stays as the coarse "surface exists" answer so existing
+    consumers keep working while the finer fields are adopted. The
+    ``inherited`` / ``partial_ops`` / ``stubbed_ops`` / ``no_op_methods``
+    tuples carry the named evidence behind a partial verdict.
+    """
+
     capability: str
     backend: str
     implemented: bool
     tested: bool
+    # Finer-grained facts. When a caller builds a bare Cell (tests, the
+    # default row stub in ``_format_table``), these fall back to
+    # ``implemented`` in ``__post_init__`` so a cell is always complete.
+    repository_present: bool | None = None
+    operation_support: bool | None = None
+    delivery_ready: bool | None = None
+    #: ``"op from Owner"`` — inherited operations/accessors, descriptive only.
+    inherited: tuple[str, ...] = ()
+    #: Operations the contract declares that the wired class does not supply.
+    partial_ops: tuple[str, ...] = ()
+    #: Operations present but whose winning binding renders nothing.
+    stubbed_ops: tuple[str, ...] = ()
+    #: Facade methods whose body is a bare ``return None`` no-op.
+    no_op_methods: tuple[str, ...] = ()
+    #: True only when a test ran for this cell; a skip never sets it.
+    live_evidence: bool = False
+
+    def __post_init__(self) -> None:
+        if self.repository_present is None:
+            self.repository_present = self.implemented
+        if self.operation_support is None:
+            self.operation_support = self.implemented
+        if self.delivery_ready is None:
+            self.delivery_ready = self.implemented
+        # The coarse ``implemented`` means "the operation surface works".
+        # If a caller supplied named gaps but left ``implemented`` True,
+        # honour the gaps: a cell with missing/stubbed/no-op operations is
+        # not a supported cell. This keeps the label and the summary
+        # consistent with the per-operation evidence.
+        if self.partial_ops or self.stubbed_ops or self.no_op_methods:
+            if not self.operation_support:
+                self.implemented = False
 
     @property
     def label(self) -> str:
@@ -1891,6 +2365,26 @@ class Cell:
         if not self.implemented and self.tested:
             return "? test candidate, no surface"
         return "— no surface or test candidate"
+
+    @property
+    def detail(self) -> str:
+        """Human-readable evidence behind a non-trivial verdict.
+
+        Empty for a plain supported / absent cell; names the inherited
+        operations, the missing ones, the stubs, and the no-ops otherwise so
+        the rendered matrix says *why* a cell is partial rather than only
+        that it is.
+        """
+        parts: list[str] = []
+        if self.inherited:
+            parts.append("inherited: " + ", ".join(self.inherited))
+        if self.partial_ops:
+            parts.append("missing: " + ", ".join(sorted(self.partial_ops)))
+        if self.stubbed_ops:
+            parts.append("stubbed: " + ", ".join(sorted(self.stubbed_ops)))
+        if self.no_op_methods:
+            parts.append("no-op: " + ", ".join(sorted(self.no_op_methods)))
+        return "; ".join(parts)
 
 
 def _backend_view(backend: str) -> _ClassView:
@@ -1924,38 +2418,620 @@ def _build_matrix() -> list[Cell]:
     cells: list[Cell] = []
     for cap in _capabilities():
         for backend in BACKENDS:
-            if cap.forbidden_on and backend in cap.forbidden_on:
-                impl = False
-            elif cap.only_on and backend not in cap.only_on:
-                impl = False
-            elif cap.impl_kind == "route_gate":
-                impl = _route_gate_implemented(backend, cap.id)
-            elif cap.impl_kind == "federation_journal":
-                impl = _federation_journal_implemented(backend)
-            else:
-                view = _get_backend_view(backend)
-                if cap.impl_kind == "repo_property":
-                    impl = _property_implemented(view, cap.impl_property)
-                elif cap.impl_kind == "webhook_repo":
-                    # Facade surface for the WebhookRepository: the `.webhooks`
-                    # accessor must exist and return a real repository
-                    # instance (not raise / not return None). This is
-                    # intentionally *wider* than the runtime
-                    # ``supports_webhooks`` flag so that backends which
-                    # implement the ABC without a dedicated flag (sqlite,
-                    # mysql, mariadb, oracle, db2) are not silently dropped
-                    # from the matrix (regression: f5352a6c, backlog section 6).
-                    impl = _property_implemented(view, cap.impl_property)
-                elif cap.impl_kind == "flag":
-                    impl = _class_attr_implemented(view, cap.impl_property)
-                elif cap.impl_kind == "capability_details":
-                    impl = _capability_details_implemented(view, cap.impl_property[0])
-                else:  # pragma: no cover - defensive
-                    impl = False
-
-            tested = _capability_tested(cap.id, backend)
-            cells.append(Cell(capability=cap.id, backend=backend, implemented=impl, tested=tested))
+            cell = _build_cell(cap, backend)
+            cell.tested = _capability_tested(cap.id, backend)
+            # ``tested`` is a *static* candidate: a test file mentions the
+            # pair, nothing more. ``live_evidence`` requires an actual test
+            # run to have executed and passed, which this offline generator
+            # cannot observe. It therefore stays False here so a skipped
+            # (or merely present) test never becomes a verified cell; a
+            # runner that executes tests may set it explicitly.
+            cell.live_evidence = False
+            cells.append(cell)
     return cells
+
+
+def _build_cell(cap: Capability, backend: str) -> Cell:
+    """Resolve one cell into its independent facts.
+
+    Every branch returns a fully populated :class:`Cell`; optional fields
+    fall back to ``implemented`` in ``__post_init__``, so a branch that only
+    knows ``implemented``/``tested`` is still complete.
+    """
+    if cap.forbidden_on and backend in cap.forbidden_on:
+        return Cell(capability=cap.id, backend=backend, implemented=False, tested=False)
+    if cap.only_on and backend not in cap.only_on:
+        return Cell(capability=cap.id, backend=backend, implemented=False, tested=False)
+    if cap.impl_kind == "route_gate":
+        impl = _route_gate_implemented(backend, cap.id)
+        return Cell(
+            capability=cap.id,
+            backend=backend,
+            implemented=impl,
+            tested=False,
+            repository_present=impl,
+            operation_support=impl,
+            delivery_ready=impl,
+        )
+
+    view = _get_backend_view(backend)
+    facade_class = BACKEND_CLASSES[backend][1]
+    inherited: tuple[str, ...] = ()
+    partial: tuple[str, ...] = ()
+    stubbed: tuple[str, ...] = ()
+    no_ops: tuple[str, ...] = ()
+    # Every branch below assigns ``impl``/``repo_present``/``op_support``;
+    # initialise here so a not-yet-handled ``impl_kind`` (a future addition)
+    # degrades to "no surface" instead of raising ``UnboundLocalError``.
+    impl = False
+    repo_present = False
+    op_support = False
+
+    if cap.impl_kind == "federation_journal":
+        impl = _federation_journal_implemented(backend)
+        repo_present, op_support = impl, impl
+    elif cap.impl_kind == "retention_backend":
+        # The worker reads the repository from the backend's ``_retention``
+        # attribute, so the surface is the wired repository instance in
+        # ``__init__``, not a property or a capability flag. Detect the
+        # ``self._retention = <Cls>RetentionRepository(self)`` assignment
+        # in the facade ``__init__`` in the backend module.
+        impl = _retention_backend_implemented(backend)
+        repo_present, op_support = impl, impl
+    elif cap.impl_kind == "webhook_repo":
+        # Facade surface for the WebhookRepository: the `.webhooks`
+        # accessor must exist and return a real repository instance (not
+        # raise / not return None). Intentionally *wider* than the runtime
+        # ``supports_webhooks`` flag so backends that implement the ABC
+        # without a dedicated flag are not dropped from the matrix
+        # (regression: f5352a6c, backlog section 6).
+        impl = _property_implemented(view, cap.impl_property)
+        repo_present, op_support = impl, impl
+    elif cap.impl_kind == "flag":
+        impl = _class_attr_implemented(view, cap.impl_property)
+        repo_present, op_support = impl, impl
+    elif cap.impl_kind == "capability_details":
+        cap_claim = _capability_details_implemented(view, cap.impl_property[0])
+        impl = cap_claim
+        # The coarse capability claim drives ``delivery_ready`` only; the
+        # operations behind it are resolved separately below.
+        repo_present = impl
+        owner = _property_owner(view, cap.impl_property)
+        if impl and owner is not None and owner != facade_class:
+            inherited = tuple(f"{name} from {owner}" for name in cap.impl_property)
+        if cap.facade_methods:
+            # Name where the facade methods physically live. The journal and
+            # ledger rows are decided by the coarse ``capability_details``
+            # claim, but the *code* behind them is facade methods that a
+            # subclass may inherit: MariaDB inherits ``create_journal_entry``
+            # and friends from ``MysqlBackend`` where they are real SQL, so
+            # the cell reports the inherited code rather than reading
+            # "absent". The capability claim still drives ``delivery_ready``;
+            # it is never turned on here (do-not-implement rule).
+            no_op_names = {name for name in cap.facade_methods if _is_facade_no_op(view, name)}
+            method_owners = {
+                name: view.member_owner.get(name)
+                for name in cap.facade_methods
+                if name in view.method_names and name not in no_op_names
+            }
+            present = [name for name in cap.facade_methods if name in method_owners]
+            method_inherited = tuple(
+                f"{name} from {method_owners[name]}"
+                for name in present
+                if method_owners[name] not in (None, facade_class)
+            )
+            inherited = _merge_unique(inherited, method_inherited)
+            if present:
+                # Real (non-no-op) method bodies exist, wherever declared:
+                # the operation surface is present even if the coarse
+                # capability is unadvertised.
+                repo_present = True
+                impl = True
+                # Resolve each operation instead of hardcoding the verdict:
+                # an operation is missing when no binding resolves, stubbed
+                # when the winning binding is a no-op, and supported when it
+                # resolves to a real body. ``op_support`` is the conjunction
+                # of "every operation resolves" and "the capability is
+                # actually claimed" — a real method set behind an
+                # unadvertised capability is present code, not support.
+                missing_methods = tuple(name for name in cap.facade_methods if name not in view.method_names)
+                stubbed = tuple(name for name in cap.facade_methods if name in no_op_names)
+                # ``no_op_names`` and ``missing_methods`` are disjoint (a name
+                # is a no-op only if it is in ``method_names``), so no
+                # operation is reported as both missing and stubbed.
+                op_support = (
+                    not missing_methods and not stubbed and _capability_details_implemented(view, cap.impl_property[0])
+                )
+            else:
+                # No real method resolves at all. If facade methods were
+                # declared but every one is a no-op, report them as stubbed
+                # rather than hiding it behind the coarse claim.
+                stubbed = tuple(name for name in cap.facade_methods if name in no_op_names)
+            # When no method resolves, leave the capability_details verdict
+            # (``impl`` = advertised?) untouched.
+    elif cap.impl_kind == "inherited_contract":
+        impl = _property_implemented(view, cap.impl_property)
+        repo_present = impl
+        # Name the class that supplies the accessor when it is inherited
+        # (``Db2Backend.sessions`` comes from ``OracleBackend``), so an
+        # inherited accessor reads as inherited rather than locally defined.
+        owner = _property_owner(view, cap.impl_property)
+        if owner is not None and owner != facade_class and impl:
+            inherited = (f"{cap.impl_property[0]} from {owner}",)
+        op_inherited, partial, stubbed = _resolve_repository_operations(view, backend, cap.repository_class)
+        if impl:
+            inherited = _merge_unique(inherited, op_inherited)
+        op_support = bool(repo_present and not partial and not stubbed)
+    elif cap.impl_kind == "version_history":
+        impl = _property_implemented(view, cap.impl_property)
+        repo_present = impl
+        owner = _property_owner(view, cap.impl_property)
+        if owner is not None and owner != facade_class and impl:
+            inherited = (f"{cap.impl_property[0]} from {owner}",)
+        # Resolve the version-row operations *and* the snapshot fence on the
+        # wired repository: a backend whose ``set_suppress_version_snapshot``
+        # is a bare ``return None`` is named, not counted as support.
+        op_inherited, partial, stubbed = _resolve_repository_operations(
+            view, backend, cap.repository_class, cap.operation_group
+        )
+        # Inherited-operation evidence only describes a *present* surface;
+        # when the accessor is absent there is nothing to attribute, so keep
+        # the tuple empty rather than naming operations on a missing row.
+        if impl:
+            inherited = _merge_unique(inherited, op_inherited)
+        no_ops = tuple(name for name in cap.no_op_methods if _is_facade_no_op(view, name))
+        op_support = bool(repo_present and not partial and not stubbed and not no_ops)
+    else:  # repo_property and anything unrecognised
+        impl = _property_implemented(view, cap.impl_property)
+        repo_present = impl
+        owner = _property_owner(view, cap.impl_property)
+        if owner is not None and owner != facade_class and impl:
+            inherited = (f"{cap.impl_property[0]} from {owner}",)
+        if cap.stub_properties and not _stub_property_is_a_stub(view, cap.stub_properties):
+            # The accessor resolves to a real value (or is simply absent);
+            # nothing to report.
+            op_support = impl
+        elif cap.stub_properties:
+            # Declared accessor that collapses to a stub: present, but the
+            # operation it exists to serve is not supported.
+            impl = False
+            repo_present = True
+            stubbed = tuple(cap.stub_properties)
+            op_support = False
+        else:
+            op_support = impl
+
+    delivery = impl
+    if cap.impl_kind == "capability_details":
+        # Delivery readiness for a coarse capability is the capability
+        # *claim*, never the presence of method bodies — advertising is not
+        # changed in this step.
+        delivery = cap_claim
+    elif cap.impl_kind in ("inherited_contract", "version_history"):
+        # A row that resolves per-operation support is deliverable only when
+        # the accessor is present *and* no operation is missing/stubbed/
+        # no-op; a partial row is not delivered.
+        delivery = op_support
+    if cap.id == "webhooks":
+        delivery = _class_attr_implemented(view, ("supports_webhooks",))
+
+    return Cell(
+        capability=cap.id,
+        backend=backend,
+        implemented=impl,
+        tested=False,
+        repository_present=repo_present,
+        operation_support=op_support,
+        delivery_ready=delivery,
+        inherited=inherited,
+        partial_ops=partial,
+        stubbed_ops=stubbed,
+        no_op_methods=no_ops,
+    )
+
+
+def _is_facade_no_op(view: _ClassView, name: str) -> bool:
+    """True iff the facade binds ``name`` to a no-op method.
+
+    The binding that wins is looked up in :attr:`_ClassView.member_owner` and
+    read from *that* owner's class body — not from the first class in the
+    module with a matching name — so an inherited no-op is found without
+    confusion.
+
+    "No-op" is decided by :func:`_is_stub_body`, the single definition of
+    "stub" the generator uses everywhere: an empty body, a lone ``pass`` /
+    ``...``, a literal ``return`` / ``return None``, or a lone placeholder
+    raise (``NotImplementedError`` / the named ``self._unsupported(...)``).
+    Anything longer is real work. Reusing that rule here is what keeps this
+    check from disagreeing with :func:`_stub_methods_in_source`; a bespoke
+    ``return None``-only test used to miss ``def m(self): pass`` entirely.
+    """
+    if name not in view.method_names:
+        return False
+    if name in view.property_fget_bodies:  # a property is not the method
+        return False
+    owner = view.member_owner.get(name)
+    if owner is None:
+        return False
+    source = view.class_sources.get(owner, view.raw_source)
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:  # pragma: no cover
+        return False
+    # ``ast.walk`` finds the class whether it is top-level or nested inside
+    # another class / function; ``tree.body`` alone would miss a nested one.
+    # If the owner name is defined more than once, the last definition is the
+    # one Python binds, so pick it rather than the first encountered.
+    class_node: ast.ClassDef | None = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == owner:
+            class_node = node
+    if class_node is None:
+        return False
+    # Python binds a name to the *last* definition in the class body, so a
+    # duplicate ``def m`` shadows an earlier one. Walk the body in order and
+    # let the final match win rather than returning on the first.
+    winner: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    for stmt in class_node.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == name:
+            winner = stmt
+    if winner is None:
+        return False
+    return _is_stub_body(winner)
+
+
+def _stub_property_is_a_stub(view: _ClassView, names: tuple[str, ...]) -> bool:
+    """True iff a declared accessor in ``names`` resolves to a stub body."""
+    for name in names:
+        if name not in view.property_fget_bodies:
+            continue
+        owner = view.member_owner.get(name, "")
+        if _property_implemented_in(view, (name,), owner):
+            continue
+        return True
+    return False
+
+
+#: Operation sets read from the abstract repositories by
+#: :func:`_ensure_repository_operations_loaded`. A group may span more than
+#: one ABC: ``version_history`` covers the version rows on
+#: ``VersionRepository`` *and* the snapshot-suppression fence on
+#: ``MemoryRepository``, because a backend can be complete on one and hollow
+#: on the other and the matrix must be able to say so. The third element is
+#: the operation list the row enumerates, in reading order; the second is the
+#: cache key it is loaded under.
+OPERATION_GROUPS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
+    "version_history": (
+        (
+            "VersionRepository",
+            "VERSION_REPOSITORY_OPERATIONS",
+            (
+                "insert_memory_version",
+                "get_memory_version",
+                "list_memory_versions",
+                "fetch_memory_version_by_id",
+                "fetch_memory_versions_by_ids",
+                "fetch_memory_versions_for_export",
+                "fetch_version_contents",
+            ),
+        ),
+        (
+            "MemoryRepository",
+            "VERSION_SNAPSHOT_OPERATIONS",
+            (
+                "set_suppress_version_snapshot",
+                "fetch_versioned_memory_ids",
+                "fetch_memory_version",
+                "fetch_memory_versions",
+                "fetch_memory_head_checks",
+            ),
+        ),
+    ),
+}
+
+
+# Populated once from ``mnemos.persistence.base`` by
+# :func:`_ensure_repository_operations_loaded`.
+REPOSITORY_OPERATIONS: dict[str, tuple[str, ...]] = {}
+_REPOSITORY_OPERATIONS_LOADED = False
+
+
+def _abstract_method_names(module: object, class_name: str) -> tuple[str, ...]:
+    """Abstract method names of ``class_name`` in ``module``, alphabetical."""
+    import inspect as _inspect
+
+    cls = getattr(module, class_name, None)
+    if cls is None:  # pragma: no cover - the ABCs always exist
+        return ()
+    names = getattr(cls, "__abstractmethods__", frozenset())
+    return tuple(name for name, _value in _inspect.getmembers(cls, predicate=_inspect.isfunction) if name in names)
+
+
+def _ensure_repository_operations_loaded() -> None:
+    """Read the repository operation sets from ``base.py`` (cached once)."""
+    global _REPOSITORY_OPERATIONS_LOADED
+    if _REPOSITORY_OPERATIONS_LOADED:
+        return
+    try:
+        from mnemos.persistence import base as _base  # local import: optional dependency
+    except Exception:  # pragma: no cover - base.py always imports in this repo
+        return
+    REPOSITORY_OPERATIONS["ModelRegistryRepository"] = tuple(getattr(_base, "MODEL_REGISTRY_OPERATIONS", ()))
+    for abc_name, key, _only in (entry for pairs in OPERATION_GROUPS.values() for entry in pairs):
+        REPOSITORY_OPERATIONS[key] = _abstract_method_names(_base, abc_name)
+    # Every capability that resolves per-operation support declares the ABC it
+    # enumerates. Read those too, so a row added with ``impl_kind=
+    # inherited_contract`` resolves its operations without a matching
+    # OPERATION_GROUPS entry (the sessions row relies on this).
+    for cap in _capabilities():
+        repo = cap.repository_class
+        if repo and repo not in REPOSITORY_OPERATIONS:
+            REPOSITORY_OPERATIONS[repo] = _abstract_method_names(_base, repo)
+    _REPOSITORY_OPERATIONS_LOADED = True
+
+
+def _methods_in_source(source: str, class_name: str) -> set[str]:
+    """Method names declared directly on ``class_name`` in ``source``.
+
+    ``ast.walk`` — not ``tree.body`` — so a class nested inside a function or
+    another class is found, matching :func:`_declared_classes` which indexes
+    the same way. A ``tree.body``-only scan silently returned an empty set for
+    a nested class, which made its methods read as missing operations.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:  # pragma: no cover
+        return set()
+    for node in _class_nodes(tree, class_name):
+        return {stmt.name for stmt in node.body if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    return set()
+
+
+def _parents_in_source(source: str, class_name: str) -> tuple[str, ...]:
+    """Base-class names of ``class_name`` declared in ``source``.
+
+    Only bare ``ast.Name`` bases are returned, mirroring
+    :func:`_declared_classes`: a subscripted generic (``Generic[T]``) or a
+    call is not a class name in the local index and would never match one,
+    so unparsing it into a string would only produce false no-matches.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:  # pragma: no cover
+        return ()
+    for node in _class_nodes(tree, class_name):
+        return tuple(base.id for base in node.bases if isinstance(base, ast.Name))
+    return ()
+
+
+def _declared_classes() -> dict[str, tuple[str, tuple[str, ...]]]:
+    """Map ``class name -> (module file, direct base names)`` for the backends.
+
+    Repository classes live either in the backend module itself
+    (``PostgresModelRegistryRepository`` in ``postgres.py``) or in a helper
+    module imported by it (``OracleModelRegistryRepository`` in
+    ``model_registry_unsupported.py``). Both are read from source; no module
+    is imported and no database is touched.
+
+    ``ast.walk`` is used instead of ``tree.body`` so a class nested inside a
+    function or another class is not silently dropped. Base names are the
+    literal identifiers of the base expressions (``ast.Name``); a base that
+    is not a bare name (a subscripted generic, a call) is skipped rather than
+    unparsed into a string that would never match a class name.
+    """
+    global _DECLARED_CLASSES_CACHE
+    if _DECLARED_CLASSES_CACHE is not None:
+        return _DECLARED_CLASSES_CACHE
+    index: dict[str, tuple[str, tuple[str, ...]]] = {}
+    for path in sorted(PERSISTENCE_DIR.glob("*.py")):
+        try:
+            tree = ast.parse(_load_module_text(path))
+        except SyntaxError:  # pragma: no cover
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            bases = tuple(base.id for base in node.bases if isinstance(base, ast.Name))
+            index.setdefault(node.name, (path.name, bases))
+    _DECLARED_CLASSES_CACHE = index
+    return index
+
+
+_DECLARED_CLASSES_CACHE: dict[str, tuple[str, tuple[str, ...]]] | None = None
+
+
+def _mro(class_name: str, declared: dict[str, tuple[str, tuple[str, ...]]]) -> tuple[str, ...]:
+    """Depth-first, left-to-right resolution order starting at ``class_name``.
+
+    The generator only needs "which class supplies the binding that wins"
+    and "how many links away it is", and for these single-inheritance /
+    mixin-light hierarchies a depth-first pre-order walk gives exactly that.
+    ``object`` and other undeclared bases terminate the walk. A cycle is
+    guarded by ``seen`` so a malformed hierarchy cannot loop forever.
+
+    Implemented iteratively with an explicit stack: a recursive ``visit``
+    would raise ``RecursionError`` on a pathologically deep hierarchy, and
+    the generator must fail only on real capability defects, never on the
+    shape of the inheritance graph.
+    """
+    order: list[str] = []
+    seen: set[str] = set()
+    stack = [class_name]
+    while stack:
+        name = stack.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        order.append(name)
+        entry = declared.get(name)
+        if entry is None:
+            continue
+        # Push bases in reverse so the leftmost base is visited first,
+        # preserving the pre-order left-to-right order of the DFS.
+        for base in reversed(entry[1]):
+            stack.append(base)
+    return tuple(order)
+
+
+def _resolve_members(class_name: str) -> tuple[set[str], set[str], dict[str, str]]:
+    """Resolve the members a class actually serves, inherited ones included.
+
+    Returns ``(methods, stubs, owners)``:
+
+    * ``methods`` — every callable name reachable through the inheritance
+      chain (a subclass that declares no ``upsert_model`` still *has* one if
+      a base does);
+    * ``stubs`` — the subset whose resolved winning binding is a stub body;
+    * ``owners`` — ``name -> first class in resolution order that declares
+      it``, whether the binding is a real implementation or a stub.
+
+    Only the *first* binding wins, mirroring Python's attribute lookup: a
+    subclass overriding an inherited stub is not a stub, and a subclass
+    inheriting one is.
+    """
+    declared = _declared_classes()
+    methods: set[str] = set()
+    stubs: set[str] = set()
+    owners: dict[str, str] = {}
+    for name in _mro(class_name, declared):
+        entry = declared.get(name)
+        if entry is None:
+            continue
+        module_source = _load_module_text(PERSISTENCE_DIR / entry[0])
+        for method in _methods_in_source(module_source, name):
+            if method in owners:
+                continue  # a nearer class already supplies the binding
+            owners[method] = name
+            methods.add(method)
+        for method in _stub_methods_in_source(module_source, name):
+            if owners.get(method) == name:
+                stubs.add(method)
+    return methods, stubs, owners
+
+
+def _assigned_class_names(source: str) -> set[str]:
+    """Class names instantiated anywhere in ``source`` (``X()`` / ``mod.X()``)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:  # pragma: no cover
+        return set()
+    out: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            out.add(func.id)
+        elif isinstance(func, ast.Attribute):
+            # ``module.Class()`` — the trailing attribute is the class name.
+            out.add(func.attr)
+    return out
+
+
+def _wired_repository_class(backend: str, repo_hint: str) -> tuple[str, str] | None:
+    """``(file name, class name)`` of the concrete repository the facade wires up.
+
+    The facade's constructor instantiates a concrete repository; we read the
+    class names the facade source references and keep the ones that trace
+    back to ``repo_hint`` through their declared bases. Returns ``None`` when
+    the facade wires no repository at all (the honest "absent" answer).
+    """
+    view = _get_backend_view(backend)
+    declared = _declared_classes()
+    matches: list[tuple[str, str]] = []
+    for name in sorted(_assigned_class_names(view.raw_source)):
+        entry = declared.get(name)
+        if entry is None:
+            continue
+        if repo_hint in _mro(name, declared):
+            matches.append((entry[0], name))
+    if not matches:
+        return None
+    # The most direct implementation wins: the shallowest class (fewest links
+    # between it and the hint) is the concrete repository rather than a
+    # mixin ancestor of it.
+    return min(matches, key=lambda item: (len(_mro(item[1], declared)), item[1]))
+
+
+def _narrowest_wired_class(backend: str, hints: list[str]) -> tuple[str, str] | None:
+    """The shallowest concrete class wired for any of ``hints``."""
+    best: tuple[int, int, tuple[str, str]] | None = None
+    declared = _declared_classes()
+    for index, hint in enumerate(hints):
+        wired = _wired_repository_class(backend, hint)
+        if wired is None:
+            continue
+        distance = len(_mro(wired[1], declared)) - 1
+        if best is None or (distance, index) < best[:2]:
+            best = (distance, index, wired)
+    return None if best is None else best[2]
+
+
+def _resolve_repository_operations(
+    view: _ClassView,
+    backend: str,
+    repo_hint: str,
+    group: str = "",
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Resolve each repository operation from source, honestly.
+
+    Returns ``(inherited, missing, stubbed)`` operation-name tuples for the
+    concrete repository class the backend's facade wires up:
+
+    * ``inherited`` — ``"op from Owner"`` naming the class that supplies the
+      binding for an inherited operation, whether that binding is a real
+      implementation or a stub. Descriptive evidence only: an inherited
+      *implementation* is still support, and an inherited stub is still
+      reported through ``stubbed``;
+    * ``missing`` — declared on the contract but absent from the wired class
+      and all its bases;
+    * ``stubbed`` — present, but the resolved (winning) binding renders
+      nothing — empty, ``return None``, or a lone placeholder raise.
+
+    The operation set is ``REPOSITORY_OPERATIONS.get(repo_hint)``, or — when
+    ``group`` names an entry in :data:`OPERATION_GROUPS` — the per-ABC
+    resolution below: each ABC's operations are resolved against the wired
+    class for *that* ABC, so a fence op declared on ``MemoryRepository``
+    but implemented on ``VersionRepository`` (or vice versa) still reads
+    missing. A shared method name on the wrong repository is not support.
+
+    Every other operation counts as implemented *by source inspection* — which
+    is still static evidence, never execution evidence.
+
+    A facade that wires no repository returns ``()`` for all three (the row
+    then reads "absent"); there is no inference from a neighbouring backend.
+    """
+    _ensure_repository_operations_loaded()
+    if group:
+        inherited_all: list[str] = []
+        missing_all: list[str] = []
+        stubbed_all: list[str] = []
+        for abc, _key, only in OPERATION_GROUPS.get(group, ()):
+            wired = _wired_repository_class(backend, abc)
+            if wired is None:
+                missing_all.extend(only)
+                continue
+            _file_name, class_name = wired
+            methods, stubs, owners = _resolve_members(class_name)
+            missing_all.extend(op for op in only if op not in methods)
+            stubbed_all.extend(op for op in only if op in methods and op in stubs)
+            inherited_all.extend(
+                f"{op} from {owners[op]}" for op in only if op in methods and owners.get(op, class_name) != class_name
+            )
+        return tuple(inherited_all), tuple(missing_all), tuple(stubbed_all)
+    ops = REPOSITORY_OPERATIONS.get(repo_hint, ())
+    candidates = [repo_hint]
+    wired = _narrowest_wired_class(backend, candidates)
+    if wired is None:
+        return (), (), ()
+    _file_name, class_name = wired
+    methods, stubs, owners = _resolve_members(class_name)
+    missing = tuple(op for op in ops if op not in methods)
+    stubbed = tuple(op for op in ops if op in stubs and op not in missing)
+    inherited = tuple(
+        f"{op} from {owners[op]}" for op in ops if op in methods and owners.get(op, class_name) != class_name
+    )
+    return inherited, missing, stubbed
 
 
 def _format_table(cells: list[Cell]) -> str:
@@ -1964,13 +3040,22 @@ def _format_table(cells: list[Cell]) -> str:
         by_cap.setdefault(cell.capability, {})[cell.backend] = cell
 
     caps = _capabilities()
-    header = "| Capability | " + " | ".join(BACKENDS) + " |"
-    align = "|" + "---|" * (len(BACKENDS) + 1)
+    header = "| Capability | " + " | ".join(BACKENDS) + " | Operation notes |"
+    align = "|" + "---|" * (len(BACKENDS) + 2)
     lines: list[str] = []
     for cap in caps:
         row_cells = by_cap.get(cap.id, {})
         cell_text = " | ".join(row_cells.get(b, Cell(cap.id, b, False, False)).label for b in BACKENDS)
-        lines.append(f"| {cap.label} | {cell_text} |")
+        # Operation notes: name the inherited / missing / stubbed / no-op
+        # evidence for every backend that has any, so the matrix says *why*
+        # a per-operation row is partial rather than only its label.
+        notes: list[str] = []
+        for b in BACKENDS:
+            cell = row_cells.get(b)
+            if cell is not None and cell.detail:
+                notes.append(f"{b}: {cell.detail}")
+        note_text = " • ".join(notes).replace("|", "/")
+        lines.append(f"| {cap.label} | {cell_text} | {note_text} |")
     return "\n".join([header, align, *lines])
 
 
@@ -2091,25 +3176,39 @@ def _render_markdown(cells: list[Cell]) -> str:
         f"accessor. The two signals are now reconciled: the matrix\n"
         f"reflects the surface; the flag still controls delivery.\n"
         f"\n"
-        f"## 32 'no surface, no test' cells — hand-verified split\n"
+        f"## 'no surface, no test' cells — hand-verified split\n"
         f"\n"
-        f"All 32 cells were hand-verified 2026-10-17. They fall into\n"
-        f"two disjoint classes: **correctly absent** ({len(_CORRECTLY_ABSENT_CELLS)}) and **real\n"
-        f"backlog** ({len(_REAL_BACKLOG_CELLS)}). The split is recorded in the module-level\n"
-        f"constants ``_CORRECTLY_ABSENT_CELLS`` / ``_REAL_BACKLOG_CELLS``\n"
-        f"and is hard-asserted against the live matrix below, so any\n"
-        f"future change that moves a correctly-absent cell into the\n"
-        f"surface fails the build. That assertion is what stops the\n"
-        f"matrix from producing false work again.\n"
+        f"The {len(_CORRECTLY_ABSENT_CELLS) + len(_REAL_BACKLOG_CELLS)} enumerated cells were\n"
+        f"hand-verified 2026-10-17. They fall into two disjoint classes:\n"
+        f"**correctly absent** ({len(_CORRECTLY_ABSENT_CELLS)}) and **real backlog**\n"
+        f"({len(_REAL_BACKLOG_CELLS)}). The split is recorded in the module-level constants\n"
+        f"``_CORRECTLY_ABSENT_CELLS`` / ``_REAL_BACKLOG_CELLS`` and is hard-asserted\n"
+        f"against the live matrix below, so any future change that moves a\n"
+        f"correctly-absent cell into the surface fails the build. That assertion is\n"
+        f"what stops the matrix from producing false work again.\n"
+        f"\n"
+        f"The journal and ledger cells on mysql/mariadb are no longer enumerated\n"
+        f"here: those rows are decided by the unadvertised ``journal``/``ledger``\n"
+        f"capabilities, but the code behind them is real SQL on ``MysqlBackend``\n"
+        f"inherited unchanged by ``MariadbBackend``. The matrix now names that\n"
+        f"inherited code as a present surface and reports the missing capability\n"
+        f"claim separately (``operation_support`` / ``delivery_ready`` stay false).\n"
+        f"Any remaining 'no surface, no test' cell not in either set below is a row\n"
+        f"whose coarse capability is genuinely unadvertised and has no test\n"
+        f"candidate; it is neither a Postgres-only feature nor hand-enumerated.\n"
+        f"The former `kronos_routes` cells on mysql/mariadb/oracle/db2 have\n"
+        f"left this class: every shipped engine now implements the\n"
+        f"recall-series repository, so the row is fully served and the\n"
+        f"routes answer with a real series everywhere.\n"
         f"\n"
         f"### Correctly absent ({len(_CORRECTLY_ABSENT_CELLS)}) — MUST stay absent\n"
         f"\n"
         f"Postgres-only features that other backends cannot and must not\n"
         f"claim. RLS / LISTEN-NOTIFY / advisory locks are Postgres\n"
-        f"server features; the ``morpheus_http_trigger`` and\n"
-        f"``kronos_routes`` rows both call ``require_postgres_pool_or_503``.\n"
+        f"server features; the ``morpheus_http_trigger`` route calls\n"
+        f"``require_postgres_pool_or_503``.\n"
         f"Each of the five non-Postgres backends (sqlite, mysql, mariadb,\n"
-        f"oracle, db2) is correctly absent for all five of these rows.\n"
+        f"oracle, db2) is correctly absent for all four of these rows.\n"
         f"Blanket-closing these would write Postgres features onto\n"
         f"backends that do not have them.\n"
         f"\n"
@@ -2117,87 +3216,57 @@ def _render_markdown(cells: list[Cell]) -> str:
         f"* ``listen_notify`` (Postgres LISTEN/NOTIFY) — sqlite, mysql, mariadb, oracle, db2\n"
         f"* ``advisory_locks`` (Postgres advisory locks) — sqlite, mysql, mariadb, oracle, db2\n"
         f"* ``morpheus_http_trigger`` — sqlite, mysql, mariadb, oracle, db2\n"
-        f"* ``kronos_routes`` — sqlite, mysql, mariadb, oracle, db2\n"
         f"\n"
-        f"(25 cells: 5 Postgres-only rows × 5 non-Postgres backends.)\n"
+        f"(20 cells: 4 Postgres-only rows × 5 non-Postgres backends.)\n"
+        f"\n"
+        f"The ``kronos_routes`` row left this set when the recall-series read\n"
+        f"moved behind the persistence ABC. It is served wherever the\n"
+        f"``kronos_series`` capability is advertised — every shipped engine\n"
+        f"(SQLite, Postgres, MySQL, MariaDB, Oracle and Db2) now implements\n"
+        f"the same bounded read. The row is decided by\n"
+        f"the capability claim, not by a Postgres pool guard.\n"
         f"\n"
         f"### Real backlog ({len(_REAL_BACKLOG_CELLS)}) — surface should exist but does not\n"
         f"\n"
-        f"* ``sessions`` on mysql, mariadb — the ``.sessions`` facade\n"
-        f"  property is missing; the ABC declares it. Add a\n"
-        f"  ``SessionsRepository`` implementation + facade property.\n"
-        f"* ``consultations`` on mariadb — the facade property is missing;\n"
-        f"  the ABC declares it. Add a ``ConsultationsRepository``\n"
-        f"  implementation + facade property.\n"
-        f"* ``acl`` on mysql, mariadb — no facade property and no\n"
-        f"  ``AclRepository`` implementation for the MySQL family.\n"
-        f"  (SQLite's ``acl`` cell is in the 9-stub class, not here — it\n"
-        f"  has a test candidate but no surface.)\n"
-        f"* ``journal`` + ``ledger`` on mysql, mariadb — KNEMON\n"
-        f"  ``CorePersistence`` extras the MySQL family does not advertise\n"
-        f"  in ``capability_details``. Add the journal + ledger tables\n"
-        f"  and queries for the MySQL dialect.\n"
+        f"All previously enumerated backlog cells are served: ``sessions``\n"
+        f"and ``consultations`` left this class when the MySQL family gained\n"
+        f"its repositories, and ``acl`` on mysql/mariadb left it when\n"
+        f"``MysqlAclRepository`` was wired (inherited by ``MariadbBackend``).\n"
+        f"(SQLite's ``acl`` cell has a test candidate but no surface — the\n"
+        f"ABC reserves ACL management for multi-user backends, so that cell\n"
+        f"is by design, not backlog.)\n"
         f"\n"
-        f"## 9 'test candidate for a stub' cells — disposition\n"
+        f"(Sessions on mysql/mariadb left this class when\n"
+        f"``MysqlSessionsRepository`` was wired — MariaDB inherits the facade —\n"
+        f"and consultations on mariadb left it when the MySQL family gained its\n"
+        f"user-facing ``ConsultationsRepository`` facade. Journal and ledger on\n"
+        f"mysql/mariadb left this class when the detector learned to resolve the\n"
+        f"inherited ``MysqlBackend`` methods: the code is\n"
+        f"present and real, and the unadvertised capability is reported through the\n"
+        f"``operation_support`` / ``delivery_ready`` fields rather than as absence.)\n"
         f"\n"
-        f"Before this fix the matrix reported 9 such cells. 5 of them were\n"
-        f"false (``webhooks`` on the five non-Postgres backends — see\n"
-        f"'Webhook surface vs delivery flag'); the fix re-keys that row on\n"
-        f"the facade accessor, so they now read 'surface + test\n"
-        f"candidate'. 4 are genuine stubs and are dispositioned here.\n"
-        f"The regenerated matrix therefore reports 4 cells in this class.\n"
+        f"## {stub_with_test} 'test candidate for a stub / no surface' cells\n"
         f"\n"
-        f"* ``webhooks`` on sqlite, mysql, mariadb, oracle, db2 (5 cells) —\n"
-        f"  **RESOLVED by this fix.** The facade ``.webhooks`` property is\n"
-        f"  now detected, so these cells flip to 'surface + test\n"
-        f"  candidate'. No xfail needed.\n"
-        f"* ``consultations`` on mysql (1 cell) — **xfail** (reason:\n"
-        f"  'MysqlBackend has no ConsultationsRepository implementation;\n"
-        f"  the facade property is absent').\n"
-        f"* ``audit_chain`` on mysql + mariadb (2 cells) — **xfail**\n"
-        f"  (reason: 'MySQL family audit_chain returns None by contract;\n"
-        f"  the test exercises the None-contract, not a live stub').\n"
-        f"* ``acl`` on sqlite (1 cell) — **xfail** (reason:\n"
-        f"  'SqliteBackend has no AclRepository implementation; SQLite is\n"
-        f"  the single-user tier and the ACL grant/revoke/list management\n"
-        f"  surface is not wired — the read predicate still works via the\n"
-        f"  memory_acl EXISTS-clause').\n"
+        f"A cell lands here when a test candidate exists but the operation\n"
+        f"surface does not resolve to support — either the accessor is absent, or\n"
+        f"the resolved binding is a stub, or (for the per-operation rows) some\n"
+        f"contracted operation is missing / stubbed / a no-op. A test candidate is\n"
+        f"never proof: a skipped test stays unverified, and these cells say so.\n"
         f"\n"
-        f"## 44 'surface, no test candidate' — production-risk priority\n"
+        f"Per-operation rows are the ones this count changed: ``versions`` and\n"
+        f"``model_registry`` now resolve each operation instead of crediting the\n"
+        f"facade, so a backend with a test but incomplete operations reads here\n"
+        f"with the missing operations named in the row, not as support.\n"
         f"\n"
-        f"Production runs ``OracleBackend``. The Oracle rows in the 44\n"
-        f"that read 'surface, no test candidate' are the highest risk\n"
-        f"because a silent regression on a backend we actually deploy\n"
-        f"would not be caught. Priority order (highest first), Oracle\n"
-        f"cells only:\n"
+        f"## {impl_only} 'surface, no test candidate' — production-risk priority\n"
         f"\n"
-        f"1. **oracle / kg** — knowledge-graph triple persistence; a\n"
-        f"   regression silently breaks KG reads on the production backend.\n"
-        f"2. **oracle / versions** — per-memory version history (HEAD/\n"
-        f"   branches); a regression silently corrupts version lineage.\n"
-        f"3. **oracle / compression** — compressed-variant repository;\n"
-        f"   a regression silently breaks the compression path.\n"
-        f"4. **oracle / compression_queue** — v3.1 distillation work queue;\n"
-        f"   a regression silently stalls distillation.\n"
-        f"5. **oracle / branches** — memory branch persistence;\n"
-        f"   a regression silently breaks branch creation.\n"
-        f"6. **oracle / federation** — federation peers/sync/feed;\n"
-        f"   a regression silently breaks federation.\n"
-        f"7. **oracle / oauth** — OAuth provider/identity/token/session;\n"
-        f"   a regression silently breaks authentication.\n"
-        f"8. **oracle / nats_dispatch_log** — idempotency dedupe;\n"
-        f"   a regression silently allows duplicate NATS dispatch.\n"
-        f"9. **oracle / fts_search** — full-text search;\n"
-        f"   a regression silently breaks search.\n"
-        f"10. **oracle / morpheus** — MORPHEUS run-lifecycle ABC;\n"
-        f"    a regression silently breaks the morpheus run path.\n"
-        f"11. **oracle / consultations_audit** — gateway audit log; lower\n"
-        f"    risk (audit is best-effort), but still an Oracle-only gap.\n"
-        f"12. **oracle / state** — state key-value; lower risk (simple KV).\n"
-        f"\n"
-        f"Non-Oracle cells in the 44 are lower priority (production does\n"
-        f"not run them), but the same logic applies: any backend in\n"
-        f"active use should have test candidates for its surface cells.\n"
+        f"Production runs ``OracleBackend``, so an Oracle cell that exposes a\n"
+        f"surface but has no test candidate is the highest risk: a silent\n"
+        f"regression on a backend we deploy would not be caught. Triage the\n"
+        f"Oracle rows in this class first (knowledge-graph, versions,\n"
+        f"compression, federation, oauth, full-text search, morpheus), then any\n"
+        f"other backend in active use. Any backend in production should carry a\n"
+        f"test candidate for its surface cells.\n"
         f"\n"
         f"## How cells are decided\n"
         f"\n"
@@ -2220,14 +3289,25 @@ def _render_markdown(cells: list[Cell]) -> str:
         f"`supports_advisory_locks`) are detected as `True` literals on the\n"
         f"class body.\n"
         f"\n"
+        f"Each cell is reported as independent facts, not one boolean: whether the\n"
+        f"facade wires a repository at all (`repository_present`), whether the\n"
+        f"operations behind it are actually supported (`operation_support`), and\n"
+        f"whether it would deliver end to end (`delivery_ready`). The\n"
+        f"`inherited_contract` and `version_history` rows resolve every operation\n"
+        f"of their ABC against the concrete repository the facade wires up —\n"
+        f"walking the inheritance chain so an operation a subclass inherits is\n"
+        f"found, and a subclass that inherits a stub is not credited with it. The\n"
+        f"row names inherited operations, missing operations, stubs, and no-ops\n"
+        f"instead of crediting the facade as a whole.\n"
+        f"\n"
         f"The `federation_journal` capability is detected by the presence of\n"
         f"`mnemos.persistence.federation_journal.feed_query` *and* an explicit\n"
         f"`_ensure_<backend>_federation_journal(...)` call in `open()`. The\n"
-        f"HTTP-trigger `morpheus_http_trigger` and `kronos_routes` rows are\n"
-        f"Postgres-only by construction (see\n"
-        f"`mnemos/api/routes/morpheus.py` and\n"
-        f"`mnemos/api/routes/kronos.py`, which both call\n"
-        f"`require_postgres_pool_or_503`); the matrix records that rule.\n"
+        f"HTTP-trigger `morpheus_http_trigger` row is Postgres-only by\n"
+        f"construction (see `mnemos/api/routes/morpheus.py`, which calls\n"
+        f"`require_postgres_pool_or_503`). The `kronos_routes` row is decided by\n"
+        f"the `kronos_series` capability claim: `mnemos/api/routes/kronos.py`\n"
+        f"reads through the repository ABC and has no pool guard to key on.\n"
         f"\n"
         f"### tested (test scan)\n"
         f"\n"
@@ -2264,12 +3344,53 @@ def _render_markdown(cells: list[Cell]) -> str:
     )
 
 
+def _false_capability_offenders() -> list[str]:
+    """Backends whose capability claim is contradicted by the facade methods.
+
+    For every ``capability_details`` row that enumerates ``facade_methods``,
+    a backend that *advertises* the capability must serve every one of those
+    methods with a real (non-no-op) body. If it advertises the capability but
+    a method is missing or a bare ``return None``, the claim is false: the
+    matrix would otherwise credit a capability the code does not back.
+
+    Returns a list of human-readable offender strings (empty when clean) so
+    :func:`main` can fail the build with an actionable message. This is the
+    guard that turns "a method became unsupported / a capability became
+    false" into a hard failure instead of a silently greener matrix.
+    """
+    offenders: list[str] = []
+    for cap in _capabilities():
+        if cap.impl_kind != "capability_details" or not cap.facade_methods:
+            continue
+        detail_name = cap.impl_property[0] if cap.impl_property else ""
+        for backend in BACKENDS:
+            view = _get_backend_view(backend)
+            if not _capability_details_implemented(view, detail_name):
+                continue  # not claimed: honest absence, nothing to check
+            for name in cap.facade_methods:
+                if name not in view.method_names:
+                    offenders.append(f"{backend}: claims {cap.id} but lacks {name}()")
+                elif _is_facade_no_op(view, name):
+                    offenders.append(f"{backend}: claims {cap.id} but {name}() is a no-op")
+    return offenders
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
     check_only = "--check" in argv
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     cells = _build_matrix()
+    offenders = _false_capability_offenders()
+    if offenders:
+        print(
+            "false capability: a backend advertises a capability its facade methods "
+            "do not serve (fix the implementation or drop the capability claim):",
+            file=sys.stderr,
+        )
+        for line in offenders:
+            print(f"  - {line}", file=sys.stderr)
+        return 1
     rendered = _render_markdown(cells)
 
     if check_only:

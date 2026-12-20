@@ -51,6 +51,7 @@ from typing import Optional
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPBearer
 
+from mnemos.api import agent_auth
 from mnemos.core.auth_context import UserContext
 from mnemos.core.roles import KNOWN_ROLES
 
@@ -447,6 +448,8 @@ def configure_auth(config: dict | None = None) -> None:
     if config.get("touch_interval_seconds") is not None:
         _touch_interval = float(config["touch_interval_seconds"])
     _reset_auth_caches()
+    # Signed agent identity (V8-O08 J6): off unless the settings say True.
+    agent_auth.configure_agent_auth(settings, body_max_bytes=getattr(get_settings().server, "max_body_bytes", None))
     PERSONAL_SINGLETON = UserContext(
         user_id=_personal_user_id,
         group_ids=[],
@@ -499,6 +502,13 @@ async def get_current_user(
         if PERSONAL_SINGLETON is None:
             raise HTTPException(status_code=503, detail="Auth not yet configured — startup incomplete")
         return _enforce_role_route_boundary(request, PERSONAL_SINGLETON)
+
+    # 0. Signed agent identity: only when the flag is on AND the request carries
+    #    the Agent scheme (design section 3.5). Never uses the key-hash cache or
+    #    the last_used touch, and a recognized request never falls through.
+    agent_context = await agent_auth.authenticate_agent_request(request)
+    if agent_context is not None:
+        return _enforce_role_route_boundary(request, agent_context)
 
     oauth, backend = _auth_backend(request)
 

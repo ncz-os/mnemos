@@ -2,12 +2,13 @@
 
 Tests exercise the two classes with mocked sentence-transformers so the
 suite stays fast and deps-free. A real-model integration test against
-a live CrossEncoder checkpoint lives in scripts/live_apollo_judge_smoke.py.
+a live CrossEncoder checkpoint lives in scripts/archive/live_apollo_judge_smoke.py.
 
 The Judge ABC contract matters here: score() MUST NOT raise, MUST
 return None on failure (parse, model load, empty inputs), MUST clamp
 fidelity into [0, 1].
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -35,10 +36,12 @@ class _FakeCrossEncoder:
         self._score: float = 0.75
 
     def predict(self, pairs, activation_fn="sigmoid", show_progress_bar=False):
-        self.calls.append({
-            "pairs": pairs,
-            "activation_fn": activation_fn,
-        })
+        self.calls.append(
+            {
+                "pairs": pairs,
+                "activation_fn": activation_fn,
+            }
+        )
         return [self._score]
 
 
@@ -75,6 +78,7 @@ def test_cross_encoder_judge_import_error_when_missing(monkeypatch):
     monkeypatch.delitem(sys.modules, "sentence_transformers", raising=False)
     # Also block the import itself.
     import builtins
+
     real_import = builtins.__import__
 
     def fake_import(name, *a, **kw):
@@ -95,8 +99,7 @@ def test_cross_encoder_judge_import_error_when_missing(monkeypatch):
     # directly OR use LLMJudge/heuristic scoring instead — there is
     # no longer an extra that bundles it.
     assert "pip install sentence-transformers" in msg or "LLMJudge" in msg, (
-        "error message should point operators at an explicit install "
-        f"or alternative judge. got: {msg}"
+        f"error message should point operators at an explicit install or alternative judge. got: {msg}"
     )
 
 
@@ -104,12 +107,14 @@ def test_cross_encoder_judge_scores_pair(monkeypatch):
     fake = _install_fake_ce(monkeypatch, score=0.82)
     judge = CrossEncoderJudge("test-ce-model")
 
-    result = asyncio.run(judge.score(
-        original="Alice joined Acme as a senior engineer.",
-        candidate_encoded="PERSON:name=Alice|role=Senior Engineer|org=Acme",
-        candidate_narrated="Alice is Senior Engineer at Acme.",
-        candidate_engine_id="apollo",
-    ))
+    result = asyncio.run(
+        judge.score(
+            original="Alice joined Acme as a senior engineer.",
+            candidate_encoded="PERSON:name=Alice|role=Senior Engineer|org=Acme",
+            candidate_narrated="Alice is Senior Engineer at Acme.",
+            candidate_engine_id="apollo",
+        )
+    )
 
     assert result is not None
     assert result.fidelity == 0.82
@@ -127,10 +132,14 @@ def test_cross_encoder_judge_clamps_out_of_range(monkeypatch):
     """Raw model output outside [0, 1] must be clamped."""
     _install_fake_ce(monkeypatch, score=1.5)
     judge = CrossEncoderJudge()
-    r = asyncio.run(judge.score(
-        original="x", candidate_encoded="y", candidate_narrated="y",
-        candidate_engine_id="artemis",
-    ))
+    r = asyncio.run(
+        judge.score(
+            original="x",
+            candidate_encoded="y",
+            candidate_narrated="y",
+            candidate_engine_id="artemis",
+        )
+    )
     assert r is not None
     assert r.fidelity == 1.0
 
@@ -138,10 +147,14 @@ def test_cross_encoder_judge_clamps_out_of_range(monkeypatch):
 def test_cross_encoder_judge_clamps_negative(monkeypatch):
     _install_fake_ce(monkeypatch, score=-0.2)
     judge = CrossEncoderJudge()
-    r = asyncio.run(judge.score(
-        original="x", candidate_encoded="y", candidate_narrated="y",
-        candidate_engine_id="artemis",
-    ))
+    r = asyncio.run(
+        judge.score(
+            original="x",
+            candidate_encoded="y",
+            candidate_narrated="y",
+            candidate_engine_id="artemis",
+        )
+    )
     assert r is not None
     assert r.fidelity == 0.0
 
@@ -150,14 +163,22 @@ def test_cross_encoder_judge_empty_inputs_short_circuit(monkeypatch):
     fake = _install_fake_ce(monkeypatch, score=0.9)
     judge = CrossEncoderJudge()
 
-    r1 = asyncio.run(judge.score(
-        original="", candidate_encoded="y", candidate_narrated="y",
-        candidate_engine_id="artemis",
-    ))
-    r2 = asyncio.run(judge.score(
-        original="x", candidate_encoded="y", candidate_narrated="",
-        candidate_engine_id="artemis",
-    ))
+    r1 = asyncio.run(
+        judge.score(
+            original="",
+            candidate_encoded="y",
+            candidate_narrated="y",
+            candidate_engine_id="artemis",
+        )
+    )
+    r2 = asyncio.run(
+        judge.score(
+            original="x",
+            candidate_encoded="y",
+            candidate_narrated="",
+            candidate_engine_id="artemis",
+        )
+    )
     assert r1 is None and r2 is None
     assert fake.calls == [], "empty inputs must short-circuit before model load"
 
@@ -177,10 +198,14 @@ def test_cross_encoder_judge_predict_exception_returns_none(monkeypatch):
     monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
 
     judge = CrossEncoderJudge()
-    r = asyncio.run(judge.score(
-        original="x", candidate_encoded="y", candidate_narrated="y",
-        candidate_engine_id="artemis",
-    ))
+    r = asyncio.run(
+        judge.score(
+            original="x",
+            candidate_encoded="y",
+            candidate_narrated="y",
+            candidate_engine_id="artemis",
+        )
+    )
     assert r is None
 
 
@@ -188,10 +213,14 @@ def test_cross_encoder_judge_truncates_long_inputs(monkeypatch):
     fake = _install_fake_ce(monkeypatch, score=0.5)
     judge = CrossEncoderJudge()
     long = "x" * 10000
-    asyncio.run(judge.score(
-        original=long, candidate_encoded=long, candidate_narrated=long,
-        candidate_engine_id="artemis",
-    ))
+    asyncio.run(
+        judge.score(
+            original=long,
+            candidate_encoded=long,
+            candidate_narrated=long,
+            candidate_engine_id="artemis",
+        )
+    )
     pair = fake.calls[0]["pairs"][0]
     # Both elements of the pair truncated to 4000 chars.
     assert len(pair[0]) == 4000
@@ -308,7 +337,8 @@ def test_ensemble_secondary_failure_doesnt_affect_primary():
     bad_sec = _RaisingJudge()
     good_sec = _FixedJudge(0.79, "ce-good")
     ensemble = EnsembleJudge(
-        primary=primary, secondaries=[bad_sec, good_sec],
+        primary=primary,
+        secondaries=[bad_sec, good_sec],
     )
 
     r = asyncio.run(ensemble.score(**_inputs()))

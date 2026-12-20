@@ -22,6 +22,7 @@ registry at runtime and pins all four doc surfaces against it,
 so a future tool addition auto-bumps the assertion target rather
 than churning literal numbers across docs.
 """
+
 from __future__ import annotations
 
 import re
@@ -42,6 +43,7 @@ def _canonical_tool_set() -> set[str]:
     canonical registry" actually describe.
     """
     import ast
+
     src = (REPO / "mnemos" / "mcp" / "tools" / "__init__.py").read_text()
     tree = ast.parse(src)
     for node in tree.body:
@@ -51,13 +53,11 @@ def _canonical_tool_set() -> set[str]:
                     names: set[str] = set()
                     if isinstance(node.value, ast.List):
                         for el in node.value.elts:
-                            if isinstance(el, ast.Constant) and \
-                                    isinstance(el.value, str):
+                            if isinstance(el, ast.Constant) and isinstance(el.value, str):
                                 names.add(el.value)
                     return names
     raise AssertionError(
-        "could not locate `_TOOL_ORDER` literal in "
-        "mnemos/mcp/tools/__init__.py — has the structure changed?"
+        "could not locate `_TOOL_ORDER` literal in mnemos/mcp/tools/__init__.py — has the structure changed?"
     )
 
 
@@ -82,9 +82,7 @@ def test_no_stale_tool_count_in_docs():
     # Match `<N> tools`, `<N> MCP tools`, `<N>-tool`,
     # `<N> tool definitions`. The trailing `\w*` after `tool`
     # absorbs `tools`, `tool`, `tool-`, etc.
-    pattern = re.compile(
-        r"\b(\d{2})[-\s]+(?:MCP\s+)?tool(?:s|\b|\s+(?:definitions|registry))"
-    )
+    pattern = re.compile(r"\b(\d{2})[-\s]+(?:MCP\s+)?tool(?:s|\b|\s+(?:definitions|registry))")
     bad: list[str] = []
     surfaces = [
         REPO / "README.md",
@@ -98,8 +96,7 @@ def test_no_stale_tool_count_in_docs():
     for md in surfaces:
         if not md.exists():
             continue
-        for lineno, line in enumerate(md.read_text().splitlines(),
-                                      start=1):
+        for lineno, line in enumerate(md.read_text().splitlines(), start=1):
             m = pattern.search(line)
             if not m:
                 continue
@@ -112,20 +109,23 @@ def test_no_stale_tool_count_in_docs():
             # "canonical", "MCP", "tools/list", "native", or
             # similar registry keywords.
             stripped = line.lower()
-            if not any(kw in stripped for kw in (
-                "registry", "canonical", "mcp", "tools/list",
-                "from one", "across", "tool registry", "native",
-                "definitions",
-            )):
+            if not any(
+                kw in stripped
+                for kw in (
+                    "registry",
+                    "canonical",
+                    "mcp",
+                    "tools/list",
+                    "from one",
+                    "across",
+                    "tool registry",
+                    "native",
+                    "definitions",
+                )
+            ):
                 continue
-            bad.append(
-                f"  {md.relative_to(REPO)}:{lineno}: claims "
-                f"`{v}` tools, canonical is {n} — {line.strip()[:70]}"
-            )
-    assert not bad, (
-        f"{len(bad)} doc(s) claim a stale MCP tool count "
-        f"(canonical registry has {n}):\n" + "\n".join(bad)
-    )
+            bad.append(f"  {md.relative_to(REPO)}:{lineno}: claims `{v}` tools, canonical is {n} — {line.strip()[:70]}")
+    assert not bad, f"{len(bad)} doc(s) claim a stale MCP tool count (canonical registry has {n}):\n" + "\n".join(bad)
 
 
 def test_canonical_tool_modules_listed_in_connectors_readme():
@@ -134,11 +134,9 @@ def test_canonical_tool_modules_listed_in_connectors_readme():
     include `kronos.py` and `deletions.py` in addition to
     memory/kg/dag/models. Pin both there."""
     src = (REPO / "docs" / "connectors" / "README.md").read_text()
-    for module in ("memory", "kg", "dag", "models",
-                   "kronos", "deletions"):
+    for module in ("memory", "kg", "dag", "models", "kronos", "deletions"):
         assert module in src, (
-            f"docs/connectors/README.md no longer mentions "
-            f"`{module}.py` as a source-of-truth MCP tool module."
+            f"docs/connectors/README.md no longer mentions `{module}.py` as a source-of-truth MCP tool module."
         )
 
 
@@ -167,17 +165,27 @@ def test_canonical_registry_declares_expected_tools():
     """
     declared = _canonical_tool_set()
     must_have = {
-        "search_memories", "list_memories", "get_memory",
-        "create_memory", "update_memory", "delete_memory",
-        "list_deletions", "kg_search", "kg_timeline",
-        "log_memory", "branch_memory", "checkout_memory",
-        "list_memory_versions", "get_memory_version",
-        "recommend_model", "pantheon_list_models",
-        "pantheon_route_explain", "kronos_anomalies",
+        "search_memories",
+        "list_memories",
+        "get_memory",
+        "create_memory",
+        "update_memory",
+        "delete_memory",
+        "list_deletions",
+        "kg_search",
+        "kg_timeline",
+        "log_memory",
+        "branch_memory",
+        "checkout_memory",
+        "list_memory_versions",
+        "get_memory_version",
+        "recommend_model",
+        "pantheon_list_models",
+        "pantheon_route_explain",
+        "kronos_anomalies",
         "kronos_forecast",
     }
     missing = must_have - declared
     assert not missing, (
-        f"Canonical MCP tools missing from `_TOOL_ORDER` in "
-        f"mnemos/mcp/tools/__init__.py: {sorted(missing)}"
+        f"Canonical MCP tools missing from `_TOOL_ORDER` in mnemos/mcp/tools/__init__.py: {sorted(missing)}"
     )

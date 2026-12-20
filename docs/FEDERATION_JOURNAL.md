@@ -14,7 +14,7 @@ Deployment considerations:
 
 - Apply migrations before serving the new feed. SQLite/PostgreSQL/MySQL/MariaDB migration and mutation behavior have live integration tests (`test:journal-sql` runs `test_federation_journal.py` against real MySQL 9.1 and MariaDB 12.3 containers on every branch). Oracle/Db2 definitions require their own live engine validation before deployment — no standing CI job covers them yet.
 - Bootstrap covers rows present at migration. Deletions that happened before journaling cannot be reconstructed from missing rows. Rebuild an old replica once if it may already contain historical stale copies.
-- Journal and receiver tombstone retention is deliberately unbounded. Do not prune them without a peer acknowledgement/retention protocol. Monitor journal size and index growth.
+- Journal retention is bounded by supersession, not by age alone. A published event contributes nothing once a later published event exists for the same memory: the feed always resolves a memory through its newest published sequence, so every earlier event has already been served to every cursor that will ever need it. `mnemos db compact-federation-journal` and the optional schedule (`MNEMOS_FEDERATION_JOURNAL_COMPACTION_INTERVAL_SECONDS`) remove those superseded events, keeping exactly the newest published event per memory -- however old it is, because dropping it would hide the memory from a consumer that has not caught up -- and never touching an unpublished event. The retention window (`older_than_days`) applies only to the rows being removed, so a recent write retires its own predecessors immediately instead of letting the outbox grow one row per write until the newest ages out. Each batch is its own transaction bounded by `journal_compaction_batch`, so a large backlog drains as a series of short transactions. Receiver tombstone retention is still deliberately unbounded: do not prune it without a peer acknowledgement/retention protocol.
 - Treat changes to the private-export posture, peer scope filters, source identity, or restoration of an older source database as replication reconfiguration. Rebuild affected replicas and reset their cursor/version state; ordinary incremental polling is not a safe full-membership reconciliation for these changes.
 - The journal retains identifiers and scope metadata, never deleted content or credentials. It is a replication mechanism, separate from the signed audit chain.
 
@@ -273,3 +273,55 @@ node that has not applied 0072 yet is still not a correctness problem.
   with `DBMS_LOB.COMPARE`; the vector column with `VECTOR_DISTANCE`.
 * **Db2** — no `ELSIF`; the split is computed into INTEGER flags and branched
   with `IF` / `ELSEIF`.
+
+## Removing a peer (`DELETE /v1/federation/peers/{peer_id}`)
+
+A peer is not one row. The node keeps durable state *about* a peer: the
+journal cursor that says where the last pull stopped, the sync-log rows of
+every pull attempt, the receive fence that rejects a replayed inbound event
+and — on the engines that keep them — the consolidation tombstones. The
+removal takes all of it, in one transaction, and it covers **both keys** of
+the peer:
+
+| state | key | removed with the peer |
+| --- | --- | --- |
+| `federation_peer_cursors` | peer ID | yes |
+| `federation_sync_log` | peer ID | yes |
+| `federation_receive_state` | peer NAME | yes |
+| `federation_consolidation_tombstones` | peer NAME | yes on Oracle/Db2; `0` on SQLite/Postgres/MySQL/MariaDB |
+
+Every engine returns the same four state kinds, so the engines stay
+parity-equivalent: Oracle and Db2 keep the tombstones in a side table and
+delete the rows; the other four record consolidation in-place on the row
+(`memories.consolidated_into`, which is content, not sync state) and report
+`0` rather than omitting the kind.
+
+The receive fence and the consolidation tombstones are keyed by peer NAME,
+so they outlive the row that named them. A peer registered again under the
+same name would inherit that fence, and the inherited fence is not merely
+stale — it is permanent: it holds the highest sequence this node ever
+accepted from that name, so every event of the new incarnation is rejected
+as a replay and the peer never syncs at all. Removing the fence with the
+peer is what lets the re-created peer receive its first event.
+
+**Retention policy.** No row scoped to a deleted peer is retained. The sync
+log is peer-scoped, so it goes with the peer — which is what the
+`ON DELETE CASCADE` foreign key already does on the engines that declare
+one (SQLite, PostgreSQL, MySQL, MariaDB); the explicit delete keeps the
+engines that declare no foreign key (Oracle, Db2) at parity. A retained
+peer-scoped row could be misread as belonging to a future peer that reuses
+the same name, so the audit trail of a removal is the operator's own access
+log, not a leftover row in the database.
+
+Only the peer's *sync state* is removed. The replica content rows
+(`memories.federation_source` = peer name) are content this node holds,
+not sync state: they stay, and a peer registered again under the same name
+re-pulls and updates them.
+
+**Concurrent sync.** A sync reads the peer, checks its schema and pulls a
+page before it writes anything, so a removal can land in that window. The
+sync takes the peer's row lock in the same transaction as its replica
+writes and its cursor write, so the outcome is one of two: the removal
+committed first and the sync sees no peer and writes nothing, or the sync
+holds the lock and the removal waits for it and then purges what the sync
+wrote. Neither leaves an orphaned cursor, log row or fence behind.

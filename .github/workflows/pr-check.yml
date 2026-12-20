@@ -49,6 +49,32 @@ jobs:
           .venv/bin/python scripts/check_abc_first_guard.py
           .venv/bin/pytest tests/test_abc_first_guard.py --tb=short -q
 
+      # Ratchet guard for the outbound-policy split (CROSS-T23): every
+      # outbound httpx client must be built by a policy factory in
+      # mnemos/core/safe_http.py. Baseline:
+      # tests/outbound_policy_baseline.json. Fails only on an increased
+      # count or a new file — reduced counts pass, so a stale baseline from
+      # a parallel job can never break a merge.
+      - name: Outbound policy guard
+        run: |
+          .venv/bin/python scripts/check_outbound_policy_guard.py
+          .venv/bin/pytest tests/test_outbound_policy_guard.py --tb=short -q
+
+      # Ratchet guard for orphan modules: a module under mnemos/ or scripts/
+      # that no production code imports, no CI/deploy config names, and no
+      # mnemos/ string literal references. Baseline:
+      # tests/orphan_modules_baseline.json. Fails on a new orphan; reduced
+      # entries pass.
+      - name: Orphan-module guard
+        run: |
+          .venv/bin/python scripts/check_orphan_modules.py
+          .venv/bin/pytest tests/test_check_orphan_modules.py --tb=short -q
+
+      - name: Feature ledger check
+        run: |
+          .venv/bin/python scripts/ledger.py check
+          .venv/bin/pytest tests/test_ledger.py --tb=short -q
+
       - name: Lint env discipline
         run: |
           # Runtime environment reads must route through mnemos/core/config.py.
@@ -139,4 +165,5 @@ jobs:
             tests/test_migration_lists_sync.py \
             tests/test_plan_windows.py \
             tests/test_settings.py \
+            tests/test_compiled_retrieval_eval.py \
             --tb=short -q

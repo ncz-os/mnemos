@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -109,7 +110,12 @@ async def test_sqlite_protocol_roundtrip_matches_oracle_facade_shape(tmp_path: P
 def test_oracle_backend_advertises_protocols_and_methods() -> None:
     backend = OracleBackend(pool=object(), settings=_settings())
 
-    assert backend.capabilities == set(ALL_CAPABILITIES) | {ACL_CAPABILITY}
+    assert backend.capabilities == set(ALL_CAPABILITIES) | {
+        ACL_CAPABILITY,
+        "agent_identities",
+        "source_intake",
+        "retrieval_weight",
+    }
     for name in (
         "register_oauth_token",
         "lookup_oauth_token",
@@ -147,9 +153,12 @@ async def test_oracle_get_consultation_binds_every_owner_scope_placeholder() -> 
             return Cursor()
 
     tx = SimpleNamespace(conn=Conn())
-    assert await OracleConsultationsRepository().get_consultation(
-        tx, consultation_id="consult-1", root=False, user_id="alice", namespace="research"
-    ) is None
+    assert (
+        await OracleConsultationsRepository().get_consultation(
+            tx, consultation_id="consult-1", root=False, user_id="alice", namespace="research"
+        )
+        is None
+    )
 
 
 def test_oracle_0038_migration_contains_requested_tables() -> None:
@@ -167,3 +176,92 @@ def test_oracle_0038_migration_contains_requested_tables() -> None:
         assert table in sql
     assert "RAW(32)" in sql
     assert "RAW(16)" in sql
+
+
+@pytest.mark.asyncio
+async def test_oracle_session_history_contract_live(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Complete the session history contract on a real Oracle service.
+
+    Skips unless ``MNEMOS_TEST_ORACLE_DSN`` points at a disposable Oracle
+    service. Runs the actual repository SQL (not a fake cursor): create with
+    system context, append two turns, paged history order/total, provider
+    context, once-per-turn counters, owner/namespace fencing, the explicit
+    scoped-miss errors, and authorized deletion. Each scoped-miss check runs
+    in its own transaction so a raised miss cannot roll back the committed
+    setup.
+    """
+    dsn = os.getenv("MNEMOS_TEST_ORACLE_DSN")
+    if not dsn:
+        pytest.skip("requires a configured disposable Oracle service")
+    from mnemos.core.config import get_settings
+    from mnemos.core import lifecycle
+    from mnemos.persistence.base import SessionNotFound
+
+    monkeypatch.setenv("MNEMOS_DATABASE_DSN", dsn)
+    # ORACLE_DSN is read live at backend-selection time, so it selects Oracle
+    # even when get_settings() was already cached before this test set the DSN
+    # (MNEMOS_DATABASE_DSN alone can fall back to the profile default).
+    monkeypatch.setenv("ORACLE_DSN", dsn)
+    _, backend = await lifecycle.build_configured_persistence_backend(get_settings())
+    owner = "session-test-" + uuid.uuid4().hex
+    session_id = None
+    try:
+        async with backend.transactional() as tx:
+            repo = backend.sessions
+            session = await repo.create_session(
+                tx, user_id=owner, namespace="default", model="test", initial_context="System context"
+            )
+            session_id = session["id"]
+            message_id = await repo.add_message(tx, session_id=session_id, role="user", content="First turn")
+            await repo.add_message(tx, session_id=session_id, role="assistant", content="Second turn")
+            await repo.add_memory_injections(
+                tx, session_id=session_id, message_id=message_id, memory_ids=["example-memory"]
+            )
+            assert await repo.list_injected_memory_ids(tx, session_id) == ["example-memory"]
+            await repo.update_metrics(tx, session_id=session_id, user_id=owner, namespace="default", tokens_used=7)
+            row = await repo.get_session(tx, session_id, owner, "default")
+            assert (row["message_count"], row["total_tokens"]) == (2, 7)
+            history, total = await repo.fetch_history(tx, session_id, 2, 1)
+            assert total == 3
+            assert [r["content"] for r in history] == ["First turn", "Second turn"]
+            assert [r["content"] for r in await repo.fetch_provider_history(tx, session_id)] == [
+                "System context",
+                "First turn",
+                "Second turn",
+            ]
+            assert not await repo.get_session(tx, session_id, owner + "-other", "default")
+            assert not await repo.get_session(tx, session_id, owner, "other")
+            assert not await repo.delete_session(tx, session_id, owner + "-other", "default")
+            assert not await repo.delete_session(tx, session_id, owner, "other")
+
+        # Explicit scoped-miss errors on the fenced writes (own transactions).
+        with pytest.raises(SessionNotFound):
+            async with backend.transactional() as tx:
+                await backend.sessions.update_metrics(
+                    tx, session_id=session_id, user_id=owner + "-other", namespace="default", tokens_used=1
+                )
+        with pytest.raises(SessionNotFound):
+            async with backend.transactional() as tx:
+                await backend.sessions.update_metrics(
+                    tx, session_id="absent-" + uuid.uuid4().hex, user_id=owner, namespace="default", tokens_used=1
+                )
+        with pytest.raises(SessionNotFound):
+            async with backend.transactional() as tx:
+                await backend.sessions.add_memory_injections(
+                    tx, session_id="absent-" + uuid.uuid4().hex, message_id=message_id, memory_ids=["example-memory"]
+                )
+
+        async with backend.transactional() as tx:
+            repo = backend.sessions
+            row = await repo.get_session(tx, session_id, owner, "default")
+            assert (row["message_count"], row["total_tokens"]) == (2, 7)
+            assert await repo.delete_session(tx, session_id, owner, "default")
+            assert not await repo.get_session(tx, session_id, owner, "default")
+            assert await repo.fetch_history(tx, session_id, 10, 0) == ([], 0)
+            assert await repo.list_injected_memory_ids(tx, session_id) == []
+            session_id = None
+    finally:
+        if session_id:
+            async with backend.transactional() as tx:
+                await backend.sessions.delete_session(tx, session_id, owner, "default")
+        await backend.close()

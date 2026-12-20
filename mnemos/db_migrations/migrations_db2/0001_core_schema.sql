@@ -70,7 +70,7 @@ CREATE INDEX idx_memories_feed_cursor
 
 -- VECTOR index — Db2 12.1.5 ships DiskANN. Db2 12.1.4 has no native
 -- ANN index (linear scan). The 12.1.5 EAP syntax (verified against
--- scripts/bench_v4.py::bench_db2) is:
+-- scripts/archive/bench_v4.py::bench_db2) is:
 --     CREATE VECTOR INDEX <name> ON <table>(<col>) WITH DISTANCE EUCLIDEAN
 -- EUCLIDEAN preserves COSINE top-K ordering for L2-normalized
 -- embeddings (MNEMOS default) — see mnemos/persistence/db2.py
@@ -203,6 +203,8 @@ CREATE TABLE federation_peers (
     peer_embed_model VARCHAR(200),
     peer_embed_dim INTEGER,
     embedding_status CLOB,
+    -- Power-managed (sleeping) peer flag; see 0081. Wording/level only.
+    power_managed SMALLINT DEFAULT 0 NOT NULL,
     created TIMESTAMP DEFAULT CURRENT TIMESTAMP NOT NULL,
     updated TIMESTAMP DEFAULT CURRENT TIMESTAMP NOT NULL,
     CONSTRAINT federation_peer_interval_min CHECK (sync_interval_secs >= 30)

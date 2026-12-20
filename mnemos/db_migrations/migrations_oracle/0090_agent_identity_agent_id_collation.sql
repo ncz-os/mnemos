@@ -1,0 +1,17 @@
+-- 0090: Agent identity — agent_id ordering. Oracle needs no change.
+--
+-- PostgreSQL needed an explicit COLLATE "C" on ``agent_identities.agent_id``
+-- (migrations/0090_agent_identity_agent_id_collation.sql) because a TEXT
+-- column there compares under the database collation, which a server created
+-- with a linguistic locale turns into locale order.
+--
+-- Oracle's default comparison for VARCHAR2 is BINARY (NLS_COMP=LITERAL,
+-- NLS_SORT=BINARY), i.e. code-point order, which is the reference order the
+-- contract pins. The agent-identity tables declare no per-column collation,
+-- so the default already applies and ``ORDER BY agent_id`` / the keyset
+-- cursor agree with every other engine. Nothing is altered and nothing is
+-- dropped.
+--
+-- This file exists because the migration-parity gate requires the same
+-- basename under ``migrations/`` and ``migrations_db2/``; it carries no
+-- executable statement on purpose.

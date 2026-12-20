@@ -7,6 +7,7 @@
     "mnemos/core/config.py": 1,
     "mnemos/core/net_validation.py": 3,
     "tests/test_federation_peer_ssrf.py": 3,
+    "tests/test_source_intake_gaps.py": 5,
     "tests/test_webhook_ssrf_rebind.py": 1,
     "tests/test_webhooks.py": 1
   },

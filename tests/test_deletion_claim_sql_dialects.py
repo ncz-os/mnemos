@@ -112,6 +112,39 @@ async def test_placeholder_count_survives_the_rewrite():
 
 
 @pytest.mark.asyncio
+async def test_busy_owner_is_excluded_and_next_candidate_is_claimed(monkeypatch):
+    class CandidateOps:
+        dialect = "sqlite"
+
+        def __init__(self):
+            self.queries = []
+            self.updates = []
+
+        async def fetchone(self, sql, *params):
+            self.queries.append((sql, params))
+            if not params:
+                return {"id": "a-request", "target_user_id": "owner-a"}
+            return {"id": "b-request", "target_user_id": "owner-b"}
+
+        async def execute(self, sql, *params):
+            self.updates.append((sql, params))
+            return 1
+
+    async def owner_lock(_ops, owner, *, for_sweep=False):
+        assert for_sweep
+        return owner != "owner-a"
+
+    monkeypatch.setattr(worker_lifecycle, "lock_deletion_scope", owner_lock)
+    ops = CandidateOps()
+    result = await worker_lifecycle._claim(ops, hard=False)
+    assert result["target_user_id"] == "owner-b"
+    assert len(ops.queries) == 2
+    assert "target_user_id NOT IN (?)" in ops.queries[1][0]
+    assert ops.queries[1][1] == ("owner-a",)
+    assert len(ops.updates) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("hard", [False, True], ids=["soft", "hard"])
 async def test_db2_uses_native_sql_not_oracle_compatibility(hard):
     """Db2 must not depend on DB2_COMPATIBILITY_VECTOR=ORA.
@@ -125,14 +158,10 @@ async def test_db2_uses_native_sql_not_oracle_compatibility(hard):
     and it uses no Oracle-compatibility construct.
     """
     sql = await _claim_sql("db2", hard=hard)
-    assert "ROWNUM" not in sql.upper(), (
-        "ROWNUM is Oracle-compatibility-only on Db2: " + sql
-    )
+    assert "ROWNUM" not in sql.upper(), "ROWNUM is Oracle-compatibility-only on Db2: " + sql
     assert "FETCH FIRST 1 ROWS ONLY" in sql, "Db2 limits rows with FETCH FIRST"
     assert "SKIP LOCKED DATA" in sql, "workers must step over each other's rows"
-    assert "KEEP UPDATE LOCKS" in sql, (
-        "the row must be update-locked at read time, or two workers race to the UPDATE"
-    )
+    assert "KEEP UPDATE LOCKS" in sql, "the row must be update-locked at read time, or two workers race to the UPDATE"
 
 
 @pytest.mark.asyncio

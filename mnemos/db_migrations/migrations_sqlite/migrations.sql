@@ -155,6 +155,43 @@ CREATE TABLE IF NOT EXISTS state (
 CREATE INDEX IF NOT EXISTS idx_state_owner ON state(owner_id);
 CREATE INDEX IF NOT EXISTS idx_state_owner_namespace ON state(owner_id, namespace);
 
+-- pinakes_review: PINAKES letter review lifecycle (draft / verified /
+-- published) with the content_hash fence and confidence score. One row per
+-- (namespace, slug); a letter with no row is implicitly ``draft``.
+-- Same shape as migrations_v7_6_pinakes_review_sqlite.sql, which delivers it
+-- to a database that already ran this file (both files use IF NOT EXISTS).
+CREATE TABLE IF NOT EXISTS pinakes_review (
+  namespace TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'draft',
+  content_hash TEXT,
+  confidence REAL NOT NULL DEFAULT 0.5,
+  revision INTEGER NOT NULL DEFAULT 1,
+  reviewer TEXT,
+  source_metadata TEXT,
+  invalidated_at TEXT,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (namespace, slug),
+  CONSTRAINT ck_pinakes_review_state
+      CHECK (state IN ('draft', 'verified', 'published'))
+);
+
+-- pinakes_review_rejections: reviewer feedback against one revision.
+CREATE TABLE IF NOT EXISTS pinakes_review_rejections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  namespace TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  detail TEXT,
+  rejected_by TEXT,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_pinakes_review_state ON pinakes_review(namespace, state);
+CREATE INDEX IF NOT EXISTS idx_pinakes_review_rejections_slug
+    ON pinakes_review_rejections(namespace, slug, revision);
+
 CREATE TABLE IF NOT EXISTS journal (
   id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
   owner_id TEXT NOT NULL DEFAULT 'default',

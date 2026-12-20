@@ -7,6 +7,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -175,3 +176,99 @@ def test_oracle_and_db2_phase_migrations_split_into_complete_statements():
     db2 = (root / "migrations_db2" / "0061d_morpheus_phase_parity.sql").read_text()
     assert len(split_oracle_statements(oracle)) == 7
     assert len(split_db2_statements(db2)) == 8
+
+
+class _PostgresConsolidateConnection:
+    """Recording asyncpg stand-in for the Postgres consolidate path.
+
+    Replays one two-member cluster (canonical + member) so
+    ``phase_consolidate`` reaches the member UPDATE; every statement is
+    recorded for shape assertions. No server needed — runs everywhere.
+    """
+
+    def __init__(self):
+        self.statements: list[str] = []
+
+    async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
+        self.statements.append(" ".join(sql.split()))
+        if "FROM morpheus_runs" in sql:
+            return {
+                "config": {"clusters": [{"member_memory_ids": ["canonical", "member"]}]},
+                "cluster_min_size": 2,
+                "namespace": None,
+            }
+        return None
+
+    async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+        self.statements.append(" ".join(sql.split()))
+        if "SELECT id, owner_id, namespace FROM memories" in sql:
+            return [
+                {"id": "canonical", "owner_id": "alice", "namespace": "shared"},
+                {"id": "member", "owner_id": "alice", "namespace": "shared"},
+            ]
+        if "SELECT id, recall_count" in sql:
+            return [
+                {
+                    "id": "canonical",
+                    "recall_count": 10,
+                    "created": datetime.now(timezone.utc),
+                    "permission_mode": 644,
+                    "consolidated_into": None,
+                    "morpheus_run_id": None,
+                    "metadata": "{}",
+                },
+                {
+                    "id": "member",
+                    "recall_count": 1,
+                    "created": datetime.now(timezone.utc),
+                    "permission_mode": 644,
+                    "consolidated_into": None,
+                    "morpheus_run_id": None,
+                    "metadata": "{}",
+                },
+            ]
+        if "SELECT COUNT(*)" in sql:
+            return [{"count": 1}]
+        return []
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        self.statements.append(" ".join(sql.split()))
+        return 0
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        self.statements.append(" ".join(sql.split()))
+        return "UPDATE 1"
+
+
+@pytest.mark.asyncio
+async def test_postgres_consolidate_update_carries_the_replica_fence():
+    """The Postgres consolidate UPDATE must interpolate its fence clause.
+
+    The member UPDATE is an f-string over ``{fence_clause}`` — a missing
+    ``f`` prefix ships the literal text to Postgres, which rejects it with
+    ``syntax error at or near "{"``. The fake replays the cluster shape so
+    the UPDATE runs; the assertion pins the interpolated predicate, not the
+    literal braces.
+    """
+    from mnemos.persistence.postgres import PostgresTransaction, _postgres_tx  # noqa: F401 — shape guard below
+
+    assert _postgres_tx.__name__ == "_postgres_tx"
+    conn = _PostgresConsolidateConnection()
+    repo = PostgresMorpheusRepository()
+    # A real transaction wrapper around the recording connection: the
+    # repository unwraps ``.conn`` through ``_postgres_tx``, and the
+    # isolation helper reads the wrapper's type name for the dialect.
+    result = await repo.phase_consolidate(
+        PostgresTransaction(conn, None),
+        run_id="run-1",
+        consolidated_permission_mode=400,
+    )
+    assert result is not None
+    assert result.memories_consolidated == 1
+    updates = [s for s in conn.statements if s.startswith("UPDATE memories")]
+    assert len(updates) == 1
+    # The defect was the literal text ``{fence_clause}`` reaching Postgres;
+    # the remaining braces are SQL string literals (``'{}'::jsonb`` and the
+    # jsonb path key), which are supposed to be there.
+    assert "{fence_clause}" not in updates[0]
+    assert "federation_source IS NULL" in updates[0]

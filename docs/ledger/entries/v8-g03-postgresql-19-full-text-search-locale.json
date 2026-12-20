@@ -1,0 +1,12 @@
+{
+  "id": "v8-g03-postgresql-19-full-text-search-locale",
+  "title": "PostgreSQL 19 full-text search, locale, and pgvector index rehearsal",
+  "kind": "port",
+  "status": "open",
+  "area": "postgresql-19",
+  "refs": [
+    "V8-G03",
+    "postgresql-19"
+  ],
+  "note": "V8 punch list item V8-G03 (postgresql-19; engines: postgres)."
+}

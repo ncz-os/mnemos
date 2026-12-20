@@ -7,6 +7,7 @@ row (or no row). This file pins the post-fix ordering: serialize ->
 durable write -> cache update, and assertions that a failure at
 either step does NOT mutate the cache.
 """
+
 from __future__ import annotations
 
 import json
@@ -51,7 +52,9 @@ class _FailingConn:
     async def execute(self, *_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError("simulated DB write failure")
 
-    async def fetchrow(self, *_args: Any, **_kwargs: Any) -> None:
+    async def fetchrow(self, sql: str, *_args: Any, **_kwargs: Any) -> None:
+        if "FROM deletion_requests" in sql:
+            return None
         raise RuntimeError("simulated DB write failure")
 
     def transaction(self) -> _FakeTx:
@@ -77,6 +80,8 @@ class _RecordingConn:
         self.execute_calls.append(args)
 
     async def fetchrow(self, *args: Any, **_kwargs: Any) -> Any:
+        if "FROM deletion_requests" in args[0]:
+            return None
         self.execute_calls.append(args)
         return {"value": args[-1]}
 
@@ -150,7 +155,7 @@ async def test_set_updates_cache_only_after_durable_write_succeeds():
     serialized = args[-1]
     assert isinstance(serialized, str)
     assert serialized.startswith("MNEMOS_SM:v1:")
-    suffix = serialized[len("MNEMOS_SM:v1:"):]
+    suffix = serialized[len("MNEMOS_SM:v1:") :]
     assert json.loads(suffix) == {"complex": [1, 2, 3]}
 
 
@@ -222,6 +227,8 @@ class _CapturingConn:
         self.pool.stored_text = args[-1]
 
     async def fetchrow(self, *_args: Any, **_kwargs: Any) -> Any:
+        if "FROM deletion_requests" in _args[0]:
+            return None
         if len(_args) >= 5:
             self.pool.stored_text = _args[-1]
             return {"value": self.pool.stored_text}
@@ -399,7 +406,7 @@ async def test_legacy_unwrapped_json_object_decodes_to_dict():
 @pytest.mark.asyncio
 async def test_legacy_unwrapped_json_array_decodes_to_list():
     pool = _CapturingPool()
-    pool.stored_text = '[1, 2, 3]'
+    pool.stored_text = "[1, 2, 3]"
     got = await StateManager(db_pool=pool).get("seq", user=_user())
     assert got == [1, 2, 3]
     assert isinstance(got, list)

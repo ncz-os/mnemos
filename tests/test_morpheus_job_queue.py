@@ -19,10 +19,15 @@ pytestmark = pytest.mark.skipif(not os.environ.get("MNEMOS_TEST_DB"), reason="re
 
 @pytest_asyncio.fixture
 async def backend(fresh_pg_pool, monkeypatch):  # noqa: F811 - pytest injects imported fixture
+    import mnemos.core.lifecycle as lc
+
     pool, _ = fresh_pg_pool
     await ensure_postgres_schema(pool)
     backend = PostgresBackend(pool, SimpleNamespace())
     monkeypatch.setattr(runner, "_get_backend", lambda: backend)
+    # The API routes resolve the backend from the lifecycle module state
+    # (production startup sets it); without this the endpoints 503.
+    monkeypatch.setattr(lc, "_persistence_backend", backend)
     return backend
 
 
@@ -106,7 +111,7 @@ async def test_legacy_orphan_sweep_does_not_discard_durable_jobs(backend):
 
 @pytest.mark.asyncio
 async def test_live_execution_blocks_rollback_and_second_consumer_until_release(backend, monkeypatch):
-    from mnemos.persistence.morpheus_jobs import MorpheusExecutionActive
+    from mnemos.persistence.morpheus_queue import MorpheusExecutionActive
 
     queue = PostgresMorpheusJobs(backend)
     run_id = await enqueue(queue)
@@ -170,6 +175,15 @@ async def test_queue_execution_lock_released_by_cancel_for_orphan_rollback(backe
 
 @pytest.mark.asyncio
 async def test_api_maps_active_execution_rollback_to_conflict(backend, monkeypatch):
+    """Holding the execution slot fences the rollback with 409.
+
+    The slot alone is the fixture: no synthetic lease row is inserted here
+    (an earlier revision inserted one, cleaned it up by hand, and therefore
+    stopped exercising ``execution_slot()`` on its own). A direct
+    ``rollback_run`` assertion follows so the 409 mapping stays honest.
+    """
+    from mnemos.persistence.morpheus_queue import MorpheusExecutionActive
+
     monkeypatch.setattr(routes, "_require_morpheus_installed", lambda: None)
     monkeypatch.setattr(routes, "_require_postgres_backend", lambda: backend)
     app = FastAPI()
@@ -177,9 +191,18 @@ async def test_api_maps_active_execution_rollback_to_conflict(backend, monkeypat
     app.dependency_overrides[routes.require_root] = lambda: SimpleNamespace(role="root", user_id="review")
     queue = PostgresMorpheusJobs(backend)
     run_id = await enqueue(queue)
+
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         async with queue.execution_slot() as acquired:
             assert acquired
             response = await client.delete(f"/admin/morpheus/runs/{run_id}")
             assert response.status_code == 409, response.text
+        # Releasing the slot frees the run again: the rollback succeeds.
         assert (await client.delete(f"/admin/morpheus/runs/{run_id}")).status_code == 200
+
+    # PostgreSQL's active execution slot remains a rollback fence even though
+    # the backend also serves the lease-queue contract.
+    async with queue.execution_slot() as acquired:
+        assert acquired
+        with pytest.raises(MorpheusExecutionActive):
+            await runner.rollback_run(backend, run_id)

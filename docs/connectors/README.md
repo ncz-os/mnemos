@@ -36,6 +36,25 @@ for the local-first single-user Claude-Desktop experience; MNEMOS is
 deliberately scaled differently. The two compose via the
 [KNOSSOS bridge](../KNOSSOS.md) when you want both.
 
+## Signed agent credentials
+
+MNEMOS can optionally authenticate MCP and REST requests with enrolled
+Ed25519 agent identities. The feature is off by default and must be enabled
+with `MNEMOS_AGENT_IDENTITY_ENABLED=true` in both the server and stdio bridge
+process environments. The bridge checks the setting before signing, and the
+server checks it before verifying. The stdio bridge signs each REST leg when
+`MNEMOS_AGENT_ID` and `MNEMOS_AGENT_KEY_FILE` are
+set; protect the key file so only its owner can read it. HTTP/SSE accepts
+the same `Authorization: Agent` protocol from a signing client. Each
+identity is enrolled and managed by a bearer-authenticated root through the
+admin API, and its scopes can only narrow the enrolled principal's rights.
+
+The shipped signing support applies to the local stdio bridge. The ChatGPT
+connector and other clients that do not implement request signing continue
+to use their documented OAuth or bearer authentication. See the [operator
+setup](../INSTALL.md#optional-signed-agent-identities) and the
+[Codex CLI notes](./codex-cli.md#signed-agent-stdio) for configuration.
+
 ## Canonical MCP tool surface
 
 Every connector below talks to the same MCP tool registry. Use
@@ -43,24 +62,36 @@ these EXACT names when building per-tool allow/deny lists in the
 host agent's config (Cline ``autoApprove``, ChatGPT custom
 connector permissions, etc.) — partial matches don't fire.
 
-Source of truth: ``mnemos/mcp/tools/{memory,kg,dag,models,graeae,deletions,kronos}.py``,
+Source of truth: ``mnemos/mcp/tools/{memory,pinakes,kg,dag,models,graeae,deletions,kronos}.py``,
 or the ordered list at ``_TOOL_ORDER`` in ``mnemos/mcp/tools/__init__.py``.
 
-**27 tools total; some are capability-filtered.** ``pantheon_list_models``,
+**45 tools total; some are capability-filtered.** The registry constant
+``_TOOL_ORDER`` in ``mnemos/mcp/tools/__init__.py`` is the count every
+other doc (SPECIFICATION.md, KNOSSOS.md) is pinned to, and the
+extra-gated tools live in it too; the per-table tallies below sum to
+36 on that basis. ``pantheon_list_models``,
 ``pantheon_route_explain``, ``graeae_consult``, and
 ``graeae_get_consultation`` require the ``pantheon``/``graeae`` extras;
 ``kronos_anomalies`` and ``kronos_forecast`` require the ``kronos`` extra.
 Any of the 6 not installed on a given deployment is removed from the
 registry at startup, so two correctly-configured instances on the same
-version can legitimately expose 21–27 tools.
+version can legitimately expose 30–36 tools.
 
-**Read tools (safe to auto-approve on any key) — 19:**
+**Read tools (safe to auto-approve on any key) — 26:**
 
 | Tool                       | Surface   | Purpose                                  |
 |----------------------------|-----------|--------------------------------------------|
 | ``search_memories``        | memory    | Full-text + vector search                |
 | ``list_memories``          | memory    | Paginated list, optionally scoped        |
 | ``get_memory``             | memory    | Fetch by id                              |
+| ``list_articles``          | pinakes   | Pages of one corpus, paged               |
+| ``search_articles``        | pinakes   | Vector + FTS search inside one corpus    |
+| ``get_concept``            | pinakes   | Page plus its outbound neighbours        |
+| ``trace_lineage``          | pinakes   | Pages that link to a page (backlinks)    |
+| ``list_sources``           | pinakes   | Raw sources one corpus was built from    |
+| ``answer_question``        | pinakes   | Cited answer over one corpus             |
+| ``read_article``           | pinakes   | One page's body by slug                  |
+| ``get_source_trust``       | pinakes   | Source tier + publish decision for a page|
 | ``get_stats``              | memory    | Operator stats (counts, namespaces)      |
 | ``kg_search``              | kg        | Subject/predicate/object KG search       |
 | ``kg_timeline``            | kg        | Temporal KG query                        |
@@ -69,6 +100,7 @@ version can legitimately expose 21–27 tools.
 | ``checkout_memory``        | dag       | Fetch a specific commit (read-only view) |
 | ``list_memory_versions``   | dag       | List version snapshots on a branch       |
 | ``get_memory_version``     | dag       | Fetch one version snapshot by number     |
+| ``verify_memory_lineage``  | dag       | Verify one memory's lineage (read-only)  |
 | ``recommend_model``        | models    | Provider/model catalog query             |
 | ``list_deletions``         | deletions | List pending deletion requests           |
 | ``pantheon_list_models``   | pantheon  | List models — needs the `pantheon` extra |
@@ -78,7 +110,7 @@ version can legitimately expose 21–27 tools.
 | ``kronos_anomalies``       | kronos    | Recall-pattern anomaly detection — needs the `kronos` extra |
 | ``kronos_forecast``        | kronos    | Recall-load forecast — needs the `kronos` extra |
 
-**Write tools (require approval; see per-connector guidance) — 8:**
+**Write tools (require approval; see per-connector guidance) — 9:**
 
 | Tool                    | Surface  | Mutation shape                          |
 |-------------------------|----------|------------------------------------------|
@@ -90,6 +122,7 @@ version can legitimately expose 21–27 tools.
 | ``update_triple``       | kg       | UPDATE existing KG triple. **No ``kg_`` prefix in MCP registry.** |
 | ``delete_triple``       | kg       | DELETE existing KG triple. **No ``kg_`` prefix in MCP registry.** |
 | ``branch_memory``       | dag      | INSERT new branch on a memory's DAG      |
+| ``attribute_source``    | pinakes  | Plan a source-tier attribution (reviewer)|
 
 The ``kg_``-prefix asymmetry on ``update_triple`` / ``delete_triple``
 vs the rest of the KG tools is a registry quirk — autoApprove /
@@ -100,6 +133,30 @@ The ``branch_memory`` DAG tool is a write — it creates a new
 branch. ``checkout_memory`` and ``diff_memory_commits`` are
 read-only despite the "DAG" naming.
 
+**Optional Hive job tools (off by default).** A deployment that also
+runs a GRAEAE Hive bus can serve three job tools from
+``mnemos/mcp/tools/hive.py``. They are not part of ``_TOOL_ORDER`` and
+are listed only when ``MNEMOS_MCP_HIVE_TOOLS=1`` and ``MNEMOS_HIVE_URL``
+are set. They use the same MCP authentication (bearer or OAuth) as every
+other tool.
+
+| Tool                | Kind  | Purpose                                              |
+|---------------------|-------|------------------------------------------------------|
+| ``hive_job_list``   | read  | List jobs; filter by status, project or repo         |
+| ``hive_job_get``    | read  | Read one job by its full id (prefixes are refused)   |
+| ``hive_job_create`` | write | Submit a job; root role only                         |
+
+Submission limits, enforced by the server: the repo must be on
+``MNEMOS_MCP_HIVE_REPOS`` (``*`` allows any repo; empty disables submission), the kind on
+``MNEMOS_MCP_HIVE_KINDS`` (default ``build:zeroclaw,build:codex``),
+``head_branch`` and ``base_branch`` are required, a host pin needs a
+``pin_reason``, priority is capped at ``MNEMOS_MCP_HIVE_MAX_PRIORITY``
+(default 50), and the description is capped at 64 KB. The server appends
+the job rules (MNEMOS_MCP_HIVE_BRIEF_RULES overrides the default text)
+and the submitting principal to the description,
+and submits as one registered ``mnemos`` agent. ``MNEMOS_HIVE_TOKEN`` is
+sent as ``X-Hive-Token`` when the bus requires a shared secret.
+
 The MCP server may add tools across releases; for the live count
 run ``python3 -c 'from mnemos.mcp.tools import TOOL_REGISTRY;
 print(len(TOOL_REGISTRY))'`` in the deployed environment, or
@@ -109,6 +166,8 @@ inspect each agent's MCP-server panel after registration.
 Cursor's tool drawer shows ``mnemos_search_memories``) is
 display-only.** The autoApprove / deny-list configs all match
 EXACT registry names — strip the prefix when configuring.
+
+Full per-tool parameter reference: [docs/MCP_TOOLS.md](../MCP_TOOLS.md).
 
 ## Surfaces supported
 
@@ -238,7 +297,7 @@ Automated connector smoke coverage lives in
 subcommand for Claude Code, Claude Desktop, Cursor, Codex CLI,
 Continue.dev, and Cline, plus the HTTP/SSE bridge used by ChatGPT
 Pro Developer Mode. The tests use a loopback mock MNEMOS REST backend,
-send MCP `tools/list`, assert the canonical 27-tool registry, then call
+send MCP `tools/list`, assert the registry matches `TOOL_REGISTRY`, then call
 `search_memories` with a benign query and verify the success envelope.
 
 Run the connector smoke directly:

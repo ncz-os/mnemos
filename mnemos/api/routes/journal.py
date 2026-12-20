@@ -40,7 +40,7 @@ async def create_journal_entry(
     owner_id: Optional[str] = Query(None, description="Admin-only: write on behalf of another owner"),
     namespace: Optional[str] = Query(None, description="Admin-only: write into another namespace"),
 ):
-    from mnemos.api.persistence_helpers import require_write_allowed
+    from mnemos.api.persistence_helpers import assert_scope_not_deleting, require_write_allowed
 
     require_write_allowed()
     backend = backend_or_503()
@@ -55,6 +55,29 @@ async def create_journal_entry(
             except ValueError:
                 raise HTTPException(status_code=422, detail="Invalid date format; expected YYYY-MM-DD")
         async with backend.transactional() as tx:
+            # CROSS-T33 deletion fence: an entry written onto a scope whose
+            # deletion request is inside its grace window lands with
+            # ``deleted_at IS NULL``, so the next sweep cannot see it and the
+            # hard-delete phase skips it — the entry survives while the
+            # request is recorded as erased. The probe joins the write's OWN
+            # transaction (``tx=tx``), so the fence read and the insert are
+            # one unit of work and no confirmation can slip between them.
+            # The probed scope is the write's own target scope
+            # (``target_owner``/``target_ns``), which already folds in the
+            # root-only ``?owner_id=``/``?namespace=`` overrides — a root
+            # write into another tenant's mid-deletion scope is therefore
+            # still refused. Root keeps the documented tombstone-injection
+            # bypass on its own scope only.
+            await assert_scope_not_deleting(
+                backend,
+                owner_id=target_owner,
+                namespace=target_ns,
+                tx=tx,
+                skip_root_scope=(
+                    user.role == "root" and target_owner == user.user_id and target_ns == user.namespace
+                ),
+                user_role=user.role,
+            )
             row = await backend.create_journal_entry(
                 tx,
                 entry_id=entry_id,

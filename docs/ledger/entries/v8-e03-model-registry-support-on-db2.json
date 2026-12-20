@@ -1,0 +1,12 @@
+{
+  "id": "v8-e03-model-registry-support-on-db2",
+  "title": "Model registry support on Db2",
+  "kind": "port",
+  "status": "open",
+  "area": "engine-parity",
+  "refs": [
+    "V8-E03",
+    "engine-parity"
+  ],
+  "note": "V8 punch list item V8-E03 (engine-parity; engines: db2). See CROSS-T14."
+}

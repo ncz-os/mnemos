@@ -5,7 +5,7 @@ import importlib
 import json
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import FunctionType, ModuleType
 
 import pytest
 
@@ -92,6 +92,26 @@ def test_docling_main_returns_failure_when_extraction_fails(tmp_path, monkeypatc
     assert docling_import.main(["--file", str(source)]) == 1
 
 
+def _post_urlopen_owner(adapter):
+    """The module whose ``urllib.request.urlopen`` the adapter's POST calls.
+
+    Letta and Mem0 keep a thin ``_post_to_mnemos`` wrapper that delegates
+    to the shared body in ``adapters._http``; that body resolves
+    ``urllib`` from its own globals, so the patch target is
+    ``_http.urllib.request``. Cognee and Graphiti still carry their own
+    copy and resolve ``urllib`` from their own globals.
+
+    Detection follows the delegation rather than the module name: if the
+    function the wrapper calls is defined in another module, that module
+    is where ``urlopen`` is looked up.
+    """
+    owner = sys.modules[adapter._post_to_mnemos.__module__]
+    shared = owner.__dict__.get("post_envelope_to_mnemos")
+    if isinstance(shared, FunctionType):
+        return sys.modules[shared.__module__]
+    return adapter
+
+
 @pytest.mark.parametrize("adapter", [letta, mem0, cognee, graphiti])
 def test_direct_adapter_post_normalizes_non_memory_records(adapter, monkeypatch):
     captured = []
@@ -100,7 +120,7 @@ def test_direct_adapter_post_normalizes_non_memory_records(adapter, monkeypatch)
         captured.append(json.loads(request.data))
         return _Response()
 
-    monkeypatch.setattr(adapter.urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(_post_urlopen_owner(adapter).urllib.request, "urlopen", _urlopen)
     envelope = {
         "mpf_version": "0.1.0",
         "source_system": "foreign",
@@ -136,7 +156,7 @@ def test_direct_adapter_post_accumulates_record_sidecar_and_kind_failures(adapte
         "unsupported_kinds": {"fact": 5},
     }
     monkeypatch.setattr(
-        adapter.urllib.request,
+        _post_urlopen_owner(adapter).urllib.request,
         "urlopen",
         lambda request, timeout: _Response(response),
     )

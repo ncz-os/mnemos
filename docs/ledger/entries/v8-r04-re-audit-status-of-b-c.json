@@ -1,0 +1,12 @@
+{
+  "id": "v8-r04-re-audit-status-of-b-c",
+  "title": "Re-audit status of B, C, D, and E areas and refresh A and CROSS",
+  "kind": "docs",
+  "status": "open",
+  "area": "platform",
+  "refs": [
+    "V8-R04",
+    "platform"
+  ],
+  "note": "V8 punch list item V8-R04 (platform; engines: sqlite, postgres, mysql, mariadb, oracle, db2)."
+}

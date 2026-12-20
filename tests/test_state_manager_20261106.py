@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from types import SimpleNamespace
 
 import pytest
 
@@ -64,7 +65,13 @@ class FakeKV:
         return [{"key": k, "value": v} for (o, n, k), v in self.rows.items() if o == owner_id and n == namespace]
 
 
+async def _no_active_fence(*args, **kwargs):
+    return None
+
+
 class FakeBackend:
+    deletion_fence = SimpleNamespace(active_for_scope=_no_active_fence)
+
     def __init__(self, kv=None):
         self.state_kv = kv if kv is not None else FakeKV()
         self.transactions = 0

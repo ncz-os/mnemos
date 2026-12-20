@@ -8,6 +8,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pathlib import Path
 
+from mnemos.persistence.base import (
+    ACL_CAPABILITY,
+    AGENT_IDENTITY_CAPABILITY,
+    SOURCE_INTAKE_CAPABILITY,
+    RETRIEVAL_WEIGHT_CAPABILITY,
+    ALL_CAPABILITIES,
+)
 from mnemos.persistence.mariadb import (
     MariadbBackend,
     MariadbBranchRepository,
@@ -66,6 +73,33 @@ class _FakePool:
 
 
 @pytest.mark.asyncio
+async def test_mariadb_backend_advertises_agent_identity_capability() -> None:
+    """MariaDB advertises the agent identity capability it implements.
+
+    ``MariadbBackend`` inherits the agent identity surface from the MySQL
+    family (``MysqlAgentIdentityRepository`` on the 0084 tables), so its
+    advertised set must include ``AGENT_IDENTITY_CAPABILITY`` (the
+    ``"agent_identities"`` capability) alongside ``ACL_CAPABILITY`` — the
+    same assertion the MySQL backend test makes for ``MysqlBackend``.
+    """
+    cursor = MagicMock()
+    cursor.execute = AsyncMock()
+    cursor.fetchone = AsyncMock(return_value=(1,))
+    conn = MagicMock()
+    conn.cursor = MagicMock(return_value=_AsyncCursorContext(cursor))
+    backend = MariadbBackend(_FakePool(conn), SimpleNamespace(database=SimpleNamespace(embedding_dim=3)))
+
+    assert AGENT_IDENTITY_CAPABILITY in backend.capabilities
+    assert AGENT_IDENTITY_CAPABILITY == "agent_identities"
+    assert backend.capabilities == set(ALL_CAPABILITIES) | {
+        ACL_CAPABILITY,
+        AGENT_IDENTITY_CAPABILITY,
+        SOURCE_INTAKE_CAPABILITY,
+        RETRIEVAL_WEIGHT_CAPABILITY,
+    }
+
+
+@pytest.mark.asyncio
 async def test_mariadb_open_propagates_schema_provisioning_failure() -> None:
     cursor = MagicMock()
     cursor.execute = AsyncMock(side_effect=RuntimeError("ddl denied"))
@@ -77,12 +111,20 @@ async def test_mariadb_open_propagates_schema_provisioning_failure() -> None:
         await backend.open()
 
 
-_MARIADB_EMBEDDING_HELPER = Path(
-    __file__
-).resolve().parents[1] / "mnemos" / "db_migrations" / "mariadb_helpers" / "federation_journal_mariadb_embeddings.sql"
-_MARIADB_0074_MIGRATION = Path(
-    __file__
-).resolve().parents[1] / "mnemos" / "db_migrations" / "migrations_mariadb" / "0074_federation_journal_no_embedding_compare.sql"
+_MARIADB_EMBEDDING_HELPER = (
+    Path(__file__).resolve().parents[1]
+    / "mnemos"
+    / "db_migrations"
+    / "mariadb_helpers"
+    / "federation_journal_mariadb_embeddings.sql"
+)
+_MARIADB_0074_MIGRATION = (
+    Path(__file__).resolve().parents[1]
+    / "mnemos"
+    / "db_migrations"
+    / "migrations_mariadb"
+    / "0074_federation_journal_no_embedding_compare.sql"
+)
 
 
 def _journal_trigger_bodies(*sources: str) -> list[str]:
@@ -117,15 +159,12 @@ def _assert_journal_update_shape(statements: list[str]) -> None:
     assert statements, "no fed_journal_update DDL found"
     for body in statements:
         assert "OLD.embedding" not in body and "NEW.embedding" not in body, (
-            "the update trigger must not compare the non-existent "
-            "memories.embedding column on MariaDB"
+            "the update trigger must not compare the non-existent memories.embedding column on MariaDB"
         )
         of_clause = re.search(r"AFTER UPDATE OF ([^\n]+?) ON memories", body)
         assert of_clause, "the update trigger is not column-scoped"
         columns = {c.strip() for c in of_clause.group(1).split(",")}
-        assert "embedding" not in columns, (
-            f"embedding is not a memories column on MariaDB: {sorted(columns)}"
-        )
+        assert "embedding" not in columns, f"embedding is not a memories column on MariaDB: {sorted(columns)}"
         # The metadata-only branch: reaches a DELETE, never an INSERT.
         else_branch = re.search(r"ELSE(.*?END IF;)", body, re.S)
         assert else_branch, "the metadata-only ELSE branch is missing"
@@ -143,8 +182,7 @@ def _assert_journal_update_shape(statements: list[str]) -> None:
         # rows cleaned up by the absorption DELETE).
         for insert_match in re.finditer(r"INSERT INTO federation_changes[^;]*;", body, re.S):
             assert "'metadata'" not in insert_match.group(0), (
-                "the trigger must not insert event_kind='metadata' rows; "
-                "metadata-only writes append nothing"
+                "the trigger must not insert event_kind='metadata' rows; metadata-only writes append nothing"
             )
 
 
@@ -185,14 +223,14 @@ async def test_mariadb_open_provisions_journal_without_embedding_compare() -> No
             # makes any schema probe visible in the assertions below rather
             # than letting it silently take the "absent" path.
             fetchone_calls.append(captured[-1] if captured else "<no statement yet>")
+            if "SELECT COLLATION_NAME" in captured[-1]:
+                return ("utf8mb4_bin", "utf8mb4_bin")
             return None
 
     conn = MagicMock()
     conn.cursor = MagicMock(return_value=_AsyncCursorContext(_RecordingCursor()))
     conn.commit = AsyncMock()
-    backend = MariadbBackend(
-        _FakePool(conn), SimpleNamespace(database=SimpleNamespace(embedding_dim=3))
-    )
+    backend = MariadbBackend(_FakePool(conn), SimpleNamespace(database=SimpleNamespace(embedding_dim=3)))
 
     await backend.open()
 
@@ -200,21 +238,19 @@ async def test_mariadb_open_provisions_journal_without_embedding_compare() -> No
     assert update_bodies, "the provisioning path emitted no fed_journal_update DDL"
     _assert_journal_update_shape(update_bodies)
 
-    # open() issues exactly one fetchone() call: the M8 embedding-column
-    # dimension probe in _ensure_embedding_column_dim. Any other fetchone
-    # (e.g. a schema existence check that should use fetchall) is a regression.
-    assert len(fetchone_calls) == 1, f"open() now probes via fetchone(): {fetchone_calls}"
-    assert "information_schema.COLUMNS" in fetchone_calls[0], (
-        "the only allowed fetchone is the embedding-column dimension probe"
+    # open() issues six fetchone() calls: the five Pinakes slug and namespace collation
+    # probes, then the M8 embedding-column dimension probe in
+    # _ensure_embedding_column_dim. Any other fetchone (e.g. a schema
+    # existence check that should use fetchall) is a regression.
+    assert len(fetchone_calls) == 6, f"open() now probes via fetchone(): {fetchone_calls}"
+    assert all("SELECT COLLATION_NAME" in sql for sql in fetchone_calls[:5])
+    assert "information_schema.COLUMNS" in fetchone_calls[5], (
+        "the last allowed fetchone is the embedding-column dimension probe"
     )
 
     for expected in ("fed_embedding_insert", "fed_embedding_update", "fed_embedding_delete"):
-        match = re.search(
-            rf"CREATE TRIGGER {expected} .*?ON memory_embeddings", " ".join(captured), re.S | re.I
-        )
-        assert match, (
-            f"the separate_embeddings path must create {expected} on memory_embeddings"
-        )
+        match = re.search(rf"CREATE TRIGGER {expected} .*?ON memory_embeddings", " ".join(captured), re.S | re.I)
+        assert match, f"the separate_embeddings path must create {expected} on memory_embeddings"
 
 
 def test_mariadb_migration_0074_and_embedding_helper_match_helper_shape() -> None:
@@ -272,7 +308,7 @@ def test_mariadb_migration_0074_and_embedding_helper_match_helper_shape() -> Non
     # and "CREATE INDEX IF NOT EXISTS" (MariaDB syntax), so the assertions
     # match the exact DDL emitted by the live path and the migration file.
     for label, sql in (("live path", live_sql), ("0074 migration", migration_sql)):
-        assert "ADD COLUMN IF NOT EXISTS event_kind VARCHAR(16) DEFAULT 'content'" in sql, (
+        assert "ADD COLUMN IF NOT EXISTS event_kind VARCHAR(16) COLLATE utf8mb4_unicode_ci DEFAULT 'content'" in sql, (
             f"{label}: event_kind column missing or not idempotent"
         )
         assert "CREATE INDEX IF NOT EXISTS idx_fed_changes_memory_event" in sql, (
@@ -380,26 +416,46 @@ async def test_mariadb_upsert_embedding_uses_mariadb_vector_constructor() -> Non
     repo = MariadbMemoryRepository()
     repo._expected_embedding_dim = 3
     cursor = MagicMock()
-    captured: dict[str, object] = {}
+    calls: list[tuple[str, tuple[object, ...]]] = []
 
     async def execute(sql, params):
-        captured["sql"] = sql
-        captured["params"] = tuple(params)
+        calls.append((str(sql), tuple(params)))
 
     cursor.execute = AsyncMock(side_effect=execute)
     tx = _tx_for_cursor(cursor)
 
     await repo.upsert_memory_embedding(tx, "mem1", [0.1, 0.2, 0.3])
 
-    sql = " ".join(str(captured["sql"]).split()).lower()
-    assert "insert into memory_embeddings(memory_id, embedding)" in sql
-    assert "on duplicate key update embedding = vec_fromtext(%s)" in sql
-    assert "vec_fromtext(%s)" in sql
-    assert "to_vector" not in sql
-    assert "vector_distance" not in sql
-    assert captured["params"] == (
-        "mem1",
+    # The upsert is ONE statement: the existence-gated INSERT ... SELECT
+    # with the vector write in the ON DUPLICATE KEY UPDATE clause. There
+    # is no second ``UPDATE memories SET updated = NOW(6)`` stamp — an
+    # embedding-only refresh must not look like a fresh content mutation
+    # (no other backend stamps ``memories.updated`` on this path), and the
+    # gated SELECT is the existence guard by itself.
+    assert len(calls) == 1
+    insert_sql = " ".join(calls[0][0].split()).lower()
+    assert "insert into memory_embeddings(memory_id, embedding)" in insert_sql
+    assert "on duplicate key update embedding = vec_fromtext(%s)" in insert_sql
+    assert "vec_fromtext(%s)" in insert_sql
+    assert "to_vector" not in insert_sql
+    assert "vector_distance" not in insert_sql
+    # Pin that no statement touches ``memories`` (no timestamp bump, no
+    # mirror write): the vector lands only in the join table.
+    assert "update memories" not in insert_sql
+    assert "set updated" not in insert_sql
+    # Updated for CROSS-T02: the unconditional upsert is now an
+    # existence-gated INSERT ... SELECT (same shape as the fenced set,
+    # minus the revision predicate) so an upsert for an absent memory is
+    # a clean no-op and can never leave a join row without its memory.
+    # The id is supplied by ``SELECT m.id`` and bound in the WHERE gate,
+    # so the bind order is (vector, id, vector) rather than the former
+    # (id, vector, vector) VALUES form. The constructor assertions above
+    # are unchanged.
+    assert "select m.id, vec_fromtext(%s) from memories m" in insert_sql
+    assert "where m.id = %s and m.deleted_at is null" in insert_sql
+    assert calls[0][1] == (
         "[0.1000000,0.2000000,0.3000000]",
+        "mem1",
         "[0.1000000,0.2000000,0.3000000]",
     )
 
@@ -418,6 +474,213 @@ async def test_mariadb_federation_feed_reads_join_table_embedding() -> None:
     assert "vec_totext(journal_embedding.embedding) as journal_embedding_value" in sql
     assert "from_vector(m.embedding)" not in sql
     assert memory_id == "memory-one"
+
+
+@pytest.mark.asyncio
+async def test_mariadb_fenced_set_reports_fence_match_not_rowcount() -> None:
+    """The fenced set returns True on a fence match even when the write changes nothing.
+
+    The fenced write runs inside a ``SELECT ... FOR UPDATE`` probe of the
+    live ``memories`` revision (so the locked row cannot change out from
+    under it), then replaces the join row with an explicit ``DELETE`` +
+    ``INSERT`` rather than ``INSERT ... ON DUPLICATE KEY UPDATE`` (whose
+    ODKU assignment would be evaluated on an existing join row without
+    re-checking the ``content_hash`` fence). The ABC contract says
+    ``True`` means the fence matched; callers must not see "already
+    current" misreported as "fenced out", so the result comes from the
+    locking probe, never from the write's rowcount.
+    """
+    repo = MariadbMemoryRepository()
+    repo._expected_embedding_dim = 3
+    cursor = MagicMock()
+    calls: list[tuple[str, tuple[object, ...]]] = []
+    fetch_results: list[object] = []
+
+    async def execute(sql, params):
+        calls.append((str(sql), tuple(params)))
+
+    async def fetchone():
+        return fetch_results.pop(0)
+
+    cursor.execute = AsyncMock(side_effect=execute)
+    cursor.fetchone = AsyncMock(side_effect=fetchone)
+    cursor.rowcount = 0  # a no-op write still reports 0 affected rows
+
+    tx = _tx_for_cursor(cursor)
+
+    # Fence matched: the probe returns the ID, the join row is replaced, and
+    # the result is True despite rowcount being 0.
+    fetch_results.append(("mem1",))
+    result = await repo.set_memory_embedding_if_revision(tx, "mem1", [0.1, 0.2, 0.3], expected_revision="rev-1")
+    assert result is True
+    assert len(calls) == 3
+    probe_sql = " ".join(calls[0][0].split()).lower()
+    delete_sql = " ".join(calls[1][0].split()).lower()
+    insert_sql = " ".join(calls[2][0].split()).lower()
+    assert "for update" in probe_sql
+    assert "content_hash = %s" in probe_sql
+    assert "deleted_at is null" in probe_sql
+    assert "delete from memory_embeddings" in delete_sql
+    assert "insert into memory_embeddings(memory_id, embedding)" in insert_sql
+    assert "on duplicate key update" not in insert_sql, "the fence must not go through an ODKU path"
+    assert calls[0][1] == ("mem1", "rev-1")
+    assert calls[1][1] == ("mem1",)
+    # The insert params carry (id, vector); rowcount is never consulted.
+    assert calls[2][1][0] == "mem1"
+
+    # Fence mismatched: probe returns no row -> False and NO write runs.
+    calls.clear()
+    fetch_results.append(())
+    result = await repo.set_memory_embedding_if_revision(tx, "mem1", [0.1, 0.2, 0.3], expected_revision="rev-1")
+    assert result is False
+    assert len(calls) == 1, "a fenced-out write must not touch the join table"
+
+
+@pytest.mark.asyncio
+async def test_mariadb_fenced_set_reads_dict_cursor_row() -> None:
+    """A dict cursor returns the selected ID, or None on a fence miss."""
+    repo = MariadbMemoryRepository()
+    repo._expected_embedding_dim = 3
+    cursor = MagicMock()
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    async def execute(sql, params):
+        calls.append((str(sql), tuple(params)))
+
+    cursor.execute = AsyncMock(side_effect=execute)
+    cursor.fetchone = AsyncMock(return_value={"id": "mem1"})
+    cursor.rowcount = 0
+
+    tx = _tx_for_cursor(cursor)
+
+    result = await repo.set_memory_embedding_if_revision(tx, "mem1", [0.1, 0.2, 0.3], expected_revision="rev-1")
+    assert result is True
+    assert len(calls) == 3, "dict-cursor match must still write the vector"
+    assert "select id from memories" in " ".join(calls[0][0].split()).lower()
+    calls.clear()
+    cursor.fetchone.return_value = None
+    assert not await repo.set_memory_embedding_if_revision(tx, "mem1", [0.1, 0.2, 0.3], expected_revision="rev-1")
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_mariadb_fenced_clear_reports_fence_match_not_rowcount() -> None:
+    """The fenced clear returns True on a fence match even when no row is deleted.
+
+    A ``DELETE`` from ``memory_embeddings`` reports rowcount 0 when the
+    join row was already absent. The ABC contract says ``True`` means the
+    fence matched, so the implementation reports from the locking probe
+    and deletes regardless of prior row presence.
+    """
+    repo = MariadbMemoryRepository()
+    repo._expected_embedding_dim = 3
+    cursor = MagicMock()
+    calls: list[tuple[str, tuple[object, ...]]] = []
+    fetch_results: list[object] = []
+
+    async def execute(sql, params):
+        calls.append((str(sql), tuple(params)))
+
+    async def fetchone():
+        return fetch_results.pop(0)
+
+    cursor.execute = AsyncMock(side_effect=execute)
+    cursor.fetchone = AsyncMock(side_effect=fetchone)
+    cursor.rowcount = 0  # join row already absent: DELETE removes 0 rows
+
+    tx = _tx_for_cursor(cursor)
+
+    fetch_results.append(("mem1",))
+    result = await repo.clear_memory_embedding_if_revision(tx, "mem1", expected_revision="rev-1")
+    assert result is True
+    assert len(calls) == 2
+    probe_sql = " ".join(calls[0][0].split()).lower()
+    delete_sql = " ".join(calls[1][0].split()).lower()
+    assert "for update" in probe_sql
+    assert "delete from memory_embeddings" in delete_sql
+    assert "content_hash = %s" in delete_sql, "the DELETE must carry the fence predicate, not just the probe"
+    assert "deleted_at is null" in delete_sql
+    assert calls[0][1] == ("mem1", "rev-1")
+    assert calls[1][1] == ("mem1", "mem1", "rev-1")
+
+    calls.clear()
+    fetch_results.append(())
+    result = await repo.clear_memory_embedding_if_revision(tx, "mem1", expected_revision="rev-1")
+    assert result is False
+    assert len(calls) == 1, "a fenced-out clear must not delete anything"
+
+
+@pytest.mark.asyncio
+async def test_mariadb_fenced_clear_reads_dict_cursor_row() -> None:
+    """A dict cursor returns the selected ID, or None on a fence miss."""
+    repo = MariadbMemoryRepository()
+    cursor = MagicMock()
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    async def execute(sql, params):
+        calls.append((str(sql), tuple(params)))
+
+    cursor.execute = AsyncMock(side_effect=execute)
+    cursor.fetchone = AsyncMock(return_value={"id": "mem1"})
+    cursor.rowcount = 0
+
+    tx = _tx_for_cursor(cursor)
+
+    result = await repo.clear_memory_embedding_if_revision(tx, "mem1", expected_revision="rev-1")
+    assert result is True
+    assert len(calls) == 2, "dict-cursor match must still delete the join row"
+    assert "select id from memories" in " ".join(calls[0][0].split()).lower()
+    calls.clear()
+    cursor.fetchone.return_value = None
+    assert not await repo.clear_memory_embedding_if_revision(tx, "mem1", expected_revision="rev-1")
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_mariadb_update_memory_binds_content_hash_once(monkeypatch) -> None:
+    """The inherited MySQL ``update_memory`` writes ``content_hash`` exactly once.
+
+    MariaDB inherits ``MysqlMemoryRepository.update_memory``. A content PATCH
+    must keep ``content_hash`` current for the CROSS-T02 fence, but a duplicate
+    ``content_hash = %s`` assignment would bind the hash twice into one UPDATE
+    (four bind values for three placeholders is impossible, five for a
+    duplicated pair is wrong). Pin the single assignment.
+    """
+    repo = MariadbMemoryRepository()
+    cursor = MagicMock()
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    async def execute(sql, params):
+        calls.append((str(sql), tuple(params)))
+
+    cursor.execute = AsyncMock(side_effect=execute)
+    cursor.fetchone = AsyncMock(return_value={"content_hash": "b" * 64})
+    cursor.rowcount = 1
+    tx = _tx_for_cursor(cursor)
+
+    async def _fake_get(tx, memory_id, *, visibility, include_archived=False):
+        return {"id": "mem1", "content": "bravo revision text"}
+
+    monkeypatch.setattr(repo, "get_memory", _fake_get)
+
+    row = await repo.update_memory(tx, "mem1", visibility=_visibility(), fields={"content": "bravo revision text"})
+
+    assert row is not None and row["content_hash"] == "b" * 64
+    update_sql, update_params = calls[0]
+    normalized = " ".join(update_sql.split()).lower()
+    assert normalized.count("content_hash = %s") == 1, (
+        "content_hash must be assigned exactly once in the UPDATE SET clause"
+    )
+    # The hash is bound once, so placeholder count and bind count agree.
+    assert normalized.count("%s") == len(update_params), "every %s placeholder must have exactly one bound value"
+    # The UPDATE actually writes the committed revision: the value bound for
+    # content_hash is the hash of the new content (not a stale/absent value),
+    # so the same-transaction read-back below sees THIS write's revision.
+    from mnemos.persistence.mysql import _content_hash
+
+    assert _content_hash("bravo revision text") in update_params, (
+        "the UPDATE must bind the new content's hash so the fence sees the committed revision, not a stale one"
+    )
 
 
 def test_mariadb_dsn_reuses_mysql_parser() -> None:
@@ -477,6 +740,104 @@ def test_mariadb_branch_repository_is_mysql_compatible() -> None:
 
     assert issubclass(MariadbBranchRepository, MysqlBranchRepository)
     init_source = inspect.getsource(MariadbBackend.__init__)
-    assert "MariadbBranchRepository()" in init_source, (
-        "MariadbBackend.__init__ must wire the branch repository"
+    assert "MariadbBranchRepository()" in init_source, "MariadbBackend.__init__ must wire the branch repository"
+
+
+def _create_table_columns(ddl: str) -> list[str]:
+    """Column names declared in a single CREATE TABLE body, in order."""
+    body = ddl[ddl.index("(") + 1 : ddl.rindex(")")]
+    columns: list[str] = []
+    for line in body.splitlines():
+        stripped = line.strip().rstrip(",")
+        if not stripped or stripped.startswith(("--", "/*")):
+            continue
+        name = stripped.split()[0].strip('`"')
+        if name.upper() in {"PRIMARY", "INDEX", "KEY", "UNIQUE", "CONSTRAINT", "FOREIGN", "CHECK"}:
+            continue
+        columns.append(name)
+    return columns
+
+
+def test_create_table_columns_ignores_constraints_and_quoted_names() -> None:
+    """The DDL parser skips comments/constraints and unquotes identifiers."""
+    ddl = """CREATE TABLE t (
+        `id` VARCHAR(32) NOT NULL,
+        -- a comment line
+        score DECIMAL(10, 2),
+        PRIMARY KEY (`id`),
+        UNIQUE KEY uq_score (score),
+        CONSTRAINT fk_id FOREIGN KEY (`id`) REFERENCES other (`id`)
+    )"""
+    assert _create_table_columns(ddl) == ["id", "score"]
+
+
+@pytest.mark.parametrize(
+    ("table_name", "attribute"),
+    (
+        pytest.param("sessions", "_DDL_SESSIONS", id="sessions"),
+        pytest.param("session_messages", "_DDL_SESSION_MESSAGES", id="session_messages"),
+        pytest.param(
+            "session_memory_injections",
+            "_DDL_SESSION_MEMORY_INJECTIONS",
+            id="session_memory_injections",
+        ),
+    ),
+)
+def test_mariadb_session_table_columns_match_mysql(table_name: str, attribute: str) -> None:
+    """MariaDB and MySQL session tables declare the same column sets."""
+    from mnemos.persistence import mariadb as mariadb_mod
+    from mnemos.persistence import mysql as mysql_mod
+
+    mariadb_ddl = getattr(mariadb_mod, attribute)
+    mysql_ddl = getattr(mysql_mod, attribute)
+    assert set(_create_table_columns(mariadb_ddl)) == set(_create_table_columns(mysql_ddl))
+    if table_name == "session_memory_injections":
+        assert {"message_id", "relevance_score"} <= set(_create_table_columns(mariadb_ddl))
+
+
+def test_mariadb_session_memory_injections_columns_match_mysql() -> None:
+    """Offline schema parity for the shared session injection insert.
+
+    ``mysql_sessions.py`` writes one column list (message_id and
+    relevance_score included) on both MySQL and MariaDB, so the MariaDB
+    override of the ``session_memory_injections`` CREATE TABLE must
+    declare the same column set as MySQL's. A column missing here does
+    not fail at open() — it surfaces live as a failed injection insert.
+    """
+    from mnemos.persistence import mariadb as mariadb_mod
+    from mnemos.persistence import mysql as mysql_mod
+
+    mysql_columns = _create_table_columns(mysql_mod._DDL_SESSION_MEMORY_INJECTIONS)
+    mariadb_columns = _create_table_columns(mariadb_mod._DDL_SESSION_MEMORY_INJECTIONS)
+    assert set(mariadb_columns) == set(mysql_columns), (
+        f"MariaDB columns {sorted(mariadb_columns)} != MySQL columns {sorted(mysql_columns)}"
     )
+    assert {"message_id", "relevance_score"} <= set(mariadb_columns)
+
+
+def test_mariadb_session_memory_injections_upgrade_migration_is_additive() -> None:
+    """The 0090 upgrade adds exactly the parity columns, re-runnably.
+
+    Existing MariaDB installs created before the inline DDL carried
+    message_id/relevance_score gain them from this migration (ordered
+    runners) and from the open() backfill; ADD COLUMN IF NOT EXISTS keeps
+    a replay a no-op, and nothing is dropped or rewritten.
+    """
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "mnemos"
+        / "db_migrations"
+        / "migrations_mariadb"
+        / "0090_session_memory_injections_message_relevance.sql"
+    )
+    sql = path.read_text(encoding="utf-8")
+    added = re.findall(r"ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+`?(\w+)`?", sql, flags=re.IGNORECASE)
+    assert added == ["message_id", "relevance_score"]
+    # Tie the migration to the parity contract: every column it adds must
+    # exist in MySQL's CREATE TABLE for the same table.
+    from mnemos.persistence import mysql as mysql_mod
+
+    mysql_columns = set(_create_table_columns(mysql_mod._DDL_SESSION_MEMORY_INJECTIONS))
+    assert set(added) <= mysql_columns
+    statements = "\n".join(line.split("--", 1)[0] for line in sql.splitlines()).upper()
+    assert not re.search(r"\b(DROP|MODIFY|CHANGE|TRUNCATE|DELETE)\b", statements)

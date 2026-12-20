@@ -3,10 +3,15 @@
 Outbound notifications on memory and consultation events. Delivery is handled
 by `mnemos.webhooks.dispatcher`; this handler is CRUD only.
 """
+
+import base64
+import binascii
+import json
 import logging
 import secrets
 import uuid
-from typing import List
+from datetime import datetime, timezone
+from typing import Annotated, List
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -22,18 +27,22 @@ from mnemos.domain.models import (
     WebhookItem,
     WebhookListResponse,
 )
+from mnemos.persistence.base import WebhookSubscriptionCursor
 from mnemos.webhooks.validation import validate_webhook_url
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1/webhooks", tags=["webhooks"])
 
-# The pre-ABC route returned every subscription.  Repositories require an
-# explicit bound, so use the largest portable signed-32-bit LIMIT to preserve
-# that public behavior without adding an unrelated pagination change here.
-_ALL_SUBSCRIPTIONS_LIMIT = 2_147_483_647
+# The listing is bounded.  The default matches the operational shape of
+# the adjacent delivery listing (50 rows); the ceiling matches the
+# bound on the sibling listing endpoints, so an authenticated caller
+# cannot ask for an unbounded row dump in one round-trip.
+_WEBHOOK_PAGE_DEFAULT = 50
+_WEBHOOK_PAGE_MAX = 200
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
 
 def _validate_events(events: List[str]) -> None:
     if not events:
@@ -50,21 +59,130 @@ def _validate_events(events: List[str]) -> None:
 _validate_url = validate_webhook_url
 
 
+def _field(row, name: str):
+    """Read one field from a subscription row, whatever its container is.
+
+    Repository reads return ``WebhookSubscriptionRecord`` dataclasses
+    (attribute access); raw driver rows (asyncpg ``Record``, ``sqlite3.Row``)
+    only support item access. The serializer accepts both so direct SQL
+    probes and repository results shape identically.
+    """
+    try:
+        return getattr(row, name)
+    except AttributeError:
+        return row[name]
+
+
 def _to_item(row) -> WebhookItem:
+    created = _field(row, "created")
+    revoked_at = _field(row, "revoked_at")
     return WebhookItem(
-        id=row.id,
-        url=row.url,
-        events=list(row.events),
-        description=row.description,
-        owner_id=row.owner_id,
-        namespace=row.namespace,
-        created=row.created.isoformat(),
-        revoked=row.revoked,
-        revoked_at=row.revoked_at.isoformat() if row.revoked_at else None,
+        id=str(_field(row, "id")),
+        url=_field(row, "url"),
+        events=list(_field(row, "events")),
+        description=_field(row, "description"),
+        owner_id=_field(row, "owner_id"),
+        namespace=_field(row, "namespace"),
+        created=created.isoformat(),
+        revoked=_field(row, "revoked"),
+        revoked_at=revoked_at.isoformat() if revoked_at else None,
     )
 
 
+# ── Listing cursor ─────────────────────────────────────────────────────────────
+#
+# The listing is a bounded keyset traversal.  The cursor is an opaque
+# base64-JSON token carrying the keyset position of the last row of the
+# previous page plus the tenant scope that page was served under.
+#
+# The scope binding is load-bearing: it means a cursor minted for one
+# tenant cannot be replayed against another tenant's rows.  The scope
+# that is *applied* to a query is always the server-controlled one
+# derived from the caller's identity — never one carried in the cursor
+# — so a cursor can only ever narrow a traversal, never redirect it.
+
+_CURSOR_VERSION = 1
+
+
+def _encode_listing_cursor(
+    row,
+    *,
+    owner_id: str | None,
+    namespace: str | None,
+) -> str:
+    """Pack the keyset position of ``row`` into an opaque cursor token."""
+    payload = {
+        "v": _CURSOR_VERSION,
+        "created": row.created.isoformat(),
+        "id": row.id,
+        "owner_id": owner_id,
+        "namespace": namespace,
+    }
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _decode_listing_cursor(
+    token: str,
+    *,
+    owner_id: str | None,
+    namespace: str | None,
+) -> WebhookSubscriptionCursor:
+    """Unpack a cursor token into a keyset position.
+
+    The token's bound scope must match the scope this request is served
+    under.  A mismatch is rejected outright rather than silently
+    continuing from a position that belongs to another tenant's
+    traversal — the two traversals are different orderings and mixing
+    them would return rows from the wrong slice.
+    """
+    if not token:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "cursor must be a non-empty opaque token. Omit the "
+                "parameter entirely to start the listing from page 1."
+            ),
+        )
+    try:
+        padded = token + "=" * (-len(token) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        raise HTTPException(status_code=400, detail="invalid cursor")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="invalid cursor")
+    if payload.get("v") != _CURSOR_VERSION:
+        raise HTTPException(status_code=400, detail="unsupported cursor version")
+    created_raw = payload.get("created")
+    row_id = payload.get("id")
+    if not isinstance(created_raw, str) or not isinstance(row_id, str) or not row_id:
+        raise HTTPException(status_code=400, detail="invalid cursor")
+    if payload.get("owner_id") != owner_id or payload.get("namespace") != namespace:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "cursor was issued for a different scope. A listing "
+                "cursor is bound to the tenant scope it was minted "
+                "under; start a new listing instead of replaying it "
+                "against another scope."
+            ),
+        )
+    try:
+        created = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="invalid cursor")
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return WebhookSubscriptionCursor(created=created, id=row_id)
+
+
+def _page_limit(limit: int) -> int:
+    """Clamp the requested page size into the supported bound."""
+    return max(1, min(int(limit), _WEBHOOK_PAGE_MAX))
+
+
 # ── Endpoints ─────────────────────────────────────────────────────────────────
+
 
 @router.post("", response_model=WebhookCreateResponse, status_code=201)
 async def create_webhook(
@@ -153,26 +271,74 @@ async def create_webhook(
 async def list_webhooks(
     user: UserContext = Depends(get_current_user),
     include_revoked: bool = False,
+    limit: Annotated[
+        int,
+        Query(ge=1, le=_WEBHOOK_PAGE_MAX),
+    ] = _WEBHOOK_PAGE_DEFAULT,
+    cursor: Annotated[
+        str | None,
+        Query(
+            min_length=1,
+            description=(
+                "Opaque keyset cursor for the subscription listing. Pass "
+                "back the `next_cursor` value from the previous response "
+                "to fetch the next page. The cursor is bound to the "
+                "tenant scope it was issued under; omit this parameter "
+                "to start from page 1."
+            ),
+        ),
+    ] = None,
 ):
-    """List the caller's webhook subscriptions. Secrets are never returned."""
+    """List the caller's webhook subscriptions. Secrets are never returned.
+
+    The listing is bounded: at most ``limit`` rows are returned, and
+    ``next_cursor`` resumes the traversal where the previous page
+    stopped.  Walking the cursor visits every subscription exactly once.
+    """
     backend = require_webhooks_backend()
 
     # v3.2 Tier 3: scope by owner_id + namespace. Root sees all
     # (no owner / namespace filter) so ops can audit cross-tenant.
+    # The applied scope is always derived from the caller's identity —
+    # never from a client-supplied value — so it stays server-controlled.
     is_root = user.role == "root"
+    effective_owner = None if is_root else user.user_id
+    effective_namespace = None if is_root else user.namespace
+
+    after = None
+    if cursor is not None:
+        after = _decode_listing_cursor(
+            cursor,
+            owner_id=effective_owner,
+            namespace=effective_namespace,
+        )
+
+    page_limit = _page_limit(limit)
 
     async with backend.transactional() as tx:
         await maybe_set_pg_rls(tx, user)
-        rows = await backend.webhooks.list_subscriptions(
+        rows = await backend.webhooks.list_subscriptions_page(
             tx,
-            owner_id=user.user_id if not is_root else None,
-            namespace=user.namespace if not is_root else None,
+            owner_id=effective_owner,
+            namespace=effective_namespace,
             include_revoked=include_revoked,
-            limit=_ALL_SUBSCRIPTIONS_LIMIT,
+            limit=page_limit,
+            after=after,
+        )
+
+    next_cursor = None
+    if rows and len(rows) == page_limit:
+        last = rows[-1]
+        next_cursor = _encode_listing_cursor(
+            last,
+            owner_id=effective_owner,
+            namespace=effective_namespace,
         )
 
     return WebhookListResponse(
-        count=len(rows), webhooks=[_to_item(r) for r in rows]
+        count=len(rows),
+        webhooks=[_to_item(r) for r in rows],
+        next_cursor=next_cursor,
     )
 
 
@@ -227,9 +393,7 @@ async def revoke_webhook(
             namespace=user.namespace if not is_root else None,
         )
     if not success:
-        raise HTTPException(
-            status_code=404, detail="webhook not found or already revoked"
-        )
+        raise HTTPException(status_code=404, detail="webhook not found or already revoked")
     logger.info("webhook revoked id=%s owner=%s", webhook_id, user.user_id)
 
 

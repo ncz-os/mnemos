@@ -1,0 +1,12 @@
+{
+  "id": "v8-g04-postgresql-19-backend-version-detection-repack",
+  "title": "PostgreSQL 19 backend: version detection, repack, CI matrix 16 and 19",
+  "kind": "port",
+  "status": "merged",
+  "area": "postgresql-19",
+  "refs": [
+    "V8-G04",
+    "postgresql-19"
+  ],
+  "note": "V8 punch list item V8-G04 (postgresql-19; engines: postgres)."
+}

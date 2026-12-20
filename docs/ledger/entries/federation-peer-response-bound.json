@@ -1,0 +1,12 @@
+{
+  "id": "federation-peer-response-bound",
+  "title": "Bound outbound federation peer responses",
+  "kind": "hardening",
+  "status": "merged",
+  "area": "federation",
+  "refs": [
+    "v8-cross",
+    "backport-review"
+  ],
+  "note": "Merged: peer responses stream under FEDERATION_MAX_RESPONSE_BYTES with the existing failure contract kept."
+}

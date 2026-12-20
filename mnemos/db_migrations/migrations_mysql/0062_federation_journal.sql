@@ -1,8 +1,12 @@
 -- Durable content-free outbox. Publishers assign sequence after mutation commit.
-CREATE TABLE IF NOT EXISTS federation_change_clock (id INTEGER PRIMARY KEY, value BIGINT NOT NULL);
-CREATE TABLE IF NOT EXISTS federation_changes (event_id BIGINT AUTO_INCREMENT PRIMARY KEY, seq BIGINT,memory_id VARCHAR(255) NOT NULL,changed_at DATETIME(6) NOT NULL,old_namespace VARCHAR(255),old_category VARCHAR(255),old_public INTEGER NOT NULL,old_exportable INTEGER NOT NULL,new_namespace VARCHAR(255),new_category VARCHAR(255),new_public INTEGER NOT NULL,new_exportable INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS federation_receive_state (peer_name VARCHAR(255) NOT NULL,remote_id VARCHAR(255) NOT NULL,last_sequence BIGINT,remote_updated DATETIME(6),withdrawn INTEGER NOT NULL,PRIMARY KEY(peer_name,remote_id));
-CREATE TABLE IF NOT EXISTS federation_peer_cursors (peer_id VARCHAR(255) PRIMARY KEY,cursor_value VARCHAR(2048),filter_signature VARCHAR(64));
+-- Every table carries an explicit table-level collation so a database
+-- created with the server default (utf8mb4_0900_ai_ci on MySQL 9) matches
+-- the inline runtime DDL (utf8mb4_unicode_ci) instead of inheriting the
+-- database default.
+CREATE TABLE IF NOT EXISTS federation_change_clock (id INTEGER PRIMARY KEY, value BIGINT NOT NULL) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE IF NOT EXISTS federation_changes (event_id BIGINT AUTO_INCREMENT PRIMARY KEY, seq BIGINT,memory_id VARCHAR(255) NOT NULL,changed_at DATETIME(6) NOT NULL,old_namespace VARCHAR(255),old_category VARCHAR(255),old_public INTEGER NOT NULL,old_exportable INTEGER NOT NULL,new_namespace VARCHAR(255),new_category VARCHAR(255),new_public INTEGER NOT NULL,new_exportable INTEGER NOT NULL) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE IF NOT EXISTS federation_receive_state (peer_name VARCHAR(255) NOT NULL,remote_id VARCHAR(255) NOT NULL,last_sequence BIGINT,remote_updated DATETIME(6),withdrawn INTEGER NOT NULL,PRIMARY KEY(peer_name,remote_id)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE IF NOT EXISTS federation_peer_cursors (peer_id VARCHAR(255) PRIMARY KEY,cursor_value VARCHAR(2048),filter_signature VARCHAR(64)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE INDEX idx_fed_changes_memory_seq ON federation_changes(memory_id,seq);
 
 INSERT IGNORE INTO federation_change_clock(id,value) VALUES(1,0);

@@ -12,6 +12,11 @@ MPF_VERSION = "0.1.1"
 MPF_VERSION_PREFIX = "0.1."
 MPF_VERSION_V0_2 = "0.2.0"
 MPF_VERSION_PREFIX_V0_2 = "0.2."
+# CROSS-T29: resumable cross-request export snapshots. Gated: only an
+# explicit mpf_version=0.3 request reaches the snapshot routes/domain; the
+# 0.1/0.2 envelope paths never emit or accept it.
+MPF_VERSION_V0_3 = "0.3.0"
+MPF_VERSION_PREFIX_V0_3 = "0.3."
 MEMORY_PAYLOAD_VERSION = "mnemos-3.1"
 SOURCE_SYSTEM = "mnemos"
 
@@ -38,7 +43,7 @@ class MPFRecord(BaseModel):
 
     def model_dump_for_envelope(self, version: str) -> Dict[str, Any]:
         """Serialize with v0.2 fields when version starts with 0.2, else strip."""
-        if version.startswith(MPF_VERSION_PREFIX_V0_2):
+        if version.startswith((MPF_VERSION_PREFIX_V0_2, MPF_VERSION_PREFIX_V0_3)):
             return self.model_dump(exclude_none=True)
         return self.model_dump(
             exclude_none=True,

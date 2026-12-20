@@ -24,8 +24,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 
 # Install a versioned uv installer and verify its bytes before execution.
+# UV_VERSION and its matching UV_INSTALLER_SHA256 move together: to bump uv,
+# update both in the same change (the checksum pins the installer script for
+# that exact release). This project ships no uv.lock and installs from plain
+# requirements.txt, so no newer uv metadata features are required.
+ARG UV_VERSION=0.5.11
 ARG UV_INSTALLER_SHA256=505407eb4b5bec00e0b231c8c86e968ee3f5aa0136d49dd8a541179e7f76ce7d
-RUN curl -fsSL -o /tmp/uv-install.sh https://astral.sh/uv/0.5.11/install.sh && \
+RUN curl -fsSL -o /tmp/uv-install.sh "https://astral.sh/uv/${UV_VERSION}/install.sh" && \
     echo "${UV_INSTALLER_SHA256}  /tmp/uv-install.sh" | sha256sum -c - && \
     sh /tmp/uv-install.sh && rm /tmp/uv-install.sh
 ENV PATH="/root/.local/bin:$PATH"
@@ -46,7 +51,7 @@ WORKDIR /app
 # Install only runtime system deps. libgomp1 is required by
 # llama-cpp-python's libllama.so (OpenMP runtime); curl is needed to
 # fetch the embedding GGUF in the layer below.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get -y upgrade && apt-get install -y --no-install-recommends \
     libpq5 libgomp1 curl && \
     rm -rf /var/lib/apt/lists/*
 

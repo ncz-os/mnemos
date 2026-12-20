@@ -10,7 +10,8 @@ the current implementation, not the state at that date.
 
 Authoritative module: `mnemos/persistence/oracle.py`. Migrations:
 `mnemos/db_migrations/migrations_oracle/`. The legacy `mnemos/db/oracle.py`
-is retained only for CHARON-import script compatibility.
+helper has been removed; all Oracle behavior and regressions live on the
+`OracleBackend` repositories.
 
 ---
 
@@ -171,7 +172,7 @@ Two deliberate divergences from the Postgres schema:
 - `tests/test_oracle_live.py` — live probe against a running instance.
 - `tests/test_oracle_recency_dialect.py`,
   `tests/test_oracle_vector_validation.py` — dialect and vector-bind pinning.
-- `scripts/oracle_proof_run.py` — runnable repository-surface proof harness,
+- `scripts/archive/oracle_proof_run.py` — runnable repository-surface proof harness,
   emits a signed JSON artifact from a live instance.
 
 Known live-test constraint: Oracle write-path verification requires the test
@@ -196,7 +197,7 @@ These are genuine open items, not blockers on the backend itself:
 
 ## Performance harness environment
 
-`scripts/oracle_vs_pythia_perf.py` reads all credentials from environment
+`scripts/archive/oracle_vs_pythia_perf.py` reads all credentials from environment
 variables and fails before making any network call if one is missing. The
 required set is the `REQUIRED_ENV` tuple at the top of the script:
 

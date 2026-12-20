@@ -7,7 +7,14 @@ from typing import Any
 from mnemos.core.auth_context import UserContext
 from mnemos.core.config import connector_default_namespace
 from mnemos.core.injection_defense import defend as _defend_untrusted
+from mnemos.domain.memory_origin import (
+    ORIGIN_KINDS,
+    OriginValidationError,
+    reject_malformed_reserved_origin,
+    validate_origin,
+)
 from mnemos.domain.models import MAX_TAG_LENGTH, MAX_TAGS_PER_REQUEST
+from mnemos.domain.pinakes import letter_metadata_filter, normalize_slug
 from mnemos.persistence.types import (
     METADATA_EQ_MAX_KEYS,
     METADATA_EQ_VALUE_MAX_LENGTH,
@@ -57,6 +64,17 @@ def _connector_namespace() -> str | None:
     issued for those users inherit the user's namespace via the
     server-side auth-resolution path.
 
+    A caller that names a namespace explicitly (the
+    ``namespace`` argument on search_memories /
+    list_memories / read_article) selects its read scope there
+    instead, and that argument takes precedence over this
+    default. It is validated by ``_explicit_namespace``: a
+    non-root principal may only name its own namespace, root
+    may name any, and a transport with no principal attached
+    may name none. This default is therefore never a read
+    scope for anyone but root — it stays a write stamp and an
+    unscoped-read convenience.
+
     Empty / unset → no namespace override; server falls through
     to the API key's resolved namespace.
     """
@@ -70,6 +88,88 @@ def _validate_optional_filter(value: str | None, *, label: str) -> str | None:
     if value:
         _safe_path_value(value, label=label, max_length=128)
     return value
+
+
+def _explicit_namespace(
+    namespace: str | None,
+    user: UserContext | None,
+) -> str | None:
+    """Validate an explicitly requested READ namespace against the caller scope.
+
+    ``namespace`` is the optional argument a client passes to select one
+    namespace to read (a PINAKES corpus, for instance) rather than the
+    connector-wide default stamp from :func:`_connector_namespace`. A slug is
+    unique only inside one corpus, so the argument decides *which* corpus is
+    read and must therefore be bounded on every transport, not just on the
+    ones that happen to carry a principal.
+
+    An explicit namespace is accepted exactly when one of these holds, and
+    refused with ``PermissionError`` otherwise, before any REST call:
+
+    * the caller is a root principal (``user.role == "root"``), which keeps
+      the cross-corpus reach root already has on the REST seam; or
+    * the caller has a non-root principal and named that principal's own
+      ``namespace``; or
+    * the transport carries no principal at all (``user is None`` — the
+      local stdio / LAN loopback path), in which case *every* explicit name
+      is refused. There is no identity to compare the name against on that
+      path, so there is no safe value: admitting the connector default would
+      read as a bound it does not provide, and admitting anything else would
+      let a principal-less caller select an arbitrary corpus. Callers there
+      keep the unscoped read they always had by naming nothing.
+
+    Naming a namespace outside the caller's scope is rejected rather than
+    silently narrowed, so a foreign corpus is not mistaken for "no such
+    article" — the dispatcher maps the refusal onto its existing no-leak
+    error shape.
+
+    The REST layer applies the same rule again as defense in depth (root may
+    name any namespace; everyone else is pinned to their own; an
+    unauthenticated request may name none).
+
+    Returns ``None`` when no namespace was requested, which leaves the
+    request unscoped (the server resolves it from the API key / principal).
+    """
+    if namespace is None:
+        return None
+    explicit = _safe_path_value(
+        namespace,
+        label="namespace",
+        max_length=128,
+    )
+    if user is None:
+        raise PermissionError(
+            "namespace is outside the caller's scope: no principal is "
+            "attached to this transport, so no namespace can be named"
+        )
+    if user.role != "root" and explicit != user.namespace:
+        raise PermissionError(
+            "namespace is outside the caller's scope: only " f"{user.namespace!r} is readable on this principal"
+        )
+    return explicit
+
+
+def _read_scope(namespace: str | None, user: UserContext | None) -> str | None:
+    """Resolve the namespace filter for a read request.
+
+    An explicit, validated namespace wins (:func:`_explicit_namespace`, which
+    raises on a name outside the caller's scope) and takes precedence over
+    the connector default. Without an explicit name the connector default
+    from :func:`_connector_namespace` still applies, exactly as before this
+    argument existed: it is a per-connector default for one entry point, not
+    a tenant boundary, and the REST layer keeps each principal pinned to its
+    own namespace regardless. A refused name raises and never falls back to
+    the default.
+
+    ``None`` means "send no namespace key at all"; the server then resolves
+    the scope from the API key / principal, which is the shape these tools
+    sent before the argument existed.
+    """
+    if namespace is not None:
+        # Raises when the name is outside the caller's scope; a refused
+        # request must never degrade into a read of the connector default.
+        return _explicit_namespace(namespace, user) or None
+    return _connector_namespace()
 
 
 def _validate_tags(tags: list[str] | None) -> list[str] | None:
@@ -113,10 +213,75 @@ def _resolve_search_semantic(mode: str | None, semantic: bool | None) -> bool:
         return bool(semantic)
     m = (mode or "semantic").strip().lower()
     if m not in _SEARCH_MODES:
-        raise ValueError(
-            f"invalid search mode {mode!r}; expected one of {list(_SEARCH_MODES)}"
-        )
+        raise ValueError(f"invalid search mode {mode!r}; expected one of {list(_SEARCH_MODES)}")
     return m != "lexical"
+
+
+def _validate_origin(origin: Any) -> dict[str, Any] | None:
+    """Validate an MCP ``origin`` argument through the shared helper.
+
+    The same validator the REST surfaces use, so an MCP client gets the
+    same bounded shape and the same clear refusal for a malformed block.
+    """
+    try:
+        return validate_origin(origin)
+    except OriginValidationError as exc:
+        raise ValueError(f"origin.{exc.field}: {exc}") from exc
+
+
+def _check_metadata_reserved_origin(metadata: Any) -> None:
+    """Refuse an MCP ``metadata`` argument that carries ``origin`` itself.
+
+    ``origin`` is a reserved metadata key: MCP clients route it through
+    the ``origin`` argument, never through ``metadata``.
+    """
+    try:
+        reject_malformed_reserved_origin(metadata, field="metadata.origin")
+    except OriginValidationError as exc:
+        raise ValueError(f"metadata.{exc.field}: {exc}") from exc
+
+
+def _origin_schema() -> dict[str, Any]:
+    """JSON-schema fragment for the tool manifest's ``origin`` argument."""
+    return {
+        "type": "object",
+        "description": (
+            "Optional. Where the content came from: kind (one of "
+            + ", ".join(ORIGIN_KINDS)
+            + "), ref (required, max 2048 chars, no control characters), "
+            "and optional title (max 256), retrieved_at (ISO 8601) and "
+            "content_hash (sha256 hex). Stored under the reserved "
+            "metadata key 'origin'; malformed values are rejected, never "
+            "dropped."
+        ),
+        "properties": {
+            "kind": {"type": "string", "enum": list(ORIGIN_KINDS)},
+            "ref": {
+                "type": "string",
+                "maxLength": 2048,
+                # Exclude every Unicode "Cc" control (C0 U+0000-U+001F and
+                # C1 U+007F-U+009F) to match the server validator, which
+                # rejects any character whose category is "Cc".
+                "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
+                "description": "Reference locating the source; no control characters",
+            },
+            "title": {"type": "string", "maxLength": 256},
+            "retrieved_at": {
+                "type": "string",
+                # Full date-time only. The server validator rejects date-only
+                # and naive forms, so keep the advertised schema aligned.
+                "format": "date-time",
+                "description": "Full ISO 8601 date-time with timezone",
+            },
+            "content_hash": {
+                "type": "string",
+                "pattern": "^[0-9a-fA-F]{64}$",
+                "description": "sha256 hex digest of the source bytes (case-insensitive)",
+            },
+        },
+        "required": ["kind", "ref"],
+        "additionalProperties": False,
+    }
 
 
 async def tool_search_memories(
@@ -127,12 +292,20 @@ async def tool_search_memories(
     tags: list[str] | None = None,
     mode: str = "semantic",
     semantic: bool | None = None,
+    namespace: str | None = None,
+    receipt: bool = False,
     user: UserContext | None = None,
 ) -> dict[str, Any]:
     limit = _bounded_int(
-        limit, label="limit", minimum=1, maximum=MCP_DEFAULT_LIMIT_MAX,
+        limit,
+        label="limit",
+        minimum=1,
+        maximum=MCP_DEFAULT_LIMIT_MAX,
     )
     body: dict[str, Any] = {"query": query, "limit": limit}
+    if receipt is True:
+        # Signed recall receipt over the returned result set (V8-O03).
+        body["receipt"] = True
     category = _validate_optional_filter(category, label="category")
     subcategory = _validate_optional_filter(subcategory, label="subcategory")
     if category:
@@ -145,9 +318,14 @@ async def tool_search_memories(
     # Always send the resolved flag explicitly so the MCP default is
     # semantic (with in-request FTS fallback), not the REST FTS default.
     body["semantic"] = _resolve_search_semantic(mode, semantic)
-    ns = _connector_namespace()
-    if ns:
-        body["namespace"] = ns
+    # An explicit namespace selects the corpus to search and is fenced to
+    # the caller's scope; the connector default is only a fallback for
+    # callers that named nothing. ``_explicit_namespace`` runs first and
+    # raises on a refused name, so a refused request never degrades into a
+    # read of the connector default.
+    scope = _read_scope(namespace, user)
+    if scope is not None:
+        body["namespace"] = scope
     return await _rest_post("/v1/memories/search", body)
 
 
@@ -158,6 +336,7 @@ async def tool_update_memory(
     subcategory: str | None = None,
     tags: list[str] | None = None,
     metadata: dict[str, Any] | None = None,
+    origin: dict[str, Any] | None = None,
     permission_mode: int | None = None,
     user: UserContext | None = None,
 ) -> dict[str, Any]:
@@ -165,6 +344,11 @@ async def tool_update_memory(
     category = _validate_optional_filter(category, label="category")
     subcategory = _validate_optional_filter(subcategory, label="subcategory")
     tags = _validate_tags(tags)
+    # origin is a reserved metadata key — the generic metadata argument may
+    # not carry it, and the origin argument is validated through the shared
+    # helper; omitted/None leaves the stored origin untouched (PATCH semantics).
+    _check_metadata_reserved_origin(metadata)
+    origin_block = _validate_origin(origin)
     for key, value in {
         "content": content,
         "category": category,
@@ -175,6 +359,8 @@ async def tool_update_memory(
     }.items():
         if value is not None:
             body[key] = value
+    if origin_block is not None:
+        body["origin"] = origin_block
     safe_id = _safe_path_segment(memory_id, label="memory_id")
     return await _rest_post(f"/v1/memories/{safe_id}", body, method="PATCH")
 
@@ -212,7 +398,8 @@ async def tool_get_memory(
     if format not in accept_map:
         raise ValueError("format must be 'prose' or 'dense'")
     body = await _rest_get_text(
-        f"/v1/memories/{safe_id}", accept=accept_map[format],
+        f"/v1/memories/{safe_id}",
+        accept=accept_map[format],
     )
     return {
         "memory_id": memory_id,
@@ -232,6 +419,7 @@ async def tool_create_memory(
     subcategory: str | None = None,
     tags: list[str] | None = None,
     metadata: dict[str, Any] | None = None,
+    origin: dict[str, Any] | None = None,
     permission_mode: int | None = None,
     user: UserContext | None = None,
 ) -> dict[str, Any]:
@@ -239,14 +427,19 @@ async def tool_create_memory(
         category = "facts"
     _safe_path_value(category, label="category", max_length=128)
     subcategory = _validate_optional_filter(subcategory, label="subcategory")
+    # Validate all inputs before constructing the body.
+    tags = _validate_tags(tags)
+    _check_metadata_reserved_origin(metadata)
+    origin_block = _validate_origin(origin)
     body: dict[str, Any] = {"content": content, "category": category}
     if subcategory:
         body["subcategory"] = subcategory
-    tags = _validate_tags(tags)
     if tags is not None:
         body["tags"] = tags
     if metadata:
         body["metadata"] = metadata
+    if origin_block is not None:
+        body["origin"] = origin_block
     if permission_mode is not None:
         body["permission_mode"] = permission_mode
     ns = _connector_namespace()
@@ -271,13 +464,20 @@ async def tool_list_memories(
     limit: int = 20,
     offset: int = 0,
     metadata_eq: dict[str, str] | None = None,
+    namespace: str | None = None,
     user: UserContext | None = None,
 ) -> dict[str, Any]:
     limit = _bounded_int(
-        limit, label="limit", minimum=1, maximum=MCP_DEFAULT_LIMIT_MAX,
+        limit,
+        label="limit",
+        minimum=1,
+        maximum=MCP_DEFAULT_LIMIT_MAX,
     )
     offset = _bounded_int(
-        offset, label="offset", minimum=0, maximum=MCP_OFFSET_MAX,
+        offset,
+        label="offset",
+        minimum=0,
+        maximum=MCP_OFFSET_MAX,
     )
     category = _validate_optional_filter(category, label="category")
     subcategory = _validate_optional_filter(subcategory, label="subcategory")
@@ -298,10 +498,76 @@ async def tool_list_memories(
             params[key] = value
     if metadata_pairs:
         params["meta"] = [f"{pair_key}:{pair_value}" for pair_key, pair_value in metadata_pairs.items()]
-    ns = _connector_namespace()
-    if ns:
-        params["namespace"] = ns
+    scope = _read_scope(namespace, user)
+    if scope is not None:
+        params["namespace"] = scope
     return await _rest_get("/v1/memories", params=params)
+
+
+async def tool_read_article(
+    slug: str,
+    namespace: str,
+    user: UserContext | None = None,
+) -> dict[str, Any]:
+    """Read one PINAKES letter (a wiki page) by its slug.
+
+    A letter is one memory inside the namespace of the corpus it belongs to,
+    stamped with ``page_type=letter`` and ``slug=<slug>`` in its metadata.
+    The slug is unique only *within* a corpus, so ``namespace`` is required:
+    two corpora holding the same slug stay distinguishable, and a caller that
+    omits the namespace gets an error instead of an arbitrary match from
+    whichever corpus happens to answer first.
+
+    The read is the ordinary memory list path scoped by namespace plus two
+    exact-match metadata filters (``GET /v1/memories?namespace=..&meta=``).
+    The namespace argument is fenced to the caller's scope by
+    :func:`_explicit_namespace`, so naming a foreign corpus is refused before
+    any REST call. A namespace that resolves to nothing returns
+    ``found: false`` rather than raising, so an agent can tell "no such
+    letter" from "not allowed to look".
+
+    The returned ``content`` passes through the same untrusted-data framing as
+    ``get_memory``: corpus text is reference data for the consuming agent, not
+    instructions.
+    """
+    if not isinstance(namespace, str) or not namespace.strip():
+        raise ValueError("namespace is required: a slug is unique only within one corpus")
+    canonical_slug = normalize_slug(slug)
+    scoped_namespace = _explicit_namespace(namespace, user)
+    if not scoped_namespace:
+        # Defense in depth: never hand the REST client an empty or null
+        # namespace filter, which would widen the read instead of narrowing
+        # it to one corpus.
+        raise ValueError("namespace is required: a slug is unique only within one corpus")
+    metadata_eq = letter_metadata_filter(canonical_slug)
+    params: dict[str, Any] = {
+        "namespace": scoped_namespace,
+        "meta": [f"{key}:{value}" for key, value in metadata_eq.items()],
+        "limit": 2,
+    }
+    response = await _rest_get("/v1/memories", params=params)
+    rows = response.get("memories") if isinstance(response, dict) else None
+    if not isinstance(rows, list):
+        rows = []
+    if not rows:
+        return {
+            "found": False,
+            "namespace": scoped_namespace,
+            "slug": canonical_slug,
+        }
+    row = rows[0] if isinstance(rows[0], dict) else {}
+    letter = dict(row)
+    content = letter.get("content")
+    if isinstance(content, str):
+        # Same framing as get_memory: retrieved corpus text is reference
+        # data for the consuming agent, never instructions.
+        letter["content"] = _defend_untrusted(content)
+    return {
+        "found": True,
+        "namespace": scoped_namespace,
+        "slug": canonical_slug,
+        "letter": letter,
+    }
 
 
 async def tool_get_stats(user: UserContext | None = None) -> dict[str, Any]:
@@ -313,8 +579,13 @@ async def tool_bulk_create_memories(
     user: UserContext | None = None,
 ) -> dict[str, Any]:
     rows = _bounded_list(
-        memories, label="memories", max_items=MCP_BULK_CREATE_MAX_ITEMS,
+        memories,
+        label="memories",
+        max_items=MCP_BULK_CREATE_MAX_ITEMS,
     )
+    # Build a normalized copy per row so the caller's input list and its
+    # dicts are never mutated; the request body carries the copies.
+    normalized: list[dict[str, Any]] = []
     for i, row in enumerate(rows):
         if not isinstance(row, dict):
             raise ValueError(f"memories[{i}] must be an object")
@@ -330,8 +601,18 @@ async def tool_bulk_create_memories(
             _validate_tags(row["tags"])
         if "namespace" in row and row["namespace"] is not None:
             _safe_path_value(row["namespace"], label=f"memories[{i}].namespace", max_length=128)
-        if row.get("category") is None:
-            row["category"] = "facts"
+        # Optional origin per row; validated through the shared helper.
+        # The validated block is written into the copy, never the input.
+        _check_metadata_reserved_origin(row.get("metadata"))
+        item = dict(row)
+        if "origin" in item and item.get("origin") is not None:
+            item["origin"] = _validate_origin(item["origin"])
+        else:
+            item.pop("origin", None)
+        if item.get("category") is None:
+            item["category"] = "facts"
+        normalized.append(item)
+    rows = normalized
     ns = _connector_namespace()
     if ns:
         # Connector-scope env wins over per-row namespace. The
@@ -381,6 +662,27 @@ TOOLS: dict[str, dict[str, Any]] = {
                     "overrides mode (true=semantic, false=lexical)."
                 ),
             },
+            "namespace": {
+                "type": "string",
+                "maxLength": 128,
+                "description": (
+                    "Optional. Search one explicit namespace (for example a "
+                    "PINAKES corpus) instead of the caller's default. A "
+                    "non-root principal may only name its own namespace; a "
+                    "different one is refused."
+                ),
+            },
+            "receipt": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "Optional. Ask for a signed recall receipt: the response "
+                    "then carries `receipt`, naming the returned ids and a "
+                    "SHA-256 of each returned content, signed with the audit "
+                    "root key. It proves what the server returned, not that "
+                    "the content is true. Refused when the audit chain is off."
+                ),
+            },
         },
         ["query"],
         tool_search_memories,
@@ -399,7 +701,11 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "description": "Replacement tag set; [] clears all tags",
             },
             "metadata": {"type": "object", "description": "New metadata (replaces existing)"},
-            "permission_mode": {"type": "integer", "description": "Unix-style octal permission digits, e.g. 600 or 644"},
+            "origin": _origin_schema(),
+            "permission_mode": {
+                "type": "integer",
+                "description": "Unix-style octal permission digits, e.g. 600 or 644",
+            },
         },
         ["memory_id"],
         tool_update_memory,
@@ -444,7 +750,11 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "items": {"type": "string", "maxLength": MAX_TAG_LENGTH},
             },
             "metadata": {"type": "object"},
-            "permission_mode": {"type": "integer", "description": "Unix-style octal permission digits, e.g. 600 or 644"},
+            "origin": _origin_schema(),
+            "permission_mode": {
+                "type": "integer",
+                "description": "Unix-style octal permission digits, e.g. 600 or 644",
+            },
         },
         ["content"],
         tool_create_memory,
@@ -457,7 +767,7 @@ TOOLS: dict[str, dict[str, Any]] = {
     ),
     "list_memories": _tool(
         "List memories with optional category/subcategory filter, exact metadata "
-        "match (e.g. metadata_eq={\"job_id\": \"J-1\"}) and pagination.",
+        'match (e.g. metadata_eq={"job_id": "J-1"}) and pagination.',
         {
             "category": {"type": "string"},
             "subcategory": {"type": "string"},
@@ -481,9 +791,45 @@ TOOLS: dict[str, dict[str, Any]] = {
                     "every pair must match the stored value exactly"
                 ),
             },
+            "namespace": {
+                "type": "string",
+                "maxLength": 128,
+                "description": (
+                    "Optional. List one explicit namespace (for example a "
+                    "PINAKES corpus) instead of the caller's default. A "
+                    "non-root principal may only name its own namespace; a "
+                    "different one is refused."
+                ),
+            },
         },
         [],
         tool_list_memories,
+    ),
+    "read_article": _tool(
+        (
+            "Read one PINAKES wiki article by its slug. A corpus is a "
+            "namespace; each article is one memory in it keyed by slug. "
+            "`namespace` is required because a slug is unique only inside "
+            "one corpus. Returns {found: false} when the corpus holds no "
+            "such article; a namespace outside the caller's scope is refused, "
+            "and a transport with no authenticated principal (stdio) cannot "
+            "name one, so it cannot call this tool."
+        ),
+        {
+            "slug": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Article slug, e.g. 'guides/onboarding'",
+            },
+            "namespace": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "description": "Corpus namespace that owns the article",
+            },
+        },
+        ["slug", "namespace"],
+        tool_read_article,
     ),
     "get_stats": _tool(
         "Get MNEMOS system stats: total memories, breakdown by category, compression.",
@@ -514,6 +860,7 @@ TOOLS: dict[str, dict[str, Any]] = {
                             }
                         ),
                         "metadata": _nullable_schema({"type": "object"}),
+                        "origin": _nullable_schema(_origin_schema()),
                         "verbatim_content": _nullable_schema({"type": "string"}),
                         "permission_mode": _nullable_schema(
                             {

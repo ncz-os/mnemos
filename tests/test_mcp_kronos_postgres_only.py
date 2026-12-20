@@ -1,23 +1,24 @@
-"""F-06 slice 2: KRONOS MCP tools are classified Postgres-only and say so.
+"""KRONOS MCP tools answer honestly on backends that do not serve the series.
 
-``mnemos/mcp/tools/kronos.py`` hands ``_lc._pool`` to the KRONOS domain
-functions. Those functions are genuinely Postgres-only: their SQL uses
-``date_trunc``/``AT TIME ZONE``/``NOW() - n * INTERVAL`` and a two-stage
-``memory_recall_log`` -> ``memories`` fallback that only exists on the
-Postgres schema. Forcing them through the persistence ABC would mean either
-translating the SQL per backend or fabricating values on backends that lack
-``memory_recall_log`` — the §0b rule's "never a fabricated default" clause
-excludes both.
+This file used to pin the *Postgres-only* classification: the tools took a
+direct ``_lc._pool`` path on Postgres and refused every other backend because
+the domain SQL was genuinely Postgres-shaped (``date_trunc`` / ``AT TIME
+ZONE`` / ``INTERVAL`` plus a two-stage ``memory_recall_log`` -> ``memories``
+fallback). That premise is gone: the recall series is now read through the
+``KronosRepository`` ABC (``mnemos/persistence/kronos_repository.py``) and
+bucketed in Python, so SQLite and Postgres serve KRONOS identically and every
+other engine answers with the same honesty contract.
 
-The honest contract is therefore:
+What survives is the honesty contract, and it is what this file pins now:
 
-* on Postgres the tools take the direct pool path (unchanged behaviour),
-  including the original "Database unavailable" error when the pool is
-  transiently None on a Postgres deployment (startup race / teardown), and
-* on every other backend they return a null-valued, reason-bearing error
-  instead of a fabricated 0-count success.
+* a backend that advertises ``kronos_series`` may answer (a SQLite backend
+  with no rows is an honest empty result, never a fabricated value);
+* a backend that does not serve the series (Oracle / Db2 until their
+  repositories land) answers with a null-valued, reason-bearing error —
+  never a fabricated 0-count success and never a stray pool read;
+* with no backend at all the tools still report that truth.
 
-This file pins both halves on the SQLite test backend.
+The SQLite backend is real; no Postgres pool is involved anywhere here.
 """
 
 from __future__ import annotations
@@ -30,7 +31,6 @@ import pytest_asyncio
 from mnemos.core.auth_context import UserContext
 from mnemos.core.config import _reset_settings_for_tests, get_settings
 from mnemos.mcp.tools import kronos as mcp_kronos
-from mnemos.persistence import postgres as _real
 from mnemos.persistence.sqlite import SqliteBackend
 
 pytestmark = pytest.mark.asyncio
@@ -39,12 +39,8 @@ ROOT = UserContext(user_id="root", group_ids=[], role="root", namespace="root", 
 
 
 @pytest_asyncio.fixture
-async def sqlite_backend_no_pool(monkeypatch, tmp_path):
-    """A SQLite backend as the active persistence facade, with no Postgres pool.
-
-    Simulates a non-Postgres deployment: ``lifecycle._pool`` is None and the
-    only backend available is a SQLite facade that cannot answer KRONOS SQL.
-    """
+async def sqlite_backend(monkeypatch, tmp_path):
+    """A real SQLite backend as the active persistence facade, with no pool."""
     os.environ["MNEMOS_KRONOS_ENABLED"] = "true"
     _reset_settings_for_tests()
     import mnemos.core.lifecycle as lifecycle
@@ -66,77 +62,104 @@ def _enable_kronos(monkeypatch) -> None:
     _reset_settings_for_tests()
 
 
-async def test_kronos_anomalies_reports_unsupported_on_non_postgres_backend(sqlite_backend_no_pool, monkeypatch):
+class _NoSeriesBackend:
+    """A facade for an engine whose repository has no ``recall_series`` yet
+    (Oracle / Db2). It advertises no capability details and exposes no
+    ``kronos_series`` repository."""
+
+    @property
+    def capability_details(self) -> set[str]:
+        return set()
+
+
+async def test_kronos_anomalies_runs_on_sqlite_with_an_empty_series(sqlite_backend):
+    """A served engine with no rows answers a real zero, not an error."""
     result = await mcp_kronos.tool_kronos_anomalies("root", user=ROOT)
 
-    # Not a fabricated empty success, and not the generic "Database
+    assert result["success"] is True, result
+    assert result["count"] == 0, result
+    assert result["truncated"] is False, result
+    assert "recall series" not in result.get("error", ""), result
+
+
+async def test_kronos_forecast_runs_on_sqlite_with_an_empty_series(sqlite_backend):
+    result = await mcp_kronos.tool_kronos_forecast("root", hours_ahead=12, user=ROOT)
+
+    assert result["success"] is True, result
+    assert result["forecast_window_hours"] == 12, result
+    assert result["predicted_total_recalls"] == 0.0, result
+    assert result["truncated"] is False, result
+
+
+async def test_kronos_anomalies_reports_unsupported_on_an_engine_without_the_series(monkeypatch):
+    _enable_kronos(monkeypatch)
+    import mnemos.core.lifecycle as lifecycle
+
+    monkeypatch.setattr(lifecycle, "_pool", None, raising=False)
+    monkeypatch.setattr(lifecycle, "_persistence_backend", _NoSeriesBackend(), raising=False)
+    try:
+        result = await mcp_kronos.tool_kronos_anomalies("root", user=ROOT)
+    finally:
+        os.environ.pop("MNEMOS_KRONOS_ENABLED", None)
+        _reset_settings_for_tests()
+
+    # Not a fabricated empty success, and not a generic "Database
     # unavailable" — a reason-bearing unsupported-backend error.
     assert result["success"] is False, result
-    assert "Postgres" in result["error"], result
+    assert "recall series" in result["error"], result
     assert "count" not in result, result
 
 
-async def test_kronos_forecast_reports_unsupported_on_non_postgres_backend(sqlite_backend_no_pool, monkeypatch):
-    result = await mcp_kronos.tool_kronos_forecast("root", hours_ahead=12, user=ROOT)
+async def test_kronos_forecast_reports_unsupported_on_an_engine_without_the_series(monkeypatch):
+    _enable_kronos(monkeypatch)
+    import mnemos.core.lifecycle as lifecycle
+
+    monkeypatch.setattr(lifecycle, "_pool", None, raising=False)
+    monkeypatch.setattr(lifecycle, "_persistence_backend", _NoSeriesBackend(), raising=False)
+    try:
+        result = await mcp_kronos.tool_kronos_forecast("root", hours_ahead=12, user=ROOT)
+    finally:
+        os.environ.pop("MNEMOS_KRONOS_ENABLED", None)
+        _reset_settings_for_tests()
 
     assert result["success"] is False, result
-    assert "Postgres" in result["error"], result
+    assert "recall series" in result["error"], result
     assert "predicted_total_recalls" not in result, result
 
 
-class PostgresBackend(_real.PostgresBackend):
-    """Subclass of the real PostgresBackend: the tools classify via
-    ``isinstance(backend, PostgresBackend)``, so a subclass classifies the
-    same way the production facade does. ``__init__`` is not called — the
-    classification only needs the type, not a live pool or repositories."""
-
-    def __init__(self) -> None:
-        pass
-
-
-async def test_kronos_anomalies_transient_pool_loss_keeps_outage_error(monkeypatch):
-    """A Postgres deployment with the pool transiently None (startup race or
-    mid-flight teardown) keeps the original actionable "Database unavailable"
-    error rather than the capability-mismatch message."""
+async def test_kronos_reports_unsupported_without_any_backend(monkeypatch):
+    """A backend that is transiently None (startup race / teardown) still
+    reports the truth, not a fabricated answer."""
     _enable_kronos(monkeypatch)
     import mnemos.core.lifecycle as lifecycle
 
     monkeypatch.setattr(lifecycle, "_pool", None, raising=False)
-    monkeypatch.setattr(lifecycle, "_persistence_backend", PostgresBackend(), raising=False)
-
-    result = await mcp_kronos.tool_kronos_anomalies("root", user=ROOT)
+    monkeypatch.setattr(lifecycle, "_persistence_backend", None, raising=False)
+    try:
+        result = await mcp_kronos.tool_kronos_anomalies("root", user=ROOT)
+    finally:
+        os.environ.pop("MNEMOS_KRONOS_ENABLED", None)
+        _reset_settings_for_tests()
 
     assert result["success"] is False, result
-    assert result["error"] == "Database unavailable", result
-    os.environ.pop("MNEMOS_KRONOS_ENABLED", None)
-    _reset_settings_for_tests()
+    assert "no backend" in result["error"], result
 
 
-async def test_kronos_forecast_transient_pool_loss_keeps_outage_error(monkeypatch):
+async def test_kronos_never_reads_a_pool(monkeypatch):
+    """A pool object present while the backend serves the series must not be
+    consulted: the read is the backend ABC, not ``_lc._pool``."""
     _enable_kronos(monkeypatch)
     import mnemos.core.lifecycle as lifecycle
 
-    monkeypatch.setattr(lifecycle, "_pool", None, raising=False)
-    monkeypatch.setattr(lifecycle, "_persistence_backend", PostgresBackend(), raising=False)
+    calls: list[str] = []
 
-    result = await mcp_kronos.tool_kronos_forecast("root", hours_ahead=12, user=ROOT)
+    class _RecordingPool:
+        def acquire(self):
+            calls.append("acquire")
+            raise AssertionError("KRONOS must not read the raw pool")
 
-    assert result["success"] is False, result
-    assert result["error"] == "Database unavailable", result
-    os.environ.pop("MNEMOS_KRONOS_ENABLED", None)
-    _reset_settings_for_tests()
-
-
-async def test_kronos_pool_exists_but_non_postgres_backend_reports_unsupported(monkeypatch, tmp_path):
-    """A pool object present while a non-Postgres backend is active (the
-    second racy window the reviewer flagged) must classify on the backend,
-    not the pool: the capability-mismatch error, not a fabricated run."""
-    _enable_kronos(monkeypatch)
-    import mnemos.core.lifecycle as lifecycle
-
-    monkeypatch.setattr(lifecycle, "_pool", object(), raising=False)
-
-    backend = SqliteBackend(str(tmp_path / "kronos2.db"), get_settings())
+    monkeypatch.setattr(lifecycle, "_pool", _RecordingPool(), raising=False)
+    backend = SqliteBackend(":memory:", get_settings())
     await backend.open()
     monkeypatch.setattr(lifecycle, "_persistence_backend", backend, raising=False)
     try:
@@ -146,6 +169,5 @@ async def test_kronos_pool_exists_but_non_postgres_backend_reports_unsupported(m
         os.environ.pop("MNEMOS_KRONOS_ENABLED", None)
         _reset_settings_for_tests()
 
-    assert result["success"] is False, result
-    assert "Postgres" in result["error"], result
-    assert "count" not in result, result
+    assert result["success"] is True, result
+    assert calls == [], calls

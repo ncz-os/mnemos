@@ -86,10 +86,10 @@ def test_capabilities_gin_migration_file_exists():
 
 
 def test_capabilities_gin_migration_registered_in_installer():
-    """The canonical migration list in mnemos/installer/db.py
+    """The PostgreSQL bootstrap manifest
     must include the new migration. The migrations are applied
     in-order; the installer ignores files not in the list."""
-    src = (REPO / "mnemos" / "installer" / "db.py").read_text()
+    src = (REPO / "mnemos" / "db_migrations" / "postgres_manifest.txt").read_text()
     assert "migrations_v5_3_5_model_registry_capabilities_gin.sql" in src, (
         "The new GIN-index migration is not registered in the "
         "installer canonical loader. Without registration, fresh "
@@ -102,7 +102,7 @@ def test_capabilities_gin_migration_appears_after_v5_3_4():
     """Migration ordering matters — apply later than 5.3.4 so
     pre-existing schemas don't get the index before tables
     they depend on."""
-    src = (REPO / "mnemos" / "installer" / "db.py").read_text()
+    src = (REPO / "mnemos" / "db_migrations" / "postgres_manifest.txt").read_text()
     v534 = src.find("migrations_v5_3_4_mcp_audit_log.sql")
     v535 = src.find("migrations_v5_3_5_model_registry_capabilities_gin.sql")
     assert v534 != -1

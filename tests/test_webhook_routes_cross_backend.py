@@ -41,6 +41,28 @@ def _user() -> UserContext:
     )
 
 
+def _neg_created(row):
+    """Sort key placing the newest ``created`` first.
+
+    ``datetime.timestamp()`` is negative for instants before the epoch;
+    negating it puts the newest instant first in an ascending sort.
+    """
+    return -row.created.timestamp()
+
+
+def _strictly_after(row, after) -> bool:
+    """True when ``row`` sits strictly after the cursor position.
+
+    The listing order is ``(created DESC, id ASC)``: newer instants
+    come first, and within one instant the ``id`` ascends. A row is
+    "after" the cursor when its ``created`` is older, or its ``created``
+    is the same and its ``id`` is greater.
+    """
+    if row.created != after.created:
+        return row.created < after.created
+    return row.id > after.id
+
+
 class _RecordingWebhookRepository:
     """In-memory repository spy used through each real backend facade."""
 
@@ -79,6 +101,27 @@ class _RecordingWebhookRepository:
             if self._visible(row, kwargs["owner_id"], kwargs["namespace"])
             and (kwargs["include_revoked"] or not row.revoked)
         ]
+        return rows[: kwargs["limit"]]
+
+    async def list_subscriptions_page(self, _tx, **kwargs):
+        self.calls.append("list_subscriptions_page")
+        rows = [
+            row
+            for row in self.subscriptions.values()
+            if self._visible(row, kwargs["owner_id"], kwargs["namespace"])
+            and (kwargs["include_revoked"] or not row.revoked)
+        ]
+        after = kwargs.get("after")
+        if after is not None:
+            # Same newest-first ``(created, id)`` order the real
+            # repositories use: older ``created`` first, ascending ``id``
+            # within one instant.
+            rows = sorted(rows, key=lambda row: (_neg_created(row), row.id))
+            rows = [
+                row
+                for row in rows
+                if _strictly_after(row, after)
+            ]
         return rows[: kwargs["limit"]]
 
     async def get_subscription(self, _tx, **kwargs):
@@ -202,7 +245,7 @@ async def test_all_five_routes_use_each_backend_facade(
     assert repository.subscriptions[created.id].revoked is True
     assert set(repository.calls) >= {
         "create_subscription",
-        "list_subscriptions",
+        "list_subscriptions_page",
         "get_subscription",
         "list_deliveries",
         "revoke_subscription",

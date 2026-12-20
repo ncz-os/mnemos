@@ -16,3 +16,8 @@ from __future__ import annotations
 # in a way that recovery workers need to distinguish (e.g. column
 # additions that legacy rows do not have).
 NEW_CODE_WRITER_REVISION = 1
+
+TERMINAL_DELIVERY_STATUSES = frozenset((
+    "succeeded",
+    "abandoned",
+))

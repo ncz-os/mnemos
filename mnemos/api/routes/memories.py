@@ -34,7 +34,9 @@ from mnemos.api.memory_mutations import (
     _assert_no_active_deletion,
     _assert_no_active_deletion_for_scopes,
     _invalidate_caches_after_mutation,
+    _merge_validated_origin,
     _metadata_for_audit,
+    _origin_http_error,
     _publish_bulk_created_events,
     _publish_nats_with_timeout,
     _reembed_memory_after_patch,
@@ -68,8 +70,16 @@ from mnemos.domain.artemis_dedup import (
 )
 from mnemos.persistence.visibility import VisibilityFilter
 from mnemos.core.secret_detection import VAULT_NAMESPACE
-from mnemos.core.persisted_text_classification import classify_persisted_text_fields
+from mnemos.core.persisted_text_classification import _SERVER_ONLY_METADATA_PREFIX, classify_persisted_text_fields
+from mnemos.core.provenance import PROVENANCE_KEY
 from mnemos.persistence.base import DuplicateMemoryError
+from mnemos.domain.memory_origin import (
+    OriginValidationError,
+    StoredMetadataError,
+    normalize_stored_metadata,
+    origin_metadata_update,
+    validate_origin,
+)
 from mnemos.persistence.types import METADATA_EQ_MAX_KEYS, normalize_metadata_eq
 from mnemos.persistence.nats_events import safe_subject_segment
 from mnemos.domain.models import (
@@ -953,6 +963,13 @@ async def search_memories(
             status_code=403,
             detail="include_secrets requires root",
         )
+    # V8-O03: a requested recall receipt must be signable BEFORE any row is
+    # fetched, so a search that asked for one is never answered without it.
+    receipt_key = None
+    if request.receipt:
+        from mnemos.api.recall_receipts import recall_receipt_signing_key
+
+        receipt_key = recall_receipt_signing_key()
     search_trace_id = uuid4().hex[:8]
     search_started_at = time.monotonic()
     # v6.2 M-2.2.3: validate retrieval profile (unknown → 400). Default
@@ -1010,6 +1027,16 @@ async def search_memories(
     backend = _backend_or_503()
     semantic_boosted_order = False
     embedding_degraded = False
+    # Q03 (2026-12-11): when the semantic result set is emptied AFTER the
+    # relevance floor and/or the OOD gate, the same request retries the
+    # lexical (FTS) path once. The retry runs only when the semantic branch
+    # actually ran (an embedding existed and ``semantic_search`` did not
+    # raise); the pre-filtering zero-row retry and the exception fallback
+    # set this to False so FTS is never run twice. When the retry serves
+    # rows, ``semantic_fallback_served`` is reported on the response so
+    # callers can tell the hits are lexical, not vector.
+    semantic_fallback_eligible = False
+    semantic_fallback_served = False
     # Root callers can search across namespaces (no namespace pin);
     # non-root callers are pinned. The visibility factory
     # rejects namespace=None for non-root, which the namespace 403
@@ -1092,6 +1119,10 @@ async def search_memories(
                         **semantic_trace_kwargs,
                     )
                     semantic_boosted_order = bool(request.boost_recency)
+                    # The semantic branch ran to completion (no exception,
+                    # embedding present). Any empty result set from here on
+                    # (floor, OOD gate, or zero rows) may retry FTS once.
+                    semantic_fallback_eligible = True
                 except Exception as exc:
                     logger.warning(
                         "[VECTOR] semantic search failed for '%s'; falling back to FTS: %s",
@@ -1110,10 +1141,15 @@ async def search_memories(
                 # NULL, so multi-term queries against partially-embedded
                 # corpora silently returned empty. FTS still hits the
                 # FTS5 index regardless of embedding state.
+                # Q03 (2026-12-11): the zero-row retry below serves rows
+                # directly; the post-gate retry (after the floor/OOD gates)
+                # runs only when ``semantic_fallback_eligible`` is still
+                # set, which this branch clears by consuming the retry here.
                 if not rows and not semantic_failed:
                     logger.info(f"[VECTOR] semantic returned 0 rows for '{request.query[:30]}'; falling back to FTS")
                     rows = await _fts_fallback()
                     semantic_boosted_order = False
+                    semantic_fallback_eligible = False
                 elif rows and not semantic_failed:
                     # Relevance floor (UAT 2026-06-13). These are genuine
                     # vector rows (not the semantic_failed / 0-row->FTS
@@ -1196,6 +1232,32 @@ async def search_memories(
                                 search_trace_id,
                             )
                             rows = []
+                    # Q03 (2026-12-11): the floor and the OOD gate above can
+                    # BOTH empty a semantic result set that the repository
+                    # returned as candidates (log: 'min_score floor=0.450
+                    # dropped 3/3' / 'OOD gate ... emptied N rows'). Before
+                    # this fix the request returned nothing and never tried
+                    # the lexical path, so a freshly saved record carrying an
+                    # exact rare token (e.g. a made-up identifier like
+                    # quokka-zebra-4471) was not found by an exact-token
+                    # query although a lexical match exists. Retry the SAME
+                    # request's FTS path once here — never a second time (the
+                    # pre-filtering zero-row retry and the exception fallback
+                    # are excluded via ``semantic_fallback_eligible``). The
+                    # floor is NOT lowered and the OOD gate is NOT disabled;
+                    # the retry runs after both have decided. When it serves
+                    # rows, the response carries ``semantic_fallback_served``
+                    # so callers can tell the hits are lexical.
+                    if not rows and semantic_fallback_eligible:
+                        logger.info(
+                            "[VECTOR] floor/OOD gate emptied the semantic set for '%s'; retrying FTS in-request trace=%s",
+                            request.query[:30],
+                            search_trace_id,
+                        )
+                        rows = await _fts_fallback()
+                        semantic_boosted_order = False
+                        if rows:
+                            semantic_fallback_served = True
         else:
             rows = await _fts_fallback()
 
@@ -1301,12 +1363,59 @@ async def search_memories(
             if _m.verbatim_content:
                 _m.verbatim_content = _defend(_m.verbatim_content)
 
+    # V8-O03: the receipt is issued over the result set exactly as it is
+    # about to be returned: after ranking, decay and content framing, so the
+    # hashes are of the ``content`` the caller receives. The receipt also
+    # binds the request it answers (scope, filters, limit, retrieval mode)
+    # through the normalized request hash, using the effective values the
+    # search ran with (the namespace pin, caller-supplied tags, the clamped
+    # limit) so a receipt for one request cannot pass as another's.
+    receipt = None
+    # The effective retrieval mode names what produced the rows: a
+    # semantic request served by a lexical fallback (replica-mode
+    # embedder outage or the in-request FTS retry after the relevance
+    # floor / OOD gate emptied the vector set) is lexical, so the
+    # receipt never passes lexical rows off as vector results. Computed
+    # here so both the receipt and the echoed request bind the same value.
+    effective_mode = "lexical" if (not request.semantic or semantic_fallback_served or embedding_degraded) else "vector"
+    if receipt_key is not None:
+        from mnemos.audit.receipts import issue_recall_receipt
+
+        receipt = issue_recall_receipt(
+            results=[(m.id, m.content) for m in memories],
+            query=request.query,
+            principal=str(user.user_id),
+            private_key=receipt_key,
+            namespace=search_namespace,
+            category=request.category,
+            tags=list(request.tags) if request.tags else None,
+            limit=request_limit,
+            mode=effective_mode,
+        )
+
     response = MemoryListResponse(
         count=len(memories),
         memories=memories,
+        receipt=receipt,
+        request=(
+            {
+                "namespace": search_namespace,
+                "category": request.category,
+                "tags": list(request.tags) if request.tags else None,
+                "limit": request_limit,
+                "mode": effective_mode,
+            }
+            if receipt is not None
+            else None
+        ),
         compression_applied=compression_applied,
         compression_metadata=compression_metadata if compression_applied else None,
         embedding_degraded=embedding_degraded or None,
+        # Q03 (2026-12-11): True when the semantic result set was emptied by
+        # the relevance floor and/or the OOD gate and the SAME request then
+        # served lexical (FTS) hits instead. None on every other path, so
+        # callers that do not set the flag see the field unchanged.
+        semantic_fallback_served=semantic_fallback_served or None,
     )
     _log_search_phase(search_trace_id, search_started_at, "serialize")
 
@@ -1348,13 +1457,30 @@ async def create_memory(
     if user.role != "root":
         await _assert_no_active_deletion(backend, owner_id=owner_id, namespace=namespace)
 
-    # Secret-vault persisted-text classification (release-blocking 2026-06-14).
-    # Classify every text field that will be stored. Any VAULT-class finding in
-    # content or verbatim_content moves the row to the vault namespace;
-    # incidental spans are recorded for redact-at-retrieval.
+    # V8-O01: validate and merge the origin BEFORE classification, exactly
+    # like the bulk create and both PATCH paths do. The validated block
+    # lands under the reserved metadata key ``origin`` and then rides through
+    # classification, storage and the signed audit payload like any other
+    # metadata. Merging first is not only tidier: the classifier walks every
+    # string leaf of the metadata channel, so the origin's own fields are
+    # classified here too — a merge after classification (the shape this
+    # replaces) left them unclassified on the single create while the other
+    # three write paths classified them. A malformed block is a clear 4xx,
+    # raised before any persistence or audit write, never silently dropped.
     _meta = dict(request.metadata or {})
     if request.metadata is None and request.source is not None:
         _meta.setdefault("source", request.source)
+    try:
+        _meta = _merge_validated_origin(_meta, request.origin.model_dump(exclude_none=True) if request.origin else None)
+    except OriginValidationError as exc:
+        raise _origin_http_error(exc) from exc
+
+    # Secret-vault persisted-text classification (release-blocking 2026-06-14).
+    # Classify every text field that will be stored. Any VAULT-class finding in
+    # content or verbatim_content moves the row to the vault namespace;
+    # incidental spans are recorded for redact-at-retrieval. The metadata
+    # handed in already carries the origin, so one input classifies
+    # identically through the single create, the bulk create and the PATCH.
     _classified = classify_persisted_text_fields(
         content=request.content,
         verbatim_content=(request.verbatim_content if request.verbatim_content is not None else request.content),
@@ -1502,6 +1628,7 @@ async def create_memory(
                 metadata=persisted_metadata,
                 writer_id=user.user_id,
                 embedding=vec,
+                actor=getattr(user, "agent_id", None),
             )
             # Same-tx outbox enqueue — preserves the v4.0 contract
             # that webhook_deliveries rows commit atomically with
@@ -1611,10 +1738,22 @@ async def bulk_create_memories(
         verbatim = mem.verbatim_content if mem.verbatim_content is not None else mem.content
         owner_id = mem.owner_id or user.user_id
         namespace = mem.namespace or user.namespace
+        _item_metadata = mem.metadata or {}
+        # V8-O01: bulk items accept the same optional ``origin`` as the
+        # single create. A malformed block is a per-item error (the bulk
+        # route collects errors instead of raising), never a silent drop.
+        try:
+            _item_metadata = _merge_validated_origin(
+                _item_metadata,
+                mem.origin.model_dump(exclude_none=True) if mem.origin else None,
+            )
+        except OriginValidationError as exc:
+            errors.append(f"[{i}] {_origin_http_error(exc).detail}")
+            continue
         _classified = classify_persisted_text_fields(
             content=mem.content,
             verbatim_content=verbatim,
-            metadata=mem.metadata or {},
+            metadata=_item_metadata,
             namespace=namespace,
             classified_at="bulk_ingest",
             memory_id=mid,
@@ -1746,6 +1885,7 @@ async def bulk_create_memories(
                             metadata=item_metadata,
                             writer_id=user.user_id,
                             embedding=vec,
+                            actor=getattr(user, "agent_id", None),
                         )
                         if getattr(backend, "supports_webhooks", False):
                             item_delivery_ids = [
@@ -1802,6 +1942,16 @@ async def update_memory(
         if not request.content.strip():
             raise HTTPException(status_code=422, detail="Memory content cannot be empty")
         updates["content"] = request.content
+        # Q03 observation (2026-12-11): a content PATCH used to leave
+        # ``verbatim_content`` holding the PRE-update text while ``content``
+        # moved on — no engine refreshes the column (no trigger does either),
+        # so every read that surfaces ``verbatim_content`` (get_memory, the
+        # search frame pass) showed the old text beside the new content.
+        # Apply the create-path convention here: ``verbatim_content`` is the
+        # caller-supplied original when the PATCH carries one explicitly,
+        # otherwise it tracks the new content. An explicit
+        # ``verbatim_content`` in the same request still wins (set below).
+        updates["verbatim_content"] = request.content
     if request.category is not None:
         updates["category"] = request.category
     if request.subcategory is not None:
@@ -1812,8 +1962,20 @@ async def update_memory(
         updates["verbatim_content"] = request.verbatim_content
     if request.permission_mode is not None:
         updates["permission_mode"] = _validate_permission_mode(request.permission_mode)
+    # V8-O01: an origin PATCH routes through the shared validator and lands
+    # under the reserved metadata key ``origin``. A malformed block is a
+    # clear 422 here — never a silent drop. A metadata PATCH that tried to
+    # carry ``origin`` itself was already refused at request parse time
+    # (``MemoryUpdateRequest`` rejects a reserved key of a different shape),
+    # so the merge below can only ever see a validated block.
+    origin_block = None
+    if request.origin is not None:
+        try:
+            origin_block = validate_origin(request.origin.model_dump(exclude_none=True))
+        except OriginValidationError as exc:
+            raise _origin_http_error(exc) from exc
     replace_tags = request.tags is not None
-    if not updates and not replace_tags:
+    if not updates and not replace_tags and origin_block is None:
         raise HTTPException(status_code=422, detail="No fields to update")
 
     # Classify PATCH text variants before persistence. If the PATCH turns an
@@ -1821,6 +1983,10 @@ async def update_memory(
     # atomic UPDATE.
     if request.content is not None or request.verbatim_content is not None:
         base_meta = request.metadata or {}
+        if origin_block is not None:
+            # V8-O01: the validated origin rides into classification with
+            # the rest of the metadata so the stored blob carries it.
+            base_meta = origin_metadata_update(base_meta, origin_block)
         _classified = classify_persisted_text_fields(
             content=request.content,
             verbatim_content=request.verbatim_content,
@@ -1835,7 +2001,7 @@ async def update_memory(
             updates["metadata"] = json.dumps(_classified.metadata)
         if _classified.vaulted:
             updates["namespace"] = _classified.namespace
-    elif request.metadata is not None:
+    elif request.metadata is not None or origin_block is not None:
         # M1 (code-health decisions 2026-10-31): a metadata-only PATCH still
         # has to go through the classifier. Writing ``request.metadata``
         # verbatim let a caller plant the server-only stored-span marker
@@ -1858,33 +2024,88 @@ async def update_memory(
         namespace=None if is_root(user) else user.namespace,
     )
     delivery_ids: list[str] = []
+    # CROSS-T02: the committed content revision captured inside the update
+    # transaction below; the post-commit vector write is fenced on it.
+    committed_revision: str | None = None
     try:
         async with backend.transactional() as tx:
             await _maybe_set_pg_rls(tx, user)
-            if updates.pop("_reclassify_metadata", False):
-                # M1: a metadata-only PATCH re-derives ``secret_*`` from the
-                # text already persisted on the row, so the marker can never
-                # be planted, stale, or silently dropped (a metadata PATCH
-                # that omits ``secret_redact_fields`` would otherwise erase
-                # it on the same UPDATE).
+            _do_reclassify = updates.pop("_reclassify_metadata", False)
+            _needs_row = _do_reclassify or (origin_block is not None and "metadata" not in updates)
+            # Single row read per transaction. The reclassify branch and the
+            # origin-only fallback both operate on this one ``existing`` row
+            # so the read-modify-write cannot race a second fetch.
+            existing = None
+            if _needs_row:
                 existing = await backend.memories.get_memory(
                     tx,
                     memory_id,
                     visibility=visibility,
                     include_archived=True,
                 )
-                if existing is not None:
-                    _patch_classified = classify_persisted_text_fields(
-                        content=existing["content"],
-                        verbatim_content=existing.get("verbatim_content"),
-                        metadata=request.metadata,
-                        namespace=existing.get("namespace") or user.namespace,
-                        classified_at="patch",
-                        memory_id=memory_id,
-                        principal=user.user_id,
-                        api_key_id=user.api_key_id,
+                if existing is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Memory {memory_id} not found",
                     )
-                    updates["metadata"] = json.dumps(_patch_classified.metadata)
+            # ``existing`` is guaranteed non-None from this point: the 404
+            # above exits on a missing row, and both branches below require
+            # ``existing is not None`` as a belt-and-suspenders guard.
+            if _do_reclassify and existing is not None:
+                # M1: a metadata-only PATCH re-derives ``secret_*`` from the
+                # text already persisted on the row, so the marker can never
+                # be planted, stale, or silently dropped (a metadata PATCH
+                # that omits ``secret_redact_fields`` would otherwise erase
+                # it on the same UPDATE).
+                _patch_metadata = request.metadata
+                if origin_block is not None:
+                    # V8-O01: an origin write in this branch merges the
+                    # validated origin onto the row's OWN stored metadata
+                    # — read through the shared reader, so a JSON TEXT
+                    # column is parsed and text that is not a JSON object
+                    # is refused with nothing written rather than read as
+                    # empty — and the caller's metadata keys are then
+                    # carried over on top. The stored keys the patch does
+                    # not repeat survive: dropping them would be silent
+                    # data loss of the same kind an origin-only PATCH must
+                    # not commit. Server-owned keys (``secret_*`` markers
+                    # and ``_provenance``) never carry over — the
+                    # classifier below re-derives them from the persisted
+                    # text and stays their only source, so a stale stored
+                    # marker cannot ride along on this UPDATE.
+                    _stored = normalize_stored_metadata(existing.get("metadata"))
+                    _stored = {
+                        key: value
+                        for key, value in _stored.items()
+                        if not str(key).startswith(_SERVER_ONLY_METADATA_PREFIX) and str(key) != PROVENANCE_KEY
+                    }
+                    if _patch_metadata is not None:
+                        _stored.update(_patch_metadata)
+                    _patch_metadata = origin_metadata_update(_stored, origin_block)
+                _patch_classified = classify_persisted_text_fields(
+                    content=existing["content"],
+                    verbatim_content=existing.get("verbatim_content"),
+                    metadata=_patch_metadata,
+                    namespace=existing.get("namespace") or user.namespace,
+                    classified_at="patch",
+                    memory_id=memory_id,
+                    principal=user.user_id,
+                    api_key_id=user.api_key_id,
+                )
+                updates["metadata"] = json.dumps(_patch_classified.metadata)
+            elif origin_block is not None and "metadata" not in updates and existing is not None:
+                # V8-O01: an origin-only PATCH still has to write the
+                # reserved key — merge onto the single row read above. The
+                # stored metadata is read through the shared reader:
+                # ``None`` (the row carried no metadata) starts from an
+                # empty dict so the result is always a JSON object (never
+                # the literal ``null``), a stored JSON TEXT column is
+                # parsed, and every other key the row carried survives.
+                # Text that is not a JSON object is refused with nothing
+                # written instead of being read as empty metadata, which
+                # would drop those keys on the UPDATE below.
+                _merged = origin_metadata_update(existing.get("metadata"), origin_block)
+                updates["metadata"] = json.dumps(_merged)
             if updates:
                 try:
                     row = await backend.memories.update_memory(
@@ -1935,6 +2156,32 @@ async def update_memory(
                             detail=f"Memory {memory_id} not found",
                         )
             row = await _attach_memory_tags_one(backend, tx, row)
+            if updates and request.content is not None and row is not None:
+                # CROSS-T02: capture the revision this UPDATE commits.
+                # Every backend projects ``content_hash`` on the returned
+                # post-write row image (see the ``MemoryRepository.update_memory``
+                # ABC contract): on SQLite / Postgres / Oracle / Db2 it is part
+                # of the shared ``MEMORY_COLS`` / ``RETURNING`` projection, and
+                # on MySQL / MariaDB ``update_memory`` reads the committed hash
+                # back in the same transaction and injects it (their
+                # ``get_memory`` SELECT list omits the column). So the row is
+                # the single source of truth — the stored value, never a
+                # recompute from content.
+                committed_revision = row.get("content_hash")
+                if committed_revision is not None:
+                    committed_revision = str(committed_revision)
+                else:
+                    # Defensive fallback (review round 2): every implemented
+                    # backend projects the column, but if a future backend
+                    # ever returns a row image without it, read the committed
+                    # revision inside THIS SAME transaction via the ABC
+                    # method added for this purpose — never leave the fence
+                    # without a revision.
+                    committed_revision = await backend.memories.fetch_memory_content_revision(
+                        tx, memory_id
+                    )
+                    if committed_revision is not None:
+                        committed_revision = str(committed_revision)
             if updates:
                 await _write_memory_mutation_audit_entry(
                     backend,
@@ -1947,6 +2194,7 @@ async def update_memory(
                     metadata=_metadata_for_audit(row["metadata"]),
                     writer_id=user.user_id,
                     embedding=row.get("embedding"),
+                    actor=getattr(user, "agent_id", None),
                 )
             if updates and getattr(backend, "supports_webhooks", False):
                 delivery_ids = [
@@ -1970,6 +2218,15 @@ async def update_memory(
                 delivery_ids = []
     except HTTPException:
         raise
+    except StoredMetadataError as exc:
+        # The row's stored metadata could not be read as a JSON object (a
+        # text column that is not object text, an empty string, a scalar).
+        # Refuse the write with a clear 4xx and nothing persisted: reading
+        # it as empty metadata would drop every other key on the UPDATE.
+        raise HTTPException(
+            status_code=422,
+            detail=f"stored {exc.field} could not be read for merge: {exc}",
+        ) from exc
     _schedule_outbox_deliveries(delivery_ids)
     # NG-MN-13: a content PATCH must refresh the stored vector. The
     # embedding is computed AFTER the update commits (outside the
@@ -1980,15 +2237,33 @@ async def update_memory(
     reembed_text: str | None = None
     if updates and request.content is not None:
         reembed_text = row["content"]
-    if reembed_text is not None:
+    if reembed_text is not None and committed_revision is None:
+        # CROSS-T02: the content PATCH committed, but the post-write row
+        # image exposed no readable content_hash revision (e.g. a legacy
+        # NULL-hash row or an unexpected backend row shape). The fenced
+        # vector write is therefore skipped — do not leave the stale
+        # vector invisible.
+        logger.warning(
+            "[update_memory] post-PATCH re-embed skipped for %s: no committed "
+            "content revision could be read; the stale vector is left for the "
+            "backfill to recover",
+            memory_id,
+        )
+    elif reembed_text is not None:
         # F2 (adversarial review 2026-06-28): embed the span-redacted
         # content, not raw, so secret text never enters the vector index.
         # ``_classified`` only exists when content/verbatim was patched;
         # reembed_text is only set in that same case, so it is bound here.
+        # CROSS-T02: fence the vector write by the committed content
+        # revision captured from the ``update_memory`` post-write row
+        # image (``committed_revision``), so a slower older re-embed,
+        # an older failure, or a delete/recreate during embedding cannot
+        # land a stale vector on the live row.
         await _reembed_memory_after_patch(
             backend,
             memory_id,
             embed_text=_content_redacted_for_embedding(reembed_text, _classified),
+            expected_revision=committed_revision,
         )
     try:
         updated_at = row["updated"]
@@ -2078,6 +2353,8 @@ async def delete_memory(
                 metadata=_metadata_for_audit(audit_snapshot["metadata"]) if audit_snapshot else None,
                 writer_id=user.user_id,
                 embedding=audit_snapshot.get("embedding") if audit_snapshot else None,
+                access=audit_snapshot,
+                actor=getattr(user, "agent_id", None),
             )
             if getattr(backend, "supports_webhooks", False):
                 delivery_ids = [

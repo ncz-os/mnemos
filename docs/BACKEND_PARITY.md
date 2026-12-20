@@ -28,43 +28,51 @@ mariadb, oracle, db2) and answers two questions for every cell:
    over the backend name or via a file named
    `test_<capability>_<backend>*.py`?
 
-Summary: **89/162** cells have a surface and a test candidate
-(◐ surface + test candidate), **35** cells expose a surface
-without a test candidate, **6** cells have a test candidate for a
-stub backend implementation, and **32** cells have neither
-implementation nor test. (Categories sum to 162: 89 + 35 + 6 + 32 = 162.)
+Summary: **152/210** cells have a surface and a test candidate
+(◐ surface + test candidate), **37** cells expose a surface
+without a test candidate, **1** cells have a test candidate for a
+stub backend implementation, and **20** cells have neither
+implementation nor test. (Categories sum to 210: 152 + 37 + 1 + 20 = 210.)
 
 ## Matrix
 
-| Capability | sqlite | postgres | mysql | mariadb | oracle | db2 |
-|---|---|---|---|---|---|---|
-| memory_crud (MemoryRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |
-| vector_search (semantic_search) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |
-| fts_search (FTS5 / native FTS) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface + test candidate |
-| kg (KGRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface + test candidate |
-| versions (VersionRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate |
-| branches (BranchRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |
-| compression (CompressionRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface + test candidate |
-| compression_queue (CompressionQueueRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface, no test candidate |
-| morpheus (MorpheusRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |
-| webhooks (WebhookRepository: CRUD + delivery lifecycle) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |
-| nats_dispatch_log (idempotency dedupe) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate |
-| consultations_audit (model recommendation) | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate |
-| oauth (OAuthRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate |
-| sessions (SessionsRepository) | ◐ surface, no test candidate | ◐ surface, no test candidate | — no surface or test candidate | — no surface or test candidate | ◐ surface + test candidate | ◐ surface + test candidate |
-| consultations (ConsultationsRepository) | ◐ surface, no test candidate | ◐ surface, no test candidate | ? test candidate, no surface | — no surface or test candidate | ◐ surface + test candidate | ◐ surface + test candidate |
-| federation (FederationRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |
-| state (StateRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface + test candidate |
-| audit_chain (AuditChainRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ? test candidate, no surface | ? test candidate, no surface | ◐ surface + test candidate | ◐ surface + test candidate |
-| acl (AclRepository) | ? test candidate, no surface | ◐ surface, no test candidate | — no surface or test candidate | — no surface or test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate |
-| journal (KNEMON journal entries) | ◐ surface, no test candidate | ◐ surface, no test candidate | ? test candidate, no surface | ? test candidate, no surface | ◐ surface + test candidate | ◐ surface + test candidate |
-| ledger (KNEMON usage_ledger) | ◐ surface + test candidate | ◐ surface, no test candidate | — no surface or test candidate | — no surface or test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate |
-| row_level_security (Postgres RLS) | — no surface or test candidate | ◐ surface, no test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate |
-| listen_notify (Postgres LISTEN/NOTIFY) | — no surface or test candidate | ◐ surface, no test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate |
-| advisory_locks (Postgres advisory locks) | — no surface or test candidate | ◐ surface, no test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate |
-| federation_journal (distinct journal table) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |
-| morpheus HTTP-trigger (POST /admin/morpheus/runs) | — no surface or test candidate | ◐ surface, no test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate |
-| kronos routes (POSTGRES-only) | — no surface or test candidate | ◐ surface, no test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate |
+| Capability | sqlite | postgres | mysql | mariadb | oracle | db2 | Operation notes |
+|---|---|---|---|---|---|---|---|
+| memory_crud (MemoryRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: memories from OracleBackend |
+| vector_search (semantic_search) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: memories from OracleBackend |
+| fts_search (FTS5 / native FTS) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: memories from OracleBackend |
+| kg (KGRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: kg_triples from OracleBackend |
+| versions (VersionRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | mariadb: inherited: insert_memory_version from MysqlVersionRepository, get_memory_version from MysqlVersionRepository, list_memory_versions from MysqlVersionRepository, fetch_memory_version_by_id from MysqlVersionRepository, fetch_memory_versions_by_ids from MysqlVersionRepository, fetch_memory_versions_for_export from MysqlVersionRepository, fetch_version_contents from MysqlVersionRepository, set_suppress_version_snapshot from MysqlMemoryRepository, fetch_versioned_memory_ids from MysqlMemoryRepository, fetch_memory_version from MysqlMemoryRepository, fetch_memory_versions from MysqlMemoryRepository, fetch_memory_head_checks from MysqlMemoryRepository • db2: inherited: memory_versions from OracleBackend, get_memory_version from OracleVersionRepository |
+| branches (BranchRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: memory_branches from OracleBackend |
+| compression (CompressionRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: compression from OracleBackend |
+| compression_queue (CompressionQueueRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | db2: inherited: compression_queue from OracleBackend |
+| morpheus (MorpheusRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: morpheus from OracleBackend |
+| webhooks (WebhookRepository: CRUD + delivery lifecycle) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |  |
+| nats_dispatch_log (idempotency dedupe) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | db2: inherited: nats_dispatch_log from OracleBackend |
+| consultations_audit (model recommendation) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: consultations_audit from OracleBackend |
+| oauth (OAuthRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | mariadb: inherited: oauth from MysqlBackend • db2: inherited: oauth from OracleBackend |
+| sessions (SessionsRepository) | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | mariadb: inherited: sessions from MysqlBackend • db2: inherited: sessions from OracleBackend |
+| consultations (ConsultationsRepository) | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: consultations from OracleBackend |
+| federation (FederationRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: federation from OracleBackend |
+| state (StateRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: state_kv from OracleBackend |
+| audit_chain (AuditChainRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | mariadb: inherited: audit_chain from MysqlBackend • db2: inherited: audit_chain from OracleBackend |
+| acl (AclRepository) | ? test candidate, no surface | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | db2: inherited: acl from OracleBackend |
+| compiled_records (CompiledRecordRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate |  |
+| pinakes_review (PinakesReviewRepository: review lifecycle + bounded rejection feedback) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |  |
+| model_registry (ModelRegistryRepository, per-operation) | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate |  |
+| journal (KNEMON journal entries) | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | mariadb: inherited: create_journal_entry from MysqlBackend, list_journal_entries from MysqlBackend, delete_journal_entry from MysqlBackend • oracle: inherited: create_journal_entry from OracleAuditJournalMixin, list_journal_entries from OracleAuditJournalMixin, delete_journal_entry from OracleAuditJournalMixin • db2: inherited: create_journal_entry from OracleAuditJournalMixin, list_journal_entries from OracleAuditJournalMixin, delete_journal_entry from OracleAuditJournalMixin |
+| ledger (KNEMON usage_ledger) | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | mariadb: inherited: record_usage_ledger from MysqlBackend |
+| row_level_security (Postgres RLS) | — no surface or test candidate | ◐ surface, no test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate |  |
+| listen_notify (Postgres LISTEN/NOTIFY) | — no surface or test candidate | ◐ surface, no test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate |  |
+| advisory_locks (Postgres advisory locks) | — no surface or test candidate | ◐ surface, no test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate |  |
+| replica_reads (replica read barrier) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: replica_consistency from OracleBackend |
+| federation_journal (distinct journal table) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |  |
+| morpheus HTTP-trigger (POST /admin/morpheus/runs) | — no surface or test candidate | ◐ surface, no test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate |  |
+| kronos recall series (all six shipped engines) | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | mariadb: inherited: recall_series from MysqlBackend • db2: inherited: recall_series from OracleBackend |
+| retention (RetentionRepository: bounded log pruning) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |  |
+| agent_identities (AgentIdentityRepository) | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | mariadb: inherited: agent_identities from MysqlBackend |
+| source_intake (SourceIntakeRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | mariadb: inherited: source_intake from MysqlBackend • db2: inherited: source_intake from OracleBackend |
+| retrieval_weight (RetrievalWeightRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | mariadb: inherited: retrieval_weights from MysqlBackend • db2: inherited: retrieval_weights from OracleBackend |
 
 
 ## Legend
@@ -95,25 +103,39 @@ mariadb/oracle/db2 — all of which implement the ABC — read
 accessor. The two signals are now reconciled: the matrix
 reflects the surface; the flag still controls delivery.
 
-## 32 'no surface, no test' cells — hand-verified split
+## 'no surface, no test' cells — hand-verified split
 
-All 32 cells were hand-verified 2026-10-17. They fall into
-two disjoint classes: **correctly absent** (25) and **real
-backlog** (7). The split is recorded in the module-level
-constants ``_CORRECTLY_ABSENT_CELLS`` / ``_REAL_BACKLOG_CELLS``
-and is hard-asserted against the live matrix below, so any
-future change that moves a correctly-absent cell into the
-surface fails the build. That assertion is what stops the
-matrix from producing false work again.
+The 20 enumerated cells were
+hand-verified 2026-10-17. They fall into two disjoint classes:
+**correctly absent** (20) and **real backlog**
+(0). The split is recorded in the module-level constants
+``_CORRECTLY_ABSENT_CELLS`` / ``_REAL_BACKLOG_CELLS`` and is hard-asserted
+against the live matrix below, so any future change that moves a
+correctly-absent cell into the surface fails the build. That assertion is
+what stops the matrix from producing false work again.
 
-### Correctly absent (25) — MUST stay absent
+The journal and ledger cells on mysql/mariadb are no longer enumerated
+here: those rows are decided by the unadvertised ``journal``/``ledger``
+capabilities, but the code behind them is real SQL on ``MysqlBackend``
+inherited unchanged by ``MariadbBackend``. The matrix now names that
+inherited code as a present surface and reports the missing capability
+claim separately (``operation_support`` / ``delivery_ready`` stay false).
+Any remaining 'no surface, no test' cell not in either set below is a row
+whose coarse capability is genuinely unadvertised and has no test
+candidate; it is neither a Postgres-only feature nor hand-enumerated.
+The former `kronos_routes` cells on mysql/mariadb/oracle/db2 have
+left this class: every shipped engine now implements the
+recall-series repository, so the row is fully served and the
+routes answer with a real series everywhere.
+
+### Correctly absent (20) — MUST stay absent
 
 Postgres-only features that other backends cannot and must not
 claim. RLS / LISTEN-NOTIFY / advisory locks are Postgres
-server features; the ``morpheus_http_trigger`` and
-``kronos_routes`` rows both call ``require_postgres_pool_or_503``.
+server features; the ``morpheus_http_trigger`` route calls
+``require_postgres_pool_or_503``.
 Each of the five non-Postgres backends (sqlite, mysql, mariadb,
-oracle, db2) is correctly absent for all five of these rows.
+oracle, db2) is correctly absent for all four of these rows.
 Blanket-closing these would write Postgres features onto
 backends that do not have them.
 
@@ -121,87 +143,57 @@ backends that do not have them.
 * ``listen_notify`` (Postgres LISTEN/NOTIFY) — sqlite, mysql, mariadb, oracle, db2
 * ``advisory_locks`` (Postgres advisory locks) — sqlite, mysql, mariadb, oracle, db2
 * ``morpheus_http_trigger`` — sqlite, mysql, mariadb, oracle, db2
-* ``kronos_routes`` — sqlite, mysql, mariadb, oracle, db2
 
-(25 cells: 5 Postgres-only rows × 5 non-Postgres backends.)
+(20 cells: 4 Postgres-only rows × 5 non-Postgres backends.)
 
-### Real backlog (7) — surface should exist but does not
+The ``kronos_routes`` row left this set when the recall-series read
+moved behind the persistence ABC. It is served wherever the
+``kronos_series`` capability is advertised — every shipped engine
+(SQLite, Postgres, MySQL, MariaDB, Oracle and Db2) now implements
+the same bounded read. The row is decided by
+the capability claim, not by a Postgres pool guard.
 
-* ``sessions`` on mysql, mariadb — the ``.sessions`` facade
-  property is missing; the ABC declares it. Add a
-  ``SessionsRepository`` implementation + facade property.
-* ``consultations`` on mariadb — the facade property is missing;
-  the ABC declares it. Add a ``ConsultationsRepository``
-  implementation + facade property.
-* ``acl`` on mysql, mariadb — no facade property and no
-  ``AclRepository`` implementation for the MySQL family.
-  (SQLite's ``acl`` cell is in the 9-stub class, not here — it
-  has a test candidate but no surface.)
-* ``journal`` + ``ledger`` on mysql, mariadb — KNEMON
-  ``CorePersistence`` extras the MySQL family does not advertise
-  in ``capability_details``. Add the journal + ledger tables
-  and queries for the MySQL dialect.
+### Real backlog (0) — surface should exist but does not
 
-## 9 'test candidate for a stub' cells — disposition
+All previously enumerated backlog cells are served: ``sessions``
+and ``consultations`` left this class when the MySQL family gained
+its repositories, and ``acl`` on mysql/mariadb left it when
+``MysqlAclRepository`` was wired (inherited by ``MariadbBackend``).
+(SQLite's ``acl`` cell has a test candidate but no surface — the
+ABC reserves ACL management for multi-user backends, so that cell
+is by design, not backlog.)
 
-Before this fix the matrix reported 9 such cells. 5 of them were
-false (``webhooks`` on the five non-Postgres backends — see
-'Webhook surface vs delivery flag'); the fix re-keys that row on
-the facade accessor, so they now read 'surface + test
-candidate'. 4 are genuine stubs and are dispositioned here.
-The regenerated matrix therefore reports 4 cells in this class.
+(Sessions on mysql/mariadb left this class when
+``MysqlSessionsRepository`` was wired — MariaDB inherits the facade —
+and consultations on mariadb left it when the MySQL family gained its
+user-facing ``ConsultationsRepository`` facade. Journal and ledger on
+mysql/mariadb left this class when the detector learned to resolve the
+inherited ``MysqlBackend`` methods: the code is
+present and real, and the unadvertised capability is reported through the
+``operation_support`` / ``delivery_ready`` fields rather than as absence.)
 
-* ``webhooks`` on sqlite, mysql, mariadb, oracle, db2 (5 cells) —
-  **RESOLVED by this fix.** The facade ``.webhooks`` property is
-  now detected, so these cells flip to 'surface + test
-  candidate'. No xfail needed.
-* ``consultations`` on mysql (1 cell) — **xfail** (reason:
-  'MysqlBackend has no ConsultationsRepository implementation;
-  the facade property is absent').
-* ``audit_chain`` on mysql + mariadb (2 cells) — **xfail**
-  (reason: 'MySQL family audit_chain returns None by contract;
-  the test exercises the None-contract, not a live stub').
-* ``acl`` on sqlite (1 cell) — **xfail** (reason:
-  'SqliteBackend has no AclRepository implementation; SQLite is
-  the single-user tier and the ACL grant/revoke/list management
-  surface is not wired — the read predicate still works via the
-  memory_acl EXISTS-clause').
+## 1 'test candidate for a stub / no surface' cells
 
-## 44 'surface, no test candidate' — production-risk priority
+A cell lands here when a test candidate exists but the operation
+surface does not resolve to support — either the accessor is absent, or
+the resolved binding is a stub, or (for the per-operation rows) some
+contracted operation is missing / stubbed / a no-op. A test candidate is
+never proof: a skipped test stays unverified, and these cells say so.
 
-Production runs ``OracleBackend``. The Oracle rows in the 44
-that read 'surface, no test candidate' are the highest risk
-because a silent regression on a backend we actually deploy
-would not be caught. Priority order (highest first), Oracle
-cells only:
+Per-operation rows are the ones this count changed: ``versions`` and
+``model_registry`` now resolve each operation instead of crediting the
+facade, so a backend with a test but incomplete operations reads here
+with the missing operations named in the row, not as support.
 
-1. **oracle / kg** — knowledge-graph triple persistence; a
-   regression silently breaks KG reads on the production backend.
-2. **oracle / versions** — per-memory version history (HEAD/
-   branches); a regression silently corrupts version lineage.
-3. **oracle / compression** — compressed-variant repository;
-   a regression silently breaks the compression path.
-4. **oracle / compression_queue** — v3.1 distillation work queue;
-   a regression silently stalls distillation.
-5. **oracle / branches** — memory branch persistence;
-   a regression silently breaks branch creation.
-6. **oracle / federation** — federation peers/sync/feed;
-   a regression silently breaks federation.
-7. **oracle / oauth** — OAuth provider/identity/token/session;
-   a regression silently breaks authentication.
-8. **oracle / nats_dispatch_log** — idempotency dedupe;
-   a regression silently allows duplicate NATS dispatch.
-9. **oracle / fts_search** — full-text search;
-   a regression silently breaks search.
-10. **oracle / morpheus** — MORPHEUS run-lifecycle ABC;
-    a regression silently breaks the morpheus run path.
-11. **oracle / consultations_audit** — gateway audit log; lower
-    risk (audit is best-effort), but still an Oracle-only gap.
-12. **oracle / state** — state key-value; lower risk (simple KV).
+## 37 'surface, no test candidate' — production-risk priority
 
-Non-Oracle cells in the 44 are lower priority (production does
-not run them), but the same logic applies: any backend in
-active use should have test candidates for its surface cells.
+Production runs ``OracleBackend``, so an Oracle cell that exposes a
+surface but has no test candidate is the highest risk: a silent
+regression on a backend we deploy would not be caught. Triage the
+Oracle rows in this class first (knowledge-graph, versions,
+compression, federation, oauth, full-text search, morpheus), then any
+other backend in active use. Any backend in production should carry a
+test candidate for its surface cells.
 
 ## How cells are decided
 
@@ -224,14 +216,25 @@ Backend-only class attributes (`supports_pgvector`,
 `supports_advisory_locks`) are detected as `True` literals on the
 class body.
 
+Each cell is reported as independent facts, not one boolean: whether the
+facade wires a repository at all (`repository_present`), whether the
+operations behind it are actually supported (`operation_support`), and
+whether it would deliver end to end (`delivery_ready`). The
+`inherited_contract` and `version_history` rows resolve every operation
+of their ABC against the concrete repository the facade wires up —
+walking the inheritance chain so an operation a subclass inherits is
+found, and a subclass that inherits a stub is not credited with it. The
+row names inherited operations, missing operations, stubs, and no-ops
+instead of crediting the facade as a whole.
+
 The `federation_journal` capability is detected by the presence of
 `mnemos.persistence.federation_journal.feed_query` *and* an explicit
 `_ensure_<backend>_federation_journal(...)` call in `open()`. The
-HTTP-trigger `morpheus_http_trigger` and `kronos_routes` rows are
-Postgres-only by construction (see
-`mnemos/api/routes/morpheus.py` and
-`mnemos/api/routes/kronos.py`, which both call
-`require_postgres_pool_or_503`); the matrix records that rule.
+HTTP-trigger `morpheus_http_trigger` row is Postgres-only by
+construction (see `mnemos/api/routes/morpheus.py`, which calls
+`require_postgres_pool_or_503`). The `kronos_routes` row is decided by
+the `kronos_series` capability claim: `mnemos/api/routes/kronos.py`
+reads through the repository ABC and has no pool guard to key on.
 
 ### tested (test scan)
 

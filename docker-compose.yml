@@ -115,6 +115,13 @@ services:
       - ./mnemos/db_migrations/migrations/0054_memory_tags.sql:/docker-entrypoint-initdb.d/73-memory-tags.sql
       - ./mnemos/db_migrations/migrations/0065_api_keys_key_prefix.sql:/docker-entrypoint-initdb.d/74-api-keys-key-prefix.sql
       - ./mnemos/db_migrations/migrations/0067_memory_index_hygiene.sql:/docker-entrypoint-initdb.d/75-memory-index-hygiene.sql
+      - ./mnemos/db_migrations/migrations/0075_pinakes_review_lifecycle.sql:/docker-entrypoint-initdb.d/76-pinakes-review-lifecycle.sql
+      - ./mnemos/db_migrations/migrations/0082_pinakes_compiled_records.sql:/docker-entrypoint-initdb.d/77-pinakes-compiled-records.sql
+      - ./mnemos/db_migrations/migrations/0083_morpheus_run_leases.sql:/docker-entrypoint-initdb.d/78-morpheus-run-leases.sql
+      - ./mnemos/db_migrations/migrations/0084_agent_identities.sql:/docker-entrypoint-initdb.d/79-agent-identities.sql
+      - ./mnemos/db_migrations/migrations/0090_agent_identity_agent_id_collation.sql:/docker-entrypoint-initdb.d/80-agent-identity-agent-id-collation.sql
+      - ./mnemos/db_migrations/migrations/0091_source_intake.sql:/docker-entrypoint-initdb.d/81-source-intake.sql
+      - ./mnemos/db_migrations/migrations/0092_retrieval_weight.sql:/docker-entrypoint-initdb.d/82-retrieval-weight.sql
     ports:
       - '127.0.0.1:5432:5432'
     healthcheck:
@@ -185,6 +192,12 @@ services:
       - ./mnemos/db_migrations/migrations/0054_memory_tags.sql:/migrations/73-memory-tags.sql:ro
       - ./mnemos/db_migrations/migrations/0065_api_keys_key_prefix.sql:/migrations/74-api-keys-key-prefix.sql:ro
       - ./mnemos/db_migrations/migrations/0067_memory_index_hygiene.sql:/migrations/75-memory-index-hygiene.sql:ro
+      - ./mnemos/db_migrations/migrations/0075_pinakes_review_lifecycle.sql:/migrations/76-pinakes-review-lifecycle.sql:ro
+      - ./mnemos/db_migrations/migrations/0082_pinakes_compiled_records.sql:/migrations/77-pinakes-compiled-records.sql:ro
+      - ./mnemos/db_migrations/migrations/0084_agent_identities.sql:/migrations/79-agent-identities.sql:ro
+      - ./mnemos/db_migrations/migrations/0090_agent_identity_agent_id_collation.sql:/migrations/80-agent-identity-agent-id-collation.sql:ro
+      - ./mnemos/db_migrations/migrations/0091_source_intake.sql:/migrations/81-source-intake.sql:ro
+      - ./mnemos/db_migrations/migrations/0092_retrieval_weight.sql:/migrations/82-retrieval-weight.sql:ro
     command: >
       sh -c "psql -h postgres -U mnemos_user -d mnemos
       -v ON_ERROR_STOP=1
@@ -241,7 +254,13 @@ services:
       -f /migrations/72-memory-versions-visibility.sql
       -f /migrations/73-memory-tags.sql
       -f /migrations/74-api-keys-key-prefix.sql
-      -f /migrations/75-memory-index-hygiene.sql"
+      -f /migrations/75-memory-index-hygiene.sql
+      -f /migrations/76-pinakes-review-lifecycle.sql
+      -f /migrations/77-pinakes-compiled-records.sql
+      -f /migrations/79-agent-identities.sql
+      -f /migrations/80-agent-identity-agent-id-collation.sql
+      -f /migrations/81-source-intake.sql
+      -f /migrations/82-retrieval-weight.sql"
     restart: "no"
 
   ollama:

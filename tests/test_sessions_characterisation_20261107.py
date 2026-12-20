@@ -9,6 +9,7 @@ is a proposal to change the route.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -20,6 +21,11 @@ from mnemos.api.routes import sessions
 
 CREATED = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 LAST = datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc)
+
+
+async def _no_active_fence(tx, *, target_user_id, target_namespace):
+    """Deletion-fence probe answering "no active request" (the baseline)."""
+    return None
 
 
 def _row(**overrides):
@@ -123,7 +129,7 @@ class _Repo:
         self.calls.append(("fetch_provider_history", {"session_id": session_id}))
         return self.history
 
-    async def add_memory_injections(self, tx, *, session_id, message_id, memory_ids):
+    async def add_memory_injections(self, tx, *, session_id, message_id, memory_ids, user_id=None, namespace=None):
         self.calls.append(
             (
                 "add_memory_injections",
@@ -131,6 +137,8 @@ class _Repo:
                     "session_id": session_id,
                     "message_id": message_id,
                     "memory_ids": list(memory_ids),
+                    "user_id": user_id,
+                    "namespace": namespace,
                 },
             )
         )
@@ -178,6 +186,11 @@ class _Tx:
 class _Backend:
     def __init__(self, repo: _Repo) -> None:
         self.sessions = repo
+        # CROSS-T33: the sessions write routes probe the deletion fence
+        # inside their transaction, so this fake wires the same repository
+        # shape every shipped facade exposes. No active request is the
+        # characterised baseline for these tests.
+        self.deletion_fence = SimpleNamespace(active_for_scope=_no_active_fence)
 
     def transactional(self, **kwargs):
         return _Tx()
@@ -333,8 +346,13 @@ def test_create_session_stringifies_a_created_at_that_has_no_isoformat(
 
 
 def test_create_session_turns_a_repository_error_into_a_neutral_500(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    # Updated 2026-11-21 (CROSS-T04): the route no longer echoes the raw
+    # exception text to the client. The 2026-11-07 characterization captured
+    # the pre-hardening "Session creation failed: boom" echo; the security
+    # hardening pass replaced it with a fixed, non-leaking detail. The status
+    # code and the fact that the repository error becomes a 500 are unchanged.
     repo = _Repo()
     repo.create_error = RuntimeError("boom")
     client = _client(monkeypatch, repo)
@@ -342,7 +360,15 @@ def test_create_session_turns_a_repository_error_into_a_neutral_500(
     response = client.post("/v1/sessions", json={})
 
     assert response.status_code == 500
+    # Generic detail: the underlying repository error is logged server-side,
+    # never echoed to the client (no internal detail disclosure).
     assert response.json()["detail"] == "Session creation failed"
+    assert "boom" not in response.json()["detail"]
+    # The cause is logged with its traceback (exc_info) so operators can see
+    # the real failure, while the client response above stays generic.
+    logged = [r for r in caplog.records if "Session creation failed" in r.getMessage()]
+    assert logged, "the repository failure must still be logged server-side"
+    assert logged[0].exc_info is not None, "the logged failure must carry its traceback"
 
 
 def test_every_route_answers_503_when_no_backend_is_booted(
@@ -601,6 +627,8 @@ def test_add_message_records_one_injection_row_per_retrieved_document(
         "session_id": "sess_1",
         "message_id": "msg_user",
         "memory_ids": ["mem_1", "doc_1"],
+        "user_id": "user-a",
+        "namespace": "team-a",
     }
 
 
@@ -620,7 +648,7 @@ def test_add_message_survives_a_failed_memory_search_and_says_zero_injected(
 
 
 def test_add_message_turns_a_provider_failure_into_a_neutral_503_and_stores_no_reply(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     repo = _Repo()
     _patch_provider(monkeypatch, error=RuntimeError("no route"))
@@ -630,7 +658,17 @@ def test_add_message_turns_a_provider_failure_into_a_neutral_503_and_stores_no_r
     response = client.post("/v1/sessions/sess_1/messages", json={"role": "user", "content": "q"})
 
     assert response.status_code == 503
+    # Updated 2026-11-21 (CROSS-T04): the provider-failure detail is sanitized
+    # (the raw "no route" exception text is no longer echoed to the client).
+    # The 503 mapping and the committed-user-message/no-reply behavior below
+    # are unchanged from the 2026-11-07 characterization.
     assert response.json()["detail"] == "Provider unavailable"
+    assert "no route" not in response.json()["detail"]
+    # The cause is logged with its traceback (exc_info) so operators see the
+    # real provider failure, while the client response stays generic.
+    logged = [r for r in caplog.records if "Provider routing failed" in r.getMessage()]
+    assert logged, "the provider failure must still be logged server-side"
+    assert logged[0].exc_info is not None, "the logged failure must carry its traceback"
     # The user message was already committed before the provider was called;
     # the assistant message and the metric update never happened.
     assert repo.names() == ["get_session", "add_message", "fetch_provider_history"]

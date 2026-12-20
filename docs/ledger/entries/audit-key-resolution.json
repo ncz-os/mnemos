@@ -1,0 +1,12 @@
+{
+  "id": "audit-key-resolution",
+  "title": "Resolve audit signing keys from service configuration",
+  "kind": "hardening",
+  "status": "open",
+  "area": "audit",
+  "refs": [
+    "forward-port",
+    "v8"
+  ],
+  "note": "Queued for forward-port: audit signing key resolution reads the configured service profile rather than a single path."
+}

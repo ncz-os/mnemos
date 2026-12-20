@@ -173,28 +173,30 @@ async def test_postgres_record_if_new_first_then_duplicate():
     import asyncpg
 
     from mnemos.persistence.postgres import PostgresBackend
+    from tests.purge_prefix import scoped_like_pattern, unique_prefix
 
+    # Unique event ids so a concurrent job sharing this database is never
+    # touched by the cleanup below.
+    prefix = unique_prefix("item9")
+    pattern = scoped_like_pattern(prefix)
+    evt1, evt2 = f"{prefix}evt-1", f"{prefix}evt-2"
     pool = await asyncpg.create_pool(PG_URL, min_size=1, max_size=2)
     backend = PostgresBackend(pool, SimpleNamespace())
     try:
         repo = backend.nats_dispatch_log
         assert isinstance(repo, NatsDispatchLogRepository)
-        # Wipe any prior test rows so we observe a clean dedupe state.
+        # Remove only rows this run created (a re-run of the same prefix).
         async with pool.acquire() as conn:
-            await conn.execute(
-                "DELETE FROM nats_dispatch_log WHERE event_id LIKE 'item9_%'"
-            )
+            await conn.execute("DELETE FROM nats_dispatch_log WHERE event_id LIKE $1", pattern)
         async with backend.transactional() as tx:
-            assert await repo.record_if_new(tx, "item9_evt-1", "foo.bar") is True
+            assert await repo.record_if_new(tx, evt1, "foo.bar") is True
         async with backend.transactional() as tx:
-            assert await repo.record_if_new(tx, "item9_evt-1", "foo.bar") is False
+            assert await repo.record_if_new(tx, evt1, "foo.bar") is False
         async with backend.transactional() as tx:
-            assert await repo.record_if_new(tx, "item9_evt-2", "foo.bar") is True
+            assert await repo.record_if_new(tx, evt2, "foo.bar") is True
     finally:
         async with pool.acquire() as conn:
-            await conn.execute(
-                "DELETE FROM nats_dispatch_log WHERE event_id LIKE 'item9_%'"
-            )
+            await conn.execute("DELETE FROM nats_dispatch_log WHERE event_id LIKE $1", pattern)
         await pool.close()
 
 

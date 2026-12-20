@@ -3,15 +3,19 @@
 Pure-Python where possible; integration tests that need a live DB are marked
 with `pytest.mark.integration` and skipped when MNEMOS_TEST_DB isn't set.
 """
+
 from __future__ import annotations
 
 import hashlib
 import hmac
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 from tests._route_helpers import flatten_routes
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -25,11 +29,13 @@ class TestWebhookModuleWiring:
 
     def test_handler_imports(self):
         from mnemos.api.routes import webhooks
+
         assert hasattr(webhooks, "router")
         assert webhooks.router.prefix == "/v1/webhooks"
 
     def test_dispatcher_imports(self):
         from mnemos.webhooks import dispatcher as webhook_dispatcher
+
         assert hasattr(webhook_dispatcher, "dispatch")
         assert hasattr(webhook_dispatcher, "repair_worker_loop")
         assert hasattr(webhook_dispatcher, "delivery_worker_loop")
@@ -39,11 +45,12 @@ class TestWebhookModuleWiring:
         from mnemos.domain.models import (
             VALID_WEBHOOK_EVENTS,
         )
-        assert {"memory.created", "memory.updated", "memory.deleted",
-                "consultation.completed"} <= VALID_WEBHOOK_EVENTS
+
+        assert {"memory.created", "memory.updated", "memory.deleted", "consultation.completed"} <= VALID_WEBHOOK_EVENTS
 
     def test_router_registered_in_app(self):
         import mnemos.api.main as api_server
+
         paths = {r.path for r in flatten_routes(api_server.app.routes)}
         webhook_paths = [p for p in paths if p.startswith("/v1/webhooks")]
         assert len(webhook_paths) >= 3, f"expected webhook routes, got: {webhook_paths}"
@@ -168,15 +175,65 @@ class TestRetrySchedule:
 
     def test_backoff_values(self):
         from mnemos.webhooks.dispatcher import BACKOFF_SCHEDULE
+
         assert BACKOFF_SCHEDULE == [60, 300, 1800, 7200]
 
     def test_max_attempts_matches_schedule_length(self):
         from mnemos.webhooks.dispatcher import BACKOFF_SCHEDULE, MAX_ATTEMPTS
+
         assert MAX_ATTEMPTS == len(BACKOFF_SCHEDULE)
 
     def test_delivery_timeout_reasonable(self):
         from mnemos.webhooks.dispatcher import DELIVERY_TIMEOUT
+
         assert 1.0 <= DELIVERY_TIMEOUT <= 60.0
+
+
+# ── Serializer row tolerance ──────────────────────────────────────────────────
+
+
+def test_to_item_accepts_dataclass_records_and_raw_driver_rows():
+    """``_to_item`` shapes repository records and raw SQL rows identically.
+
+    Repository reads return ``WebhookSubscriptionRecord`` dataclasses
+    (attribute access); direct SQL probes return driver rows (item access
+    only). Both must serialize to the same item — and a native UUID id must
+    coerce to ``str`` for the response model either way.
+    """
+    from uuid import uuid4
+
+    from mnemos.api.routes.webhooks import _to_item
+    from mnemos.persistence.base import WebhookSubscriptionRecord
+
+    record = WebhookSubscriptionRecord(
+        id="11111111-1111-1111-1111-111111111111",
+        url="https://example.com/hook",
+        events=("memory.created",),
+        description=None,
+        owner_id="default",
+        namespace="default",
+        created=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        revoked=False,
+        revoked_at=None,
+    )
+    raw = {
+        "id": uuid4(),
+        "url": "https://example.com/hook",
+        "events": ["memory.created"],
+        "description": None,
+        "owner_id": "default",
+        "namespace": "default",
+        "created": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        "revoked": False,
+        "revoked_at": None,
+    }
+
+    from_item = _to_item(record)
+    raw_item = _to_item(raw)
+    assert from_item.url == raw_item.url == "https://example.com/hook"
+    assert from_item.events == raw_item.events == ["memory.created"]
+    assert isinstance(raw_item.id, str)
+    assert from_item.owner_id == raw_item.owner_id == "default"
 
 
 # ── Integration: live DB required ────────────────────────────────────────────
@@ -190,8 +247,59 @@ class TestRetrySchedule:
 class TestWebhookIntegration:
     """End-to-end tests requiring a live DB. Enable via MNEMOS_TEST_DB env."""
 
+    @pytest_asyncio.fixture
+    async def _webhook_backend(self):
+        """Backend + minimal webhook tables on a bare database.
+
+        The class assumes only a reachable server, not a pre-migrated one —
+        the same minimal-schema pattern
+        ``tests/test_postgres_webhook_repository.py`` uses so the tests run
+        without the full pgvector/memories schema. A ``default`` owner row is
+        seeded too, since the subscription rows reference it. The backend is
+        published as the active persistence backend (as production startup
+        does) because ``dispatch`` resolves its repository from there.
+
+        Review fix (r2 finding 3): every mutation of process state happens
+        inside ONE try/finally that restores the previous backend and closes
+        the pool. Previously ``lc._persistence_backend = backend`` ran before
+        the schema setup, outside the restore block — when
+        ``_ensure_webhook_schema`` or the seed INSERT raised, the lifecycle
+        global stayed pointed at a backend whose pool leaked (never closed)
+        and every later test in the session inherited the stale backend.
+        """
+        import asyncpg
+
+        import mnemos.core.lifecycle as lc
+        from mnemos.persistence.postgres import PostgresBackend
+        from tests.test_postgres_webhook_repository import _ensure_webhook_schema
+
+        pool = await asyncpg.create_pool(os.environ["MNEMOS_TEST_DB"], min_size=1, max_size=2)
+        previous = lc._persistence_backend
+        # Acquire BEFORE entering the protected block: an acquire failure
+        # leaves nothing mutated yet (the global is still untouched and the
+        # pool is closed right below), and the guarded block then owns every
+        # state mutation with exactly one cleanup path.
+        conn = await pool.acquire()
+        try:
+            backend = PostgresBackend(pool, SimpleNamespace())
+            lc._persistence_backend = backend
+            await _ensure_webhook_schema(conn)
+            await conn.execute(
+                "INSERT INTO users (id, username, role, namespace) VALUES ('default', 'default', 'user', 'default') "
+                "ON CONFLICT (id) DO NOTHING"
+            )
+            yield backend
+        finally:
+            lc._persistence_backend = previous
+            try:
+                if conn is not None:
+                    await pool.release(conn)
+            except Exception:  # noqa: BLE001 — release failure must not mask the setup error
+                pass
+            await pool.close()
+
     @pytest.mark.asyncio
-    async def test_webhook_crud_roundtrip(self):
+    async def test_webhook_crud_roundtrip(self, _webhook_backend):
         import asyncpg
 
         from mnemos.api.routes.webhooks import _to_item
@@ -222,18 +330,17 @@ class TestWebhookIntegration:
                 row["id"],
             )
             # Cleanup
-            await conn.execute(
-                "DELETE FROM webhook_subscriptions WHERE id=$1", row["id"]
-            )
+            await conn.execute("DELETE FROM webhook_subscriptions WHERE id=$1", row["id"])
         finally:
             await conn.close()
 
     @pytest.mark.asyncio
-    async def test_dispatch_writes_delivery_rows(self):
+    async def test_dispatch_writes_delivery_rows(self, _webhook_backend):
         import asyncpg
 
         from mnemos.webhooks.dispatcher import dispatch
 
+        backend = _webhook_backend
         conn = await asyncpg.connect(os.environ["MNEMOS_TEST_DB"])
         try:
             sub = await conn.fetchrow(
@@ -248,16 +355,20 @@ class TestWebhookIntegration:
             )
 
             try:
-                await dispatch(
-                    "memory.created",
-                    {"memory_id": "mem_test"},
-                    conn=conn,
-                    owner_id="default", namespace="default",
-                )
+                # The canonical ABC path: dispatch joins the caller's backend
+                # transaction (the legacy ``conn=`` alias cannot satisfy the
+                # repository's transaction contract).
+                async with backend.transactional() as tx:
+                    await dispatch(
+                        "memory.created",
+                        {"memory_id": "mem_test"},
+                        tx=tx,
+                        owner_id="default",
+                        namespace="default",
+                    )
 
                 rows = await conn.fetch(
-                    "SELECT id, status, event_type, attempt_num "
-                    "FROM webhook_deliveries WHERE subscription_id=$1",
+                    "SELECT id, status, event_type, attempt_num " "FROM webhook_deliveries WHERE subscription_id=$1",
                     sub["id"],
                 )
                 assert len(rows) >= 1
@@ -271,8 +382,6 @@ class TestWebhookIntegration:
                     "DELETE FROM webhook_deliveries WHERE subscription_id=$1",
                     sub["id"],
                 )
-                await conn.execute(
-                    "DELETE FROM webhook_subscriptions WHERE id=$1", sub["id"]
-                )
+                await conn.execute("DELETE FROM webhook_subscriptions WHERE id=$1", sub["id"])
         finally:
             await conn.close()

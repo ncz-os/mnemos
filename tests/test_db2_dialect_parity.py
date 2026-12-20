@@ -158,6 +158,9 @@ async def test_db2_webhook_dispatch_event_native_matches_compat(monkeypatch: pyt
     # so the dispatch_event payload envelope is identical between calls
     # (the wrapped ``timestamp`` field is the only non-deterministic input).
     monkeypatch.setattr("mnemos.persistence.oracle.datetime", _FixedDatetime)
+    # The webhook repository moved to oracle_webhooks; its ``datetime`` binding
+    # is the one the dispatch path reads now.
+    monkeypatch.setattr("mnemos.persistence.oracle_webhooks.datetime", _FixedDatetime)
     monkeypatch.setattr("mnemos.persistence.db2.datetime", _FixedDatetime)
     compat_ids, compat_calls = await _dispatch(_CompatWebhookRepository())
 
@@ -2459,15 +2462,28 @@ async def test_db2_federation_get_peer_native_tokens() -> None:
 
 @pytest.mark.asyncio
 async def test_db2_federation_delete_peer_native_tokens() -> None:
+    """The peer removal and the state cleanup use Db2-native bind tokens.
+
+    ``delete_peer`` now resolves the peer row first (the receive fence and
+    the consolidation tombstones are keyed by peer NAME), purges the
+    peer-scoped state and only then removes the peer row, so the peer
+    DELETE is no longer the first statement. The assertion looks for the
+    DELETE among the recorded statements; the intent -- Db2-native
+    positional binds, never Oracle-style ``:name`` binds -- is unchanged.
+    """
     from mnemos.persistence.db2 import Db2FederationRepository
 
     calls: list[dict[str, Any]] = []
 
     class _FakeCursor:
         rowcount = 0
+        description = (("ID",), ("NAME",))
 
         async def execute(self, sql: str, params: Any = None) -> None:
             calls.append({"sql": sql, "params": params})
+
+        async def fetchone(self) -> Any:
+            return ("peer-1", "peer-name")
 
         async def close(self) -> None:
             pass
@@ -2479,10 +2495,14 @@ async def test_db2_federation_delete_peer_native_tokens() -> None:
     tx = SimpleNamespace(conn=_FakeConn())
     repo = Db2FederationRepository()
     await repo.delete_peer(tx, "peer-1")
-    sql = calls[0]["sql"].upper() if calls else ""
-    assert "DELETE FROM FEDERATION_PEERS" in sql
-    assert "WHERE ID = ?" in sql
-    assert ":ID" not in sql
+    statements = [call["sql"].upper() for call in calls]
+    assert any("DELETE FROM FEDERATION_PEERS" in sql for sql in statements)
+    assert any("DELETE FROM FEDERATION_PEER_CURSORS" in sql for sql in statements)
+    assert any("DELETE FROM FEDERATION_RECEIVE_STATE" in sql for sql in statements)
+    delete_sql = next(sql for sql in statements if "DELETE FROM FEDERATION_PEERS" in sql)
+    assert "WHERE ID = ?" in delete_sql
+    assert ":ID" not in delete_sql
+    assert all(":PEER_ID" not in sql and ":PEER_NAME" not in sql for sql in statements)
 
 
 @pytest.mark.asyncio
@@ -2634,7 +2654,7 @@ async def test_db2_federation_create_peer_native_tokens() -> None:
     assert len(calls) >= 2  # insert + get_peer follow-up
     insert_sql = calls[0]["sql"].upper() if calls else ""
     assert "INSERT INTO FEDERATION_PEERS" in insert_sql
-    assert insert_sql.count("?") == 9
+    assert insert_sql.count("?") == 10  # includes power_managed from migration 0081
     assert ":ID" not in insert_sql
     assert ":NAME" not in insert_sql
 
@@ -3157,6 +3177,8 @@ async def test_db2_federation_record_sync_success_native_tokens() -> None:
     assert "LAST_SYNC_CURSOR = ?" in sql
     assert "LAST_ERROR = NULL" in sql
     assert "LAST_ERROR_AT = NULL" in sql
+    assert "LAST_UNREACHABLE_AT = NULL" in sql
+    assert "LAST_UNREACHABLE_REASON = NULL" in sql
     assert "TOTAL_PULLED = TOTAL_PULLED + ?" in sql
     assert "SYSTIMESTAMP" not in sql
     assert "WHERE ID = ?" in sql
@@ -4082,7 +4104,11 @@ async def test_mysql_version_read_renders_finished_sql_via_fake_cursor() -> None
     assert "memory_versions" in root_sql
     assert "memory_acl" not in root_sql
     assert "EXISTS" not in root_sql
-    assert root_sql.count("%s") == len(calls[0]["params"]) == 2
+    # Root skips tenancy but still pins the namespace and subtracts the
+    # vault, so the binds are base (memory_id, branch) + pin + exclusion.
+    assert root_sql.count("%s") == len(calls[0]["params"]) == 4
+    assert calls[0]["params"][:2] == ("m1", "main")
+    assert calls[0]["params"][2:] == ("ns1", "vault")
 
     repo, tx, calls = _capturing_mysql_version_repo()
     rows = await repo.list_memory_versions(tx, "m1", "main", member_filter)
@@ -4121,7 +4147,10 @@ async def test_mysql_version_read_renders_finished_sql_via_fake_cursor() -> None
     assert row is None
     root_sql = calls[0]["sql"]
     assert "memory_acl" not in root_sql
-    assert root_sql.count("%s") == len(calls[0]["params"]) == 3
+    # base (memory_id, version_num, branch) + namespace pin + vault.
+    assert root_sql.count("%s") == len(calls[0]["params"]) == 5
+    assert calls[0]["params"][:3] == ("m1", 1, "main")
+    assert calls[0]["params"][3:] == ("ns1", "vault")
 
     repo, tx, calls = _capturing_mysql_version_repo()
     row = await repo.get_memory_version(tx, "m1", 1, "main", member_filter)
@@ -4324,9 +4353,17 @@ async def test_fetch_version_contents_renders_finished_sql_via_fake_cursor() -> 
         assert "version_num IN (?, ?)" in root_sql
         assert "deleted_at IS NULL" in root_sql
         assert "memory_acl" not in root_sql
-        assert root_sql.count("?") == len(sqlite_calls[0]["params"]) == 4
+        # Root skips the tenancy predicate but still pins the namespace and
+        # applies the vault subtraction (the history routes never unlock a
+        # vault snapshot), so the binds are base (memory_id, branch, nums)
+        # + namespace pin + explicit exclusion. The membership list has its
+        # own ``?`` per element, so count placeholders and binds separately.
+        assert "namespace NOT IN (?)" in root_sql
+        assert len(sqlite_calls[0]["params"]) == 6
+        assert root_sql.count("?") == len(sqlite_calls[0]["params"])
         assert sqlite_calls[0]["params"][:2] == ("m1", "main")
-        assert sqlite_calls[0]["params"][2:] == (1, 2)
+        assert sqlite_calls[0]["params"][2:4] == (1, 2)
+        assert sqlite_calls[0]["params"][4:] == ("ns1", "vault")
 
         sqlite_calls.clear()
         rows = await sqlite_repo.fetch_version_contents(
@@ -4352,10 +4389,14 @@ async def test_fetch_version_contents_renders_finished_sql_via_fake_cursor() -> 
         assert "team" in clause_params
         assert "user:alice" in clause_params
         assert "group:team" in clause_params
-        # The namespace pin travels with the clause params — bound exactly
-        # once, as the clause's trailing value.
+        # The namespace pin travels with the clause params, bound exactly
+        # once; the ``exclude_namespaces`` subtraction follows it, so the
+        # trailing bind is the excluded namespace (``vault``), matching
+        # the MySQL path.
         assert clause_params.count("ns1") == 1
-        assert clause_params[-1] == "ns1"
+        assert clause_params[-1] == "vault"
+        # Non-root clause params are appended AFTER the base binds.
+        assert sql.count("?") == len(params)
 
         # Namespace-less non-root filter: fail closed, no SQL executed.
         none_filter = VisibilityFilter(
@@ -4383,7 +4424,15 @@ async def test_fetch_version_contents_renders_finished_sql_via_fake_cursor() -> 
     assert "version_num IN (%s, %s)" in root_sql
     assert "deleted_at IS NULL" in root_sql
     assert "memory_acl" not in root_sql
-    assert root_sql.count("%s") == len(calls[0]["params"]) == 4
+    # Root pins the namespace and applies the vault subtraction; no
+    # tenancy predicate. Binds are base (memory_id, branch, nums) +
+    # namespace pin + explicit exclusion.
+    assert "namespace NOT IN (%s)" in root_sql
+    # 2 base (memory_id, branch) + 2 version nums + pin + exclusion.
+    assert root_sql.count("%s") == len(calls[0]["params"]) == 6
+    assert calls[0]["params"][:2] == ("m1", "main")
+    assert calls[0]["params"][2:4] == (1, 2)
+    assert calls[0]["params"][4:] == ("ns1", "vault")
 
     calls.clear()
     rows = await repo.fetch_version_contents(tx, "m1", [1, 2], "main", member_filter)
@@ -4491,7 +4540,8 @@ async def test_fetch_version_contents_oracle_db2_facade_renders_finished_sql(
 
         tx = _SimpleNamespace(conn=_FakeConn())
 
-        # Root: named/positional version binds only, no visibility clause.
+        # Root: version binds plus the namespace pin + vault subtraction,
+        # but no tenancy predicate (no ACL join, no permission_mode bits).
         rows = await repo.fetch_version_contents(tx, "m1", [1, 2], "main", root_filter)
         assert rows == []
         assert calls, "root read must still execute"
@@ -4500,6 +4550,10 @@ async def test_fetch_version_contents_oracle_db2_facade_renders_finished_sql(
         assert "deleted_at IS NULL" in root_sql
         assert "memory_acl" not in root_sql
         assert "permission_mode" not in root_sql
+        assert "namespace NOT IN (" in root_sql
+        root_params = calls[0]["params"]
+        bound = root_params.values() if isinstance(root_params, dict) else root_params
+        assert "vault" in list(bound)
 
         calls.clear()
         rows = await repo.fetch_version_contents(tx, "m1", [1, 2], "main", member_filter)
@@ -4605,3 +4659,111 @@ def test_table_alias_validator_rejects_non_identifiers() -> None:
     ]:
         with pytest.raises(ValueError, match="Invalid table alias"):
             validator(bad)
+
+
+@pytest.mark.asyncio
+async def test_db2_kg_fetch_for_page_binds_offset_before_fetch_count() -> None:
+    """The page read binds the OFFSET bind before the FETCH NEXT bind.
+
+    Db2's ``OFFSET ? ROWS FETCH NEXT ? ROWS ONLY`` expects the offset first
+    and the row count second. Binding them the other way inverts pagination
+    (the first bind would carry the limit where the offset is expected), so
+    the bind order is pinned here against the recorded statements.
+    """
+    from mnemos.persistence.db2 import Db2KGRepository
+
+    calls: list[dict] = []
+
+    class _FakeCursor:
+        def __init__(self):
+            self.description = (("ID",), ("SUBJECT",), ("PREDICATE",), ("OBJECT",))
+
+        async def execute(self, sql, params=None):
+            calls.append({"sql": sql, "params": tuple(params or ())})
+
+        async def fetchone(self):
+            return (1,)
+
+        async def fetchall(self):
+            return [("t1", "overview", "links_to", "access")]
+
+        async def close(self):
+            pass
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCursor()
+
+    tx = SimpleNamespace(conn=_FakeConn())
+    repo = Db2KGRepository()
+    rows, total = await repo.fetch_kg_triples_for_page(
+        tx,
+        subject="overview",
+        obj=None,
+        predicates=("links_to",),
+        namespace=None,
+        owner_id=None,
+        limit=10,
+        offset=5,
+    )
+    assert total == 1
+    assert len(rows) == 1
+    # Two statements: the COUNT and the page read.
+    assert len(calls) == 2
+    page_sql = calls[1]["sql"]
+    page_params = calls[1]["params"]
+    assert "OFFSET ? ROWS FETCH NEXT ? ROWS ONLY" in page_sql
+    # The WHERE binds come first, then the offset, then the fetch count.
+    assert page_params[-2:] == (5, 10)
+    # Positional binds only; no Oracle ``:name`` tokens leak into Db2 SQL.
+    assert ":subject" not in page_sql
+    assert "?" in page_sql
+
+
+@pytest.mark.asyncio
+async def test_db2_kg_fetch_for_page_restricted_predicates() -> None:
+    """The page read expands a predicate set into positional ``IN`` binds."""
+    from mnemos.persistence.db2 import Db2KGRepository
+
+    calls: list[dict] = []
+
+    class _FakeCursor:
+        def __init__(self):
+            self.description = (("ID",), ("SUBJECT",), ("PREDICATE",), ("OBJECT",))
+
+        async def execute(self, sql, params=None):
+            calls.append({"sql": sql, "params": tuple(params or ())})
+
+        async def fetchone(self):
+            return (0,)
+
+        async def fetchall(self):
+            return []
+
+        async def close(self):
+            pass
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCursor()
+
+    tx = SimpleNamespace(conn=_FakeConn())
+    repo = Db2KGRepository()
+    rows, total = await repo.fetch_kg_triples_for_page(
+        tx,
+        subject=None,
+        obj="access",
+        predicates=("links_to", "cites", "part_of"),
+        namespace="ns1",
+        owner_id="owner1",
+        limit=5,
+        offset=0,
+    )
+    assert total == 0
+    assert rows == []
+    page_sql = calls[1]["sql"]
+    page_params = calls[1]["params"]
+    # The predicate set becomes three positional binds in the IN clause.
+    assert "predicate IN (?,?,?)" in page_sql
+    # Bind order: obj, the three predicates, namespace, owner, offset, limit.
+    assert page_params == ("access", "links_to", "cites", "part_of", "ns1", "owner1", 0, 5)

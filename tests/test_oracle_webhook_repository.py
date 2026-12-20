@@ -282,6 +282,9 @@ async def oracle_pool() -> AsyncIterator[Any]:
     pytest.importorskip("oracledb")  # noqa: F811
     from mnemos.persistence.oracle import create_oracle_pool
 
+    from tests.purge_prefix import scoped_like_pattern, unique_prefix
+
+    pattern = scoped_like_pattern(unique_prefix("webhook_repo"))
     pool = await create_oracle_pool(DSN, min_size=1, max_size=4)
     await _ensure_webhook_schema(pool)
     try:
@@ -293,9 +296,12 @@ async def oracle_pool() -> AsyncIterator[Any]:
                 await cur.execute(
                     "DELETE FROM webhook_deliveries WHERE subscription_id IN "
                     "(SELECT id FROM webhook_subscriptions "
-                    "  WHERE owner_id LIKE 'webhook_repo_%')"
+                    "  WHERE owner_id LIKE :pattern)",
+                    {"pattern": pattern},
                 )
-                await cur.execute("DELETE FROM webhook_subscriptions WHERE owner_id LIKE 'webhook_repo_%'")
+                await cur.execute(
+                    "DELETE FROM webhook_subscriptions WHERE owner_id LIKE :pattern", {"pattern": pattern}
+                )
             finally:
                 cur.close()
             await conn.commit()

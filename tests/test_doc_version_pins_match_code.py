@@ -416,8 +416,17 @@ _NOT_OUR_VERSION = re.compile(
 
 def _markdown_files() -> list[Path]:
     out: list[Path] = []
+    # docs/releases/ holds per-release planning and backport worksheets whose
+    # "current vX" mentions are point-in-time planning language ("refresh
+    # current 7.2.0 documentation" was the task *during* the 7.3.0 plan), not
+    # live currency claims; rewriting them would falsify the record. Keyed on
+    # the path prefix rather than the bare name "releases" so an unrelated
+    # releases/ directory elsewhere can never silently escape the scan.
+    releases_dir = (REPO / "docs" / "releases").resolve()
     for md in sorted(REPO.rglob("*.md")):
         if any(part in _SKIP_DIRS for part in md.parts):
+            continue
+        if md.resolve().is_relative_to(releases_dir):
             continue
         if md.name in _SKIP_FILES:
             continue

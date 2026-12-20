@@ -1,6 +1,6 @@
 # MNEMOS Specification
 
-**Version**: v7.3.4 current (major release; continues the v6.0.0
+**Version**: v8.0.0 current (major release; continues the v6.0.0
 split-distribution line and supersedes the v5.0.1 / v5.0.0 GA line from
 2026-05-02). Oracle AI Database 26ai, IBM Db2 12.1.5, MySQL and MariaDB
 backends sit behind the EPIMONE `PersistenceBackend` ABC alongside PostgreSQL and SQLite.
@@ -240,7 +240,7 @@ warning when used with multiple workers.
 |---|---|---|---|---|---|---|
 | Module | `persistence/postgres.py` | `persistence/sqlite.py` | `persistence/oracle.py` | `persistence/db2.py` | `persistence/mysql.py` | `persistence/mariadb.py` |
 | Driver | asyncpg | aiosqlite | oracledb (thin by default) | ibm_db | aiomysql | aiomysql |
-| Minimum server | PostgreSQL 15+ with pgvector | SQLite 3.35.0 (enforced at open by `_check_sqlite_version`) | Oracle AI Database 26ai | Db2 12.1.5 EAP | MySQL 9.0+ (Enterprise / HeatWave) | MariaDB 11.7+ |
+| Minimum server | PostgreSQL 16 to 19 with pgvector (CI runs 16 and 19) | SQLite 3.35.0 (enforced at open by `_check_sqlite_version`) | Oracle AI Database 26ai | Db2 12.1.5 EAP | MySQL 9.0+ (Enterprise / HeatWave) | MariaDB 11.7+ |
 | Vector search | pgvector HNSW (`vector`) | sqlite-vec when available, cosine fallback otherwise | HNSW INMEMORY NEIGHBOR GRAPH (`VECTOR(768, FLOAT32)`) | DiskANN (`VECTOR(768, FLOAT32)`, `EUCLIDEAN`) — see note | `VECTOR` + `TO_VECTOR` / `VECTOR_DISTANCE` | `VECTOR` + `VEC_FromText` / `VEC_DISTANCE_COSINE`, HNSW `VECTOR INDEX` |
 | Full-text search | tsvector / `plainto_tsquery` | FTS5 | Oracle Text (LIKE/INSTR fallback today) | LIKE/INSTR fallback | `FULLTEXT` + `MATCH … AGAINST` | `FULLTEXT` + `MATCH … AGAINST` |
 | JSON | `jsonb` | JSON text + JSON1 | JSON Duality View | JSON BSON | native `JSON` columns | `LONGTEXT` + `JSON_VALID` CHECK (no `CAST(… AS JSON)`) |
@@ -264,7 +264,7 @@ warns when it is missing.
 |---|---|---|
 | API | `mnemos.api.main:app` via `mnemos serve` | REST service on port 5002 |
 | CLI | `mnemos.cli.main:app` | `serve`, `install`, `worker`, `export`, `import`, `consult`, `health`, `version` |
-| MCP | `mnemos.mcp.stdio`, `mnemos.mcp.http` | 27 tools from `mnemos/mcp/tools/` |
+| MCP | `mnemos.mcp.stdio`, `mnemos.mcp.http` | 45 tools from `mnemos/mcp/tools/` |
 | Distillation worker | `mnemos/workers/distillation.py` | Drains `memory_compression_queue`; runs APOLLO + ARTEMIS contests |
 | Registry sync | `scripts/sync_provider_models.py` | Scheduled provider + Arena/LMArena sync |
 
@@ -450,6 +450,7 @@ belongs to the same memory before ordinary UPDATE/DELETE writes.
 | I13 | Webhook URLs are validated at subscribe time and delivery time, including DNS resolution and metadata-host denial. |
 | I14 | Webhook retry chains have at most one live successor attempt per attempt number and one terminal succeeded row per `(subscription_id, event_type, payload_hash)` chain. |
 | I15 | API keys persisted as `sha256(token)`; tokens never stored plaintext. |
+| I16 | `memory.metadata` may carry the reserved key `origin` — a bounded block validated by `mnemos/domain/memory_origin.validate_origin` (kind, ref, optional title, retrieved_at, content_hash). A malformed `origin` written through the generic `metadata` field is refused with 4xx at the edge, never silently dropped. |
 
 ## 5. Interface Contracts
 
@@ -499,7 +500,29 @@ Rate limiting: SlowAPI, on by default (300/minute); disable with `RATE_LIMIT_ENA
 Body size: default 5 MB, `MAX_BODY_BYTES` override. Chunked-transfer
 aware streaming limiter (not just Content-Length check).
 
-### 5.2 MCP (stdio and HTTP/SSE, 27 tools)
+Semantic search fallback (`POST /v1/memories/search`, `semantic=true`).
+The semantic branch applies a relevance floor (`min_score`; default
+`DEFAULT_SEMANTIC_FLOOR`) and, after the floor, an out-of-distribution
+gate (relative margin + lexical anchor). Either gate can EMPTY a semantic
+result set that the repository returned as candidates. When that happens,
+the SAME request retries the lexical (FTS/ILIKE) path once and serves the
+lexical hits, so an exact rare token (a made-up identifier such as
+`quokka-zebra-4471`) is still found by an exact-token query even though a
+lexical match exists. The retry runs only when the semantic branch actually
+ran (an embedding existed and `semantic_search` did not raise); the
+pre-filtering zero-row retry and the exception fallback each consume the
+one retry, so FTS is never run twice. When the retry serves rows, the
+response carries the additive field `semantic_fallback_served: true` (on
+`MemoryListResponse`) so callers can tell the hits are lexical, not vector;
+the field is `null` on every other path and `semantic_boosted_order` stays
+false on the fallback path. The floor is NOT lowered and the OOD gate is
+NOT disabled by the fallback. If the lexical retry also finds nothing, the
+response is empty — no fabricated hits. Covered by
+`tests/test_search_fts_after_floor_q03.py` (fake, runs everywhere) and
+`tests/persistence/test_search_fts_after_floor_contract.py` (live arm per
+engine whose DSN env var is set).
+
+### 5.2 MCP (stdio and HTTP/SSE, 45 tools)
 
 Entry points: `mnemos.mcp.stdio` and `mnemos.mcp.http`. Both use
 the shared tool registry under `mnemos/mcp/tools/`. Tool manifest:
@@ -510,6 +533,7 @@ the shared tool registry under `mnemos/mcp/tools/`. Tool manifest:
 | `bulk_create_memories`| `POST /v1/memories/bulk` |
 | `get_memory`          | `GET /v1/memories/{id}` |
 | `list_memories`       | `GET /v1/memories` |
+| `read_article`        | `GET /v1/memories?namespace=&meta=` (PINAKES letter by slug) |
 | `search_memories`     | `POST /v1/memories/search` |
 | `update_memory`       | `PATCH /v1/memories/{id}` |
 | `delete_memory`       | `DELETE /v1/memories/{id}` |
@@ -535,7 +559,7 @@ the shared tool registry under `mnemos/mcp/tools/`. Tool manifest:
 The 6 capability-filtered tools above are removed from the registry at
 startup (`_filter_unavailable_tools` in `mnemos/mcp/tools/__init__.py`)
 when their backing extra isn't installed, so a given deployment may
-expose fewer than 25 — check `mnemos/mcp/tools/__init__.py`'s
+expose fewer than 26 — check `mnemos/mcp/tools/__init__.py`'s
 `_TOOL_ORDER` for the canonical full list.
 
 MCP contract-wire regression test: `tests/test_mcp_stdio_wire.py`.
@@ -689,7 +713,7 @@ timestamp)`. Chain-verify endpoint: `GET /v1/consultations/audit/verify`
 ### 8.1 Required runtime
 
 - **Python 3.13+** (`requires-python` in `pyproject.toml`).
-- **A supported database**: PostgreSQL 15+ with `pgvector` on the `server`
+- **A supported database**: PostgreSQL 16 to 19 with `pgvector` (CI runs 16 and 19) on the `server`
   profile, SQLite on `edge` / `dev`, or one of the Oracle / Db2 / MySQL /
   MariaDB backends. Latency target: <5 ms for the worker's dequeue path.
 - **Filesystem**: ~1 KB/row for memory text; ~1.5× row count at
@@ -981,7 +1005,7 @@ Plus non-`MNEMOS_`-prefixed standards: `GPU_PROVIDER_HOST`,
   application visibility after
   `mnemos/db_migrations/migrations_v3_5_rls_group_select_unix_bits.sql`.
 
-### 10.4 Known gaps (as of v7.3.4)
+### 10.4 Known gaps (as of v8.0.0)
 
 - GDPR deletion requests can still hit the documented final-verify race or
   sweep-verifying exhaustion under sustained target writes; see
@@ -1057,8 +1081,8 @@ Raw metrics measured from the checked-out tree unless noted.
 
 Registered MCP tools in `mnemos/mcp/tools/__init__.py`: `search_memories`,
 `update_memory`, `get_memory`, `create_memory`, `delete_memory`,
-`list_memories`, `get_stats`, `kg_create_triple`, `kg_search`, `kg_timeline`,
-`update_triple`, `delete_triple`, `bulk_create_memories`, `log_memory`,
+`list_memories`, `read_article`, `get_stats`, `kg_create_triple`,
+`kg_search`, `kg_timeline`, `update_triple`, `delete_triple`, `bulk_create_memories`, `log_memory`,
 `branch_memory`, `diff_memory_commits`, `checkout_memory`, `recommend_model`,
 `pantheon_list_models`, `pantheon_route_explain`, `graeae_consult`,
 `graeae_get_consultation`, `list_deletions`, `kronos_anomalies`,

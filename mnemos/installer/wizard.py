@@ -37,6 +37,9 @@ class Config:
     create_service: bool = True
     create_new_db: bool = True  # True = create DB, False = use existing
     embedding_dim: int = 768  # vec0/embedding dimension; honors MNEMOS_EMBEDDING_DIM
+    audit_chain: str = ""  # "on" only for a fresh install that wires the env file
+    audit_root_privkey: str = field(default="", repr=False)
+    session_secret: str = field(default="", repr=False)  # set with the audit chain only
 
 
 _PROVIDERS = [

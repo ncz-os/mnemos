@@ -1,0 +1,12 @@
+{
+  "id": "v8-e04-admission-lease-queue-repository-on-mysql",
+  "title": "Admission lease-queue repository on MySQL, MariaDB, Oracle, and Db2",
+  "kind": "port",
+  "status": "open",
+  "area": "engine-parity",
+  "refs": [
+    "V8-E04",
+    "engine-parity"
+  ],
+  "note": "V8 punch list item V8-E04 (engine-parity; engines: mysql, mariadb, oracle, db2). See CROSS-T36."
+}

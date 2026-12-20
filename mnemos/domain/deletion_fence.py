@@ -34,12 +34,11 @@ import logging
 
 from fastapi import HTTPException
 
-
-class DeletionFenceUnavailable(HTTPException):
-    """The scope cannot be validated; callers may retry."""
-
-    def __init__(self):
-        super().__init__(status_code=503, detail="Deletion scope validation unavailable", headers={"Retry-After": "1"})
+#: The canonical exception lives in the persistence layer (the layer that owns
+#: the deletion-fence storage capability) so the storage adapter never imports
+#: ``mnemos.domain``. Re-exported here — same class object — so every existing
+#: caller and test keeps the ``mnemos.domain.deletion_fence`` import path.
+from mnemos.persistence.base import DeletionFenceUnavailable as DeletionFenceUnavailable
 
 
 def _active_deletion_detail(active: dict) -> str:
@@ -53,17 +52,134 @@ def _active_deletion_detail(active: dict) -> str:
     return detail
 
 
+def _row_mapping(row: object) -> dict | None:
+    """Normalise a repository row into the mapping shape the detail builder reads.
+
+    ``None`` when there is no row. An empty mapping is a REAL answer — the
+    repository found a request and returned a row whose fields it could not
+    expose — so it is kept: treating "no fields" as "no request" would turn a
+    found deletion into an accepted write.
+    """
+    if row is None:
+        return None
+    getter = getattr(row, "get", None)
+    if callable(getter):
+        out: dict = {}
+        for key in ("status", "restore_by"):
+            value = getter(key)
+            if value is not None:
+                out[key] = value
+        return out
+    try:
+        return {"status": row["status"], "restore_by": row["restore_by"]}  # type: ignore[index]
+    except Exception:
+        return {}
+
+
+def _fence_repository(backend) -> object | None:
+    """Resolve ``backend.deletion_fence`` without tripping over its contract.
+
+    ``CorePersistence.deletion_fence`` is a property that RAISES
+    ``NotImplementedError`` on a facade that has not wired the repository
+    (the base-class default, so an unwired backend fails loudly instead of
+    silently accepting a write inside a GDPR deletion). A bare
+    ``getattr(backend, "deletion_fence", None)`` does NOT absorb that:
+    ``getattr`` only swallows ``AttributeError``, so the property's
+    ``NotImplementedError`` escapes the lookup itself and the probe dies
+    before the worker fallback can run. Both spellings of "not wired" —
+    attribute absent and attribute raising — resolve to ``None`` here, and
+    so does a facade that advertises the property but yields ``None``.
+    """
+    try:
+        repository = backend.deletion_fence
+    except NotImplementedError:
+        return None
+    except AttributeError:
+        return None
+    return repository or None
+
+
+async def _probe_repository(backend, tx, *, owner_id: str, namespace: str | None):
+    """Probe through the persistence facade on ``tx``.
+
+    Returns ``(answer, wired)`` where ``wired`` is False when the backend has
+    not shipped the repository (the facade property raises
+    ``NotImplementedError`` or is absent). Only that case may fall back; a real
+    failure while probing is reported to the caller so it fails closed rather
+    than being retried on a second path.
+    """
+    repository = _fence_repository(backend)
+    if repository is None:
+        return None, False
+    try:
+        row = await repository.active_for_scope(
+            tx,
+            target_user_id=owner_id,
+            target_namespace=namespace,
+        )
+    except NotImplementedError:
+        return None, False
+    return _row_mapping(row), True
+
+
+async def _probe_scope(
+    backend,
+    *,
+    owner_id: str,
+    namespace: str | None,
+    tx: object | None = None,
+) -> dict | None:
+    """Ask whether ``owner_id``/``namespace`` is inside an active deletion.
+
+    Two paths, one question. With a ``tx`` the probe runs on the caller's own
+    transaction through the ABC (``backend.deletion_fence.active_for_scope``) —
+    the fence and the write it guards are one unit of work, ordered against
+    sweep activation. Without one, the probe reads through
+    a transaction of its own: the ABC on a backend that wires it, otherwise the
+    worker's own probe. The fallback exists so the fence never disappears just
+    because a facade is missing; it is not a retry of a failed probe.
+
+    Fail-closed: when the caller hands us their own transaction the probe
+    MUST come from the repository wired on it. Falling back to a second
+    transaction there would split the unit of work (and break backends that
+    serialise transactions), and returning "no request" because the facade
+    is not wired yet would turn an unwired backend into silently accepted
+    writes. So an unwired facade on a caller ``tx`` raises, and the caller
+    surfaces 503 with ``Retry-After`` rather than accepting the write.
+    """
+    if tx is not None:
+        answer, wired = await _probe_repository(backend, tx, owner_id=owner_id, namespace=namespace)
+        if not wired:
+            raise NotImplementedError("deletion fence repository is not wired on this backend")
+        return answer
+    repository = _fence_repository(backend)
+    if repository is not None:
+        async with backend.transactional() as own_tx:
+            answer, wired = await _probe_repository(backend, own_tx, owner_id=owner_id, namespace=namespace)
+        if wired:
+            return answer
+    from mnemos.persistence.worker_lifecycle import active_deletion_for_scope
+
+    row = await active_deletion_for_scope(backend, target_user_id=owner_id, target_namespace=namespace)
+    return _row_mapping(row)
+
+
 async def assert_no_active_deletion(
     backend,
     *,
     owner_id: str,
     namespace: str | None,
+    tx: object | None = None,
 ) -> None:
-    """Refuse (409) a write onto a (owner_id, namespace) scope mid-deletion."""
-    from mnemos.persistence.worker_lifecycle import active_deletion_for_scope
+    """Refuse (409) a write onto a (owner_id, namespace) scope mid-deletion.
 
+    ``tx`` is optional: pass the transaction the write is about to run in and
+    the probe joins it (no second handle, so it is safe on a backend that
+    serializes transactions). Omit it and the probe reads through its own
+    transaction, which is useful for preflight validation.
+    """
     try:
-        active = await active_deletion_for_scope(backend, target_user_id=owner_id, target_namespace=namespace)
+        active = await _probe_scope(backend, owner_id=owner_id, namespace=namespace, tx=tx)
     except Exception as exc:
         logging.getLogger(__name__).warning("Deletion scope validation unavailable")
         raise DeletionFenceUnavailable() from exc
@@ -76,6 +192,7 @@ async def assert_no_active_deletion_for_scopes(
     scopes: Iterable[tuple[str, str | None]],
     *,
     skip: Iterable[tuple[str, str | None]] = (),
+    tx: object | None = None,
 ) -> None:
     """Probe every DISTINCT target scope of a multi-row write, once each.
 
@@ -87,8 +204,9 @@ async def assert_no_active_deletion_for_scopes(
 
     ``skip`` names scopes the caller is allowed to write to anyway — the root
     tombstone-injection bypass. Sorted before probing so the refusal is
-    deterministic when several scopes are mid-deletion.
+    deterministic when several scopes are mid-deletion. Pass the write
+    transaction to keep the scope checks and the batch write together.
     """
     blocked = set(skip)
     for owner_id, namespace in sorted(set(scopes) - blocked, key=lambda s: (s[0], s[1] or "")):
-        await assert_no_active_deletion(backend, owner_id=owner_id, namespace=namespace)
+        await assert_no_active_deletion(backend, owner_id=owner_id, namespace=namespace, tx=tx)

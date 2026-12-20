@@ -1,0 +1,12 @@
+{
+  "id": "v8-p08-typed-knowledge-graph-edges-cites-supersedes",
+  "title": "Typed knowledge-graph edges (cites, supersedes, part of)",
+  "kind": "feature",
+  "status": "open",
+  "area": "pinakes",
+  "refs": [
+    "V8-P08",
+    "pinakes"
+  ],
+  "note": "V8 punch list item V8-P08 (pinakes; engines: sqlite, postgres, mysql, mariadb, oracle, db2). See PINAKES 2.4."
+}

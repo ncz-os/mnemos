@@ -201,8 +201,14 @@ async def test_default_floor_drops_low_score_tail(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_nonsense_query_returns_empty(monkeypatch):
-    # all nearest neighbours below floor -> empty (rows existed, filtered)
+async def test_floor_emptied_set_falls_back_to_fts_and_flags_it(monkeypatch):
+    # Q03 (2026-12-11): all nearest neighbours below floor -> the floor
+    # empties the semantic set. The request must NOT return nothing: the
+    # same request retries the lexical (FTS) path once and reports that
+    # the served hits are lexical via ``semantic_fallback_served``. (The
+    # pre-fix contract — floor-emptied set returns empty and never tries
+    # FTS — is what this test replaces: a freshly saved record with an
+    # exact rare token was unreachable by an exact-token query.)
     _wire(
         monkeypatch,
         [_row("n1", "x", rank_score=0.59), _row("n2", "y", rank_score=0.67)],  # sims 0.41, 0.33
@@ -211,8 +217,30 @@ async def test_nonsense_query_returns_empty(monkeypatch):
         MemorySearchRequest(query="quantum gardening submarine", semantic=True), user=_alice()
     )
     await asyncio.sleep(0)
+    assert [m.id for m in resp.memories] == ["fts_x"]
+    assert resp.count == 1
+    assert resp.semantic_fallback_served is True
+    # The fallback hits are lexical: they carry no vector score.
+    assert resp.memories[0].score is None
+
+
+@pytest.mark.asyncio
+async def test_floor_emptied_set_with_empty_fts_returns_empty(monkeypatch):
+    # No fabricated hits: when the floor empties the semantic set AND the
+    # lexical retry also finds nothing, the response is empty and the
+    # fallback flag stays unset.
+    backend = _wire(
+        monkeypatch,
+        [_row("n1", "x", rank_score=0.59), _row("n2", "y", rank_score=0.67)],
+    )
+    backend.memories.configure_return("fts_search", [])
+    resp = await memories_handler.search_memories(
+        MemorySearchRequest(query="quantum gardening submarine", semantic=True), user=_alice()
+    )
+    await asyncio.sleep(0)
     assert resp.count == 0
     assert resp.memories == []
+    assert resp.semantic_fallback_served is None
 
 
 @pytest.mark.asyncio
@@ -242,12 +270,18 @@ async def test_custom_floor_respected(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_missing_semantic_score_fails_closed(monkeypatch):
-    # genuine semantic row with NO score column -> treated as below floor
+async def test_missing_semantic_score_falls_back_to_fts(monkeypatch):
+    # A genuine semantic row with NO score column is treated as below the
+    # floor (fail closed for the vector path) — and, per Q03 (2026-12-11),
+    # the emptied set then retries the lexical path in the same request.
+    # The vector row is still never returned with a fabricated score.
     _wire(monkeypatch, [_row("noscore", "x")])
     resp = await memories_handler.search_memories(MemorySearchRequest(query="q", semantic=True), user=_alice())
     await asyncio.sleep(0)
-    assert resp.count == 0
+    assert [m.id for m in resp.memories] == ["fts_x"]
+    assert resp.semantic_fallback_served is True
+    # The lexical hit carries no vector score (fail-closed preserved).
+    assert resp.memories[0].score is None
 
 
 @pytest.mark.asyncio

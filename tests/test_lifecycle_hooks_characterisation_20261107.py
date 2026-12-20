@@ -10,7 +10,7 @@ not what it ought to do:
 - The flag flips **after** the last registration, so a registration that
   raises leaves ``_registered`` false and a retry registers again. Pinned
   because it is the only thing that makes a failed boot recoverable.
-- The exact registry contents are pinned by name: ten worker factories (four
+- The exact registry contents are pinned by name: thirteen worker factories (six
   of them ``honor_worker_enabled=True``), four cleanup hooks, three post-DB
   startup hooks, one auth configurer, one provider-manifest reloader.
 - The ``mcp audit drain`` hook calls ``drain_pending_audit_tasks(timeout=5.0)``
@@ -80,14 +80,43 @@ def test_one_call_registers_every_worker_by_name(registry) -> None:
         "audit_sealer_worker",
         "deletion_request_worker",
         "distillation_worker",
+        "federation journal compaction worker",
         "federation local-embed worker",
         "federation sync worker",
         "hard_deletion_request_worker",
         "morpheus queued runs",
         "persephone archival worker",
+        "pinakes scheduler",
+        "retention_worker",
+        "source intake worker",
         "webhook delivery recovery worker",
         "webhook retry repair worker",
     ]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.asyncio
+async def test_retention_worker_starts_only_when_enabled(registry, monkeypatch, enabled):
+    from unittest.mock import AsyncMock
+
+    from mnemos.core import config
+    from mnemos.workers import retention
+
+    worker = AsyncMock()
+    backend = object()
+    monkeypatch.setattr(config, "retention_enabled", lambda: enabled)
+    monkeypatch.setattr(registry, "get_persistence_backend", lambda: backend)
+    monkeypatch.setattr(retention, "retention_worker", worker)
+    lifecycle_hooks.register_lifespan_hooks()
+    factory, honor_worker_enabled = registry._lifespan_worker_factories["retention_worker"]
+    assert honor_worker_enabled
+    coro = factory(None)
+    if enabled:
+        await coro
+        worker.assert_awaited_once_with(backend)
+    else:
+        assert coro is None
+        worker.assert_not_called()
 
 
 def test_worker_factories_are_the_modules_own_functions(registry) -> None:
@@ -104,9 +133,10 @@ def test_worker_factories_are_the_modules_own_functions(registry) -> None:
     assert factories["webhook delivery recovery worker"] is lifecycle_hooks._webhook_delivery_worker
     assert factories["federation sync worker"] is lifecycle_hooks._federation_sync_worker
     assert factories["federation local-embed worker"] is lifecycle_hooks._federation_local_embed_worker
+    assert factories["federation journal compaction worker"] is lifecycle_hooks._federation_journal_compaction_worker
 
 
-def test_only_four_workers_honor_the_worker_enabled_switch(registry) -> None:
+def test_only_six_workers_honor_the_worker_enabled_switch(registry) -> None:
     lifecycle_hooks.register_lifespan_hooks()
 
     honored = sorted(name for name, (_factory, honor) in registry._lifespan_worker_factories.items() if honor)
@@ -114,7 +144,9 @@ def test_only_four_workers_honor_the_worker_enabled_switch(registry) -> None:
         "audit_sealer_worker",
         "deletion_request_worker",
         "distillation_worker",
+        "federation journal compaction worker",
         "hard_deletion_request_worker",
+        "retention_worker",
     ]
 
 
@@ -156,13 +188,14 @@ def test_federation_consumers_are_not_a_cleanup_hook(registry) -> None:
     assert "federation nats consumers" in registry._post_db_startup_hooks
 
 
-def test_one_call_registers_the_three_post_db_hooks(registry) -> None:
+def test_one_call_registers_the_post_db_hooks(registry) -> None:
     lifecycle_hooks.register_lifespan_hooks()
 
     assert list(registry._post_db_startup_hooks) == [
         "federation nats consumers",
         "webhook nats trigger",
         "PANTHEON routing audit NATS consumer",
+        "export snapshot sweep",
     ]
 
 
@@ -198,7 +231,7 @@ def test_a_second_call_does_not_duplicate_cleanup_hooks(registry) -> None:
     lifecycle_hooks.register_lifespan_hooks()
 
     assert len(registry._lifespan_cleanup_hooks) == 4
-    assert len(registry._post_db_startup_hooks) == 3
+    assert len(registry._post_db_startup_hooks) == 4
 
 
 def test_the_flag_flips_only_after_every_registration_succeeds(registry, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -235,7 +268,7 @@ def test_a_failed_registration_can_be_retried(registry, monkeypatch: pytest.Monk
     lifecycle_hooks.register_lifespan_hooks()
 
     assert lifecycle_hooks._registered is True
-    assert len(registry._lifespan_worker_factories) == 10
+    assert len(registry._lifespan_worker_factories) == 14
 
 
 def _install_audit_drain(monkeypatch: pytest.MonkeyPatch, drained: int) -> dict:

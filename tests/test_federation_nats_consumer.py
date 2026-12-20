@@ -590,3 +590,32 @@ async def test_ack_error_escapes_for_reconnect(monkeypatch):
 
     with pytest.raises(ConnectionResetError):
         await consumer._consume_subscription(pool, _peer(), sub)
+
+
+async def test_cancel_partial_subscriptions(monkeypatch):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    peer = replace(_peer(), subjects=("first", "second"))
+    sub = AsyncMock()
+    monkeypatch.setattr(consumer, "_subscribe", AsyncMock(side_effect=[sub, asyncio.CancelledError()]))
+    with pytest.raises(asyncio.CancelledError):
+        await consumer.consumer_loop(None, peer, connect=AsyncMock(return_value=object()))
+    sub.unsubscribe.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize("webhook", [False, True])
+async def test_subsecond_retry_ceiling(webhook):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mnemos.webhooks import nats_trigger
+
+    connect = AsyncMock(side_effect=asyncio.CancelledError)
+    with pytest.raises(asyncio.CancelledError):
+        if webhook:
+            settings = SimpleNamespace(nats=SimpleNamespace(url="test"))
+            await nats_trigger.consumer_loop(None, settings=settings, retry_seconds=0.5, connect=connect)
+        else:
+            await consumer.consumer_loop(None, _peer(), retry_seconds=0.5, connect=connect)
+    connect.assert_awaited_once()

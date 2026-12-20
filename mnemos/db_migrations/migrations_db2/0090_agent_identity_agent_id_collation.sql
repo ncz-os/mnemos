@@ -1,0 +1,21 @@
+-- 0090: Agent identity — agent_id ordering. Db2 needs no change.
+--
+-- PostgreSQL needed an explicit COLLATE "C" on ``agent_identities.agent_id``
+-- (migrations/0090_agent_identity_agent_id_collation.sql) because a TEXT
+-- column there compares under the database collation, which a server created
+-- with a linguistic locale turns into locale order.
+--
+-- Db2 LUW chooses its collating sequence once, at CREATE DATABASE time, and
+-- applies it to every character comparison in the database; it has no
+-- per-column COLLATE clause, and only FOR BIT DATA columns bypass the
+-- database collation. A default Unicode database is created with the
+-- IDENTITY collation, which compares byte for byte — the code-point order the
+-- contract pins — and the agent-identity tables declare no collation
+-- attribute, so they inherit it. Converting ``agent_id`` to FOR BIT DATA to
+-- force byte order would change the stored type, every predicate that binds
+-- it and the driver's row values, for no gain under IDENTITY. Nothing is
+-- altered and nothing is dropped.
+--
+-- This file exists because the migration-parity gate requires the same
+-- basename under ``migrations/`` and ``migrations_oracle/``; it carries no
+-- executable statement on purpose.

@@ -18,7 +18,7 @@ from fastapi import HTTPException
 
 from mnemos.api.dependencies import UserContext
 from mnemos.core.secret_detection import VAULT_NAMESPACE
-from mnemos.core.security import is_root
+from mnemos.core.security import is_root, should_frame_data
 from mnemos.persistence.visibility import VisibilityFilter, VisibilityScope
 
 logger = logging.getLogger(__name__)
@@ -97,19 +97,7 @@ def _redacted_for_webhook(content: str, metadata) -> str:
 
 
 def _should_frame_data(user, *, operational: bool = False) -> bool:
-    """Whether to apply untrusted-data framing + injection quarantine.
-
-    Prompt-injection defense (release-gate 2026-06-13). Retrieved memories
-    are framed as untrusted reference DATA and AI-targeting injection
-    meta-instructions are quarantined on EVERY read path by default, so a
-    malicious stored memory cannot steer a consuming agent. The ONLY way to
-    get verbatim, unframed content is the explicit operational opt-in --
-    and, like ``include_secrets``, that opt-in is root-only. A non-root
-    caller is ALWAYS framed regardless of the flag.
-    """
-    if not is_root(user):
-        return True
-    return not bool(operational)
+    return should_frame_data(caller_is_root=is_root(user), operational=operational)
 
 
 def _read_visibility_for(user: UserContext, *, namespace: str) -> VisibilityFilter:

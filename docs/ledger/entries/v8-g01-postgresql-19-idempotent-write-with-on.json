@@ -1,0 +1,12 @@
+{
+  "id": "v8-g01-postgresql-19-idempotent-write-with-on",
+  "title": "PostgreSQL 19: idempotent write with ON CONFLICT DO SELECT",
+  "kind": "port",
+  "status": "open",
+  "area": "postgresql-19",
+  "refs": [
+    "V8-G01",
+    "postgresql-19"
+  ],
+  "note": "V8 punch list item V8-G01 (postgresql-19; engines: postgres)."
+}

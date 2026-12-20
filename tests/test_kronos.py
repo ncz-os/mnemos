@@ -200,6 +200,40 @@ def _day_start() -> datetime:
     return _as_frozen(pinned.replace(hour=0, minute=0, second=0, microsecond=0))
 
 
+def _seed_recall_rows(backend, rows) -> None:
+    """Insert ``(memory_id, recalled_at, recall_count)`` rows into a SQLite backend.
+
+    Runs synchronously inside a ``TestClient`` block, whose own event loop
+    owns the backend's single connection, so the seeding must not start a
+    second loop. ``asyncio.run`` here would trip "already running".
+    """
+    import asyncio
+
+    async def _write() -> None:
+        async with backend.transactional() as tx:
+            for memory_id, recalled_at, count in rows:
+                await tx.conn.execute(
+                    "INSERT INTO memories (id, content, namespace, created, updated, "
+                    "last_recalled_at, recall_count) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        memory_id,
+                        f"content for {memory_id}",
+                        "default",
+                        recalled_at.isoformat(),
+                        recalled_at.isoformat(),
+                        recalled_at.isoformat(),
+                        count,
+                    ),
+                )
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(_write())
+        return
+    loop.run_until_complete(_write())
+
+
 def _isolate_bind_guard_env(monkeypatch) -> None:
     """Give the TestClient-based tests a known bind-guard precondition.
 
@@ -713,12 +747,19 @@ def test_kronos_routes_enabled_return_expected_json_shape(monkeypatch, tmp_path)
     _reset_settings_for_tests()
     app.dependency_overrides[get_current_user] = lambda: _root()
     try:
+        # KRONOS reads the recall series through the backend ABC now, not a
+        # Postgres pool: a stubbed pool would no longer be consulted. Seed a
+        # real SQLite series instead -- one memory at a steady 100/day for the
+        # baseline week, then 500 on the last complete day.
+        # Every row sits at 12:00 UTC of a complete day: seven baseline days
+        # and the last complete day (yesterday), so no row lands in today.
+        yesterday = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(days=1)
+        rows = [(f"mem-base-{offset}", yesterday - timedelta(days=offset), 100) for offset in range(1, 8)]
+        rows.append(("mem_spike", yesterday, 500))
         with TestClient(app) as client:
-            monkeypatch.setattr(
-                lc,
-                "_pool",
-                _Pool(daily_rows=_stable_daily_rows("mem_spike", 100, 500)),
-            )
+            # The backend is built during the lifespan; read it only once
+            # startup has populated it.
+            _seed_recall_rows(lc._persistence_backend, rows)
             response = client.get("/admin/kronos/anomalies", params={"namespace": "default"})
     finally:
         app.dependency_overrides.pop(get_current_user, None)
@@ -730,8 +771,10 @@ def test_kronos_routes_enabled_return_expected_json_shape(monkeypatch, tmp_path)
     data = response.json()
     assert data["namespace"] == "default"
     assert data["count"] == 1
+    assert data["anomalies"][0]["memory_id"] == "mem_spike"
     assert data["anomalies"][0]["anomaly_type"] == "spike"
     assert data["anomalies"][0]["observed_count"] == 500
+    assert data["truncated"] is False
 
 
 @pytest.mark.asyncio
@@ -751,4 +794,79 @@ async def test_mcp_kronos_anomalies_cross_namespace_non_root_is_empty(monkeypatc
         monkeypatch.delenv("MNEMOS_KRONOS_ENABLED", raising=False)
         _reset_settings_for_tests()
 
-    assert result == {"success": True, "namespace": "other-ns", "count": 0, "anomalies": []}
+    # The tools now always carry ``truncated`` (the series may have been
+    # capped) and ``source`` (which table would have fed the read); this
+    # cross-namespace short-circuit never reads a series, so ``source`` names
+    # the primary recall-event log, the read every served engine prefers.
+    assert result == {
+        "success": True,
+        "namespace": "other-ns",
+        "count": 0,
+        "anomalies": [],
+        "truncated": False,
+        "source": "events",
+    }
+
+
+def test_bucket_observations_hourly_is_anchored_on_the_passed_now():
+    """With an explicit ``now`` the window never drifts with the clock."""
+    from mnemos.domain.kronos.scoring import bucket_observations_hourly
+
+    now = datetime(2026, 1, 1, 12, 30, tzinfo=timezone.utc)
+    observations = [
+        (now, 3),  # the hour in progress -> newest slot
+        (now - timedelta(hours=1), 5),  # the previous hour
+        (now - timedelta(hours=10), 7),  # out of a 3-hour window
+        (now - timedelta(hours=2, minutes=5), 2),  # two whole hours back
+    ]
+
+    buckets = bucket_observations_hourly(observations, window_hours=3, now=now)
+
+    np.testing.assert_array_equal(buckets, np.asarray([2.0, 5.0, 3.0]))
+
+
+def test_bucket_observations_hourly_rejects_a_non_positive_window():
+    from mnemos.domain.kronos.scoring import bucket_observations_hourly
+
+    with pytest.raises(ValueError):
+        bucket_observations_hourly([], window_hours=0)
+
+
+def test_anomalies_on_a_flat_zero_baseline_do_not_report_a_drop():
+    """A baseline that was silent and stays silent is not a drop; a rise off
+    silence is the only thing that can be flagged (a spike)."""
+    from mnemos.domain.kronos.series import detect_recall_anomaly_series
+    from mnemos.persistence.kronos_repository import RecallObservation, RecallSeries
+
+    now = datetime(2026, 1, 8, 12, tzinfo=timezone.utc)
+    last_complete_day = (now - timedelta(days=1)).replace(hour=12)
+
+    def _series(current_count: int) -> RecallSeries:
+        rows = [
+            RecallObservation(
+                memory_id="quiet",
+                recalled_at=last_complete_day - timedelta(days=offset),
+                recall_count=0,
+            )
+            for offset in range(7, 0, -1)
+        ]
+        # A zero-count observation is dropped by the repository decoder, so
+        # the baseline is simply absent: every baseline day is a hard zero.
+        if current_count:
+            rows.append(RecallObservation(memory_id="quiet", recalled_at=last_complete_day, recall_count=current_count))
+        return RecallSeries(
+            namespace="root",
+            since=now - timedelta(days=7),
+            until=now,
+            limit=10_000,
+            truncated=False,
+            source="counters",
+            rows=rows,
+        )
+
+    quiet = detect_recall_anomaly_series(_series(0), namespace="root", now=now)
+    spike = detect_recall_anomaly_series(_series(9), namespace="root", now=now)
+
+    assert quiet.anomalies == []
+    assert [a.anomaly_type for a in spike.anomalies] == ["spike"]
+    assert spike.anomalies[0].observed_count == 9

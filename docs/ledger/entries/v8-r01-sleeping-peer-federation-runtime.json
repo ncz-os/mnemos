@@ -1,0 +1,12 @@
+{
+  "id": "v8-r01-sleeping-peer-federation-runtime",
+  "title": "Sleeping-peer federation runtime",
+  "kind": "feature",
+  "status": "merged",
+  "area": "platform",
+  "refs": [
+    "V8-R01",
+    "platform"
+  ],
+  "note": "V8 punch list item V8-R01 (platform; engines: sqlite, postgres, mysql, mariadb, oracle, db2). Claim-by-claim audit of docs/federation-sleeping-peers.md found every runtime claim implemented and tested: unreachable classification (builtins, errno, reason text, and httpx transport types), bounded backoff with restart-safe durable streak, sync-log auditability for unreachable passes, success clearing the reachability sample, read-side guard at library level, and the power_managed API/flag. Nothing is missing."
+}

@@ -1,0 +1,12 @@
+{
+  "id": "v8-p05-evaluation-harness-raw-versus-compiled-retrieval",
+  "title": "Evaluation harness: raw versus compiled retrieval",
+  "kind": "docs",
+  "status": "open",
+  "area": "pinakes",
+  "refs": [
+    "V8-P05",
+    "pinakes"
+  ],
+  "note": "V8 punch list item V8-P05 (pinakes; engines: sqlite, postgres, mysql, mariadb, oracle, db2)."
+}

@@ -315,7 +315,10 @@ def test_archive_snapshot_fetches_embedding_field():
     from pathlib import Path
 
     repo_root = Path(__file__).resolve().parents[1]
-    source = (repo_root / "mnemos" / "domain" / "admin_lifecycle_repo.py").read_text()
+    # Relocated 2026-11-21 (V8 CROSS-T10): the storage body moved from
+    # ``mnemos.domain`` to ``mnemos.persistence.admin_lifecycle``; the
+    # domain module is now a compatibility re-export.
+    source = (repo_root / "mnemos" / "persistence" / "admin_lifecycle.py").read_text()
     tree = _ast.parse(source)
 
     found_method = False
@@ -323,13 +326,17 @@ def test_archive_snapshot_fetches_embedding_field():
         if isinstance(node, _ast.AsyncFunctionDef) and node.name == "fetch_memory_archive_snapshot":
             found_method = True
             sql_text = _ast.unparse(node)
-            # Both branches (sqlite portable + asyncpg) must include
-            # the embedding column in their SELECT lists.
-            assert sql_text.count("embedding") >= 2, (
+            # One dialect-neutral statement now serves every engine (the
+            # adapter renders placeholders per dialect), so the embedding
+            # column must appear once in that single SELECT list rather than
+            # once per branch. Reason for the change from ``>= 2``: the old
+            # count encoded the two-branch (portable-sqlite + asyncpg) shape
+            # that the unified ``_Ops`` adapter replaced; the F16 intent —
+            # the embedding column is actually selected — is unchanged.
+            assert sql_text.count("embedding") >= 1, (
                 "fetch_memory_archive_snapshot must SELECT `embedding` from "
-                "memories on BOTH the portable-sqlite and asyncpg branches "
-                "(F16 fix: archive audit chain entry now hashes the real "
-                "embedding instead of hardcoded None)"
+                "memories (F16 fix: archive audit chain entry now hashes the "
+                "real embedding instead of hardcoded None)"
             )
             # And the column must be the 5th SELECT-list element.
             assert "content, category, subcategory, metadata, embedding" in sql_text, sql_text
@@ -1564,3 +1571,41 @@ def test_signed_at_timezone_conversion_failure_keeps_original():
 
     value = BadTimezone(2026, 1, 1, tzinfo=timezone.utc)
     assert value.isoformat() in _signed_at_candidates(value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["on", "required"])
+async def test_write_configured_audit_entry_refuses_an_agent_write_it_cannot_attest(sqlite_backend, monkeypatch, mode):
+    """An agent write whose access fields cannot be established is refused in
+    every audit mode, including best-effort `on`; a write with no actor is not."""
+    from mnemos.audit.route_helper import AuditActorUnattestableError, write_configured_audit_entry
+    from mnemos.core import config
+
+    monkeypatch.setenv("MNEMOS_AUDIT_CHAIN", mode)
+    monkeypatch.setattr(
+        config,
+        "get_settings",
+        lambda: SimpleNamespace(server=SimpleNamespace(session_secret="x" * 32)),
+    )
+    snapshot = {"content": "x", "category": "facts", "subcategory": None, "metadata": None, "embedding": None}
+
+    async with sqlite_backend.transactional() as tx:
+        with pytest.raises(AuditActorUnattestableError):
+            await write_configured_audit_entry(
+                sqlite_backend,
+                tx,
+                op="create",
+                memory_id_str="mem_cfg_unattestable",
+                snapshot=snapshot,
+                writer_id="alice",
+                actor="agent-01",
+            )
+        # No actor: the content-only fallback still applies and nothing raises.
+        await write_configured_audit_entry(
+            sqlite_backend,
+            tx,
+            op="create",
+            memory_id_str="mem_cfg_no_actor",
+            snapshot=snapshot,
+            writer_id="alice",
+        )

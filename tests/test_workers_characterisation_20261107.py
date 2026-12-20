@@ -108,6 +108,11 @@ def _abc_claim(delivery_id: str = "11111111-1111-1111-1111-111111111111"):
         delivery=delivery,
         lease_expires_at="lease-expiry",
         claim_db_now="db-now",
+        url=delivery.url,
+        secret=delivery.secret,
+        subscription_revoked=delivery.revoked,
+        owner_id=delivery.owner_id,
+        namespace=delivery.namespace,
     )
 
 

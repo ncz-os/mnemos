@@ -46,8 +46,10 @@ def test_an_exception_without_args_is_not_a_violation():
     assert _is_unique_violation(Exception()) is False
 
 
-def test_matching_is_case_sensitive():
-    assert _is_unique_violation(Exception("ora-00001")) is False
+def test_matching_is_case_sensitive_except_the_leading_oracle_code():
+    # The shared predicate also reads a message that starts with the Oracle code, in any case.
+    assert _is_unique_violation(Exception("ora-00001")) is True
+    assert _is_unique_violation(Exception("see ora-00001")) is False
     assert _is_unique_violation(Exception("sqlstate=23505")) is False
 
 

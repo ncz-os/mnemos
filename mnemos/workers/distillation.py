@@ -147,7 +147,7 @@ class MemoryDistillationWorker:
         """
         # Lazy import keeps the worker module free of a hard
         # dependency on the lifecycle wrap during test bootstrap.
-        from mnemos.core.pool import wrap_pool_with_timeout
+        from mnemos.persistence.pool import wrap_pool_with_timeout
 
         database = get_settings().database
         dsn = (getattr(database, "dsn", "") or getattr(database, "url", "")).strip()
@@ -310,7 +310,7 @@ class MemoryDistillationWorker:
         of round-28 caught that swallowing here masked acquire
         timeouts and kept a broken pool alive indefinitely.
         """
-        from mnemos.core.pool import is_infrastructure_error
+        from mnemos.persistence.pool import is_infrastructure_error
 
         if not self._contest_engines:
             return
@@ -378,7 +378,7 @@ class MemoryDistillationWorker:
         so every backend (including Db2, which inherits
         ``OracleCompressionQueueRepository``) reports identically.
         """
-        from mnemos.core.pool import is_infrastructure_error
+        from mnemos.persistence.pool import is_infrastructure_error
 
         try:
             stats: dict[str, int] | None = None

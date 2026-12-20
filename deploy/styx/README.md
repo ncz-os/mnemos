@@ -1,140 +1,106 @@
-# STYX — off-fleet MNEMOS backup deployment
+# STYX — per-host encrypted backup of MNEMOS data
 
-STYX exports a host's MNEMOS data, encrypts it to an `age` recipient, uploads
-it to Cloudflare R2, rclone, or Google Drive, verifies the bytes that landed,
-and prunes old artifacts on a grandfather-father-son schedule. See
-[`docs/STYX.md`](../../docs/STYX.md) for destination-specific setup.
+STYX backs up one host's MNEMOS data. On its schedule it exports the host's
+own store, encrypts the export to an `age` recipient, uploads it to a
+configured destination, reads the uploaded object back to confirm size and
+digest, and prunes older artifacts on a grandfather-father-son schedule.
 
-## Why it is shaped this way
+See [`docs/STYX.md`](../../docs/STYX.md) for the full guide: install, the age
+keypair, destination setup, source modes, the systemd units, verification,
+restore, and alerting. This file covers the short version and the details that
+apply only when deploying from this directory.
 
-**Per-host, not a central puller.** Every MNEMOS host backs up its own data
-on its own timer. A central puller would need reachability and credentials to
-every instance — and it is structurally the same thing as the NFS backup job
-on this fleet that reported success while writing nothing for five weeks: one
-process, one schedule, one place for a silent failure to hide. Independent
-per-host runs fail visibly and separately.
+## Shape of a run
 
-When an instance is down at backup time the result is a **missing** backup
-that shows up as a failed unit, not a **stale** one that a puller quietly
-reported as fine. Missing-and-alerted beats present-and-wrong.
+1. Export — the host's own store, vault namespace included.
+2. Archive — tar+gzip of the bundle.
+3. Encrypt — `age` to the public recipient; the artifact is checked for the
+   age header before it can be uploaded.
+4. Upload — Google Drive (service account), Cloudflare R2, or an `rclone`
+   remote.
+5. Verify — re-read the uploaded object; its size and digest must match what
+   was sent.
+6. Prune — only after step 5 passes.
 
-**Complete, therefore encrypted.** A backup that omits the operator's own
-credentials is not a backup, so STYX exports with the vault namespace
-included. That means the bundle holds live secrets before it reaches Drive,
-and client-side encryption stops being optional.
+A run exits non-zero if any step fails and prunes nothing in that case. The
+previous backup set is left untouched.
 
-**Asymmetric, private half off the fleet.** The disaster STYX exists for is
-total fleet loss. A symmetric key would have to live on the fleet to encrypt
-and would burn with it, leaving Drive full of undecryptable noise on exactly
-the day it mattered. STYX only ever holds the **public** recipient; the
-identity that can decrypt is generated once by the operator and never touches
-a fleet host. STYX refuses to start if it is handed a private identity.
+## Keypair
 
-**Whole-bundle, not just the vault.** Encrypting only the vault namespace
-would leave ~94% browsable without the key, which is a real convenience — but
-it depends on having perfectly enumerated where secrets can land. That
-enumeration was wrong once already (secrets are auto-vaulted *on ingest*, and
-`verbatim_content` shipped a plaintext credential that the concept layer
-never emits). One encryption boundary cannot be got wrong by
-misclassification. Backups are for emergencies, not browsing.
-
-## One-time key ceremony
-
-Run this **off the fleet** — your laptop, ideally air-gapped. Never on a host
-STYX runs on.
+Generate the age keypair on a machine that is not a MNEMOS host and keep the
+private identity there:
 
 ```bash
 python -m mnemos.tools.styx keygen
 ```
 
-It prints two things:
+Set the public `age1...` recipient as `MNEMOS_STYX_AGE_RECIPIENT`. The
+service refuses to start if that variable holds a private
+`AGE-SECRET-KEY-1...` identity.
 
-- **`AGE-SECRET-KEY-1...`** — the private identity. The *only* thing that can
-  ever decrypt a STYX backup. Store it in at least two physically separate
-  places the fleet cannot reach (a password manager entry plus a paper or
-  metal copy in a safe). If you lose it, every backup in Drive is noise.
-- **`age1...`** — the public recipient. Safe to commit, safe to deploy
-  everywhere. This is what goes in `styx.env`.
+## Configuration
 
-Test the round trip **before** trusting it:
+`styx.env.example` lists every setting with a comment. Copy it to
+`/etc/mnemos/styx.env`, keep it readable by the service user only, and fill
+in the destination block you chose.
 
-```bash
-echo canary | age -e -r age1YOUR_RECIPIENT | age -d -i identity.txt
-```
-
-If that does not print `canary`, stop and fix it now — not during a restore.
-
-## Destination setup
-
-Choose `r2`, `rclone`, or `gdrive-service-account` and follow the exact setup
-in [`docs/STYX.md`](../../docs/STYX.md). The enterprise container includes a
-pinned rclone binary; bare-metal installs must provide the system binary when
-the rclone destination is selected.
-
-## Install on a host
+## Install
 
 ```bash
 install -m 0640 -o root -g mnemos styx.env.example /etc/mnemos/styx.env
-$EDITOR /etc/mnemos/styx.env          # folder id, recipient, source mode
-install -m 0644 mnemos-styx.service mnemos-styx.timer /etc/systemd/system/
+$EDITOR /etc/mnemos/styx.env
+install -m 0644 mnemos-styx.service mnemos-styx.timer \
+                mnemos-styx-alert@.service /etc/systemd/system/
 systemctl daemon-reload
 
-# Prove the pipeline works before arming the timer. Exports and encrypts,
-# uploads nothing.
-MNEMOS_STYX_DRY_RUN=1 /opt/mnemos/venv/bin/python -m mnemos.tools.styx backup
+# Prove the pipeline before arming the timer: exports and encrypts, uploads
+# nothing.
+(set -a; . /etc/mnemos/styx.env; MNEMOS_STYX_DRY_RUN=1 /opt/mnemos/venv/bin/python -m mnemos.tools.styx backup)
 
 systemctl enable --now mnemos-styx.timer
 systemctl list-timers mnemos-styx.timer
 ```
 
-## Restore
+The timer runs at 02:40 with `Persistent=true` and `RandomizedDelaySec=600`.
+The service runs as `User=mnemos`, keeps its work directory under `/run`, and
+writes its receipts to `/var/lib/styx`.
 
-A STYX artifact is an ordinary `age` file wrapping a gzipped tar. Decrypt and
-extract it first:
+The `rclone` binary is only needed when the destination is `rclone`; install
+it from your distribution package or from <https://rclone.org/install/>.
+
+## Verify
 
 ```bash
-age -d -i identity.txt mnemos-pythia-20260917T024000Z.mif.tar.gz.age \
-  | tar xzf - -C ./restored
+python -m mnemos.tools.styx verify
+```
 
+It prints what the destination holds for this host and which artifacts
+retention would keep or prune. It changes nothing.
+
+## Restore
+
+Create the destination with mode 700 so the decrypted tree is private,
+then decrypt and extract:
+
+```bash
+install -d -m 700 restored
+age -d -i identity.txt mnemos-example-host-2026-12-01T020000.mif.tar.gz.age | tar xzf - -C ./restored
 find restored -maxdepth 2 -type f
 ```
 
-For `MNEMOS_STYX_SOURCE_MODE=backend`, the archive contains a MIF bundle:
+A restore can contain vault data, so the destination directory must not be
+world-readable.
 
-```python
-from mnemos.portability import charon
-await charon.import_bundle_to_backend(backend, "./restored", redact_vault=False)
-```
+- `MNEMOS_STYX_SOURCE_MODE=backend` — the archive holds a MIF bundle.
+  `mif-manifest.json` records `vault_included` and `vault_redacted`, so you
+  can confirm the vault is present before relying on it. Import with
+  `mnemos.portability.charon.import_bundle_to_backend(backend, "./restored")`.
+- `MNEMOS_STYX_SOURCE_MODE=http` — the archive holds `export.mpf.json`.
+  Import it with `python -m mnemos.tools.memory_import json`
+  (`docs/RESTORE-DRILL.md` walks through the full procedure).
 
-`mif-manifest.json` records `vault_included` and `vault_redacted`, so you can
-tell a complete backup from one that dropped the vault before you rely on it.
+## Alerting
 
-For `MNEMOS_STYX_SOURCE_MODE=http`, the archive contains `export.mpf.json`.
-Restore it with:
-
-```bash
-python -m mnemos.tools.memory_import json \
-  --file ./restored/export.mpf.json --preserve-metadata \
-  --endpoint http://target:5002 --api-key "$MNEMOS_API_TOKEN"
-```
-
-## What makes a run "successful"
-
-STYX exits 0 only when **all** of these passed:
-
-1. the export produced at least `MNEMOS_STYX_MIN_RECORDS` records;
-2. the archive is non-empty;
-3. the encrypted artifact starts with the `age` header — proof we are not
-   about to upload the plaintext bundle full of live credentials;
-4. the artifact is at least `MNEMOS_STYX_MIN_BYTES`;
-5. Drive, re-read after upload, reports a **non-zero** size that **matches**
-   what was sent, and an `md5Checksum` that **matches** the local digest.
-
-Pruning happens only after all of that. A failed run leaves the previous
-backup set completely untouched, and every run — pass or fail — writes
-`styx-last-run.json` into the work directory.
-
-Raise `MNEMOS_STYX_MIN_RECORDS` on the authoritative instance to something
-near its real record count. An export that suddenly returns 12 records
-instead of 18,000 is a broken export, not a small one, and only that floor
-will catch it.
+`mnemos-styx-alert@.service` is fired by `OnFailure=` on the service and
+writes one line to the system log. Point it at the alerting the host already
+uses before you rely on the timer unattended.

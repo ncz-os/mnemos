@@ -4,9 +4,13 @@ import threading
 import pytest
 
 import logging
+import os
 import time
+import uuid
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import mnemos.core.resilience as res
 from mnemos.core.resilience import (
     InProcessCircuitBreakerPool,
     InProcessConcurrencyLimiterPool,
@@ -339,21 +343,171 @@ def test_factory_returns_nats_backends_when_nats_configured():
     settings = _settings()
     settings.nats = SimpleNamespace(url="nats://localhost:4222", token=None)
 
-    assert isinstance(make_circuit_breaker_pool(settings, nats_kv=kv), NatsCircuitBreakerPool)
-    assert isinstance(make_rate_limiter_pool(settings, nats_kv=kv), NatsRateLimiterPool)
-    assert isinstance(make_concurrency_limiter(settings, nats_kv=kv), NatsConcurrencyLimiterPool)
+    for factory, expected in (
+        (make_circuit_breaker_pool, NatsCircuitBreakerPool),
+        (make_rate_limiter_pool, NatsRateLimiterPool),
+        (make_concurrency_limiter, NatsConcurrencyLimiterPool),
+    ):
+        pool = factory(settings, nats_kv=kv)
+        try:
+            assert isinstance(pool, expected)
+        finally:
+            pool.close()
 
 
-def test_factory_prefers_fail_closed_redis_when_redis_and_nats_are_configured():
+def test_factory_prefers_fail_closed_redis_when_redis_and_nats_are_configured(monkeypatch):
     settings = _settings("redis://limits:6379/1")
     settings.nats = SimpleNamespace(url="nats://localhost:4222", token=None)
+    monkeypatch.setattr(res._RedisPoolBase, "_connect", AsyncMock(return_value=_FakeAsyncRedis()))
 
-    assert isinstance(make_circuit_breaker_pool(settings), RedisCircuitBreakerPool)
-    assert isinstance(make_rate_limiter_pool(settings), RedisRateLimiterPool)
-    assert isinstance(make_concurrency_limiter(settings), RedisConcurrencyLimiterPool)
+    for factory, expected in (
+        (make_circuit_breaker_pool, RedisCircuitBreakerPool),
+        (make_rate_limiter_pool, RedisRateLimiterPool),
+        (make_concurrency_limiter, RedisConcurrencyLimiterPool),
+    ):
+        pool = factory(settings)
+        try:
+            assert isinstance(pool, expected)
+            assert not pool._allow_fallback
+        finally:
+            pool.close()
 
 
-def test_redis_resilience_state_is_shared_and_atomic():
+@pytest.mark.parametrize("backend", ["redis", "nats"])
+@pytest.mark.asyncio
+async def test_explicit_release_preserves_reservation(backend):
+    limits = {"p": 2}
+    if backend == "redis":
+        pool = RedisConcurrencyLimiterPool("redis://unused", "test:", overrides=limits, redis_client=_FakeAsyncRedis())
+    else:
+        pool = NatsConcurrencyLimiterPool(None, overrides=limits, settings=_settings())
+    try:
+        assert await pool.acquire("p")
+        explicit = pool._tokens["p"][0]
+        async with pool.reserve("p") as acquired:
+            assert acquired
+            assert pool.status()["p"]["in_flight"] == 2
+            await pool.release("p")
+            assert pool.status()["p"]["in_flight"] == 1
+            assert explicit not in pool._tokens["p"]
+        assert pool.status()["p"]["in_flight"] == 0
+    finally:
+        pool.close()
+
+
+@pytest.mark.parametrize("backend", ["redis", "nats"])
+@pytest.mark.asyncio
+async def test_rate_status_counts_recent_admissions(backend, monkeypatch):
+    now = 120
+    monkeypatch.setattr(res, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+    if backend == "redis":
+        pool = RedisRateLimiterPool("redis://unused", "test:", overrides={"p": 1}, redis_client=_FakeAsyncRedis())
+    else:
+        pool = NatsRateLimiterPool(_FakeNatsKv(), overrides={"p": 1})
+    try:
+        assert await pool.acquire("p")
+        assert not await pool.acquire("p")
+        assert pool.status() == {"p": 1}
+        now += 60
+        assert pool.status() == {"p": 0}
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_redis_waiter_cancellation_preserves_initialization(monkeypatch):
+    gate = asyncio.Event()
+
+    async def connect(self):
+        await gate.wait()
+        return _FakeAsyncRedis()
+
+    monkeypatch.setattr(res._RedisPoolBase, "_connect", connect)
+    pool = RedisRateLimiterPool("redis://unused", "test:")
+    try:
+        task = asyncio.create_task(pool.acquire("p"))
+        await asyncio.sleep(0)
+        await asyncio.wrap_future(pool._loop.submit(asyncio.sleep(0)))
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        pool._loop._loop.call_soon_threadsafe(gate.set)
+        assert await asyncio.wait_for(pool.acquire("p"), 2)
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_redis_initialization_retry(monkeypatch):
+    now = 0
+    monkeypatch.setattr(res, "time", SimpleNamespace(time=time.time, monotonic=lambda: now))
+    connect = AsyncMock(side_effect=[OSError(), _FakeAsyncRedis()])
+    monkeypatch.setattr(res._RedisPoolBase, "_connect", connect)
+    pool = RedisRateLimiterPool("redis://unused", "test:")
+    try:
+        assert not await pool.acquire("p")
+        assert not await pool.acquire("p")
+        assert connect.await_count == 1
+        now += 10
+        assert all(await asyncio.gather(*(pool.acquire("p") for _ in range(4))))
+        assert connect.await_count == 2
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_redis_closes_client_on_ping_failure(monkeypatch):
+    redis = pytest.importorskip("redis.asyncio")
+    client = _FakeAsyncRedis()
+    client.ping = AsyncMock(side_effect=OSError())
+    monkeypatch.setattr(redis, "from_url", lambda *args, **kwargs: client)
+    pool = RedisRateLimiterPool("redis://unused", "test:")
+    try:
+        assert not await pool.acquire("p")
+        assert client.closed
+    finally:
+        pool.close()
+
+
+@pytest.mark.parametrize("failure", [None, OSError()])
+@pytest.mark.asyncio
+async def test_nats_rate_initialization_retry(monkeypatch, failure):
+    now = 0
+    monkeypatch.setattr(res, "time", SimpleNamespace(time=time.time, monotonic=lambda: now))
+    kv = _FakeNatsKv()
+    connect = AsyncMock(side_effect=[failure, kv])
+    monkeypatch.setattr(res.NatsRateLimiter, "_connect_jetstream", connect)
+    pool = NatsRateLimiterPool(None, "test:", overrides={"p": 1})
+    try:
+        assert await pool.acquire("p")
+        assert not await pool.acquire("p")
+        assert connect.await_count == 1
+        now += 10
+        assert await pool.acquire("p")
+        assert "test:p" in kv._values
+        assert connect.await_count == 2
+    finally:
+        pool.close()
+
+
+@pytest.mark.skipif(not os.getenv("MNEMOS_REDIS_TEST_URL"), reason="requires MNEMOS_REDIS_TEST_URL")
+@pytest.mark.asyncio
+async def test_redis_concurrent_admission_count(monkeypatch):
+    url = os.environ["MNEMOS_REDIS_TEST_URL"]
+    prefix = f"test:{uuid.uuid4().hex}:"
+    limit = 5
+    now = time.time()
+    monkeypatch.setattr(res, "time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic))
+    pools = [RedisRateLimiterPool(url, prefix, overrides={"p": limit}) for _ in range(2)]
+    try:
+        results = await asyncio.gather(*(pools[i % 2].acquire("p") for i in range(40)))
+        assert sum(results) == limit
+    finally:
+        for pool in pools:
+            pool.close()
+
+
+def test_redis_resilience_state_is_shared_sequentially():
     async def run():
         redis = _FakeAsyncRedis()
         cb1 = RedisCircuitBreakerPool(
@@ -480,7 +634,8 @@ def test_redis_concurrency_development_fallback_still_releases_local_slot():
     asyncio.run(run())
 
 
-def test_factory_selects_redis_resilience_backends():
+def test_factory_selects_redis_resilience_backends(monkeypatch):
+    monkeypatch.setattr(res._RedisPoolBase, "_connect", AsyncMock(return_value=_FakeAsyncRedis()))
     settings = _settings("redis://cache:6379/1")
     pools = (
         make_circuit_breaker_pool(settings),
@@ -834,8 +989,6 @@ def test_nats_concurrency_slot_record_is_renewed_while_a_call_is_in_flight():
     over-admits. Regression test for the renewal dropped in the resilience
     refactor (restores master cd049a0).
     """
-    import mnemos.core.resilience as res
-
     async def run():
         kv = _FakeNatsKv()
         pool = res.NatsConcurrencyLimiterPool(kv, "test:conc:", overrides={"openai": 1})

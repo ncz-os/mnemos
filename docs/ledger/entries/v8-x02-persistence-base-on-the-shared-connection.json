@@ -1,0 +1,12 @@
+{
+  "id": "v8-x02-persistence-base-on-the-shared-connection",
+  "title": "Persistence base on the shared connection contract",
+  "kind": "refactor",
+  "status": "open",
+  "area": "epimone",
+  "refs": [
+    "V8-X02",
+    "epimone"
+  ],
+  "note": "V8 punch list item V8-X02 (epimone; engines: all)."
+}

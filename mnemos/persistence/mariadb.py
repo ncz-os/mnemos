@@ -17,6 +17,7 @@ audience: RDS/Aurora MySQL, HeatWave.)
 
 from __future__ import annotations
 
+import re
 import json
 import logging
 from collections.abc import Mapping, Sequence
@@ -26,30 +27,62 @@ from typing import Any
 from mnemos.core import eligibility as _eligibility
 from mnemos.core.secret_detection import VAULT_NAMESPACE
 from mnemos.persistence.base import (
+    ACL_CAPABILITY,
+    AGENT_IDENTITY_CAPABILITY,
+    SOURCE_INTAKE_CAPABILITY,
+    RETRIEVAL_WEIGHT_CAPABILITY,
+    AUDIT_CAPABILITY,
     BranchRepository,
     ClusterCandidateRow,
     CORE_CAPABILITY,
     CompressionQueueRepository,
     CompressionRepository,
     ConsultationAuditRepository,
+    ConsultationsRepository,
+    CONSULTATIONS_CAPABILITY,
     ModelRegistryRepository,
     FEDERATION_CAPABILITY,
     FederationRepository,
     KG_CAPABILITY,
     KGRepository,
+    KRONOS_SERIES_CAPABILITY,
     MYSQL_CAPABILITY_DETAILS,
     MemoryRepository,
     MorpheusRepository,
     NatsDispatchLogRepository,
+    PINAKES_RECORDS_CAPABILITY,
+    PINAKES_REVIEW_CAPABILITY,
+    EXPORT_SNAPSHOT_CAPABILITY,
+    SESSIONS_CAPABILITY,
     STATE_CAPABILITY,
     STATE_DETAIL_CAPABILITY,
+    ReplicaConsistencyRepository,
     StateRepository,
     Transaction,
     VersionRepository,
     WebhookRepository,
 )
-from mnemos.persistence.model_registry_unsupported import MariadbModelRegistryRepository
+from mnemos.persistence.admin_lifecycle import AdminLifecycleRepository
+from mnemos.persistence.pinakes_lock import (
+    SharedLockRepository,
+)
+from mnemos.persistence.export_snapshot import ExportSnapshotAdapter
+from mnemos.persistence.base import DeletionFenceRepository, UnsupportedReplicaConsistencyRepository
+from mnemos.persistence.deletion_fence import DeletionFenceAdapter
+from mnemos.persistence.pinakes_review import PinakesReviewAdapter
+from mnemos.persistence.base import (
+    AclRepository,
+    CompiledRecordRepository,
+    ExportSnapshotRepository,
+    PinakesReviewRepository,
+)
+from mnemos.persistence.pinakes_records import CompiledRecordAdapter
+from mnemos.persistence.mysql_model_registry import MariadbModelRegistryRepository
+from mnemos.persistence.mysql_retention import MariadbRetentionRepository
+from mnemos.persistence.mysql_sessions import MariadbSessionsRepository
+from mnemos.persistence.mysql_retrieval_weight import MysqlRetrievalWeightRepository
 from mnemos.persistence.mysql import (
+    MysqlSourceIntakeRepository,
     _DDL_CATEGORY_DECAY,
     _DDL_CATEGORY_DECAY_SEED,
     _DDL_COMPRESSION_QUEUE,
@@ -63,40 +96,66 @@ from mnemos.persistence.mysql import (
     _DDL_GRAEAE_CONSULTATIONS,
     _DDL_JOURNAL,
     _DDL_KG_TRIPLES,
+    _DDL_MEMORY_AUDIT_CHAIN,
+    _DDL_MEMORY_AUDIT_ROOTS,
     _DDL_MODEL_REGISTRY,
     _DDL_MODEL_REGISTRY_SYNC_LOG,
     _DDL_MORPHEUS_EXTRACT_FAILURES,
+    _DDL_MORPHEUS_CLAIM_GATE,
+    _DDL_MORPHEUS_CLAIM_GATE_SEED,
+    _DDL_MORPHEUS_RUN_LEASES,
     _DDL_SESSIONS,
     _DDL_SESSION_MESSAGES,
     _DDL_STATE,
     _DDL_USAGE_LEDGER,
+    _DDL_NATS_DISPATCH_LOG,
+    _DDL_PINAKES_REVIEW,
+    _DDL_PINAKES_REVIEW_REJECTIONS,
     _DEFAULT_EMBEDDING_DIM,
     _MysqlTransaction,
     _boosted_rank_supersession_sort_key,
     _content_hash,
     _ensure_embedding_column_dim,
     _ensure_mysql_columns,
+    _ensure_mysql_pinakes_slug_collation,
     _ensure_mysql_federation_journal,
+    _ensure_mysql_agent_identity_schema,
+    _ensure_mysql_audit_actor_schema,
+    _ensure_mysql_pinakes_lock_schema,
+    _ensure_mysql_source_intake_schema,
+    _ensure_mysql_retrieval_weight_schema,
+    _ensure_mysql_federation_power_managed,
     _ensure_mysql_federation_replica_health,
+    _ensure_mysql_model_registry_schema,
+    _DDL_MEMORY_ACL,
+    _ensure_mysql_acl_schema,
     _ensure_mysql_oauth_schema,
     _ensure_mysql_webhook_schema,
+    _DDL_PINAKES_RECORDS,
+    _DDL_PINAKES_RECORD_CLAIMS,
+    _DDL_PINAKES_RECORD_SOURCES,
+    MysqlAclRepository,
     _fetch_all_dicts,
     _is_unique_violation,
     _is_vec_distance_unsupported,
     _mysql_tx,
+    _fallback_rank_sort_key,
     _parse_mysql_dsn,
-    _rank_score_sort_key,
     _render_visibility,
     _validate_and_format_vector,
     create_mysql_pool,
     MysqlBackend,
+    MysqlAgentIdentityRepository,
+    MysqlAuditChainRepository,
     MysqlOAuthRepository,
     MysqlBranchRepository,
     MysqlCompressionQueueRepository,
     MysqlCompressionRepository,
     MysqlConsultationAuditRepository,
+    MysqlConsultationsRepository,
     MysqlFederationRepository,
     MysqlKGRepository,
+    MysqlKronosRepository,
     MysqlMemoryRepository,
     MysqlMorpheusRepository,
     MysqlNatsDispatchLogRepository,
@@ -335,12 +394,17 @@ CREATE TABLE IF NOT EXISTS memory_branches (
 # unmodified (sessions.id is not ascii-overridden in this module, so the
 # mysql.py default already matches it); memory_id must be ascii to match
 # this module's memories.id override, or MariaDB refuses the FK with errno
-# 150.
+# 150. message_id and relevance_score mirror the MySQL column set so the
+# shared injection insert in mysql_sessions.py lands on both engines;
+# existing installs gain them via migrations_mariadb/0090 and the
+# session_memory_injections backfill in open().
 _DDL_SESSION_MEMORY_INJECTIONS = """\
 CREATE TABLE IF NOT EXISTS session_memory_injections (
     id          VARCHAR(64) NOT NULL,
     session_id  VARCHAR(64) NOT NULL,
+    message_id  VARCHAR(64) NULL,
     memory_id   VARCHAR(64) CHARACTER SET ascii NOT NULL,
+    relevance_score DOUBLE NULL,
     injected_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     deleted_at  TIMESTAMP(6) NULL,
     PRIMARY KEY (id),
@@ -399,6 +463,39 @@ CREATE TABLE IF NOT EXISTS morpheus_runs (
 """
 
 
+# MariaDB has no JSON column type (the name is an alias for LONGTEXT), so the
+# compiled-record JSON documents ride in LONGTEXT while the MySQL mirror uses
+# native JSON — the same JSON-to-LONGTEXT swap the model-registry phase-2
+# DDL uses for ``curated_routing.rules``. The neutral adapter stores
+# canonical JSON text and parses whatever the driver hands back, so the
+# queries are identical on both engines.
+_DDL_PINAKES_RECORDS_MARIADB = _DDL_PINAKES_RECORDS.replace(
+    "entities        JSON         NOT NULL DEFAULT (JSON_ARRAY()),",
+    "entities        LONGTEXT     NOT NULL,",
+).replace(
+    "permission      JSON         NULL,",
+    "permission      LONGTEXT     NULL,",
+)
+_DDL_PINAKES_RECORD_CLAIMS_MARIADB = _DDL_PINAKES_RECORD_CLAIMS.replace(
+    "source_memory_ids JSON         NOT NULL DEFAULT (JSON_ARRAY()),",
+    "source_memory_ids LONGTEXT     NOT NULL,",
+).replace(
+    "source_hashes     JSON         NOT NULL DEFAULT (JSON_ARRAY()),",
+    "source_hashes     LONGTEXT     NOT NULL,",
+)
+_DDL_PINAKES_RECORD_SOURCES_MARIADB = _DDL_PINAKES_RECORD_SOURCES.replace(
+    "permission       JSON         NULL,",
+    "permission       LONGTEXT     NULL,",
+)
+for _ddl_name in (
+    "_DDL_PINAKES_RECORDS_MARIADB",
+    "_DDL_PINAKES_RECORD_CLAIMS_MARIADB",
+    "_DDL_PINAKES_RECORD_SOURCES_MARIADB",
+):
+    if "JSON" in globals()[_ddl_name]:  # pragma: no cover - import-time guard
+        raise RuntimeError(f"MariaDB compiled-record DDL {_ddl_name} still names a JSON column")
+
+
 # MORPHEUS EXTRACT processed-memory sidecar (item 11a).
 _DDL_MORPHEUS_EXTRACT_RUN_MEMORIES = """
 CREATE TABLE IF NOT EXISTS morpheus_extract_run_memories (
@@ -431,6 +528,11 @@ _INIT_DDLS = [
     _DDL_COMPRESSED_VARIANTS,
     _DDL_COMPRESSION_QUEUE,
     _DDL_STATE,
+    _DDL_PINAKES_REVIEW,
+    _DDL_PINAKES_REVIEW_REJECTIONS,
+    _DDL_PINAKES_RECORDS_MARIADB,
+    _DDL_PINAKES_RECORD_CLAIMS_MARIADB,
+    _DDL_PINAKES_RECORD_SOURCES_MARIADB,
     _DDL_MODEL_REGISTRY,
     _DDL_MODEL_REGISTRY_SYNC_LOG,
     _DDL_GRAEAE_CONSULTATIONS,
@@ -440,9 +542,15 @@ _INIT_DDLS = [
     _DDL_USAGE_LEDGER,
     _DDL_CATEGORY_DECAY,
     _DDL_CATEGORY_DECAY_SEED,
+    _DDL_NATS_DISPATCH_LOG,
     _DDL_MORPHEUS_RUNS,
     _DDL_MORPHEUS_EXTRACT_RUN_MEMORIES,
     _DDL_MORPHEUS_EXTRACT_FAILURES,
+    _DDL_MORPHEUS_RUN_LEASES,
+    _DDL_MORPHEUS_CLAIM_GATE,
+    _DDL_MORPHEUS_CLAIM_GATE_SEED,
+    _DDL_MEMORY_AUDIT_CHAIN,
+    _DDL_MEMORY_AUDIT_ROOTS,
 ]
 
 
@@ -473,6 +581,14 @@ async def create_mariadb_pool(
 ) -> Any:
     """Create an aiomysql async connection pool for MariaDB."""
     return await create_mysql_pool(dsn, min_size=min_size, max_size=max_size, settings=settings)
+
+
+class MariadbSourceIntakeRepository(MysqlSourceIntakeRepository):
+    """MariaDB source-intake uses the shared MySQL wire implementation."""
+
+
+class MariadbRetrievalWeightRepository(MysqlRetrievalWeightRepository):
+    """MariaDB variant of the MySQL retrieval-weight repository."""
 
 
 class MariadbMemoryRepository(MysqlMemoryRepository):
@@ -521,7 +637,9 @@ class MariadbMemoryRepository(MysqlMemoryRepository):
             "m.owner_id, m.group_id, m.namespace, m.permission_mode, m.quality_rating, "
             "m.source_model, m.source_provider, m.source_session, m.source_agent, "
             "m.metadata, m.verbatim_content, m.archived_at, m.consolidated_into, "
-            "VEC_ToText(me.embedding) AS embedding "
+            "VEC_ToText(me.embedding) AS embedding, "
+            "m.provenance AS prov_kind, m.morpheus_run_id, "
+            "m.source_memories, m.federation_source "
             "FROM memories m LEFT JOIN memory_embeddings me ON me.memory_id = m.id "
             "WHERE " + " AND ".join(where) + " "
             # `, m.id ASC` is required, not cosmetic: every other backend
@@ -537,6 +655,11 @@ class MariadbMemoryRepository(MysqlMemoryRepository):
         async with conn.cursor() as cursor:
             await cursor.execute(sql, tuple(params))
             return await _fetch_all_dicts(cursor)
+
+    # ``update_memory`` is inherited from ``MysqlMemoryRepository``: it keeps
+    # ``content_hash`` current on every content write AND projects the
+    # committed revision back onto the returned row image (CROSS-T02), so
+    # MariaDB needs no override here.
 
     async def insert_memory(
         self,
@@ -627,28 +750,196 @@ class MariadbMemoryRepository(MysqlMemoryRepository):
         vec_literal = _validate_and_format_vector(embedding)
         conn = tx.conn
         async with conn.cursor() as cursor:
+            # Existence-gated INSERT ... SELECT (same shape as the fenced
+            # set, minus the revision predicate): the join row is only
+            # written when a live memories row exists, so an upsert for an
+            # absent memory is a clean no-op and can never leave a join
+            # row without its memory.
+            #
+            # The ON DUPLICATE KEY UPDATE clause may only assign columns
+            # ``memory_embeddings`` actually has (``memory_id`` +
+            # ``embedding``): MySQL/MariaDB resolve the assignment field
+            # list when the statement is PREPARED, so naming a column the
+            # join table does not have (an earlier revision of this method
+            # bumped a join-table ``updated`` that exists only on the
+            # SQLite schema) fails EVERY call with ER_BAD_FIELD_ERROR
+            # 1054 — not just the duplicate-key path.
+            #
+            # An embedding-only refresh deliberately does NOT stamp
+            # ``memories.updated`` either: every other backend leaves the
+            # row timestamp untouched here (Postgres/Oracle/Db2/MySQL
+            # inline upserts and the SQLite upsert bump only the join
+            # table's own ``updated_at``), and stamping it would make a
+            # vector refresh look like a fresh content mutation to
+            # updated-ordering, ETag and federation consumers. The gated
+            # SELECT above is also the existence guard: when the memory
+            # is absent or soft-deleted this writes nothing, and there is
+            # no second statement that could no-op behind it.
             await cursor.execute(
                 """
                 INSERT INTO memory_embeddings(memory_id, embedding)
-                VALUES (%s, VEC_FromText(%s))
+                SELECT m.id, VEC_FromText(%s)
+                FROM memories m
+                WHERE m.id = %s AND m.deleted_at IS NULL
                 ON DUPLICATE KEY UPDATE embedding = VEC_FromText(%s)
                 """,
-                (memory_id, vec_literal, vec_literal),
+                (vec_literal, memory_id, vec_literal),
             )
 
     async def clear_memory_embedding(self, tx: Transaction, memory_id: str) -> None:
         """Clear the stored vector for ``memory_id`` (NG-MN-13).
 
-        MariaDB keeps vectors in the ``memory_embeddings`` join table,
-        so clear that row (NULL keeps the FK row for the backfill to
-        refill, matching the SQLite join-table behaviour).
+        MariaDB keeps vectors in the ``memory_embeddings`` join table.
+        The join column is NOT NULL, so the clear removes the join row;
+        the backfill detects the absence via ``LEFT JOIN memory_embeddings
+        ... me.embedding IS NULL`` and re-embeds the row on its next pass.
         """
         conn = tx.conn
         async with conn.cursor() as cursor:
             await cursor.execute(
-                "UPDATE memory_embeddings SET embedding = NULL WHERE memory_id = %s",
+                "DELETE FROM memory_embeddings WHERE memory_id = %s",
                 (memory_id,),
             )
+
+    async def fetch_memory_content_revision(self, tx: Transaction, memory_id: str) -> str | None:
+        """Read the committed content revision (stored ``content_hash``). See the ABC."""
+        conn = tx.conn
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "SELECT content_hash FROM memories WHERE id = %s AND deleted_at IS NULL",
+                (memory_id,),
+            )
+            row = await cursor.fetchone()
+        if not row:
+            return None
+        value = row.get("content_hash") if isinstance(row, dict) else row[0]
+        return None if value is None else str(value)
+
+    async def set_memory_embedding_if_revision(
+        self,
+        tx: Transaction,
+        memory_id: str,
+        embedding: Sequence[float],
+        *,
+        expected_revision: str,
+    ) -> bool:
+        """Revision-fenced vector write (CROSS-T02). See the ABC contract.
+
+        MariaDB stores vectors in the ``memory_embeddings`` join table
+        while the committed revision (``content_hash``) lives on
+        ``memories``. The fence match is read with ``SELECT ... FOR
+        UPDATE`` — the exclusive row lock is held across the join-table
+        write, so a concurrent content update cannot commit between the
+        match check and the vector insert (no TOCTOU window).
+
+        The write itself runs inside the locked window as an explicit
+        ``DELETE`` of any existing join row followed by an unconditional
+        ``INSERT`` of the new vector: once the ``FOR UPDATE`` probe has
+        matched, the locked ``memories`` row cannot change revision, so the
+        replace-then-insert writes the vector for exactly the revision the
+        fence validated. This deliberately avoids ``INSERT ... ON DUPLICATE
+        KEY UPDATE``, whose ODKU assignment is evaluated on an existing join
+        row without re-checking the ``content_hash`` fence. ``cursor.rowcount``
+        is not used for the result: MySQL/MariaDB report affected-rows 0 for
+        a no-op write (the common re-apply case), which would misreport
+        "already current" as "fenced out". The ``FOR UPDATE`` probe reflects
+        WHERE-match semantics, not value delta, matching every other backend.
+        """
+        if not embedding:
+            return False
+        self._require_dim(embedding, "set_memory_embedding_if_revision")
+        vec_literal = _validate_and_format_vector(embedding)
+        conn = tx.conn
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                SELECT id FROM memories
+                WHERE id = %s AND content_hash = %s AND deleted_at IS NULL
+                FOR UPDATE
+                """,
+                (memory_id, expected_revision),
+            )
+            row = await cursor.fetchone()
+            if not row:
+                return False
+            # The ``memories`` row is now exclusively locked for the rest of
+            # this transaction, so no concurrent content update can commit a
+            # newer ``content_hash`` between this point and the join-table
+            # write -- the fence decision made above stays valid.
+            #
+            # Replace-then-insert instead of ``INSERT ... ON DUPLICATE KEY
+            # UPDATE``: MySQL/MariaDB evaluate the ``ON DUPLICATE KEY UPDATE``
+            # assignment on the already-present join row *without* re-checking
+            # the ``memories.content_hash`` fence, so a stale join row could in
+            # principle be overwritten by an ODKU path that bypasses the fence
+            # predicate. An explicit ``DELETE`` followed by an unconditional
+            # ``INSERT`` inside the locked window writes the vector for exactly
+            # the revision the probe matched, with no ODKU ambiguity.
+            await cursor.execute(
+                "DELETE FROM memory_embeddings WHERE memory_id = %s",
+                (memory_id,),
+            )
+            await cursor.execute(
+                "INSERT INTO memory_embeddings(memory_id, embedding) VALUES (%s, VEC_FromText(%s))",
+                (memory_id, vec_literal),
+            )
+            return True
+
+    async def clear_memory_embedding_if_revision(
+        self,
+        tx: Transaction,
+        memory_id: str,
+        *,
+        expected_revision: str,
+    ) -> bool:
+        """Revision-fenced vector clear (CROSS-T02). See the ABC contract.
+
+        The join-row removal is gated by a ``SELECT ... FOR UPDATE`` probe
+        of the committed revision on ``memories`` — the exclusive row
+        lock is held across the delete, so an older failure cannot clear
+        a newer revision's vector and a concurrent content update cannot
+        commit between the match check and the delete (no TOCTOU window).
+
+        The probe is the result signal (``True`` = fence matched,
+        ``False`` = fenced out), not the ``DELETE`` rowcount: a
+        matching-revision clear of an already-cleared row must still
+        report ``True`` under the ABC contract, but a ``DELETE`` rowcount
+        is 0 when the join row was already absent.
+
+        The ``DELETE`` itself carries the same fence in its ``WHERE``
+        clause (``memory_id`` + live row with the exact ``content_hash``)
+        via an ``IN`` subquery, so the statement is atomic inside the
+        locked window: if the revision still changed, the join row
+        belongs to the new revision and is left untouched — the write
+        path's ``INSERT ... SELECT`` fence and the clear path's ``DELETE``
+        fence are symmetric. The join column is NOT NULL, so the clear
+        deletes the join row; the backfill detects the absence via
+        ``LEFT JOIN memory_embeddings ... me.embedding IS NULL``.
+        """
+        conn = tx.conn
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                SELECT id FROM memories
+                WHERE id = %s AND content_hash = %s AND deleted_at IS NULL
+                FOR UPDATE
+                """,
+                (memory_id, expected_revision),
+            )
+            if not await cursor.fetchone():
+                return False
+            await cursor.execute(
+                """
+                DELETE FROM memory_embeddings
+                WHERE memory_id = %s
+                AND memory_id IN (
+                    SELECT m.id FROM memories m
+                    WHERE m.id = %s AND m.content_hash = %s AND m.deleted_at IS NULL
+                )
+                """,
+                (memory_id, memory_id, expected_revision),
+            )
+            return True
 
     async def semantic_search(
         self,
@@ -798,9 +1089,16 @@ class MariadbMemoryRepository(MysqlMemoryRepository):
             row["rank_score"] = dist
 
         if boost_recency:
-            raw_rows.sort(key=lambda row: _boosted_rank_supersession_sort_key(row, today=today, recency_weight=w))
+            raw_rows.sort(
+                key=lambda row: (
+                    _boosted_rank_supersession_sort_key(row, today=today, recency_weight=w),
+                    _fallback_rank_sort_key(row),
+                )
+            )
         else:
-            raw_rows.sort(key=_rank_score_sort_key)
+            # Distance alone is not a total order; the row id breaks ties so
+            # equal scores always keep the same order between runs.
+            raw_rows.sort(key=_fallback_rank_sort_key)
         return raw_rows[:limit]
 
 
@@ -850,6 +1148,16 @@ class MariadbMorpheusRepository(MysqlMorpheusRepository):
     MySQL ``CAST(... AS JSON)`` value.  CONSOLIDATE's JSON functions,
     EXTRACT's locking/upsert dialect, and all remaining MySQL methods
     are compatible and inherit unchanged.
+
+    Queued execution (lease-based) is inherited from
+    :class:`~mnemos.persistence.mysql.MysqlMorpheusRepository` unchanged:
+    ``SELECT ... FOR UPDATE SKIP LOCKED`` is supported by MariaDB 10.6+
+    InnoDB (the same primitive the webhook recovery claim uses), the lease
+    and claim-gate tables ship in ``migrations_mariadb/0079_morpheus_run_leases.sql``
+    and in the inline startup DDL (``_INIT_DDLS`` imports them from
+    :mod:`mnemos.persistence.mysql` — neither table has a JSON-typed
+    column), and none of the queue statements touch a JSON-typed column, so
+    the LONGTEXT-vs-native-JSON difference does not apply.
     """
 
     async def begin_run(
@@ -1103,6 +1411,22 @@ class MariadbConsultationAuditRepository(MysqlConsultationAuditRepository):
     pass
 
 
+class MariadbConsultationsRepository(MysqlConsultationsRepository):
+    """MariaDB GRAEAE consultation persistence (the user-facing surface).
+
+    MariaDB is wire-compatible with ``aiomysql`` and shares MySQL's
+    ``graeae_consultations`` / ``graeae_audit_log`` /
+    ``consultation_memory_refs`` DDL, including the ``ON DUPLICATE KEY
+    UPDATE`` syntax the memory-ref write uses, so the MySQL implementation
+    serves this backend unchanged. Kept as its own class (like the audit
+    repository and every other MariaDB repository) so a future MariaDB-only
+    dialect difference has a place to land and the facade wiring names the
+    backend it belongs to.
+    """
+
+    pass
+
+
 class MariadbNatsDispatchLogRepository(MysqlNatsDispatchLogRepository):
     pass
 
@@ -1123,6 +1447,22 @@ class MariadbFederationRepository(MysqlFederationRepository):
 
     _journal_embedding_sql = "VEC_ToText(journal_embedding.embedding)"
     _journal_embedding_join = " LEFT JOIN memory_embeddings journal_embedding ON journal_embedding.memory_id = m.id"
+
+    # Peer deletion and the fence against a concurrent sync are the same
+    # statements as on MySQL -- MariaDB speaks the same wire protocol and
+    # the same DDL for the federation tables. They are spelled out here so
+    # the MariaDB surface is explicit rather than merely inherited.
+    async def lock_peer_for_sync(self, tx: Transaction, peer_id: str) -> bool:
+        return await super().lock_peer_for_sync(tx, peer_id)
+
+    async def purge_peer_state(
+        self,
+        tx: Transaction,
+        *,
+        peer_id: str,
+        peer_name: str,
+    ) -> dict[str, int]:
+        return await super().purge_peer_state(tx, peer_id=peer_id, peer_name=peer_name)
 
     async def list_federated_missing_embeddings(
         self,
@@ -1402,8 +1742,18 @@ class MariadbStateRepository(MysqlStateRepository):
     pass
 
 
+# MariaDB's inline schema declares memories.id as ``CHARACTER SET ascii``; an
+# InnoDB foreign key needs the referencing column to match, so the ACL table's
+# memory_id is ascii here (the MySQL variant keeps the server default).
+_DDL_MEMORY_ACL_MARIADB = re.sub(r"(memory_id\s+VARCHAR\(64\))", r"\1 CHARACTER SET ascii", _DDL_MEMORY_ACL, count=1)
+if "CHARACTER SET ascii" not in _DDL_MEMORY_ACL_MARIADB:  # pragma: no cover - import-time guard
+    raise RuntimeError("MariaDB memory_acl DDL no longer matches the MySQL source DDL")
+
+
 class MariadbBackend(MysqlBackend):
     """MariaDB 11.7+ persistence facade backed by an aiomysql connection pool."""
+
+    lock_dialect = "mariadb"
 
     # MariaDB keeps embeddings in a separate memory_embeddings table, so the
     # startup dimension check has to look there rather than at memories.
@@ -1415,6 +1765,7 @@ class MariadbBackend(MysqlBackend):
     supports_pgvector = False
     supports_mysql_vector = True
     supports_mariadb_vector = True
+    # Claim/send/finalize has not yet been verified against this engine.
     supports_webhooks = False
     supports_nats_dispatch_log = True  # backed by MariadbNatsDispatchLogRepository, see .nats_dispatch_log
     # F-3: the local-embed queue (the durable backfill for pulled rows that
@@ -1423,22 +1774,44 @@ class MariadbBackend(MysqlBackend):
     supports_federation_local_embed = True
     inline_embedding_searchable = True
     _supports_core_persistence = True
+    _supports_export_snapshot_persistence = True
+    # The ACL management surface is shared with MysqlBackend
+    # (migrations_mariadb/0073 is DDL-identical, and the inline
+    # _DDL_MEMORY_ACL ships through the inherited open path).
+    _supports_acl_persistence = True
+    # The signed agent identity surface is shared the same way:
+    # MysqlAgentIdentityRepository serves the 0084 tables verbatim
+    # (migrations_mariadb/0084 is the MariaDB twin) and the inherited
+    # ``open()`` provisions them through the inline DDL.
+    _supports_agent_identities_persistence = True
+    _supports_source_intake_persistence = True
 
-    def __init__(self, pool: Any, settings: Any) -> None:
+    def __init__(self, pool: Any, settings: Any, *, embedding_dim: int | None = None) -> None:
         self._pool = pool
         self._settings = settings
         self._closed = False
+        # Explicit provisioned width, honored by the inherited
+        # ``_resolve_embedding_dim``: a caller provisioning its own schema at
+        # a non-memo width (a contract test seeding its own fixture vectors)
+        # passes it here; ``None`` keeps the live settings memo.
+        self._explicit_embedding_dim = embedding_dim
         self._memories_repo = MariadbMemoryRepository()
         # The repository reads the live embedding width from the SAME
         # target the startup dimension check inspects (MariaDB's join
         # table, not ``memories``).
         self._memories_repo._embedding_column_target = self._embedding_column_target
-        try:
-            self._memories_repo._expected_embedding_dim = int(
-                getattr(settings.database, "embedding_dim", _DEFAULT_EMBEDDING_DIM)
-            )
-        except (AttributeError, TypeError, ValueError):
-            self._memories_repo._expected_embedding_dim = _DEFAULT_EMBEDDING_DIM
+        if embedding_dim is not None:
+            # An explicit provisioned width has to reach the repository's
+            # expected-dim check too, or a width-8 fixture backend would
+            # reject its own seeded vectors against the memo width.
+            self._memories_repo._expected_embedding_dim = int(embedding_dim)
+        else:
+            try:
+                self._memories_repo._expected_embedding_dim = int(
+                    getattr(settings.database, "embedding_dim", _DEFAULT_EMBEDDING_DIM)
+                )
+            except (AttributeError, TypeError, ValueError):
+                self._memories_repo._expected_embedding_dim = _DEFAULT_EMBEDDING_DIM
         self._kg_triples_repo = MariadbKGRepository()
         self._memory_versions_repo = MariadbVersionRepository()
         self._memory_branches_repo = MariadbBranchRepository()
@@ -1448,18 +1821,74 @@ class MariadbBackend(MysqlBackend):
         self._webhooks_repo = MariadbWebhookRepository()
         self._nats_dispatch_log_repo = MariadbNatsDispatchLogRepository()
         self._consultations_audit_repo = MariadbConsultationAuditRepository()
+        self._consultations_repo = MariadbConsultationsRepository()
+        self._admin_lifecycle = AdminLifecycleRepository()
+        self._deletion_fence = DeletionFenceAdapter()
+        self._shared_lock = SharedLockRepository(self)
+        self._pinakes_review = PinakesReviewAdapter()
+        self._pinakes_records = CompiledRecordAdapter()
+        self._export_snapshots = ExportSnapshotAdapter()
         self._model_registry_repo = MariadbModelRegistryRepository()
-        self._federation_repo = MariadbFederationRepository()
+        self._replica_consistency_repo = UnsupportedReplicaConsistencyRepository()
+        self._sessions_repo = MariadbSessionsRepository()
+        self._federation_repo = MariadbFederationRepository(self)
         self._state_kv_repo = MariadbStateRepository()
         self._oauth_repo = MysqlOAuthRepository()
+        self._audit_chain_repo = MysqlAuditChainRepository()
+        # KRONOS recall series shares the MySQL statement shape (aiomysql
+        # placeholders, information_schema guard) — inherit the repository.
+        self._kronos_repo = MysqlKronosRepository()
+        # The ACL management surface is shared with MysqlBackend
+        # (migrations_mariadb/0073 is DDL-identical, and the inline
+        # _DDL_MEMORY_ACL ships through _ensure_mysql_acl_schema below).
+        self._acl_repo = MysqlAclRepository()
+        self._retention = MariadbRetentionRepository(self)
+        # The agent identity repository is the MySQL family's: MariaDB
+        # speaks the MySQL wire protocol and the statements are identical.
+        self._agent_identities = MysqlAgentIdentityRepository(self._pool)
+        self._source_intake = MariadbSourceIntakeRepository(self._pool)
+        _rw_settings = getattr(self._settings, "retrieval_weight", None)
+        _rw_default = getattr(_rw_settings, "default_weight", None)
+        self._retrieval_weights = MariadbRetrievalWeightRepository(
+            self._pool,
+            default_weight="1.0000" if _rw_default is None else str(_rw_default),
+        )
 
     @property
     def capabilities(self) -> set[str]:
-        return {CORE_CAPABILITY, STATE_CAPABILITY, FEDERATION_CAPABILITY, "oauth"}
+        # AUDIT: the chain tables and MysqlAuditChainRepository are shared
+        # with MysqlBackend (migrations_mariadb/0075 is DDL-identical).
+        # ``pinakes_review`` is served by the neutral adapter on this engine
+        # and its tables ship in 0076_pinakes_review_lifecycle.sql, so the
+        # facade must advertise it or ``require_pinakes_review`` answers 503
+        # on a backend that can in fact serve the capability.
+        # ``acl`` is shared the same way: ``MysqlAclRepository`` runs on the
+        # inline ``memory_acl`` schema (migrations_mariadb/0073 is
+        # DDL-identical) and the inherited ``open()`` provisions
+        # ``user_groups.is_admin``.
+        # ``pinakes_records`` is served by the neutral
+        # ``CompiledRecordAdapter`` on the 0082 tables, so it is advertised
+        # here like ``pinakes_review`` is.
+        return {
+            CORE_CAPABILITY,
+            STATE_CAPABILITY,
+            FEDERATION_CAPABILITY,
+            CONSULTATIONS_CAPABILITY,
+            AUDIT_CAPABILITY,
+            PINAKES_REVIEW_CAPABILITY,
+            PINAKES_RECORDS_CAPABILITY,
+            EXPORT_SNAPSHOT_CAPABILITY,
+            SESSIONS_CAPABILITY,
+            "oauth",
+            ACL_CAPABILITY,
+            AGENT_IDENTITY_CAPABILITY,
+            SOURCE_INTAKE_CAPABILITY,
+            RETRIEVAL_WEIGHT_CAPABILITY,
+        }
 
     @property
     def capability_details(self) -> set[str]:
-        return {*MYSQL_CAPABILITY_DETAILS, KG_CAPABILITY, STATE_DETAIL_CAPABILITY, "oauth"}
+        return {*MYSQL_CAPABILITY_DETAILS, KG_CAPABILITY, STATE_DETAIL_CAPABILITY, "oauth", KRONOS_SERIES_CAPABILITY}
 
     @property
     def memories(self) -> MemoryRepository:
@@ -1498,12 +1927,53 @@ class MariadbBackend(MysqlBackend):
         return self._nats_dispatch_log_repo
 
     @property
+    def admin_lifecycle(self) -> AdminLifecycleRepository:
+        """Operator archive/restore + deletion lifecycle storage contract."""
+        return self._admin_lifecycle
+
+    @property
+    def shared_lock(self) -> SharedLockRepository:
+        """Engine-native PINAKES lifecycle shared lock."""
+        return self._shared_lock
+
+    @property
+    def deletion_fence(self) -> DeletionFenceRepository:
+        """Non-memory deletion write fence (KG / journal / state / entities / sessions)."""
+        return self._deletion_fence
+
+    @property
+    def pinakes_review(self) -> PinakesReviewRepository:
+        """PINAKES letter review lifecycle storage contract."""
+        return self._pinakes_review
+
+    @property
+    def pinakes_records(self) -> CompiledRecordRepository:
+        """PINAKES compiled-record storage contract (header, claims, provenance).
+
+        Served by the neutral ``CompiledRecordAdapter`` on the MariaDB 0082
+        tables (LONGTEXT in place of MySQL's native JSON); MariaDB shares
+        the MySQL ``INSERT IGNORE`` conflict-safe rendering.
+        """
+        return self._pinakes_records
+
+    @property
+    def export_snapshots(self) -> ExportSnapshotRepository:
+        """Resumable MPF v0.3 export snapshots (CROSS-T29)."""
+        return self._export_snapshots
+
+    @property
     def consultations_audit(self) -> ConsultationAuditRepository:
         return self._consultations_audit_repo
 
     @property
+    def consultations(self) -> ConsultationsRepository:
+        return self._consultations_repo
+
+    @property
     def model_registry(self) -> ModelRegistryRepository:
-        # Phase 2: raises ModelRegistryNotSupported("mariadb") on every call.
+        # Model-registry contract (phase 2): the MySQL implementation is
+        # inherited (the SQL is identical on both engines); the MariaDB
+        # subclass only reports its own backend name.
         return self._model_registry_repo
 
     @property
@@ -1513,6 +1983,21 @@ class MariadbBackend(MysqlBackend):
     @property
     def state_kv(self) -> StateRepository:
         return self._state_kv_repo
+
+    @property
+    def replica_consistency(self) -> ReplicaConsistencyRepository:
+        return self._replica_consistency_repo
+
+    @property
+    def acl(self) -> AclRepository:
+        """Per-principal memory ACL grant/revoke/list (``memory_acl``).
+
+        Shared with ``MysqlBackend``: ``MysqlAclRepository`` runs on the
+        inline ``memory_acl`` schema (migrations_mariadb/0073 is
+        DDL-identical), provisioned by ``_ensure_mysql_acl_schema`` in
+        ``open()`` below.
+        """
+        return self._acl_repo
 
     async def insert_pantheon_routing_audit(
         self,
@@ -1556,21 +2041,38 @@ class MariadbBackend(MysqlBackend):
             return
         try:
             async with self._pool.acquire() as conn:
+                # PINAKES source trust: the review adapter's column list names
+                # ``source_metadata``; a node provisioned before the column
+                # existed fails every review read until it is added. MariaDB
+                # has no ADD COLUMN IF NOT EXISTS, so this probe-and-ALTER is
+                # the path that guarantees it on every open (fresh installs
+                # get it from _DDL_PINAKES_REVIEW, upgraded ones from 0080).
+                # It runs before the init DDL: ``CREATE TABLE IF NOT EXISTS``
+                # cannot add a column to a table that already exists.
+                await _ensure_mysql_columns(
+                    conn,
+                    "pinakes_review",
+                    {"source_metadata": "source_metadata LONGTEXT COLLATE utf8mb4_unicode_ci NULL"},
+                )
                 async with conn.cursor() as cursor:
                     await cursor.execute("SET time_zone = '+00:00'")
                     await cursor.execute("SELECT 1")
-                    embedding_dim = resolve_embedding_dim(self._settings)
+                    embedding_dim = self._resolve_embedding_dim()
                     for ddl in _init_ddls(embedding_dim):
                         await cursor.execute(ddl)
+                await _ensure_mysql_pinakes_slug_collation(conn)
                 await _ensure_embedding_column_dim(
                     conn,
                     table=self._embedding_column_target[0],
                     column=self._embedding_column_target[1],
                     embedding_dim=embedding_dim,
                     label=".".join(self._embedding_column_target),
+                    engine="mariadb",
                 )
                 await _ensure_mysql_oauth_schema(conn)
+                await _ensure_mysql_acl_schema(conn, _DDL_MEMORY_ACL_MARIADB)
                 await _ensure_mysql_webhook_schema(conn)
+                await _ensure_mysql_model_registry_schema(conn, mariadb=True)
                 # separate_embeddings=True: MariaDB keeps vectors in the
                 # memory_embeddings join table, not on memories -- the update
                 # trigger must not compare OLD.embedding/NEW.embedding (that
@@ -1580,6 +2082,12 @@ class MariadbBackend(MysqlBackend):
                 # shape on file for ordered migration runners).
                 await _ensure_mysql_federation_journal(conn, separate_embeddings=True)
                 await _ensure_mysql_federation_replica_health(conn)
+                await _ensure_mysql_federation_power_managed(conn)
+                await _ensure_mysql_agent_identity_schema(conn)
+                await _ensure_mysql_source_intake_schema(conn, directory_name="migrations_mariadb")
+                await _ensure_mysql_retrieval_weight_schema(conn, directory_name="migrations_mariadb")
+                await _ensure_mysql_audit_actor_schema(conn, directory_name="migrations_mariadb")
+                await _ensure_mysql_pinakes_lock_schema(conn)
                 await _ensure_mysql_columns(
                     conn,
                     "memories",
@@ -1587,17 +2095,17 @@ class MariadbBackend(MysqlBackend):
                         "federation_remote_updated": "federation_remote_updated DATETIME(6)",
                         "consolidated_at": "consolidated_at DATETIME(6)",
                         "federation_last_pushed_at": "federation_last_pushed_at DATETIME(6)",
-                        "federation_push_peer": "federation_push_peer VARCHAR(512)",
-                        "morpheus_run_id": "morpheus_run_id CHAR(36)",
-                        "source_memories": "source_memories JSON",
-                        "provenance": "provenance VARCHAR(64)",
+                        "federation_push_peer": "federation_push_peer VARCHAR(512) COLLATE utf8mb4_unicode_ci",
+                        "morpheus_run_id": "morpheus_run_id CHAR(36) COLLATE utf8mb4_unicode_ci",
+                        "source_memories": "source_memories LONGTEXT COLLATE utf8mb4_unicode_ci",
+                        "provenance": "provenance VARCHAR(64) COLLATE utf8mb4_unicode_ci",
                         "triples_extracted_at": "triples_extracted_at DATETIME(6)",
                     },
                 )
                 await _ensure_mysql_columns(
                     conn,
                     "kg_triples",
-                    {"extracted_by_run_id": "extracted_by_run_id CHAR(36)"},
+                    {"extracted_by_run_id": "extracted_by_run_id CHAR(36) COLLATE utf8mb4_unicode_ci"},
                 )
                 # F-1/F-5: wire events vs applied rows, and the embedding
                 # gap. MariaDB has its own ``open()`` (it renders the DDL
@@ -1625,8 +2133,8 @@ class MariadbBackend(MysqlBackend):
                     conn,
                     "entities",
                     {
-                        "owner_id": "owner_id VARCHAR(256) NOT NULL DEFAULT 'default'",
-                        "namespace": "namespace VARCHAR(256) NOT NULL DEFAULT 'default'",
+                        "owner_id": "owner_id VARCHAR(256) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'default'",
+                        "namespace": "namespace VARCHAR(256) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'default'",
                         "deleted_at": "deleted_at TIMESTAMP(6) NULL",
                     },
                 )
@@ -1634,19 +2142,43 @@ class MariadbBackend(MysqlBackend):
                     conn,
                     "sessions",
                     {
-                        "namespace": "namespace VARCHAR(256) NOT NULL DEFAULT 'default'",
+                        "namespace": "namespace VARCHAR(256) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'default'",
                         "deleted_at": "deleted_at TIMESTAMP(6) NULL",
+                        # Mirror MySQL's replay-safe session counter backfill
+                        # so an upgraded MariaDB table has the columns used by
+                        # session creation, context history, and metrics.
+                        "model": "model VARCHAR(200) COLLATE utf8mb4_unicode_ci",
+                        "last_activity": "last_activity TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
+                        "message_count": "message_count INT NOT NULL DEFAULT 0",
+                        "total_tokens": "total_tokens INT NOT NULL DEFAULT 0",
                     },
                 )
                 await _ensure_mysql_columns(
                     conn,
                     "session_messages",
-                    {"deleted_at": "deleted_at TIMESTAMP(6) NULL"},
+                    {
+                        "deleted_at": "deleted_at TIMESTAMP(6) NULL",
+                        # Mirror MySQL's replay-safe message metadata backfill;
+                        # shared session SQL reads timestamp, model, tokens_used,
+                        # and memories_injected on both MySQL-family engines.
+                        "timestamp": "timestamp TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
+                        "model": "model VARCHAR(200) COLLATE utf8mb4_unicode_ci NULL",
+                        "tokens_used": "tokens_used INT NULL",
+                        "memories_injected": "memories_injected INT NULL",
+                    },
                 )
                 await _ensure_mysql_columns(
                     conn,
                     "session_memory_injections",
-                    {"deleted_at": "deleted_at TIMESTAMP(6) NULL"},
+                    {
+                        "deleted_at": "deleted_at TIMESTAMP(6) NULL",
+                        # Mirror the MySQL column set so the shared injection
+                        # insert (mysql_sessions.py) lands on upgraded MariaDB
+                        # installs too; migrations_mariadb/0090 is the
+                        # ordered-runner twin of this backfill.
+                        "message_id": "message_id VARCHAR(64) COLLATE utf8mb4_unicode_ci NULL",
+                        "relevance_score": "relevance_score DOUBLE NULL",
+                    },
                 )
                 # M12 items 1/2 — replica health + peer embedder fingerprint.
                 await _ensure_mysql_columns(
@@ -1657,9 +2189,15 @@ class MariadbBackend(MysqlBackend):
                         "lag_seconds": "lag_seconds DOUBLE NULL",
                         "rows_last_sync": "rows_last_sync INT NULL",
                         "consecutive_failures": "consecutive_failures INT NOT NULL DEFAULT 0",
-                        "peer_embed_model": "peer_embed_model VARCHAR(256) NULL",
+                        "peer_embed_model": "peer_embed_model VARCHAR(256) COLLATE utf8mb4_unicode_ci NULL",
                         "peer_embed_dim": "peer_embed_dim INT NULL",
-                        "embedding_status": "embedding_status TEXT NULL",
+                        "embedding_status": "embedding_status TEXT COLLATE utf8mb4_unicode_ci NULL",
+                        # Sleeping-peer state (docs/federation-sleeping-peers.md):
+                        # the per-peer flag plus the reachability sample the
+                        # bounded-backoff gate reads.
+                        "power_managed": "power_managed TINYINT(1) NOT NULL DEFAULT 0",
+                        "last_unreachable_at": "last_unreachable_at TIMESTAMP(6) NULL",
+                        "last_unreachable_reason": "last_unreachable_reason TEXT COLLATE utf8mb4_unicode_ci NULL",
                     },
                 )
                 await conn.commit()

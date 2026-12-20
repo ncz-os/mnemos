@@ -68,7 +68,29 @@ from mnemos.core import eligibility as _eligibility
 from mnemos.core.config import embedding_dim_env, runtime_env_float, runtime_env_int, runtime_env_value_stripped
 from mnemos.core.secret_detection import VAULT_NAMESPACE
 from mnemos.core.visibility import ACL_READ_BIT, acl_principals
+from mnemos.persistence.agent_identity_sql import (
+    IDENTITY_COLUMNS,
+    IDENTITY_TABLE,
+    NONCE_TABLE,
+    AgentIdentityRepository,
+    AgentIdentitySqlRepository,
+)
+from mnemos.persistence.source_intake_sql import (
+    SOURCE_COLUMNS,
+    SourceIntakeSqlRepository,
+)
 from mnemos.persistence.base import (
+    ACL_CAPABILITY,
+    AGENT_IDENTITY_CAPABILITY,
+    SOURCE_INTAKE_CAPABILITY,
+    RETRIEVAL_WEIGHT_CAPABILITY,
+    RetrievalWeightRepository,
+    SourceIntakeRepository,
+    AclRepository,
+    AgentIdentityConflict,
+    AUDIT_KEY_WIDTH,
+    AuditChainRepository,
+    audit_key_bytes,
     BranchRepository,
     ClusterCandidateRow,
     CompressionStatsRow,
@@ -78,12 +100,17 @@ from mnemos.persistence.base import (
     FEDERATION_CAPABILITY,
     MYSQL_CAPABILITY_DETAILS,
     ConsultationAuditRepository,
+    ConsultationsRepository,
+    CONSULTATIONS_CAPABILITY,
     ModelRegistryRepository,
     FederationRepository,
     KG_CAPABILITY,
     IsolationLevel,
     KGRepository,
+    KRONOS_SERIES_CAPABILITY,
     MemoryRepository,
+    memory_id_audit_key,
+    MorpheusConsolidationMemory,
     MorpheusConsolidationResult,
     MorpheusExtractBatch,
     MorpheusExtractCandidate,
@@ -92,11 +119,20 @@ from mnemos.persistence.base import (
     MorpheusSynthesisCluster,
     MorpheusSynthesisMember,
     NatsDispatchLogRepository,
+    PINAKES_RECORDS_CAPABILITY,
+    PINAKES_REVIEW_CAPABILITY,
+    EXPORT_SNAPSHOT_CAPABILITY,
+    SESSIONS_CAPABILITY,
     OAuthRepository,
+    AUDIT_CAPABILITY,
     STATE_CAPABILITY,
     STATE_DETAIL_CAPABILITY,
+    SessionsRepository,
+    ReplicaConsistencyRepository,
+    UnsupportedReplicaConsistencyRepository,
     StateRepository,
     Transaction,
+    SourceIntakeError,
     VersionRepository,
     WebhookDeliveryClaim,
     WebhookDeliveryIntent,
@@ -104,14 +140,50 @@ from mnemos.persistence.base import (
     WebhookDeliveryRecord,
     WebhookFinalizationResult,
     WebhookRepository,
+    WebhookSubscriptionCursor,
     WebhookSubscriptionRecord,
+    peer_flag_is_true as _peer_flag,
 )
-from mnemos.persistence.model_registry_unsupported import MysqlModelRegistryRepository
+from mnemos.persistence.admin_lifecycle import AdminLifecycleRepository
+from mnemos.persistence.pinakes_lock import (
+    SharedLockRepository,
+)
+from mnemos.persistence.base import ExportSnapshotRepository
+from mnemos.persistence.export_snapshot import ExportSnapshotAdapter
+from mnemos.persistence.morpheus_queue import (
+    CLAIMED_PHASE,
+    DURABLE_QUEUE_KEY,
+    QUEUED_PHASE,
+    OutstandingRun,
+    parse_durable_queue_flag,
+    parsed_run_config,
+)
+from mnemos.persistence.pinakes_review import PinakesReviewAdapter
+from mnemos.persistence.base import CompiledRecordRepository, PinakesReviewRepository
+from mnemos.persistence.pinakes_records import CompiledRecordAdapter
+from mnemos.persistence.kronos_repository import (
+    KronosRepository,
+    RecallSeries,
+    DEFAULT_RECALL_SERIES_LIMIT,
+    require_recall_series_window,
+    require_recall_series_limit,
+    source_from_event_rows,
+    observations_from_rows,
+)
+from mnemos.persistence.base import DeletionFenceRepository
+from mnemos.persistence.deletion_fence import DeletionFenceAdapter
+from mnemos.persistence.sqlite import assemble_consultation_full
 from mnemos.core import webhook_constants
 from mnemos.persistence.hot_search import HotSearchMixin
 from mnemos.persistence.mcp_oauth import MCPOAuthRepositoryMixin, oauth_utc
+from mnemos.persistence.mysql_model_registry import MysqlModelRegistryRepository
 from mnemos.persistence.mysql_oauth import MysqlBrowserOAuthMixin
+from mnemos.persistence.mysql_retention import MysqlRetentionRepository
+from mnemos.persistence.mysql_sessions import MysqlSessionsRepository
+from mnemos.persistence.mysql_retrieval_weight import MysqlRetrievalWeightRepository
 from mnemos.persistence.schema import (
+    EmbeddingDimMismatch,
+    embedding_dim_mismatch_error,
     resolve_embedding_dim,
     split_postgres_statements,
     warn_embedding_dimension_mismatch,
@@ -326,6 +398,30 @@ def _json_list_text(value: Any) -> str:
     return json.dumps(_json_list(value))
 
 
+def _mysql_json_object(value: Any) -> dict[str, Any] | None:
+    """Decode a JSON column value into a dict, or ``None`` when absent.
+
+    MySQL-family JSON columns arrive as ``dict`` (native JSON),
+    ``str``/``bytes`` (LONGTEXT on MariaDB), or ``None``. The consolidation
+    audit path needs the post-change metadata as a plain dict; a malformed
+    value is treated as absent rather than raised, matching the defensive
+    ``json.loads`` guards elsewhere in this module.
+    """
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("utf-8")
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
 def _json_text(value: Any, default: Any = None) -> str:
     if value is None:
         value = default
@@ -360,13 +456,32 @@ def _validate_and_format_vector(embedding: Sequence[float]) -> str:
     return "[" + ",".join(formatted) + "]"
 
 
-def _rank_score_sort_key(row: Row) -> float:
+def _rank_score_value(row: Row) -> float:
     rank = row.get("rank_score") if isinstance(row, dict) else None
     try:
         score = float(rank)
     except (TypeError, ValueError):
         return math.inf
     return score if math.isfinite(score) else math.inf
+
+
+def _rank_score_sort_key(row: Row) -> float:
+    """Distance-only sort key; non-finite or missing scores sort last."""
+    return _rank_score_value(row)
+
+
+def _fallback_rank_sort_key(row: Row) -> tuple[float, str]:
+    """Total order for the Python cosine fallback's top-K.
+
+    Distance alone is not a total order: two rows can carry the same
+    distance (identical or mirrored vectors, a repeated content), and a
+    ranking that stops there leaves their relative order to whichever
+    page and insertion order the scan happened to produce. The row id
+    breaks the tie, so equal scores always order the same way and the
+    exact-match row cannot be displaced by a row it ties with.
+    """
+    memory_id = row.get("id") if isinstance(row, dict) else None
+    return _rank_score_value(row), "" if memory_id is None else str(memory_id)
 
 
 def _recency_date(row: Row) -> date:
@@ -406,9 +521,58 @@ def _boosted_rank_supersession_sort_key(row: Row, *, today: date, recency_weight
 
 
 def _is_vec_distance_unsupported(exc: BaseException) -> bool:
-    """True when exc indicates MySQL lacks built-in vector distance functions."""
+    """True when exc indicates MySQL lacks built-in vector distance functions.
+
+    Error 1305 ("FUNCTION ... does not exist") is raised for any missing
+    function name, so the message must name one of the vector-distance
+    function family the semantic-search SQL references. ``VECTOR_DISTANCE``
+    is MySQL 9.x nomenclature (the name this repository's SQL emits);
+    ``VEC_DISTANCE`` / ``VEC_COSINE`` / ``VEC_L2`` are the MariaDB-family
+    names the sibling repositories reference. Checking only the MariaDB
+    names made the 1305 for ``VECTOR_DISTANCE`` — which MySQL Community
+    Edition 9.1 raises, it ships the VECTOR type but no distance
+    function — fall through as a hard error instead of degrading to the
+    Python-side cosine fallback.
+    """
     msg = str(exc)
-    return "1305" in msg and ("VEC_DISTANCE" in msg or "VEC_COSINE" in msg or "VEC_L2" in msg)
+    return "1305" in msg and (
+        "VECTOR_DISTANCE" in msg or "VEC_DISTANCE" in msg or "VEC_COSINE" in msg or "VEC_L2" in msg
+    )
+
+
+#: Per-process memo of the missing vector-distance capability. MySQL
+#: Community Edition ships the VECTOR type but NO distance function, so
+#: the first semantic search on such a server pays one failing native
+#: round trip to learn the function is absent; from then on the
+#: repository routes straight to the Python-side cosine fallback
+#: without re-probing. It is only set on a confirmed 1305 — never on a
+#: timeout, a dead pool or any other transient failure, which must keep
+#: surfacing.
+#:
+#: Why a plain boolean needs no lock. This module is driven by asyncio
+#: only (the driver surface here is aiomysql); no thread ever calls
+#: ``semantic_search`` or writes this flag, so there is no cross-thread
+#: visibility problem to solve. Within one event loop the read and the
+#: write are each a single bytecode with no ``await`` between them, so
+#: no other task can observe a half-applied value. The only interleaving
+#: window is "probe in flight, capability not yet recorded", which lets a
+#: concurrent task pay one redundant 1305 — bounded (one per task
+#: arriving during an in-flight probe), never a wrong result, and closed
+#: by the memo for every later search. Measured: guarding this read with
+#: ``asyncio.Lock`` costs ~691ns per semantic search (vs ~32ns for the
+#: bare read) and did not reduce the probe count in a 5-task overlap test
+#: — the loop already schedules the recording task to completion before
+#: the next one reads. A thread lock was also rejected: it would block an
+#: event-loop thread, and holding an ``asyncio.Lock`` across the fallback
+#: deadlocks, because the fallback issues its own cursor queries on the
+#: same connection while the first task still holds the guard.
+_VEC_DISTANCE_UNAVAILABLE = False
+
+
+def _reset_vec_distance_capability_memo() -> None:
+    """Clear the missing-vector-distance memo (test seam)."""
+    global _VEC_DISTANCE_UNAVAILABLE
+    _VEC_DISTANCE_UNAVAILABLE = False
 
 
 def _mysql_errno(exc: BaseException) -> Optional[int]:
@@ -435,14 +599,9 @@ def _mysql_errno(exc: BaseException) -> Optional[int]:
     return errno if isinstance(errno, int) else None
 
 
-def _is_unique_violation(exc: BaseException) -> bool:
-    """True when exc is a MySQL unique-constraint violation (error 1062)."""
-    # aiomysql wraps as pymysql.err.IntegrityError; also check string form
-    msg = str(exc)
-    if "1062" in msg or "Duplicate entry" in msg:
-        return True
-    errno = getattr(getattr(exc, "args", (None,))[0], "errno", None)
-    return errno == 1062
+from mnemos.persistence.duplicate_errors import (  # noqa: E402
+    is_mysql_unique_violation as _is_unique_violation,
+)
 
 
 def _parse_mysql_dsn(dsn: str) -> dict[str, Any]:
@@ -462,6 +621,47 @@ def _parse_mysql_dsn(dsn: str) -> dict[str, Any]:
     if parsed.password:
         kwargs["password"] = unquote(parsed.password)
     return kwargs
+
+
+def _ensure_aiomysql_bytes_escape() -> None:
+    """Restore a callable bytes escape on the aiomysql connection module.
+
+    aiomysql's ``Connection.escape`` resolves the name
+    ``escape_bytes_prefixed`` in its own module globals at call time.
+    PyMySQL >= 1.2 turned that name into a plain string
+    (``"DO NOT IMPORT THIS!!!"``) instead of a function, so every
+    ``bytes`` bind — the audit chain's 16-byte keys, 32-byte hashes and
+    64-byte signatures — raises ``TypeError: 'str' object is not
+    callable`` deep inside aiomysql instead of reaching the server.
+
+    The fix installs the PyMySQL encoder for ``bytes`` (``escape_bytes``,
+    which renders ``_binary X'<hex>'``) under the name aiomysql looks
+    for. It is idempotent and never downgrades an existing callable, so
+    a future aiomysql/pymysql pairing that ships a real function is left
+    untouched. It runs at module import time so ANY aiomysql connection —
+    including one opened directly with ``aiomysql.connect`` before a pool
+    factory is ever called — sees the callable escape; :func:`
+    create_mysql_pool` calls it again as a belt-and-braces re-check.
+    """
+    try:
+        import aiomysql.connection as _aiomysql_connection
+    except ImportError:  # pragma: no cover - the driver is an extra
+        return
+    try:
+        from pymysql import converters as _converters
+    except ImportError:  # pragma: no cover - aiomysql requires pymysql
+        return
+    existing = getattr(_aiomysql_connection, "escape_bytes_prefixed", None)
+    if callable(existing):
+        return
+    encoder = getattr(_converters, "escape_bytes", None)
+    if callable(encoder):
+        _aiomysql_connection.escape_bytes_prefixed = encoder
+
+
+#: Install the bytes escape before any caller can open an aiomysql
+#: connection (see :func:`_ensure_aiomysql_bytes_escape`).
+_ensure_aiomysql_bytes_escape()
 
 
 #: Strict identifier check for table aliases interpolated into rendered
@@ -490,8 +690,7 @@ def _validated_table_prefix(table_alias: str) -> str:
         return ""
     if not _TABLE_ALIAS_RE.match(table_alias):
         raise ValueError(
-            f"Invalid table alias {table_alias!r}: must match "
-            "^[A-Za-z_][A-Za-z0-9_]*$ (bare SQL identifier only)"
+            f"Invalid table alias {table_alias!r}: must match ^[A-Za-z_][A-Za-z0-9_]*$ (bare SQL identifier only)"
         )
     return f"{table_alias}."
 
@@ -534,11 +733,7 @@ def _version_visibility_clause(
     applies the same ``"memory_versions."`` fallback; the Db2 builder
     writes the qualified form literally (it takes no alias parameter).
     """
-    p = (
-        _validated_table_prefix(table_alias)
-        if table_alias
-        else "memory_versions."
-    )
+    p = _validated_table_prefix(table_alias) if table_alias else "memory_versions."
     params: list[Any] = [user_id]
     group_list = list(group_ids or [])
     if group_list:
@@ -598,10 +793,40 @@ def _version_visibility_clause(
     excl = tuple(exclude_namespaces or ())
     if excl:
         placeholders = ", ".join(["%s"] * len(excl))
-        clause = (
-            f"{clause} AND ({p}namespace IS NULL "
-            f"OR {p}namespace NOT IN ({placeholders}))"
-        )
+        clause = f"{clause} AND ({p}namespace IS NULL OR {p}namespace NOT IN ({placeholders}))"
+        params += list(excl)
+    return clause, params
+
+
+def _version_root_exclusion(
+    visibility: VisibilityFilter,
+) -> tuple[str, list[Any]]:
+    """Root-bypass vault subtraction for version-history reads (MySQL).
+
+    Root skips the tenancy predicate but still honours
+    ``exclude_namespaces`` and an explicit ``namespace`` pin: version
+    history never unlocks a vault snapshot through root. Mirrors the
+    SQLite / Oracle / Db2 root handling. Returns ``("", [])`` when
+    neither applies.
+
+    Unlike the Oracle/Db2 helper this returns a fragment that starts with
+    ``" AND "`` and is spliced straight after the base WHERE; that shape
+    is dialect-local (``%s`` positional binds go last in the tuple built
+    at each call site), so it is uniform only within the MySQL family —
+    MariaDB inherits it unchanged.
+    """
+    clause = ""
+    params: list[Any] = []
+    if visibility.namespace is not None:
+        clause = " AND namespace = %s"
+        params.append(visibility.namespace)
+    excl = tuple(visibility.exclude_namespaces or ())
+    # An explicit pin to an otherwise-excluded namespace (the root-only
+    # vault opt-in) makes it visible; subtracting it too would render an
+    # empty read.
+    if excl and visibility.namespace not in excl:
+        placeholders = ", ".join(["%s"] * len(excl))
+        clause += f" AND (namespace IS NULL OR namespace NOT IN ({placeholders}))"
         params += list(excl)
     return clause, params
 
@@ -646,6 +871,19 @@ def _render_visibility(
     else:
         group_clause = "0=1"
 
+    principals = acl_principals(visibility.user_id or "", group_ids)
+    if principals:
+        acl_placeholders = ", ".join(["%s"] * len(principals))
+        acl_clause = (
+            " OR EXISTS (SELECT 1 FROM memory_acl macl "
+            f"WHERE macl.memory_id = {p}id "
+            f"AND macl.principal IN ({acl_placeholders}) "
+            f"AND (macl.perm & {ACL_READ_BIT}) > 0)"
+        )
+        params += principals
+    else:
+        acl_clause = ""
+
     return _with_exclusions(
         "("
         f"{p}owner_id = %s"
@@ -653,6 +891,7 @@ def _render_visibility(
         f" OR (MOD({p}permission_mode, 10) >= 4)"
         f" OR (MOD(FLOOR(COALESCE({p}permission_mode, 0) / 10), 10) >= 4"
         f" AND {p}group_id IS NOT NULL AND {group_clause})"
+        f"{acl_clause}"
         f") AND {p}namespace = %s",
         params + [visibility.namespace],
     )
@@ -687,6 +926,11 @@ async def _ensure_mysql_columns(conn: Any, table: str, definitions: dict[str, st
             (table,),
         )
         existing = {str(row[0]).lower() for row in await cursor.fetchall()}
+        if not existing:
+            # Table absent (fresh install): the init DDL that follows creates
+            # it with every column, so there is nothing to backfill and an
+            # ALTER would fail with error 1146.
+            return
         for column, definition in definitions.items():
             if column.lower() not in existing:
                 await cursor.execute(f"ALTER TABLE {table} ADD COLUMN {definition}")
@@ -726,6 +970,17 @@ async def _retype_embedding_column(conn: Any, table: str, column: str, embedding
     """
     definition = _VECTOR_COLUMN_TEMPLATE.format(embedding_dim=int(embedding_dim))
     async with conn.cursor() as cursor:
+        # MODIFY replaces the whole column definition, so keep NOT NULL when the
+        # column has it: MariaDB refuses a VECTOR index over a nullable column
+        # (error 1252).
+        await cursor.execute(
+            "SELECT IS_NULLABLE FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = %s",
+            (table, column),
+        )
+        row = await cursor.fetchone()
+        if row is not None and str(row[0]).upper() == "NO":
+            definition += " NOT NULL"
         await cursor.execute(f"ALTER TABLE {table} MODIFY COLUMN {column} {definition}")
 
 
@@ -736,6 +991,7 @@ async def _ensure_embedding_column_dim(
     column: str,
     embedding_dim: int,
     label: str,
+    engine: str = "mysql",
 ) -> None:
     """M8 startup check: the live VECTOR column must match the configured width.
 
@@ -743,6 +999,13 @@ async def _ensure_embedding_column_dim(
     ``_ensure_postgres_embedding_shape``); a populated one raises so startup
     fails loudly instead of running searches and writes against a column that
     cannot hold the configured embedder's output.
+
+    The raised exception is the shared :class:`EmbeddingDimMismatch` (a
+    ``RuntimeError`` subclass) carrying ``configured_dim``, ``column_dim``,
+    ``engine`` and ``code='embedding_dim_mismatch'`` — the same structured
+    contract every engine uses. ``engine`` lets MariaDB name itself while
+    MySQL keeps the default. The message never carries a DSN, password or
+    host.
     """
     current = await _embedding_column_definition(conn, table, column)
     if current is None:
@@ -754,9 +1017,20 @@ async def _ensure_embedding_column_dim(
         await _retype_embedding_column(conn, table, column, embedding_dim)
         _LOG.warning("%s was empty and has been retyped to VECTOR(%d)", label, int(embedding_dim))
         return
-    raise RuntimeError(
+    error = embedding_dim_mismatch_error(embedding_dim, current, engine=engine, label=label)
+    if error is not None:
+        raise error
+    # Unreachable: if warn_embedding_dimension_mismatch returned True, then
+    # _column_embed_dim returned non-None, so embedding_dim_mismatch_error
+    # will also return non-None. The fallback is removed to satisfy the
+    # requirement that ALL engines raise EmbeddingDimMismatch, never a plain
+    # RuntimeError.
+    raise EmbeddingDimMismatch(  # pragma: no cover - defensive, should never reach
         f"{label} is {current} but MNEMOS_EMBEDDING_DIM={int(embedding_dim)}; refusing to "
-        "resize a populated column. Re-embed or clear embeddings before changing dims."
+        "resize a populated column. Re-embed or clear embeddings before changing dims.",
+        configured_dim=int(embedding_dim),
+        column_dim=0,  # Will never be used; this line is unreachable.
+        engine=engine,
     )
 
 
@@ -1118,6 +1392,13 @@ CREATE TABLE IF NOT EXISTS federation_peers (
     peer_embed_model     VARCHAR(256) NULL,
     peer_embed_dim       INT          NULL,
     embedding_status     TEXT         NULL,
+    -- Sleeping-peer state (docs/federation-sleeping-peers.md): the operator's
+    -- per-peer flag, and the reachability sample the bounded-backoff gate
+    -- reads. Kept apart from last_error/last_error_at, which name the last
+    -- recorded FAULT — an unreachable peer is not a fault.
+    power_managed        TINYINT(1)   NOT NULL DEFAULT 0,
+    last_unreachable_at  TIMESTAMP(6) NULL,
+    last_unreachable_reason TEXT      NULL,
     created              TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     updated              TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     PRIMARY KEY (id),
@@ -1272,6 +1553,129 @@ CREATE TABLE IF NOT EXISTS state (
 ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 """
 
+# PINAKES review lifecycle: one row per (namespace, slug) with the content
+# hash fence, confidence score and review state. Shared by the MySQL and
+# MariaDB backends and mirrored by each engine's 0075 numbered migration, so
+# a fresh install and an upgraded one end with the same shape. The CHECK
+# constraints and the index are declared inline because the startup DDL runs
+# as one batch and MySQL 8 has no IF NOT EXISTS on a standalone CREATE INDEX.
+_DDL_PINAKES_REVIEW = """\
+CREATE TABLE IF NOT EXISTS pinakes_review (
+    namespace    VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    slug         VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    state        VARCHAR(16)  NOT NULL DEFAULT 'draft',
+    content_hash VARCHAR(64)  NULL,
+    confidence   DOUBLE       NOT NULL DEFAULT 0.5,
+    revision     BIGINT       NOT NULL DEFAULT 1,
+    reviewer     VARCHAR(255) NULL,
+    source_metadata JSON      NULL,
+    invalidated_at DATETIME(6) NULL,
+    updated_at   DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (namespace, slug),
+    INDEX idx_pinakes_review_state (namespace, state),
+    CONSTRAINT ck_pinakes_review_state
+        CHECK (state IN ('draft', 'verified', 'published')),
+    CONSTRAINT ck_pinakes_review_confidence
+        CHECK (confidence >= 0 AND confidence <= 1)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+_DDL_PINAKES_REVIEW_REJECTIONS = """\
+CREATE TABLE IF NOT EXISTS pinakes_review_rejections (
+    id          BIGINT       NOT NULL AUTO_INCREMENT,
+    namespace   VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    slug        VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    revision    BIGINT       NOT NULL,
+    reason      VARCHAR(64)  NOT NULL,
+    detail      TEXT         NULL,
+    rejected_by VARCHAR(255) NULL,
+    created_at  DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (id),
+    INDEX idx_pinakes_review_rejections_slug (namespace, slug, revision)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+_DDL_PINAKES_REVIEW_REJECTIONS = """\
+CREATE TABLE IF NOT EXISTS pinakes_review_rejections (
+    id          BIGINT       NOT NULL AUTO_INCREMENT,
+    namespace   VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    slug        VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    revision    BIGINT       NOT NULL,
+    reason      VARCHAR(64)  NOT NULL,
+    detail      TEXT         NULL,
+    rejected_by VARCHAR(255) NULL,
+    created_at  DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (id),
+    INDEX idx_pinakes_review_rejections_slug (namespace, slug, revision)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+# PINAKES compiled-record tables (V8-P02a): header, claims, and provenance +
+# reverse index, served by the neutral ``CompiledRecordAdapter``. Mirrors
+# ``migrations_mysql/0082_pinakes_compiled_records.sql`` so a fresh install
+# (this DDL) and an upgraded one (the numbered migration) converge. JSON
+# documents ride in MySQL's native JSON columns; datetimes are DATETIME(6)
+# with the session pinned to UTC at open() time.
+_DDL_PINAKES_RECORDS = """\
+CREATE TABLE IF NOT EXISTS pinakes_records (
+    namespace       VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    slug            VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    subject         VARCHAR(512) NULL,
+    gist            TEXT         NULL,
+    body            MEDIUMTEXT   NULL,
+    entities        JSON         NOT NULL DEFAULT (JSON_ARRAY()),
+    valid_from      DATETIME(6)  NULL,
+    valid_until     DATETIME(6)  NULL,
+    confidence      DOUBLE       NOT NULL DEFAULT 0.5,
+    state           VARCHAR(16)  NOT NULL DEFAULT 'compiled',
+    stale_at        DATETIME(6)  NULL,
+    revision        BIGINT       NOT NULL DEFAULT 1,
+    content_hash    VARCHAR(64)  NULL,
+    permission      JSON         NULL,
+    compiler_version VARCHAR(64) NULL,
+    compiled_at     DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at      DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (namespace, slug),
+    INDEX idx_pinakes_records_state (namespace, state),
+    INDEX idx_pinakes_records_stale (namespace, stale_at),
+    CONSTRAINT ck_pinakes_records_state
+        CHECK (state IN ('candidate', 'compiled', 'verified', 'published', 'stale', 'quarantined')),
+    CONSTRAINT ck_pinakes_records_confidence
+        CHECK (confidence >= 0 AND confidence <= 1)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+_DDL_PINAKES_RECORD_CLAIMS = """\
+CREATE TABLE IF NOT EXISTS pinakes_record_claims (
+    namespace         VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    slug              VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    claim_index       INT          NOT NULL,
+    claim_text        MEDIUMTEXT   NOT NULL,
+    source_memory_ids JSON         NOT NULL DEFAULT (JSON_ARRAY()),
+    quote             MEDIUMTEXT   NULL,
+    source_span       TEXT         NULL,
+    quote_hash        VARCHAR(64)  NULL,
+    source_hashes     JSON         NOT NULL DEFAULT (JSON_ARRAY()),
+    PRIMARY KEY (namespace, slug, claim_index),
+    INDEX idx_pinakes_record_claims_slug (namespace, slug)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+_DDL_PINAKES_RECORD_SOURCES = """\
+CREATE TABLE IF NOT EXISTS pinakes_record_sources (
+    namespace        VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    slug             VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    source_memory_id VARCHAR(128) NOT NULL,
+    source_version   BIGINT       NULL,
+    content_hash     VARCHAR(64)  NULL,
+    permission       JSON         NULL,
+    vault_state      VARCHAR(16)  NULL,
+    compiled_at      DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (namespace, slug, source_memory_id),
+    INDEX idx_pinakes_record_sources_source (source_memory_id)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
 _DDL_MODEL_REGISTRY = """\
 CREATE TABLE IF NOT EXISTS model_registry (
     id                    VARCHAR(64)  NOT NULL DEFAULT (UUID()),
@@ -1320,6 +1724,103 @@ CREATE TABLE IF NOT EXISTS model_registry_sync_log (
     PRIMARY KEY (id),
     INDEX idx_model_registry_sync_log_provider (provider),
     INDEX idx_model_registry_sync_log_synced_at (synced_at)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+# ── model-registry phase 2 (contract companion tables) ──────────────────────
+#
+# The five tables below (and the ``model_registry`` columns listed in
+# ``_MODEL_REGISTRY_PHASE2_COLUMNS``) are the physical shape
+# ``MysqlModelRegistryRepository`` needs. They are created here for a fresh
+# database and by ``_ensure_mysql_model_registry_schema`` for an existing one;
+# the ordered migration ``migrations_mysql/0077_model_registry_phase2.sql``
+# carries the same statements. Price columns are nullable on purpose: ``NULL``
+# is an unknown price and must never read as ``0`` (a demonstrably free model).
+_MODEL_REGISTRY_MIGRATION = "0077_model_registry_phase2.sql"
+
+#: ``model_registry`` columns the contract adds, with the definition each one
+#: gets from ``_ensure_mysql_model_registry_schema``. Ordered so the startup
+#: provisioning and the migration add them in the same sequence.
+_MODEL_REGISTRY_PHASE2_COLUMNS: dict[str, str] = {
+    "price_in": "price_in DECIMAL(12,6) NULL",
+    "price_out": "price_out DECIMAL(12,6) NULL",
+    "price_cached": "price_cached DECIMAL(12,6) NULL",
+    "price_updated_at": "price_updated_at TIMESTAMP(6) NULL",
+    "pricing_model": "pricing_model VARCHAR(32) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'unknown'",
+    "band": "band VARCHAR(16) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'standard'",
+    "alias_of": "alias_of VARCHAR(512) COLLATE utf8mb4_unicode_ci NULL",
+}
+
+_DDL_MODEL_PRICES = """\
+CREATE TABLE IF NOT EXISTS model_prices (
+    provider      VARCHAR(50)    NOT NULL,
+    model_id      VARCHAR(512)   NOT NULL,
+    pricing_model VARCHAR(32)    NOT NULL DEFAULT 'unknown',
+    band          VARCHAR(16)    NOT NULL DEFAULT 'standard',
+    price_in      DECIMAL(20,6)  NULL,
+    price_out     DECIMAL(20,6)  NULL,
+    price_cached  DECIMAL(20,6)  NULL,
+    observed_at   TIMESTAMP(6)   NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (provider, model_id, pricing_model, band),
+    INDEX idx_model_prices_model (provider, model_id)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+_DDL_MODEL_REGISTRY_FIELD_OBS = """\
+CREATE TABLE IF NOT EXISTS model_registry_field_obs (
+    provider   VARCHAR(50)  NOT NULL,
+    `field`    VARCHAR(128) NOT NULL,
+    model_id   VARCHAR(512) NOT NULL,
+    value      TEXT         NULL,
+    source     VARCHAR(256) NOT NULL,
+    fetched_at VARCHAR(64)  NOT NULL,
+    PRIMARY KEY (provider, model_id, `field`),
+    INDEX idx_model_registry_field_obs_source (source)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+_DDL_MODEL_BENCHMARKS = """\
+CREATE TABLE IF NOT EXISTS model_benchmarks (
+    provider   VARCHAR(50)   NOT NULL,
+    model_id   VARCHAR(512)  NOT NULL,
+    benchmark  VARCHAR(128)  NOT NULL,
+    score      DECIMAL(20,6) NULL,
+    source     VARCHAR(256)  NOT NULL,
+    fetched_at VARCHAR(64)   NOT NULL,
+    PRIMARY KEY (provider, model_id, benchmark)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+# ``rules`` is JSON here and LONGTEXT on MariaDB (no JSON column type); the
+# MariaDB mirror lives in ``migrations_mariadb/0077`` and the MariaDB startup
+# path rewrites this one declaration. The repository always writes canonical
+# JSON text and parses it back, so both servers read the same document.
+_DDL_CURATED_ROUTING_SENTINEL = """\
+INSERT INTO curated_routing (version, rules, note, created_at)
+    VALUES (0, '[]', NULL, CURRENT_TIMESTAMP(6))
+    ON DUPLICATE KEY UPDATE version = version
+"""
+
+_DDL_CURATED_ROUTING = """\
+CREATE TABLE IF NOT EXISTS curated_routing (
+    version    INT          NOT NULL,
+    rules      JSON         NOT NULL,
+    note       TEXT         NULL,
+    created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (version)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+_DDL_MODEL_REGISTRY_HEALTH = """\
+CREATE TABLE IF NOT EXISTS model_registry_health (
+    backend         VARCHAR(32)  NOT NULL,
+    model_count     INT          NOT NULL DEFAULT 0,
+    priced_count    INT          NOT NULL DEFAULT 0,
+    unpriced_count  INT          NOT NULL DEFAULT 0,
+    curated_version INT          NOT NULL DEFAULT 0,
+    last_sync_at    VARCHAR(64)  NULL,
+    recorded_at     TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (backend)
 ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 """
 
@@ -1491,7 +1992,10 @@ CREATE TABLE IF NOT EXISTS session_messages (
     session_id        VARCHAR(64) NOT NULL,
     role              VARCHAR(20) NOT NULL,
     content           LONGTEXT NOT NULL,
-    created_at        TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    timestamp         TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    model             VARCHAR(200) NULL,
+    tokens_used       INT NULL,
+    memories_injected INT NULL,
     deleted_at        TIMESTAMP(6) NULL,
     PRIMARY KEY (id),
     INDEX idx_session_messages_session (session_id),
@@ -1501,11 +2005,13 @@ CREATE TABLE IF NOT EXISTS session_messages (
 
 _DDL_SESSION_MEMORY_INJECTIONS = """\
 CREATE TABLE IF NOT EXISTS session_memory_injections (
-    id          VARCHAR(64) NOT NULL,
-    session_id  VARCHAR(64) NOT NULL,
-    memory_id   VARCHAR(64) NOT NULL,
-    injected_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    deleted_at  TIMESTAMP(6) NULL,
+    id                  VARCHAR(64) NOT NULL,
+    session_id          VARCHAR(64) NOT NULL,
+    message_id          VARCHAR(64) NULL,
+    memory_id           VARCHAR(64) NOT NULL,
+    relevance_score     DOUBLE NULL,
+    injected_at         TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    deleted_at          TIMESTAMP(6) NULL,
     PRIMARY KEY (id),
     INDEX idx_session_memory_injections_session (session_id),
     CONSTRAINT fk_session_memory_injections_session FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
@@ -1691,10 +2197,806 @@ CREATE TABLE IF NOT EXISTS morpheus_extract_failures (
 """
 
 
+# MORPHEUS lease-queue table (lease-based queued execution): the same
+# ``morpheus_run_leases`` table SQLite ships
+# (``migrations_sqlite/migrations_v7_7_morpheus_run_leases_sqlite.sql``).
+# Mirrors ``migrations_mysql/0079_morpheus_run_leases.sql`` and
+# ``migrations_mariadb/0079_morpheus_run_leases.sql`` — MariaDB shares the
+# shape. This inline DDL is what ``MysqlBackend.open()`` (and therefore
+# ``MariadbBackend.open()``) actually executes against the live database.
+_DDL_MORPHEUS_RUN_LEASES = """
+CREATE TABLE IF NOT EXISTS morpheus_run_leases (
+    run_id     VARCHAR(36)  NOT NULL,
+    owner      VARCHAR(255) NOT NULL,
+    token      VARCHAR(64)  NOT NULL,
+    expires_at DATETIME(6)  NOT NULL,
+    PRIMARY KEY (run_id),
+    KEY idx_morpheus_run_leases_expiry (expires_at)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+
+# MORPHEUS claim gate (lease-based queued execution): the single row that
+# serialises the claim check-and-insert across processes. The liveness read
+# ("is another lease live?") and the lease insert that follows it are two
+# statements, and on InnoDB the read is not a lock: without this gate two
+# concurrent claimers can both observe "no live lease", each take a different
+# queued run with FOR UPDATE SKIP LOCKED, and both insert a lease row — two
+# live leases at once, breaking the one-job-at-a-time contract. The claim
+# takes this row FOR UPDATE before the liveness read and holds the lock until
+# its transaction commits, so a second claimer waits for the first claim's
+# lease to become visible and then sees it. MySQL has no Postgres-style
+# transaction-scoped advisory lock that survives the pool hand-off, so a
+# dedicated lock row is the serialization point. One row, gate_id = 1.
+_DDL_MORPHEUS_CLAIM_GATE = """
+CREATE TABLE IF NOT EXISTS morpheus_claim_gate (
+    gate_id  INT  NOT NULL,
+    PRIMARY KEY (gate_id)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+# Seed the single gate row (idempotent — INSERT IGNORE on the PK). The claim
+# statement also re-asserts the row before locking it, so a database that lost
+# the row self-heals on the next claim instead of silently losing the gate.
+_DDL_MORPHEUS_CLAIM_GATE_SEED = """\
+INSERT IGNORE INTO morpheus_claim_gate (gate_id) VALUES (1)
+"""
+
+
+def _lease_clock_sql() -> str:
+    """SQL expression for the database's UTC clock at microsecond precision.
+
+    ``UTC_TIMESTAMP(6)`` rather than ``NOW(6)``: ``NOW()`` is session-timezone
+    dependent, and a lease deadline must not drift with a session that forgot
+    ``time_zone = '+00:00'``. The clock is read by the statement that compares
+    it, so liveness is judged at the check itself, not at transaction start —
+    the same contract the ABC states for the fence reads.
+    """
+    return "UTC_TIMESTAMP(6)"
+
+
+def _lease_expiry_sql(lease_seconds: float) -> str:
+    """SQL expression for a lease deadline ``lease_seconds`` from now.
+
+    ``DATE_ADD(UTC_TIMESTAMP(6), INTERVAL n MICROSECOND)`` keeps the deadline
+    on the server clock: a claim writes the expiry the server computes, and
+    the heartbeat re-anchors it the same way, so no Python-side clock reading
+    enters the comparison.
+
+    The interval is carried in microseconds, not whole seconds: ``expires_at``
+    is ``DATETIME(6)`` and the clock is ``UTC_TIMESTAMP(6)``, so a fractional
+    lease (``0 < lease_seconds < 1``) keeps its fraction. Truncating to
+    ``INTERVAL 0 SECOND`` would write a deadline that is already expired
+    against ``expires_at > UTC_TIMESTAMP(6)`` — a lease that dies the instant
+    it is written.
+    """
+    seconds = float(lease_seconds)
+    if not (seconds > 0 and seconds != float("inf")):
+        raise ValueError("lease_seconds must be a positive, finite number")
+    microseconds = max(1, int(round(seconds * 1_000_000)))
+    return f"DATE_ADD({_lease_clock_sql()}, INTERVAL {microseconds} MICROSECOND)"
+
+
+# v6.2 M-2.2.1 audit chain (MySQL family). Mirrors
+# ``migrations_mysql/0075_memory_audit_chain.sql`` and the Postgres /
+# SQLite / Oracle / Db2 shapes (0029 + 0030). This inline DDL is what
+# ``MysqlBackend.open()`` (and therefore ``MariadbBackend.open()``)
+# actually executes against the live database.
+#
+# Bytes columns are ``VARBINARY``: the audit application layer hands the
+# repository exact-length byte strings (16/32/64) and they must round-trip
+# as ``bytes`` unchanged. ``signed_at`` / ``sealed_at`` are ``DATETIME(6)``
+# holding UTC wall-clock (the backend pins ``time_zone = '+00:00'`` on the
+# connection); the repository parses the driver-returned ``datetime`` back
+# to the ISO 8601 string the audit layer compares against.
+#
+# A partial index (``WHERE global_root IS NULL``) is MySQL-only syntax and
+# MariaDB has no partial indexes at all, so the unsealed-window index is a
+# plain ``(global_root, signed_at, entry_id)`` prefix index instead: the
+# leftmost prefix ``global_root IS NULL`` still uses it for the sealer's
+# claim query, and it is valid DDL on both engines.
+_DDL_MEMORY_AUDIT_CHAIN = """
+CREATE TABLE IF NOT EXISTS memory_audit_chain (
+    entry_id         VARBINARY(16)  NOT NULL,
+    memory_id        VARBINARY(16)  NOT NULL,
+    prev_entry_id    VARBINARY(16)      NULL,
+    prev_entry_hash  VARBINARY(32)      NULL,
+    op               VARCHAR(16)    NOT NULL,
+    payload_hash     VARBINARY(32)  NOT NULL,
+    writer_id        VARCHAR(128)   NOT NULL,
+    writer_pubkey    VARBINARY(32)  NOT NULL,
+    signature        VARBINARY(64)  NOT NULL,
+    signed_at        DATETIME(6)    NOT NULL,
+    global_root      VARBINARY(32)      NULL,
+    global_seq       BIGINT              NULL,
+    actor            VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+    PRIMARY KEY (entry_id),
+    KEY idx_memory_audit_by_memory (memory_id, signed_at DESC),
+    KEY idx_memory_audit_by_root (global_root),
+    KEY idx_memory_audit_unsigned (global_root, signed_at, entry_id),
+    KEY idx_memory_audit_by_writer (writer_id, signed_at DESC),
+    CONSTRAINT ck_memory_audit_op
+        CHECK (op IN ('create','update','delete','archive','replicate')),
+    CONSTRAINT ck_memory_audit_lengths
+        CHECK (
+            LENGTH(entry_id) = 16 AND
+            LENGTH(memory_id) = 16 AND
+            (prev_entry_id IS NULL OR LENGTH(prev_entry_id) = 16) AND
+            (prev_entry_hash IS NULL OR LENGTH(prev_entry_hash) = 32) AND
+            LENGTH(payload_hash) = 32 AND
+            LENGTH(writer_pubkey) = 32 AND
+            LENGTH(signature) = 64 AND
+            (global_root IS NULL OR LENGTH(global_root) = 32)
+        )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+_DDL_MEMORY_AUDIT_ROOTS = """
+CREATE TABLE IF NOT EXISTS memory_audit_roots (
+    global_root     VARBINARY(32)  NOT NULL,
+    window_start    DATETIME(6)    NOT NULL,
+    window_end      DATETIME(6)    NOT NULL,
+    entry_count     BIGINT         NOT NULL,
+    root_signature  VARBINARY(64)  NOT NULL,
+    signer_pubkey   VARBINARY(32)  NOT NULL,
+    sealed_at       DATETIME(6)    NOT NULL,
+    PRIMARY KEY (global_root),
+    KEY idx_memory_audit_roots_window (window_end DESC),
+    CONSTRAINT ck_memory_audit_roots_window
+        CHECK (window_end > window_start),
+    CONSTRAINT ck_memory_audit_roots_lengths
+        CHECK (
+            LENGTH(global_root) = 32 AND
+            LENGTH(root_signature) = 64 AND
+            LENGTH(signer_pubkey) = 32
+        )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+
+# ── agent identity DDL (signed agent identities, key history, replay nonces) ─
+
+# The three agent-identity tables (V8-O08 job J3), mirroring
+# ``migrations_mysql/0084_agent_identities.sql`` and
+# ``migrations_mariadb/0084_agent_identities.sql``. This inline DDL is what
+# ``MysqlBackend.open()`` (and therefore ``MariadbBackend.open()``) actually
+# executes against the live database; the numbered migration carries the
+# same shape for the ordered runners. Every table is ``IF NOT EXISTS`` with
+# its indexes inline, so replaying either path is a no-op.
+#
+# Every instant is VARCHAR(32) in the ONE canonical form the contract pins
+# (``YYYY-MM-DDTHH:MM:SS.ffffffZ``), never a TIMESTAMP column: text
+# comparison on that fixed-width spelling IS instant comparison, and a
+# native type would renormalize the fractional precision and break the
+# fences the repository relies on. The matched text columns carry explicit
+# binary collations — the contract refuses a case-insensitive match.
+_DDL_AGENT_IDENTITIES = """
+CREATE TABLE IF NOT EXISTS agent_identities (
+    agent_id       VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    user_id        VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    public_key     VARBINARY(32) NOT NULL,
+    label          VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    scopes         TEXT          NULL,
+    key_version    INT           NOT NULL DEFAULT 1,
+    created_at     VARCHAR(32)   NOT NULL,
+    expires_at     VARCHAR(32)   NULL,
+    revoked_at     VARCHAR(32)   NULL,
+    rotated_from   VARCHAR(191)  NULL,
+    owner_id       VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    enrolled_by    VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    proof_recorded TINYINT(1)    NOT NULL DEFAULT 0,
+    rotated_by     VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    superseded_at  VARCHAR(32)   NULL,
+    PRIMARY KEY (agent_id),
+    KEY idx_agent_identities_user_created (user_id, created_at, agent_id),
+    CONSTRAINT chk_agent_identities_key_version
+        CHECK (key_version >= 1),
+    CONSTRAINT chk_agent_identities_proof_recorded
+        CHECK (proof_recorded IN (0, 1)),
+    CONSTRAINT chk_agent_identities_public_key_length
+        CHECK (LENGTH(public_key) = 32)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+_DDL_AGENT_IDENTITY_KEY_HISTORY = """
+CREATE TABLE IF NOT EXISTS agent_identity_key_history (
+    agent_id       VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    user_id        VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    public_key     VARBINARY(32) NOT NULL,
+    label          VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    scopes         TEXT          NULL,
+    key_version    INT           NOT NULL,
+    created_at     VARCHAR(32)   NOT NULL,
+    expires_at     VARCHAR(32)   NULL,
+    revoked_at     VARCHAR(32)   NULL,
+    rotated_from   VARCHAR(191)  NULL,
+    owner_id       VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    enrolled_by    VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    proof_recorded TINYINT(1)    NOT NULL DEFAULT 0,
+    rotated_by     VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    superseded_at  VARCHAR(32)   NULL,
+    PRIMARY KEY (agent_id, key_version),
+    KEY idx_agent_identity_key_history_agent (agent_id, superseded_at),
+    CONSTRAINT chk_agent_identity_key_history_key_version
+        CHECK (key_version >= 1),
+    CONSTRAINT chk_agent_identity_key_history_proof_recorded
+        CHECK (proof_recorded IN (0, 1)),
+    CONSTRAINT chk_agent_identity_key_history_public_key_length
+        CHECK (LENGTH(public_key) = 32)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+_DDL_AGENT_IDENTITY_NONCES = """
+CREATE TABLE IF NOT EXISTS agent_identity_nonces (
+    agent_id      VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    nonce         VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    first_seen_at VARCHAR(32) NOT NULL,
+    expires_at    VARCHAR(32) NOT NULL,
+    PRIMARY KEY (agent_id, nonce),
+    KEY idx_agent_identity_nonces_expires (expires_at)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+
+# The MySQL-family ops seam, shared verbatim by both engines.
+class MysqlAgentIdentityOps:
+    """The MySQL/MariaDB rendering of the ops seam.
+
+    aiomysql binds ``%s`` markers positionally and reports an affected-row
+    count as ``cursor.rowcount`` after an execute. Rows come back as tuples
+    through ``cursor.description``; every row is rebuilt as a
+    column-name-keyed dict here, the same shape the repository's readers
+    expect. A close failure is hygiene noise and never masks the operation's
+    own exception.
+    """
+
+    dialect = "mysql"
+
+    def __init__(self, conn: Any, tx: Any = None) -> None:
+        self.conn = conn
+        #: The caller's transaction when the call runs inside one. Its
+        #: ``hold_named_lock`` registry is what frees a fence lock when the
+        #: caller commits or rolls back; without it the lock would outlive
+        #: the transaction on the pooled session.
+        self.tx = tx
+        #: The named locks this call's write fence took on this connection
+        #: when no caller transaction owns them, released by the call scope
+        #: when the outcome is decided.
+        self.fence_locks: set[str] = set()
+
+    def render(self, sql: str) -> str:
+        """Render the neutral ``?`` template as the engine's ``%s`` markers."""
+        return sql.replace("?", "%s")
+
+    async def execute(self, sql: str, *params: Any) -> int:
+        return await self._execute(self.render(sql), tuple(params))
+
+    async def fetchone(self, sql: str, *params: Any) -> dict[str, Any] | None:
+        async with self.conn.cursor() as cursor:
+            await cursor.execute(self.render(sql), tuple(params))
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return self._row(cursor, row)
+
+    async def fetchall(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        async with self.conn.cursor() as cursor:
+            await cursor.execute(self.render(sql), tuple(params))
+            rows = await cursor.fetchall()
+        return [self._row(cursor, row) for row in rows or ()]
+
+    @staticmethod
+    def _columns(cursor: Any) -> list[str]:
+        description = getattr(cursor, "description", None)
+        if not description:
+            return []
+        return [str(column[0]).lower() for column in description]
+
+    @staticmethod
+    def _row(cursor: Any, row: Any) -> dict[str, Any]:
+        columns = MysqlAgentIdentityOps._columns(cursor)
+        if not columns:
+            # No description to key on: nothing readable came back.
+            return {}
+        return dict(zip(columns, row))
+
+    async def _execute(self, sql: str, params: tuple[Any, ...]) -> int:
+        async with self.conn.cursor() as cursor:
+            await cursor.execute(sql, params)
+            return max(0, int(getattr(cursor, "rowcount", 0) or 0))
+
+    async def scalar(self, sql: str, *params: Any) -> Any:
+        row = await self.fetchone(sql, *params)
+        return next(iter(row.values())) if row else None
+
+
+def _mysql_agent_identity_fence_lock_name(key: str) -> str:
+    """Stable MySQL session-lock name for one agent-identity fence key.
+
+    MySQL named locks are scoped to the connection and must fit 64
+    characters, so the key is hashed and prefixed with a deterministic,
+    short namespace tag — the same shape ``_mysql_webhook_chain_lock_name``
+    uses for the webhook chain lock.
+    """
+    digest = hashlib.sha256(f"agent-identity-fence:{key}".encode("utf-8")).hexdigest()[:40]
+    return f"mnemos:agent-identity:{digest}"
+
+
+def _agent_identity_is_transaction_fatal(exc: BaseException) -> bool:
+    """Whether ``exc`` is one of the MySQL-family transaction-fatal errors.
+
+    The classification is the project's existing reading
+    (``mnemos.domain.morpheus.runner._is_transaction_fatal_error``): 1213
+    (deadlock), 1205 (lock wait timeout) and 1020 (ER_CHECKREAD) mean the
+    server already rolled the whole transaction back. Imported lazily so the
+    persistence layer stays free of a domain-layer import at module load —
+    the same laziness the ``_MysqlTransaction._savepoint_rollback_marked``
+    path uses.
+    """
+    from mnemos.persistence.savepoint_state import is_transaction_fatal_error as _is_transaction_fatal_error
+
+    if not isinstance(exc, Exception):
+        return False
+    return _is_transaction_fatal_error(exc)
+
+
+async def _release_agent_identity_locks(ops: Any) -> None:
+    """Release every fence lock the call took, on the connection that took them.
+
+    ``GET_LOCK`` is session-scoped and the pool recycles sessions, so the
+    locks must be released before the connection goes back — otherwise the
+    next caller on that session would inherit a held lock. A release that
+    fails is hygiene noise: the transaction outcome is already decided and
+    the original error (if any) is the one the caller must see.
+    """
+    locks = tuple(getattr(ops, "fence_locks", ()) or ())
+    if not locks:
+        return
+    ops.fence_locks.clear()
+    try:
+        async with ops.conn.cursor() as cursor:
+            for name in locks:
+                await cursor.execute("SELECT RELEASE_LOCK(%s)", (name,))
+    except Exception:  # noqa: BLE001 - hygiene only; never mask the real error
+        pass
+
+
+def _mark_agent_identity_savepoint_fatal(tx: Any) -> None:
+    """Record that ``tx``'s open savepoints were invalidated.
+
+    Delegates to the MORPHEUS runner's mark, so a savepoint scope enclosing
+    an agent-identity call skips its rollback step for exactly the same
+    reason it skips it for an audit-chain call: the server already rolled
+    the transaction back and the savepoint no longer exists.
+    """
+    from mnemos.persistence.savepoint_state import mark_savepoint_fatal as _mark_savepoint_fatal
+
+    _mark_savepoint_fatal(tx)
+
+
+class MysqlSourceIntakeOps(MysqlAgentIdentityOps):
+    """MySQL-family cursor adapter for source intake."""
+
+
+class MysqlSourceIntakeRepository(SourceIntakeSqlRepository):
+    """Source-intake contract rendered for MySQL and MariaDB."""
+
+    def __init__(self, pool: Any, **bounds: int) -> None:
+        super().__init__(**bounds)
+        self._pool = pool
+
+    def _ops(self, tx: Transaction) -> Any:
+        conn = getattr(tx, "conn", None)
+        if conn is None:
+            raise SourceIntakeError("the source intake repository needs an open transaction")
+        return MysqlSourceIntakeOps(conn, tx)
+
+    @asynccontextmanager
+    async def _call_scope(self) -> Any:
+        if self._pool is None:
+            raise SourceIntakeError("the source intake repository has no pool")
+        async with self._pool.acquire() as conn:
+            await conn.begin()
+            tx = _MysqlTransaction(conn)
+            ops = MysqlSourceIntakeOps(conn)
+            try:
+                yield ops
+            except BaseException:
+                if not tx.closed:
+                    await tx.rollback()
+                raise
+            else:
+                if not tx.closed:
+                    await tx.commit()
+            finally:
+                await _release_agent_identity_locks(ops)
+
+    async def _write_fence(self, ops: Any, key: str) -> None:
+        lock_name = _mysql_agent_identity_fence_lock_name(key)
+        tx = getattr(ops, "tx", None)
+        if tx is not None and tx.named_lock_held(lock_name):
+            return
+        if lock_name in ops.fence_locks:
+            return
+        acquired = await ops.scalar("SELECT GET_LOCK(?, ?)", lock_name, 10)
+        if int(acquired or 0) != 1:
+            raise SourceIntakeError("the source intake write fence could not be taken")
+        if tx is not None:
+            tx.hold_named_lock(lock_name)
+        else:
+            ops.fence_locks.add(lock_name)
+
+    async def _insert_first(self, ops: Any, params: dict[str, Any]) -> bool:
+        placeholders = ", ".join("?" for _ in SOURCE_COLUMNS)
+        try:
+            await ops.execute(
+                f"INSERT INTO intake_sources ({', '.join(SOURCE_COLUMNS)}) VALUES ({placeholders})",
+                *(params[column] for column in SOURCE_COLUMNS),
+            )
+        except Exception as exc:  # noqa: BLE001 - duplicate key is the database decision
+            if _is_unique_violation(exc):
+                return False
+            raise
+        return True
+
+    async def _claim_hash(self, ops: Any, params: dict[str, Any]) -> bool:
+        try:
+            await ops.execute(
+                "INSERT INTO intake_hashes (content_hash, memory_id, source_id, recorded_at, last_seen_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                params["content_hash"],
+                params["memory_id"],
+                params["source_id"],
+                params["recorded_at"],
+                params["last_seen_at"],
+            )
+        except Exception as exc:  # noqa: BLE001 - duplicate key means a dedup hit
+            if _is_unique_violation(exc):
+                await ops.execute(
+                    "UPDATE intake_hashes SET last_seen_at = ? WHERE content_hash = ? AND last_seen_at < ?",
+                    params["last_seen_at"],
+                    params["content_hash"],
+                    params["last_seen_at"],
+                )
+                return False
+            raise
+        return True
+
+
+class MysqlAgentIdentityRepository(AgentIdentitySqlRepository):
+    """MySQL rendering of the agent-identity and replay-nonce contract.
+
+    The semantics live in :mod:`mnemos.persistence.agent_identity_sql`; this
+    class supplies the dialect: aiomysql binds ``%s`` markers, ``rowcount``
+    reports the affected rows, and every instant is stored as VARCHAR in the
+    one canonical form the contract pins. The tables come from
+    ``migrations_mysql/0084_agent_identities.sql`` and the inline DDL above.
+
+    ``MariadbBackend`` inherits this class unchanged: MariaDB speaks the
+    MySQL wire protocol and the statements below are identical on both
+    engines (the dialect differences live in the DDL, not the queries).
+
+    Engine notes the contract pins (design § 3.3, base.py engine notes):
+
+    * **No ``RETURNING``, no ``ON CONFLICT``.** Neither engine supports a
+      ``RETURNING`` clause or ``ON CONFLICT``, so the first-creation writes
+      (an identity row, a replay nonce) are plain ``INSERT`` statements whose
+      duplicate-key error (1062) is the decision: the primary key decides
+      atomically, the error maps to "already exists" / "replay", and the
+      transaction stays usable because the server rolls back only the failed
+      statement. The stored row is then read back by primary key in the SAME
+      transaction. ``INSERT IGNORE`` is never used: it downgrades every
+      ignored error to a warning. No decision rests on an affected-row count,
+      which differs by client flags.
+    * **Rows changed, never rows matched.** The default row count is rows
+      CHANGED (a no-op update reports 0), so the ``revoke`` result is derived
+      from the read-back state, never from a row count. The rotation fence is
+      the fenced UPDATE's ``WHERE`` naming the expected generation, taken
+      under the per-identity ``GET_LOCK`` fence, so a second racer reads the
+      advanced generation and reports the typed conflict.
+    * **Deadlock / lock-wait-timeout.** Error 1213 (deadlock) and 1205 (lock
+      wait timeout) mean the server already rolled the whole transaction
+      back. They are classified with the project's existing fatal-error
+      reading (``_is_transaction_fatal_error``), the transaction's open
+      savepoints are marked fatal through the MORPHEUS runner's mark so the
+      savepoint rollback step is skipped, and the ORIGINAL error propagates
+      untouched — never replaced by a 1305 "SAVEPOINT does not exist".
+    * **Binary collations.** The matched columns carry explicit binary
+      collations (see the DDL), so ``'alice'`` never matches ``'Alice '``
+      and two distinct principals are never the same row.
+    """
+
+    def __init__(self, pool: Any, **bounds: int) -> None:
+        super().__init__(**bounds)
+        self._pool = pool
+
+    def _ops(self, tx: Transaction) -> Any:
+        conn = getattr(tx, "conn", None)
+        if conn is None:
+            raise AgentIdentityConflict("the agent identity repository needs an open transaction")
+        return MysqlAgentIdentityOps(conn, tx)
+
+    @asynccontextmanager
+    async def _call_scope(self) -> Any:
+        """Open one transaction on a pooled connection and yield its ops.
+
+        The contract suite passes ``None`` for a handle-less call. This scope
+        acquires a connection from the pool, opens one transaction on it (the
+        same ``conn.begin()`` shape :meth:`MysqlBackend.transactional` opens),
+        yields the ops running on that connection, and commits or rolls back
+        when the call returns. The connection is released back to the pool
+        when the scope ends, not held.
+
+        The explicit transaction is what makes the engine's write fence real:
+        ``GET_LOCK`` is session-scoped and the lock is held until the
+        surrounding transaction commits, which is why :meth:`_call_scope`
+        opens one.
+        """
+        if self._pool is None:
+            raise AgentIdentityConflict("the agent identity repository has no pool")
+        # The arm replaces ``_call_scope`` with its own short-lived
+        # connection scope, so the pool is never touched there; the guard is
+        # the production path's own refusal of a handle-less call without a
+        # pool.
+        async with self._pool.acquire() as conn:
+            await conn.begin()
+            tx = _MysqlTransaction(conn)
+            ops = MysqlAgentIdentityOps(conn)
+            try:
+                yield ops
+            except BaseException as exc:
+                if _agent_identity_is_transaction_fatal(exc):
+                    # 1213 (deadlock) / 1205 (lock wait timeout) / 1020: the
+                    # server already rolled the whole transaction back, so
+                    # this repository's savepoints are gone. Mark them fatal
+                    # through the MORPHEUS runner's mark so an enclosing
+                    # savepoint scope skips its ``ROLLBACK TO SAVEPOINT``
+                    # (which would fail with 1305 and REPLACE this error) and
+                    # the ORIGINAL exception propagates untouched — the same
+                    # contract O04-FIX13c states for the audit chain.
+                    _mark_agent_identity_savepoint_fatal(tx)
+                if not tx.closed:
+                    await tx.rollback()
+                raise
+            else:
+                if not tx.closed:
+                    await tx.commit()
+            finally:
+                # ``GET_LOCK`` is session-scoped, so every fence lock this
+                # call took is released on THIS connection before it goes
+                # back to the pool — after the commit (or rollback) decided
+                # the outcome, so the lock outlives the critical section it
+                # guarded. ``_MysqlTransaction``'s own release hook covers
+                # the locks registered through ``hold_named_lock``; this
+                # drains the ones the fence took directly.
+                await _release_agent_identity_locks(ops)
+
+    async def _write_fence(self, ops: Any, key: str) -> None:
+        """The engine's fence for a cap-checked critical section.
+
+        InnoDB's REPEATABLE READ does not serialize writers, so the critical
+        section takes a MySQL named session lock (``GET_LOCK``), keyed by the
+        fence key, and holds it until the surrounding transaction ends. The
+        lock name is deterministic and fits the engine's 64-character limit.
+        A lock that could not be taken inside the bound is a typed conflict,
+        never a silent pass: the critical section it guards would not be
+        serialized.
+
+        Ownership. Inside a caller's transaction the lock is registered with
+        the transaction (``hold_named_lock``), which releases it on commit or
+        rollback; a lock the transaction already holds is not taken again,
+        because ``GET_LOCK`` counts re-acquisitions and a single release
+        would leave it held. On a handle-less call the call scope owns it.
+
+        Snapshot caveat. The fence orders writers; it does not refresh a read
+        view. A caller that already read inside its own REPEATABLE READ
+        transaction before this call has a snapshot older than the fence, so
+        the count checks may not see rows committed meanwhile. Callers that
+        need the ceilings to hold must make the repository call before any
+        other read in the transaction.
+        """
+        lock_name = _mysql_agent_identity_fence_lock_name(key)
+        tx = getattr(ops, "tx", None)
+        if tx is not None and tx.named_lock_held(lock_name):
+            return
+        if lock_name in ops.fence_locks:
+            return
+        acquired = await ops.scalar("SELECT GET_LOCK(%s, %s)", lock_name, 10)
+        if int(acquired or 0) != 1:
+            raise AgentIdentityConflict("the agent identity write fence could not be taken")
+        if tx is not None:
+            tx.hold_named_lock(lock_name)
+        else:
+            ops.fence_locks.add(lock_name)
+
+    async def _insert_first(self, ops: Any, params: dict[str, Any]) -> bool:
+        """First-creation write; the duplicate-key error decides the conflict.
+
+        A plain ``INSERT``: a fresh row stores and returns ``True``; the
+        primary key refusing it (duplicate-key 1062) returns ``False``. The
+        failed statement leaves the surrounding transaction intact, so the
+        caller maps ``False`` to the typed duplicate. Every other error
+        surfaces untouched. ``INSERT IGNORE`` is never used (it would hide
+        unrelated errors) and no decision reads an affected-row count.
+        """
+        placeholders = ", ".join("?" for _ in IDENTITY_COLUMNS)
+        try:
+            await ops.execute(
+                f"INSERT INTO {IDENTITY_TABLE} ({', '.join(IDENTITY_COLUMNS)}) VALUES ({placeholders})",
+                *(params[column] for column in IDENTITY_COLUMNS),
+            )
+        except Exception as exc:  # noqa: BLE001 - classified below
+            if _is_unique_violation(exc):
+                return False
+            raise
+        return True
+
+    async def _insert_nonce(self, ops: Any, params: dict[str, Any]) -> bool:
+        """First-use nonce claim; the primary key decides first use vs replay.
+
+        A plain ``INSERT`` into the ``(agent_id, nonce)`` primary key: stored
+        returns ``True``, duplicate-key (1062) returns ``False`` (a replay).
+        The decision is the database's, atomic across racers.
+        """
+        try:
+            await ops.execute(
+                f"INSERT INTO {NONCE_TABLE} (agent_id, nonce, first_seen_at, expires_at) VALUES (?, ?, ?, ?)",
+                params["agent_id"],
+                params["nonce"],
+                params["first_seen_at"],
+                params["expires_at"],
+            )
+        except Exception as exc:  # noqa: BLE001 - classified below
+            if _is_unique_violation(exc):
+                return False
+            raise
+        return True
+
+
+async def _ensure_mysql_audit_actor_schema(conn: Any, *, directory_name: str = "migrations_mysql") -> None:
+    """Replay the audit-actor migration for an existing database.
+
+    Fresh databases get the column from ``_DDL_MEMORY_AUDIT_CHAIN``;
+    upgraded ones gain it here. Error 1060 (duplicate column) is the
+    already-applied signal and is swallowed, matching the 0081 contract.
+    MariaDB passes its own directory (its twin file is DDL-identical).
+    """
+    from pathlib import Path as _Path
+
+    directory = _Path(__file__).resolve().parents[1] / "db_migrations" / directory_name
+    sql = (directory / "0085_memory_audit_actor.sql").read_text(encoding="utf-8")
+    async with conn.cursor() as cursor:
+        for statement in _split_mysql_statements(sql):
+            statement = _strip_leading_comments(statement)
+            if not statement:
+                continue
+            try:
+                await cursor.execute(statement)
+            except Exception as exc:
+                if _mysql_errno(exc) == 1060:
+                    continue
+                raise
+
+
+async def _ensure_mysql_agent_identity_schema(conn: Any) -> None:
+    """Provision the three agent-identity tables on first open."""
+    async with conn.cursor() as cursor:
+        for ddl in (
+            _DDL_AGENT_IDENTITIES,
+            _DDL_AGENT_IDENTITY_KEY_HISTORY,
+            _DDL_AGENT_IDENTITY_NONCES,
+        ):
+            await cursor.execute(ddl)
+
+
+async def _ensure_mysql_pinakes_lock_schema(conn: Any) -> None:
+    """No-op: MySQL/MariaDB shared locks use GET_LOCK/RELEASE_LOCK, not a table."""
+    return None
+
+
+async def _ensure_mysql_source_intake_schema(conn: Any, *, directory_name: str = "migrations_mysql") -> None:
+    """Apply the replay-safe source-intake table migration on startup."""
+    directory = Path(__file__).resolve().parents[1] / "db_migrations" / directory_name
+    sql = (directory / "0089_source_intake.sql").read_text(encoding="utf-8")
+    async with conn.cursor() as cursor:
+        for statement in _split_mysql_statements(sql):
+            statement = _strip_leading_comments(statement)
+            if statement:
+                await cursor.execute(statement)
+
+
+async def _ensure_mysql_retrieval_weight_schema(conn: Any, *, directory_name: str = "migrations_mysql") -> None:
+    """Provision the replay-safe MySQL-family retrieval-weight schema."""
+    directory = Path(__file__).resolve().parents[1] / "db_migrations" / directory_name
+    sql = (directory / "0092_retrieval_weight.sql").read_text(encoding="utf-8")
+    async with conn.cursor() as cursor:
+        for statement in _split_mysql_statements(sql):
+            statement = _strip_leading_comments(statement)
+            if statement:
+                await cursor.execute(statement)
+
+
+# ── ACL DDL (memory_acl + delegated group-admin flag) ────────────────────────
+
+
+_DDL_MEMORY_ACL = """
+CREATE TABLE IF NOT EXISTS memory_acl (
+    memory_id  VARCHAR(64)  NOT NULL,
+    principal  VARCHAR(512) NOT NULL,
+    perm       INT NOT NULL DEFAULT 4,
+    granted_by VARCHAR(256),
+    created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (memory_id, principal),
+    KEY idx_memory_acl_principal (principal),
+    CONSTRAINT fk_memory_acl_memory FOREIGN KEY (memory_id)
+        REFERENCES memories(id) ON DELETE CASCADE,
+    CONSTRAINT chk_memory_acl_principal CHECK (principal LIKE 'user:%' OR principal LIKE 'group:%'),
+    CONSTRAINT chk_memory_acl_perm CHECK (perm >= 0 AND perm <= 7)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+
+async def _ensure_mysql_acl_schema(conn: Any, ddl: str | None = None) -> None:
+    """Provision ``memory_acl`` and the ``user_groups.is_admin`` column.
+
+    Mirrors ``migrations_mysql/0073_memory_acl.sql`` (and the MariaDB
+    twin, which is DDL-identical): ``CREATE TABLE IF NOT EXISTS`` makes
+    the whole table idempotent, and the delegated group-admin flag is
+    backfilled through ``_ensure_mysql_columns``, an
+    ``information_schema`` probe, because MySQL 8 has no
+    ``ADD COLUMN IF NOT EXISTS`` (the same pattern 0065 and 0071 use).
+    Runs after the OAuth ensure, which creates ``user_groups``.
+    """
+    async with conn.cursor() as cursor:
+        await cursor.execute(ddl or _DDL_MEMORY_ACL)
+    await _ensure_mysql_columns(
+        conn,
+        "user_groups",
+        {"is_admin": "is_admin TINYINT(1) NOT NULL DEFAULT 0"},
+    )
+
+
 def _init_ddls(embedding_dim: int) -> list[str]:
     """Render the inline schema with the configured vector width."""
     vector_column = _VECTOR_COLUMN_TEMPLATE.format(embedding_dim=int(embedding_dim))
     return [ddl.replace("{vector_column}", vector_column) for ddl in _INIT_DDLS]
+
+
+async def _ensure_mysql_model_registry_schema(conn: Any, *, mariadb: bool = False) -> None:
+    """Provision the model-registry phase-2 shape on an existing database.
+
+    New databases get the whole shape from ``_INIT_DDLS``; this helper brings
+    a database created before the contract up to it. Every statement is
+    replay-safe:
+
+    * the five companion tables use ``CREATE TABLE IF NOT EXISTS``;
+    * the ``model_registry`` columns are added through ``_ensure_mysql_columns``,
+      an ``information_schema`` probe, because MySQL 8 has no ``ADD COLUMN IF
+      NOT EXISTS`` (the same pattern 0065 and 0071 use). The ordered
+      migration ``migrations_mysql/0077`` can therefore be replayed against an
+      already-provisioned database without a duplicate-column error.
+
+    ``mariadb=True`` swaps the ``curated_routing.rules`` declaration from
+    ``JSON`` to ``LONGTEXT``: MariaDB has no JSON column type, and a table
+    created with one there would not match the engine's own DDL.
+    """
+    await _ensure_mysql_columns(conn, "model_registry", dict(_MODEL_REGISTRY_PHASE2_COLUMNS))
+    curated_ddl = _DDL_CURATED_ROUTING
+    if mariadb:
+        curated_ddl = curated_ddl.replace("rules      JSON         NOT NULL", "rules      LONGTEXT     NOT NULL")
+    async with conn.cursor() as cursor:
+        for ddl in (
+            _DDL_MODEL_PRICES,
+            _DDL_MODEL_REGISTRY_FIELD_OBS,
+            _DDL_MODEL_BENCHMARKS,
+            curated_ddl,
+            _DDL_MODEL_REGISTRY_HEALTH,
+            # ``_DDL_CURATED_ROUTING`` (in ``_INIT_DDLS``) also inserts this
+            # via its ``;``-separated statements; this one covers a database
+            # that already has the table from an earlier shape.
+            _DDL_CURATED_ROUTING_SENTINEL,
+        ):
+            await cursor.execute(ddl)
 
 
 _INIT_DDLS = [
@@ -1716,8 +3018,19 @@ _INIT_DDLS = [
     _DDL_COMPRESSED_VARIANTS,
     _DDL_COMPRESSION_QUEUE,
     _DDL_STATE,
+    _DDL_PINAKES_REVIEW,
+    _DDL_PINAKES_REVIEW_REJECTIONS,
+    _DDL_PINAKES_RECORDS,
+    _DDL_PINAKES_RECORD_CLAIMS,
+    _DDL_PINAKES_RECORD_SOURCES,
     _DDL_MODEL_REGISTRY,
     _DDL_MODEL_REGISTRY_SYNC_LOG,
+    _DDL_MODEL_PRICES,
+    _DDL_MODEL_REGISTRY_FIELD_OBS,
+    _DDL_MODEL_BENCHMARKS,
+    _DDL_CURATED_ROUTING,
+    _DDL_CURATED_ROUTING_SENTINEL,
+    _DDL_MODEL_REGISTRY_HEALTH,
     _DDL_GRAEAE_CONSULTATIONS,
     _DDL_GRAEAE_AUDIT_LOG,
     _DDL_CONSULTATION_MEMORY_REFS,
@@ -1729,7 +3042,48 @@ _INIT_DDLS = [
     _DDL_MORPHEUS_RUNS,
     _DDL_MORPHEUS_EXTRACT_RUN_MEMORIES,
     _DDL_MORPHEUS_EXTRACT_FAILURES,
+    _DDL_MORPHEUS_RUN_LEASES,
+    _DDL_MORPHEUS_CLAIM_GATE,
+    _DDL_MORPHEUS_CLAIM_GATE_SEED,
+    _DDL_MEMORY_AUDIT_CHAIN,
+    _DDL_MEMORY_AUDIT_ROOTS,
+    _DDL_AGENT_IDENTITIES,
+    _DDL_AGENT_IDENTITY_KEY_HISTORY,
+    _DDL_AGENT_IDENTITY_NONCES,
 ]
+
+
+async def _ensure_mysql_pinakes_slug_collation(conn: Any) -> None:
+    """Bring pre-existing Pinakes slug and namespace columns in line with fresh installs."""
+    tables = (
+        "pinakes_review",
+        "pinakes_review_rejections",
+        "pinakes_records",
+        "pinakes_record_claims",
+        "pinakes_record_sources",
+    )
+    async with conn.cursor() as cursor:
+        for table in tables:
+            await cursor.execute(
+                "SELECT COLLATION_NAME, (SELECT COLLATION_NAME FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = 'namespace') "
+                "FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = 'slug'",
+                (table, table),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                raise RuntimeError(f"Missing slug column in {table}")
+            changes = []
+            for column, size, collation in (("slug", 255, row[0]), ("namespace", 128, row[1])):
+                if collation is None:
+                    raise RuntimeError(f"Missing {column} column in {table}")
+                if collation != "utf8mb4_bin":
+                    changes.append(
+                        f"MODIFY COLUMN {column} VARCHAR({size}) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL"
+                    )
+            if changes:
+                await cursor.execute(f"ALTER TABLE `{table}` " + ", ".join(changes))
 
 
 async def _ensure_mysql_federation_journal(conn: Any, *, separate_embeddings: bool = False) -> None:
@@ -1765,15 +3119,18 @@ async def _ensure_mysql_federation_journal(conn: Any, *, separate_embeddings: bo
         # makes replay safe on MariaDB (supported since 10.1.5) without
         # swallowing 1060/1061.
         sql += (
-            "ALTER TABLE federation_changes ADD COLUMN IF NOT EXISTS event_kind VARCHAR(16) DEFAULT 'content';\n"
+            "ALTER TABLE federation_changes ADD COLUMN IF NOT EXISTS event_kind VARCHAR(16) COLLATE utf8mb4_unicode_ci DEFAULT 'content';\n"
             "CREATE INDEX IF NOT EXISTS idx_fed_changes_memory_event ON federation_changes(memory_id, event_id);\n"
         )
         metadata_only = (
-            Path(__file__).resolve().parents[1] / "db_migrations" / "migrations_mariadb"
+            Path(__file__).resolve().parents[1]
+            / "db_migrations"
+            / "migrations_mariadb"
             / "0072_federation_journal_metadata_only.sql"
         ).read_text()
         metadata_only = metadata_only.replace(
-            "ALTER TABLE federation_changes ADD COLUMN event_kind VARCHAR(16) DEFAULT 'content';\n", ""
+            "ALTER TABLE federation_changes ADD COLUMN event_kind VARCHAR(16) COLLATE utf8mb4_unicode_ci DEFAULT 'content';\n",
+            "",
         )
         metadata_only = metadata_only.replace(" OR NOT (OLD.embedding <=> NEW.embedding)", "")
         # The 0072 column list includes embedding (it fires on vector writes
@@ -1857,6 +3214,33 @@ async def _ensure_mysql_oauth_schema(conn: Any) -> None:
                     if _mysql_errno(exc) == 1060:
                         continue
                     raise
+
+
+async def _ensure_mysql_federation_power_managed(conn: Any) -> None:
+    """Apply ``migrations_mysql/0081_federation_peer_power_managed.sql``.
+
+    Same contract as 0071's helper above: the ALTERs are replayed on every
+    start, error 1060 (duplicate column) is the already-applied signal and is
+    swallowed, and every other error propagates. A fresh database gets the
+    columns from ``_DDL_FEDERATION_PEERS``, so the ALTERs are a no-op there.
+
+    The file contains three ALTERs (``power_managed``, ``last_unreachable_at``,
+    ``last_unreachable_reason``); the helper replays all three and swallows 1060
+    for each, not just one.
+    """
+    directory = Path(__file__).resolve().parents[1] / "db_migrations" / "migrations_mysql"
+    sql = (directory / "0081_federation_peer_power_managed.sql").read_text(encoding="utf-8")
+    async with conn.cursor() as cursor:
+        for statement in _split_mysql_statements(sql):
+            statement = _strip_leading_comments(statement)
+            if not statement:
+                continue
+            try:
+                await cursor.execute(statement)
+            except Exception as exc:
+                if _mysql_errno(exc) == 1060:
+                    continue
+                raise
 
 
 # ── webhook DDL (item 5) ────────────────────────────────────────────────────
@@ -1995,6 +3379,8 @@ async def create_mysql_pool(
             "Install it with: pip install 'mnemos-core[mysql]'"
         ) from exc
 
+    _ensure_aiomysql_bytes_escape()
+
     kwargs = _parse_mysql_dsn(dsn)
     pool_min = min_size if min_size is not None else _env_int("MNEMOS_MYSQL_POOL_MIN", _DEFAULT_MYSQL_POOL_MIN)
     pool_max = max_size if max_size is not None else _env_int("MNEMOS_MYSQL_POOL_MAX", _DEFAULT_MYSQL_POOL_MAX)
@@ -2026,6 +3412,10 @@ class _MysqlTransaction:
         self._closed = False
         self._named_locks: set[str] = set()
         self._savepoint_seq = 0
+        # Import-scoped version-snapshot suppression (tx-object scope,
+        # Postgres SET LOCAL semantics): dies with the transaction so a
+        # CHARON import can never leak suppression into later writes.
+        self._suppress_version_snapshot = False
 
     @property
     def closed(self) -> bool:
@@ -2045,6 +3435,23 @@ class _MysqlTransaction:
 
     def hold_named_lock(self, name: str) -> None:
         self._named_locks.add(name)
+
+    def _savepoint_rollback_marked(self) -> bool:
+        """Whether the MORPHEUS runner marked this transaction's savepoints fatal.
+
+        O04-FIX13c: a transaction-fatal audit error (server deadlock 1213 /
+        lock wait timeout 1205 / ER_CHECKREAD 1020) already rolled the whole
+        transaction back server-side, so the open savepoint no longer exists
+        and ``ROLLBACK TO SAVEPOINT`` would fail with 1305 "SAVEPOINT does not
+        exist", REPLACING the original error. The runner records the mark on
+        the transaction object it handed out; consult it here so the
+        savepoint's rollback step is skipped and the original error
+        propagates untouched. Imported lazily to keep the persistence layer
+        free of a domain-layer import at module load.
+        """
+        from mnemos.persistence.savepoint_state import savepoint_rollback_marked
+
+        return savepoint_rollback_marked(self)
 
     async def _release_named_locks(self) -> None:
         if not self._named_locks:
@@ -2090,14 +3497,30 @@ class _MysqlTransaction:
         name = f"mnemos_sp_{self._savepoint_seq}"
         async with self._conn.cursor() as cursor:
             await cursor.execute(f"SAVEPOINT {name}")
+        # Suppression is savepoint-scoped too: a seed helper can
+        # suppress-then-insert inside a savepoint and the RELEASE
+        # re-arms snapshots automatically, mirroring SQLite.
+        saved_suppress = self._suppress_version_snapshot
         try:
             yield self
         except BaseException:
+            self._suppress_version_snapshot = saved_suppress
+            # O04-FIX13c: a transaction-fatal audit error (server deadlock
+            # 1213 / lock wait timeout 1205 / ER_CHECKREAD 1020) already
+            # rolled the WHOLE transaction back server-side, so this
+            # savepoint no longer exists: ``ROLLBACK TO SAVEPOINT`` would
+            # fail with 1305 "SAVEPOINT does not exist" and REPLACE the
+            # original error the caller must surface. When the runner
+            # marked this transaction fatal, skip the rollback-to step and
+            # let the original exception propagate untouched.
+            if self._savepoint_rollback_marked():
+                raise
             async with self._conn.cursor() as cursor:
                 await cursor.execute(f"ROLLBACK TO SAVEPOINT {name}")
                 await cursor.execute(f"RELEASE SAVEPOINT {name}")
             raise
         else:
+            self._suppress_version_snapshot = saved_suppress
             async with self._conn.cursor() as cursor:
                 await cursor.execute(f"RELEASE SAVEPOINT {name}")
 
@@ -2106,6 +3529,145 @@ def _mysql_tx(tx: Transaction) -> _MysqlTransaction:
     if not isinstance(tx, _MysqlTransaction):
         raise TypeError("MySQL repositories require a _MysqlTransaction")
     return tx
+
+
+# ── Boolean-mode full-text expression builder ─────────────────────────────────
+#
+# ``MATCH ... AGAINST (... IN BOOLEAN MODE)`` gives the characters ``+ - < > ( )
+# ~ * " @`` a special meaning: they are search operators, not text. Binding raw
+# user text to that expression therefore lets input punctuation change the
+# meaning of the search — a hyphenated identifier is parsed as operators
+# (``-`` is the NOT operator) and matches nothing, and unbalanced quotes or
+# parentheses raise a syntax error instead of returning results.
+#
+# ``_boolean_fts_expression`` turns user text into a safe BOOLEAN MODE
+# expression instead: the text is split on every non-alphanumeric character,
+# the surviving word tokens are quoted as phrases and required terms, and
+# nothing else from the input can survive as an operator. The result is
+# bounded in length (``_BOOLEAN_FTS_MAX_TOKENS`` tokens, ``_BOOLEAN_FTS_MAX_CHARS``
+# characters) so a pathological input cannot build an unbounded expression.
+#
+# Returns ``None`` when nothing indexable remains (empty, whitespace-only, or
+# punctuation/operator-only input); callers fall back to a LIKE match on the
+# original text, which is also where the InnoDB minimum-token-size and
+# stopword behaviors land: a query whose every word is below
+# ``innodb_ft_min_token_size`` or is a fulltext stopword produces no boolean
+# term here and is served by the LIKE path on the original text.
+#
+# This mirrors the posture of the SQLite arm (``_fts5_plain_query``) and the
+# Postgres arm (``plainto_tsquery``): user input is plain text, never a
+# search expression.
+
+#: Boolean-mode operators the builder must never let through as operators.
+#: They are dropped from the token stream (never interpreted, never emitted).
+_BOOLEAN_FTS_OPERATORS = frozenset('+->()~*"@<')
+#: Word characters kept when splitting user text into tokens.
+_BOOLEAN_FTS_WORD_RE = re.compile(r"[0-9A-Za-z]+")
+#: Upper bound on emitted tokens (phrase + required terms), so the expression
+#: stays bounded no matter how large the input is.
+_BOOLEAN_FTS_MAX_TOKENS = 32
+#: Upper bound on the emitted expression's characters.
+_BOOLEAN_FTS_MAX_CHARS = 512
+#: Characters one token's emitted pair adds beyond the token itself: the two
+#: ``"`` around the quoted phrase and the ``+`` before the required term. A
+#: single token's whole expression is ``"token" +token`` —
+#: ``2 * len(token) + _BOOLEAN_FTS_TOKEN_OVERHEAD`` characters (the pairs are
+#: separated by one space only when more than one token is emitted) — so a
+#: token can never be emitted whole unless it fits inside
+#: ``_BOOLEAN_FTS_MAX_CHARS`` under that accounting.
+_BOOLEAN_FTS_TOKEN_OVERHEAD = 4
+#: Largest single token the emitted expression can carry: the token appears
+#: twice (quoted phrase + required term), so ``2 * len + overhead`` is the
+#: expression's length for one token.
+_BOOLEAN_FTS_MAX_TOKEN_CHARS = (_BOOLEAN_FTS_MAX_CHARS - _BOOLEAN_FTS_TOKEN_OVERHEAD) // 2
+
+
+def _boolean_fts_expression(query: str) -> str | None:
+    """Build a safe BOOLEAN MODE expression from raw user text, or ``None``.
+
+    The input is split into alphanumeric word tokens; every other character —
+    including every BOOLEAN MODE operator character — is dropped, so no input
+    can act as an operator and no input can break the expression syntax. The
+    tokens are emitted as one quoted phrase (adjacency-sensitive ranking) plus
+    the same tokens as individual required terms (``+token``), so a row that
+    carries the words in a different order still matches. The expression is
+    bounded: at most ``_BOOLEAN_FTS_MAX_TOKENS`` tokens, every emitted token at
+    most ``_BOOLEAN_FTS_MAX_TOKEN_CHARS`` characters, and the emitted
+    expression at most ``_BOOLEAN_FTS_MAX_CHARS`` characters. An oversized
+    token is truncated to the largest size that fits; a token that cannot fit
+    inside the bound at all is dropped.
+
+    Returns ``None`` when no token survives (empty/whitespace/punctuation-only
+    input, or an input whose tokens were all dropped by the length bound);
+    callers fall back to a LIKE match on the original text.
+    """
+    if not isinstance(query, str):
+        return None
+    tokens = _BOOLEAN_FTS_WORD_RE.findall(query)
+    if not tokens:
+        return None
+    # Bound the token count before building anything.
+    tokens = tokens[:_BOOLEAN_FTS_MAX_TOKENS]
+    # Bound each token too. The emitted pair for one token is ``"token" +token``
+    # — twice the token plus the overhead — so a token that cannot fit inside
+    # the expression bound even alone would carry the expression past it: the
+    # trailing-pair trim below never removes the last pair. Truncate an
+    # oversized token to the largest size that fits; drop a token that cannot
+    # fit at all (only possible when the bound is too small to carry a pair).
+    bounded: list[str] = []
+    for token in tokens:
+        if len(token) > _BOOLEAN_FTS_MAX_TOKEN_CHARS:
+            token = token[:_BOOLEAN_FTS_MAX_TOKEN_CHARS]
+        # Not redundant with the truncation above: a token that cannot fit
+        # inside the expression bound even on its own would carry the whole
+        # expression past it (the trailing-pair trim never removes the last
+        # pair). Under the shipped constants every truncated token fits, so
+        # this drop is only reachable when the bound is too small to carry a
+        # pair at all; it is pinned by the bound-by-construction test.
+        if not token or len(token) * 2 + _BOOLEAN_FTS_TOKEN_OVERHEAD > _BOOLEAN_FTS_MAX_CHARS:
+            continue
+        bounded.append(token)
+    if not bounded:
+        return None
+    parts: list[str] = []
+    seen: set[str] = set()
+    for token in bounded:
+        if token in seen:
+            continue
+        seen.add(token)
+        parts.append('"' + token + '"')
+        parts.append("+" + token)
+    if not parts:
+        return None
+    phrase = " ".join(parts)
+    # Bound the expression's length too: drop TRAILING term pairs until it
+    # fits. Trailing-only is deliberate: the phrase is adjacency-ranked, so
+    # dropping a leading token would destroy the ordered semantics the phrase
+    # exists to provide, while dropping from the tail keeps the leading
+    # (most relevant) tokens intact. Every surviving token fits inside the
+    # bound on its own (the pre-pass above), so this loop always converges
+    # while more than one pair remains. If the bound is ever too small to
+    # carry even the last pair, the loop would stop with an over-long phrase,
+    # so the final length is checked explicitly: an over-long remainder is
+    # dropped and the request falls back to the LIKE match on the original
+    # text. The bound then holds by construction, not by constant arithmetic.
+    while len(phrase) > _BOOLEAN_FTS_MAX_CHARS and len(parts) > 2:
+        parts = parts[:-2]
+        phrase = " ".join(parts)
+    if not parts or len(phrase) > _BOOLEAN_FTS_MAX_CHARS:
+        return None
+    return phrase
+
+
+def _like_contains_pattern_mysql(text: str) -> str:
+    """``%text%`` with LIKE metacharacters escaped (use with ``ESCAPE '\\'``).
+
+    A user query of ``%`` or ``_`` must match those characters literally, not
+    every row. MySQL's default backslash escapes apply, so ``\\`` is escaped
+    first, then ``%`` and ``_``.
+    """
+    escaped = str(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 
 # ── Memory repository ─────────────────────────────────────────────────────────
@@ -2299,8 +3861,24 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
         return result
 
     async def set_suppress_version_snapshot(self, tx: Transaction) -> None:
-        # MySQL schema has no version-snapshot trigger; suppression is implicit.
-        return None
+        # Tx-object scope (Postgres SET LOCAL semantics): dies with the
+        # transaction, so suppression can never leak into later writes.
+        # MySQL has no version-snapshot trigger; the flag is still
+        # honoured so import flows share one contract on every engine.
+        # Savepoint-scoped too — see ``_MysqlTransaction.savepoint``.
+        tx._suppress_version_snapshot = True
+
+    async def _version_snapshot_suppressed(self, tx: Transaction) -> bool:
+        """Return True when the import path asked to skip snapshots this tx.
+
+        Mirrors the SQLite tx-object flag: only the expected shapes (a
+        non-MySQL transaction, or a transaction object without the flag)
+        default to "not suppressed". Anything else propagates.
+        """
+        try:
+            return bool(getattr(tx, "_suppress_version_snapshot", False))
+        except Exception:
+            return False
 
     async def fetch_versioned_memory_ids(self, tx: Transaction, memory_ids: Sequence[str]) -> list[Row]:
         if not memory_ids:
@@ -2309,7 +3887,8 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
         async with conn.cursor() as cursor:
             placeholders = ", ".join(["%s"] * len(memory_ids))
             await cursor.execute(
-                f"SELECT id FROM memories WHERE id IN ({placeholders}) AND deleted_at IS NULL",
+                "SELECT DISTINCT memory_id FROM memory_versions "
+                f"WHERE memory_id IN ({placeholders}) AND deleted_at IS NULL",
                 list(memory_ids),
             )
             return await _fetch_all_dicts(cursor)
@@ -2321,7 +3900,13 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
         async with conn.cursor() as cursor:
             placeholders = ", ".join(["%s"] * len(memory_ids))
             await cursor.execute(
-                f"SELECT id FROM memories WHERE id IN ({placeholders}) AND deleted_at IS NULL",
+                "SELECT m.id, m.content AS memory_content, "
+                "mv.content AS head_content "
+                "FROM memories m "
+                "LEFT JOIN memory_branches b ON b.memory_id = m.id AND b.name = 'main' "
+                "LEFT JOIN memory_versions mv ON mv.id = b.head_version_id "
+                "AND mv.deleted_at IS NULL "
+                f"WHERE m.id IN ({placeholders}) AND m.deleted_at IS NULL",
                 list(memory_ids),
             )
             return await _fetch_all_dicts(cursor)
@@ -2346,6 +3931,104 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
                 "UPDATE memories SET embedding = NULL WHERE id = %s",
                 (memory_id,),
             )
+
+    async def fetch_memory_content_revision(self, tx: Transaction, memory_id: str) -> str | None:
+        """Read the committed content revision (stored ``content_hash``). See the ABC."""
+        conn = tx.conn
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "SELECT content_hash FROM memories WHERE id = %s AND deleted_at IS NULL",
+                (memory_id,),
+            )
+            row = await cursor.fetchone()
+        if not row:
+            return None
+        value = row.get("content_hash") if isinstance(row, dict) else row[0]
+        return None if value is None else str(value)
+
+    async def set_memory_embedding_if_revision(
+        self,
+        tx: Transaction,
+        memory_id: str,
+        embedding: Sequence[float],
+        *,
+        expected_revision: str,
+    ) -> bool:
+        """Revision-fenced vector write (CROSS-T02). See the ABC contract.
+
+        MySQL stores the vector inline in ``memories.embedding``; the
+        conditional UPDATE fences on the committed ``content_hash`` and
+        ``deleted_at IS NULL``. ``update_memory`` keeps ``content_hash``
+        current on every content write so the fence reflects the live
+        revision.
+
+        The result is taken from a locking probe of the fence predicate,
+        not from ``cursor.rowcount``: MySQL/MariaDB report
+        affected-rows 0 when an ``UPDATE`` assigns the identical value
+        (the common re-apply case), which would misreport "already
+        current" as "fenced out". The probe reflects WHERE-match
+        semantics, and the row lock keeps the revision stable until the
+        update finishes.
+        """
+        if not embedding:
+            return False
+        self._require_dim(embedding, "set_memory_embedding_if_revision")
+        vec_literal = _validate_and_format_vector(embedding)
+        conn = tx.conn
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                SELECT id FROM memories
+                WHERE id = %s AND content_hash = %s AND deleted_at IS NULL
+                FOR UPDATE
+                """,
+                (memory_id, expected_revision),
+            )
+            if not await cursor.fetchone():
+                return False
+            await cursor.execute(
+                "UPDATE memories SET embedding = TO_VECTOR(%s) "
+                "WHERE id = %s AND content_hash = %s AND deleted_at IS NULL",
+                (vec_literal, memory_id, expected_revision),
+            )
+            return True
+
+    async def clear_memory_embedding_if_revision(
+        self,
+        tx: Transaction,
+        memory_id: str,
+        *,
+        expected_revision: str,
+    ) -> bool:
+        """Revision-fenced vector clear (CROSS-T02). See the ABC contract.
+
+        The result is taken from a locking probe of the fence predicate,
+        not from the ``UPDATE`` rowcount: MySQL reports 0
+        affected rows when ``embedding`` is already NULL (the
+        already-cleared case), which must still report ``True`` under the
+        ABC contract.
+        """
+        conn = tx.conn
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                SELECT id FROM memories
+                WHERE id = %s AND content_hash = %s AND deleted_at IS NULL
+                FOR UPDATE
+                """,
+                (memory_id, expected_revision),
+            )
+            if not await cursor.fetchone():
+                return False
+            # Two bind parameters (id, content_hash) for the two ``%s``
+            # markers; ``deleted_at IS NULL`` is a literal predicate, not a
+            # placeholder. MySQL stores the vector inline (nullable), so the
+            # clear NULLs ``memories.embedding`` directly.
+            await cursor.execute(
+                "UPDATE memories SET embedding = NULL WHERE id = %s AND content_hash = %s AND deleted_at IS NULL",
+                (memory_id, expected_revision),
+            )
+            return True
 
     async def list_memories(
         self,
@@ -2454,6 +4137,57 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
             )
             return await _fetchone_dict(cursor)
 
+    async def get_memory_by_audit_key(
+        self,
+        tx: Transaction,
+        audit_key: bytes,
+        *,
+        visibility: VisibilityFilter,
+        include_archived: bool = False,
+    ) -> Row | None:
+        """Bounded audit-key lookup.
+
+        The predicate is the first ``AUDIT_KEY_WIDTH`` bytes of
+        ``SHA2(id, 256)`` compared with the bound key; ``SHA2`` returns its
+        digest as a 64-character hex string, so the slice is 32 characters
+        and is un-hexed with ``UNHEX`` for a byte comparison. MariaDB uses
+        the same functions, so this one implementation serves both. The same
+        visibility predicate ``get_memory`` applies narrows the candidates,
+        each id is re-hashed in Python, and only a confirmed match is read
+        back through ``get_memory``.
+        """
+        key = audit_key_bytes(audit_key)
+        if not key:
+            return None
+        conn = tx.conn
+        where = [
+            "deleted_at IS NULL",
+            f"UNHEX(LEFT(SHA2(id, 256), {AUDIT_KEY_WIDTH * 2})) = UNHEX(%s)",
+        ]
+        # The key is bound as hex text and un-hexed server-side: raw ``bytes``
+        # parameters are not portable across MySQL driver releases.
+        params: list[Any] = [key.hex()]
+        if not include_archived:
+            where.append("archived_at IS NULL")
+        vis_clause, vis_params = _render_visibility(visibility)
+        if vis_clause:
+            where.append(vis_clause)
+            params += vis_params
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                f"SELECT id FROM memories WHERE {' AND '.join(where)}",
+                params,
+            )
+            rows = await cursor.fetchall()
+        for row in rows:
+            memory_id = row.get("id") if isinstance(row, dict) else row[0]
+            if memory_id_audit_key(memory_id) != key:
+                continue
+            found = await self.get_memory(tx, str(memory_id), visibility=visibility, include_archived=include_archived)
+            if found is not None:
+                return found
+        return None
+
     _UPDATABLE_FIELDS = frozenset(
         {
             "content",
@@ -2500,6 +4234,20 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
                 return await self.get_memory(tx, memory_id, visibility=visibility)
         set_cols = ", ".join(f"{col} = %s" for col in safe_fields)
         set_vals = list(safe_fields.values())
+        if "content" in safe_fields:
+            # CROSS-T02: a content write must keep ``content_hash`` current so
+            # the committed revision read back below is THIS write's revision
+            # and never a stale hash from an earlier revision of the row. The
+            # column is deliberately NOT in ``_UPDATABLE_FIELDS`` (it is
+            # application-maintained, mirroring Oracle and Db2), so it is not
+            # in ``safe_fields`` above — this explicit append is its SOLE
+            # assignment. It must run exactly once: the pre-fix code also
+            # injected ``content_hash`` into ``safe_fields``, which put the
+            # column in the SET clause twice (``content_hash = %s,
+            # content_hash = %s``) with a redundant bind — this is the single
+            # assignment.
+            set_cols += ", content_hash = %s"
+            set_vals.append(_content_hash(safe_fields["content"]))
         if "updated" in fields and fields.get("updated") is not None:
             set_cols = f"{set_cols}, updated = %s" if set_cols else "updated = %s"
             set_vals.append(fields["updated"])
@@ -2513,7 +4261,34 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
             )
             if not cursor.rowcount:
                 return None
-        return await self.get_memory(tx, memory_id, visibility=visibility)
+        row = await self.get_memory(tx, memory_id, visibility=visibility)
+        if row is not None and "content" in safe_fields:
+            # CROSS-T02: ``get_memory`` projects a fixed SELECT list that does
+            # not carry ``content_hash`` (unlike the ``MEMORY_COLS`` backends),
+            # so inject the committed revision read back in THIS SAME
+            # transaction. The route captures the post-write revision from this
+            # row; without the injection every MySQL/MariaDB content PATCH
+            # would fall back to an extra read (and a bare ``get_memory`` row
+            # would expose no revision at all). MariaDB inherits this method,
+            # so both engines return the committed revision here.
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    "SELECT content_hash FROM memories WHERE id = %s AND deleted_at IS NULL",
+                    (memory_id,),
+                )
+                fetched = await cursor.fetchone()
+            value = None
+            if fetched is not None:
+                # Safe across both cursor shapes (dict rows and sequence rows):
+                # never subscript blindly, never trust an empty row to have an
+                # element.
+                if isinstance(fetched, dict):
+                    value = fetched.get("content_hash")
+                elif hasattr(fetched, "__getitem__") and len(fetched) > 0:
+                    value = fetched[0]
+            if value is not None:
+                row["content_hash"] = value
+        return row
 
     async def find_active_duplicate_by_content_hash(
         self,
@@ -2645,6 +4420,7 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
         recency_weight: float = 0.15,
         exclude_superseded: bool = False,
     ) -> list[Row]:
+        global _VEC_DISTANCE_UNAVAILABLE
         if not embedding:
             return []
         self._require_dim(embedding, "semantic_search")
@@ -2688,39 +4464,67 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
         vec_params = [vec_literal] + params + [candidate_limit]
 
         conn = tx.conn
-        try:
-            async with conn.cursor() as cursor:
-                await cursor.execute(
-                    f"""
-                    SELECT m.id, m.content, m.category, m.subcategory, m.metadata,
-                           m.quality_rating, m.compressed_content, m.verbatim_content,
-                           m.owner_id, m.namespace, m.permission_mode, m.source_model,
-                           m.source_provider, m.source_session, m.source_agent,
-                           m.group_id, m.created, m.updated, m.archived_at,
-                           m.recall_count, m.last_recalled_at, m.consolidated_into,
-                           {rank_expr} AS rank_score
-                      FROM memories m
-                     WHERE {" AND ".join(where)}
-                     ORDER BY rank_score ASC
-                     LIMIT %s
-                    """,
-                    vec_params,
+        # Read the memo. When the capability is not yet recorded, probe
+        # natively; on a confirmed 1305 record it below so later searches
+        # take the fast path. See the memo's comment for why no lock is
+        # held here.
+        use_fallback = _VEC_DISTANCE_UNAVAILABLE
+        rows: list[Row] = []
+        if not use_fallback:
+            try:
+                async with conn.cursor() as cursor:
+                    await cursor.execute(
+                        f"""
+                        SELECT m.id, m.content, m.category, m.subcategory, m.metadata,
+                               m.quality_rating, m.compressed_content, m.verbatim_content,
+                               m.owner_id, m.namespace, m.permission_mode, m.source_model,
+                               m.source_provider, m.source_session, m.source_agent,
+                               m.group_id, m.created, m.updated, m.archived_at,
+                               m.recall_count, m.last_recalled_at, m.consolidated_into,
+                               {rank_expr} AS rank_score
+                          FROM memories m
+                         WHERE {" AND ".join(where)}
+                         ORDER BY rank_score ASC
+                         LIMIT %s
+                        """,
+                        vec_params,
+                    )
+                    rows = await _fetch_all_dicts(cursor)
+            except Exception as exc:
+                if not _is_vec_distance_unsupported(exc):
+                    raise
+                # MySQL Community Edition lacks VECTOR_DISTANCE (it ships
+                # the VECTOR type but no distance function); remember the
+                # capability once, then serve the Python-side cosine
+                # fallback for this and every later search in this
+                # process. Only a confirmed 1305 reaches here.
+                _LOG.warning(
+                    "[MYSQL] VECTOR_DISTANCE is unavailable on this server (%s); "
+                    "semantic search will use the Python-side cosine fallback. "
+                    "For native vector search use the mariadb backend or MySQL "
+                    "Enterprise / HeatWave.",
+                    str(exc).splitlines()[0] if str(exc) else exc,
                 )
-                rows = await _fetch_all_dicts(cursor)
-        except Exception as exc:
-            if _is_vec_distance_unsupported(exc):
-                # MySQL Community Edition lacks VEC_DISTANCE_COSINE; fall back to
-                # Python-side cosine computation.
-                return await self._python_cosine_search(
-                    tx,
-                    vec_literal=vec_literal,
-                    where=where,
-                    params=params,
-                    limit=limit,
-                    boost_recency=boost_recency,
-                    recency_weight=recency_weight,
-                )
-            raise
+                _VEC_DISTANCE_UNAVAILABLE = True
+                use_fallback = True
+
+        # A memo hit skips the native probe entirely; the 1305 handler
+        # above records the same capability on the first confirmed miss.
+        # Both routes converge here. The fallback call is deliberately
+        # outside the except block: a failure of the fallback itself (a
+        # dead pool mid-fallback, a malformed stored vector) must surface
+        # to the caller as a real error, not be re-caught as another
+        # missing function and silently re-memoized.
+        if use_fallback:
+            rows = await self._python_cosine_search(
+                tx,
+                vec_literal=vec_literal,
+                where=where,
+                params=params,
+                limit=limit,
+                boost_recency=boost_recency,
+                recency_weight=recency_weight,
+            )
 
         if boost_recency and rows:
             w = float(recency_weight)
@@ -2770,12 +4574,19 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
             for row, distance in zip(rows, distances):
                 row.pop("embedding_json", None)
                 row["rank_score"] = distance
-            key = (
-                (lambda row: _boosted_rank_supersession_sort_key(row, today=today, recency_weight=weight))
-                if boost_recency
-                else _rank_score_sort_key
-            )
-            return heapq.nsmallest(limit, [*previous, *rows], key=key)
+            if boost_recency:
+                return heapq.nsmallest(
+                    limit,
+                    [*previous, *rows],
+                    key=lambda row: (
+                        _boosted_rank_supersession_sort_key(row, today=today, recency_weight=weight),
+                        _fallback_rank_sort_key(row),
+                    ),
+                )
+            # heapq.nsmallest breaks ties by input order; for ranking we need
+            # deterministic tie-breaking on id so the exact-match row (lowest id
+            # among identical vectors) ranks first.
+            return heapq.nsmallest(limit, [*previous, *rows], key=_fallback_rank_sort_key)
 
         while True:
             page_where = [*where]
@@ -2831,17 +4642,30 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
         exclude_superseded: bool = False,
     ) -> list[Row]:
         vis_clause, vis_params = _render_visibility(visibility, table_alias="m")
-        where = [
-            "m.deleted_at IS NULL",
-            "MATCH (m.content) AGAINST (%s IN BOOLEAN MODE)",
-        ]
-        params: list[Any] = [query]
+        # Q03 continuation (2026-12-11): the user text is turned into a safe
+        # BOOLEAN MODE expression instead of being bound raw. Raw binding let
+        # the input's operator characters (+ - < > ( ) ~ * " @) change the
+        # meaning of the search — a hyphenated identifier was parsed as
+        # operators and matched nothing, and unbalanced quotes or parentheses
+        # raised a syntax error instead of returning results.
+        # ``None`` means nothing indexable remains (empty / whitespace /
+        # punctuation-only input, or tokens dropped by the length bound): the
+        # query is then served by a LIKE match on the ORIGINAL text, which is
+        # also where the InnoDB minimum-token-size and stopword behaviors
+        # land (a query made only of sub-threshold or stopword words produces
+        # no boolean term here but still substring-matches the row).
+        fts_expression = _boolean_fts_expression(query)
+        # Filter/visibility params shared by the FTS and LIKE statements.
+        # The FTS statement binds the expression first ($ position 1), then
+        # these, then the limit; the LIKE statement binds its pattern first.
+        params: list[Any] = []
+        conditions: list[str] = ["m.deleted_at IS NULL"]
         if not include_archived:
-            where.append("m.archived_at IS NULL")
+            conditions.append("m.archived_at IS NULL")
         if exclude_superseded:
-            where.append("m.consolidated_into IS NULL")
+            conditions.append("m.consolidated_into IS NULL")
         if vis_clause:
-            where.append(vis_clause)
+            conditions.append(vis_clause)
             params += vis_params
         for col, val in (
             ("category", category),
@@ -2851,34 +4675,130 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
             ("source_agent", source_agent),
         ):
             if val is not None:
-                where.append(f"m.{col} = %s")
+                conditions.append(f"m.{col} = %s")
                 params.append(val)
         if tags:
             placeholders = ", ".join(["%s"] * len(tags))
-            where.append(
+            conditions.append(
                 f"EXISTS (SELECT 1 FROM memory_tags mt WHERE mt.memory_id = m.id AND mt.tag IN ({placeholders}))"
             )
             params.extend(tags)
 
         conn = tx.conn
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                f"""
-                SELECT m.id, m.content, m.category, m.subcategory, m.metadata,
-                       m.quality_rating, m.compressed_content, m.verbatim_content,
-                       m.owner_id, m.namespace, m.permission_mode, m.source_model,
-                       m.source_provider, m.source_session, m.source_agent,
-                       m.group_id, m.created, m.updated, m.archived_at,
-                       m.recall_count, m.last_recalled_at, m.consolidated_into,
-                       MATCH (m.content) AGAINST (%s IN BOOLEAN MODE) AS rank_score
-                  FROM memories m
-                 WHERE {" AND ".join(where)}
-                 ORDER BY rank_score DESC, m.id ASC
-                 LIMIT %s
-                """,
-                [query] + params + [limit],
-            )
-            return await _fetch_all_dicts(cursor)
+
+        async def _like_search() -> list[Row]:
+            # LIKE fallback on the ORIGINAL text: matches the exact substring
+            # even when the fulltext expression would be empty (short tokens,
+            # stopwords) or when the expression matched nothing. LIKE
+            # metacharacters in the user text are escaped so ``%``/``_`` match
+            # literally. Rank is 0 (no fulltext relevance); the handler never
+            # reads a rank off lexical rows, and the FTS path already ordered
+            # by relevance when it served rows.
+            like_params: list[Any] = [_like_contains_pattern_mysql(query)]
+            like_conditions = ["m.deleted_at IS NULL", "m.content LIKE %s ESCAPE '\\\\'"]
+            if not include_archived:
+                like_conditions.append("m.archived_at IS NULL")
+            if exclude_superseded:
+                like_conditions.append("m.consolidated_into IS NULL")
+            if vis_clause:
+                like_conditions.append(vis_clause)
+                like_params += vis_params
+            for col, val in (
+                ("category", category),
+                ("subcategory", subcategory),
+                ("source_provider", source_provider),
+                ("source_model", source_model),
+                ("source_agent", source_agent),
+            ):
+                if val is not None:
+                    like_conditions.append(f"m.{col} = %s")
+                    like_params.append(val)
+            if tags:
+                placeholders = ", ".join(["%s"] * len(tags))
+                like_conditions.append(
+                    f"EXISTS (SELECT 1 FROM memory_tags mt WHERE mt.memory_id = m.id AND mt.tag IN ({placeholders}))"
+                )
+                like_params.extend(tags)
+            like_params.append(limit)
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    f"""
+                    SELECT m.id, m.content, m.category, m.subcategory, m.metadata,
+                           m.quality_rating, m.compressed_content, m.verbatim_content,
+                           m.owner_id, m.namespace, m.permission_mode, m.source_model,
+                           m.source_provider, m.source_session, m.source_agent,
+                           m.group_id, m.created, m.updated, m.archived_at,
+                           m.recall_count, m.last_recalled_at, m.consolidated_into,
+                           0 AS rank_score
+                      FROM memories m
+                     WHERE {" AND ".join(like_conditions)}
+                     ORDER BY m.updated DESC, m.id ASC
+                     LIMIT %s
+                    """,
+                    like_params,
+                )
+                return await _fetch_all_dicts(cursor)
+
+        if fts_expression is None:
+            return await _like_search()
+
+        # The FTS attempt runs under a savepoint: in MySQL a failed statement
+        # leaves the transaction usable only if it is rolled back to a savepoint
+        # (the Postgres arm runs its FTS attempt under ``conn.transaction()``
+        # for the same reason). Without it, a fulltext error would abort the
+        # caller's transaction and the LIKE rescue below could not run.
+        #
+        # A fulltext failure (missing/stale index, engine-specific error) must
+        # not empty the request: the LIKE match on the original text serves it
+        # instead. The failure is RECORDED (``fts_failed``) and nothing else —
+        # the cursor context and the savepoint context both unwind first, so
+        # the failed statement's cursor closes and the savepoint scope is
+        # released before the rescue starts. Running ``_like_search()`` from
+        # inside the ``except`` would open the rescue cursor before the failed
+        # statement has finished unwinding. MySQL rolls the failed statement
+        # back itself for most errors, so the transaction is usable once the
+        # cursor has closed and the savepoint scope has been released. The
+        # rows-served and zero-hit paths are unchanged.
+        fts_failed = False
+        rows: list[Row] = []
+        try:
+            async with _mysql_tx(tx).savepoint():
+                async with conn.cursor() as cursor:
+                    await cursor.execute(
+                        f"""
+                        SELECT m.id, m.content, m.category, m.subcategory, m.metadata,
+                               m.quality_rating, m.compressed_content, m.verbatim_content,
+                               m.owner_id, m.namespace, m.permission_mode, m.source_model,
+                               m.source_provider, m.source_session, m.source_agent,
+                               m.group_id, m.created, m.updated, m.archived_at,
+                               m.recall_count, m.last_recalled_at, m.consolidated_into,
+                               MATCH (m.content) AGAINST (%s IN BOOLEAN MODE) AS rank_score
+                          FROM memories m
+                         WHERE {" AND ".join(["MATCH (m.content) AGAINST (%s IN BOOLEAN MODE)", *conditions])}
+                         ORDER BY rank_score DESC, m.id ASC
+                         LIMIT %s
+                        """,
+                        [fts_expression, fts_expression] + params + [limit],
+                    )
+                    rows = await _fetch_all_dicts(cursor)
+        except Exception:
+            # The failure is recorded and nothing else: the cursor context and
+            # the savepoint context above are already unwound by the time this
+            # handler runs, so the failed statement's cursor has closed and the
+            # savepoint scope has been released.
+            fts_failed = True
+        # Both contexts above have exited and the savepoint scope has been
+        # released, so the transaction is usable again. The rescue runs here,
+        # outside both contexts.
+        if fts_failed:
+            return await _like_search()
+        if rows:
+            return rows
+        # Zero fulltext hits: the exact substring may still be present (a word
+        # below the InnoDB minimum token size, a stopword, or text the
+        # tokenizer split differently). Serve the LIKE match on the original
+        # text so an exact-token query still finds its row.
+        return await _like_search()
 
     async def gather_stats(self, tx: Transaction) -> Any:
         conn = tx.conn
@@ -3144,7 +5064,9 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
             "SELECT id, content, category, subcategory, created, updated, "
             "owner_id, group_id, namespace, permission_mode, quality_rating, "
             "source_model, source_provider, source_session, source_agent, "
-            "metadata, verbatim_content, archived_at, consolidated_into, FROM_VECTOR(embedding) AS embedding "
+            "metadata, verbatim_content, archived_at, consolidated_into, FROM_VECTOR(embedding) AS embedding, "
+            "provenance AS prov_kind, morpheus_run_id, "
+            "source_memories, federation_source "
             "FROM memories WHERE " + " AND ".join(where) + " "
             "ORDER BY created ASC, id ASC LIMIT %s OFFSET %s"
         )
@@ -3551,6 +5473,57 @@ class MysqlKGRepository(KGRepository):
                 (triple_id,),
             )
             return await _fetchone_dict(cursor)
+
+    async def fetch_kg_triples_for_page(
+        self,
+        tx: Transaction,
+        *,
+        subject: str | None,
+        obj: str | None,
+        predicates: Sequence[str],
+        namespace: str | None,
+        owner_id: str | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[Row], int]:
+        conditions = ["deleted_at IS NULL"]
+        params: list[Any] = []
+        if subject is not None:
+            conditions.append("subject = %s")
+            params.append(subject)
+        if obj is not None:
+            conditions.append("object = %s")
+            params.append(obj)
+        if predicates:
+            placeholders = ", ".join(["%s"] * len(predicates))
+            conditions.append(f"predicate IN ({placeholders})")
+            params.extend(predicates)
+        if namespace is not None:
+            conditions.append("namespace = %s")
+            params.append(namespace)
+        if owner_id is not None:
+            conditions.append("owner_id = %s")
+            params.append(owner_id)
+        where = " AND ".join(conditions)
+        conn = tx.conn
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                f"SELECT COUNT(*) FROM kg_triples WHERE {where}",
+                params,
+            )
+            row = await cursor.fetchone()
+            total = int(row[0]) if row else 0
+            page_params = list(params) + [limit, offset]
+            await cursor.execute(
+                f"SELECT id, subject, predicate, object, subject_type, object_type, "
+                f"valid_from, valid_until, memory_id, confidence, created, owner_id, namespace "
+                f"FROM kg_triples WHERE {where} "
+                f"ORDER BY valid_from ASC, created ASC, id ASC "
+                f"LIMIT %s OFFSET %s",
+                page_params,
+            )
+            rows = await _fetch_all_dicts(cursor)
+        return rows, int(total or 0)
 
     async def fetch_kg_triple(
         self,
@@ -4018,7 +5991,6 @@ class MysqlVersionRepository(VersionRepository):
             )
             return await _fetchone_dict(cursor)
 
-
     async def list_memory_versions(
         self,
         tx: Transaction,
@@ -4035,12 +6007,13 @@ class MysqlVersionRepository(VersionRepository):
         cols = "version_num, snapshot_at, snapshot_by, change_type, content, branch"
         conn = tx.conn
         if visibility.scope == VisibilityScope.ROOT_BYPASS:
+            excl, excl_params = _version_root_exclusion(visibility)
             async with conn.cursor() as cursor:
                 await cursor.execute(
                     f"SELECT {cols} FROM memory_versions "
-                    "WHERE memory_id = %s AND branch = %s AND deleted_at IS NULL "
-                    "ORDER BY version_num ASC",
-                    (memory_id, branch),
+                    "WHERE memory_id = %s AND branch = %s AND deleted_at IS NULL"
+                    f"{excl} ORDER BY version_num ASC",
+                    (memory_id, branch, *excl_params),
                 )
                 return await _fetch_all_dicts(cursor)
         if visibility.namespace is None:
@@ -4090,12 +6063,13 @@ class MysqlVersionRepository(VersionRepository):
         )
         conn = tx.conn
         if visibility.scope == VisibilityScope.ROOT_BYPASS:
+            excl, excl_params = _version_root_exclusion(visibility)
             async with conn.cursor() as cursor:
                 await cursor.execute(
                     f"SELECT {cols} FROM memory_versions "
                     "WHERE memory_id = %s AND version_num = %s AND branch = %s "
-                    "AND deleted_at IS NULL",
-                    (memory_id, version_num, branch),
+                    f"AND deleted_at IS NULL{excl}",
+                    (memory_id, version_num, branch, *excl_params),
                 )
                 return await _fetchone_dict(cursor)
         if visibility.namespace is None:
@@ -4112,10 +6086,7 @@ class MysqlVersionRepository(VersionRepository):
             namespace=ns,
             exclude_namespaces=visibility.exclude_namespaces,
         )
-        where = (
-            "memory_id = %s AND version_num = %s AND branch = %s "
-            "AND deleted_at IS NULL"
-        )
+        where = "memory_id = %s AND version_num = %s AND branch = %s AND deleted_at IS NULL"
         params: list[Any] = [memory_id, version_num, branch]
         if clause:
             where += f" AND ({clause})"
@@ -4149,13 +6120,14 @@ class MysqlVersionRepository(VersionRepository):
             return []
         if visibility.scope == VisibilityScope.ROOT_BYPASS:
             ph = ", ".join(["%s"] * len(nums))
+            excl, excl_params = _version_root_exclusion(visibility)
             async with conn.cursor() as cursor:
                 await cursor.execute(
                     f"SELECT {cols} FROM memory_versions "
                     f"WHERE memory_id = %s AND branch = %s "
-                    f"AND version_num IN ({ph}) AND deleted_at IS NULL "
+                    f"AND version_num IN ({ph}) AND deleted_at IS NULL{excl} "
                     "ORDER BY version_num ASC",
-                    (memory_id, branch, *nums),
+                    (memory_id, branch, *nums, *excl_params),
                 )
                 return await _fetch_all_dicts(cursor)
         if visibility.namespace is None:
@@ -4174,10 +6146,7 @@ class MysqlVersionRepository(VersionRepository):
             exclude_namespaces=visibility.exclude_namespaces,
         )
         ph = ", ".join(["%s"] * len(nums))
-        where = (
-            "memory_id = %s AND branch = %s "
-            f"AND version_num IN ({ph}) AND deleted_at IS NULL"
-        )
+        where = f"memory_id = %s AND branch = %s AND version_num IN ({ph}) AND deleted_at IS NULL"
         params: list[Any] = [memory_id, branch, *nums]
         if clause:
             where += f" AND ({clause})"
@@ -4590,6 +6559,12 @@ class MysqlMorpheusRepository(MorpheusRepository):
       CONSOLIDATE uses ``JSON_CONTAINS_PATH`` / ``JSON_SET`` and EXTRACT
       uses ``ON DUPLICATE KEY UPDATE``.  Every multi-statement phase
       operation remains inside the caller's transaction.
+    * **Queued execution (lease-based)**: ``supports_queue`` is ``True``.
+      The claim reads candidates with ``FOR UPDATE SKIP LOCKED`` (MySQL 8+ /
+      MariaDB 10.6+ InnoDB) and gates the win on a conditional phase
+      ``UPDATE``, because InnoDB locking reads do not honour ``LIMIT`` under
+      ``SKIP LOCKED``; the lease table is ``morpheus_run_leases`` (migration
+      0079). See the queued-execution section below for the full contract.
 
     MariaDB overrides only writes that require MySQL's native JSON
     ``CAST`` since MariaDB stores JSON as LONGTEXT.
@@ -4661,6 +6636,298 @@ class MysqlMorpheusRepository(MorpheusRepository):
                 "UPDATE morpheus_runs SET phase = %s WHERE id = %s",
                 (phase, run_id),
             )
+
+    # ── Queued execution (lease-based) ───────────────────────────────────
+    #
+    # The same lease contract SQLite serves
+    # (:mod:`mnemos.persistence.morpheus_queue`): one live lease at a time,
+    # an expired lease surfaces for inspection instead of being replayed,
+    # and every write a claimed run makes is fenced by the token.
+    #
+    # Concurrency, stated once: the claim first takes the single
+    # ``morpheus_claim_gate`` row ``FOR UPDATE`` and holds it until this
+    # transaction commits, so the liveness read ("is another lease live?")
+    # and the lease insert that follows are one serialized unit across
+    # processes — a second claimer waits for the first claim's lease to
+    # become visible and then sees it, instead of both observing "no live
+    # lease" and each taking a different queued run. Candidate selection then
+    # takes the write lock with ``FOR UPDATE SKIP LOCKED`` (MySQL 8+ /
+    # MariaDB 10.6+ InnoDB) so claimers walk the queue without blocking each
+    # other, but the lock is not the win condition — InnoDB locking reads do
+    # not honour ``LIMIT`` under ``SKIP LOCKED``. The atomic gate is a
+    # conditional phase ``UPDATE ... WHERE phase = 'queued'``: the winner's
+    # flip moves the run out of ``queued`` and every other caller's flip
+    # matches zero rows. The fence reads (``verify_execution_lease``,
+    # ``rollback_blocked_by_lease``) lock the lease row with ``FOR UPDATE``
+    # so a release or re-claim cannot commit between the check and the writes
+    # it guards, and liveness is judged with the database clock inside the
+    # comparing statement.
+
+    #: This engine implements the queued-execution methods below.
+    supports_queue = True
+
+    #: Bounded pass count for the claim loop, matching the SQLite engine.
+    _CLAIM_MAX_PASSES = 64
+
+    async def fetch_run(self, tx: Transaction, run_id: str) -> Row | None:
+        conn = tx.conn
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "SELECT "
+                "id, started_at, finished_at, status, phase, triggered_by, "
+                "window_started_at, window_ended_at, window_hours, cluster_min_size, "
+                "memories_scanned, clusters_found, summaries_created, "
+                "memories_consolidated, clusters_consolidated, triples_extracted, "
+                "memories_processed_for_extraction, error, config, namespace "
+                "FROM morpheus_runs WHERE id = %s",
+                (run_id,),
+            )
+            return await _fetchone_dict(cursor)
+
+    async def list_outstanding_runs(self, tx: Transaction) -> list[OutstandingRun]:
+        conn = tx.conn
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "SELECT id, config, namespace FROM morpheus_runs WHERE status = 'running' AND phase IS NOT NULL"
+            )
+            rows = await _fetch_all_dicts(cursor)
+        out: list[OutstandingRun] = []
+        for row in rows:
+            out.append(
+                OutstandingRun(
+                    run_id=str(row["id"]),
+                    namespace=row["namespace"],
+                    durable_queue=parse_durable_queue_flag(row["config"]),
+                )
+            )
+        return out
+
+    async def begin_queued_run(
+        self,
+        tx: Transaction,
+        *,
+        triggered_by: str,
+        window_hours: int,
+        cluster_min_size: int,
+        config: dict,
+        namespace: str | None,
+    ) -> str:
+        run_id = await self.begin_run(
+            tx,
+            triggered_by=triggered_by,
+            window_hours=window_hours,
+            cluster_min_size=cluster_min_size,
+            config=config,
+            namespace=namespace,
+        )
+        await self.set_phase(tx, run_id, QUEUED_PHASE)
+        return run_id
+
+    async def claim_next_run(
+        self,
+        tx: Transaction,
+        *,
+        owner: str,
+        lease_seconds: float,
+    ) -> tuple[str, dict, str] | None:
+        conn = tx.conn
+        token = uuid.uuid4().hex
+        # One execution at a time, across processes: a second worker may
+        # claim only when no other lease is still live. An expired lease
+        # does not free the slot — its run stays ``claimed`` for operator
+        # inspection, and the operator releases it. The liveness read is
+        # taken against the database clock at the check.
+        async with conn.cursor() as cursor:
+            # The claim gate, taken first: one row, X-locked until this
+            # transaction ends. The liveness read below and the lease insert
+            # that follows are then one serialized unit across processes —
+            # without the gate, two concurrent claimers can both observe
+            # "no live lease" (the read is not a lock) and each take a
+            # different queued run with SKIP LOCKED, leaving two live leases
+            # at once. A second claimer blocks here until the first
+            # claim's transaction commits, so its liveness read sees the
+            # committed lease and stands down.
+            # The gate row is created when the schema is provisioned, so the
+            # claim path takes the exclusive lock directly. An INSERT IGNORE
+            # here would first take a shared lock on the existing row and then
+            # upgrade it, which deadlocks (error 1213) under concurrent
+            # claimers. Only a missing row (hand-edited database) is repaired,
+            # and then locked again.
+            await cursor.execute("SELECT gate_id FROM morpheus_claim_gate WHERE gate_id = 1 FOR UPDATE")
+            if await cursor.fetchone() is None:
+                await cursor.execute("INSERT IGNORE INTO morpheus_claim_gate (gate_id) VALUES (1)")
+                await cursor.execute("SELECT gate_id FROM morpheus_claim_gate WHERE gate_id = 1 FOR UPDATE")
+                await cursor.fetchone()
+            await cursor.execute(f"SELECT 1 FROM morpheus_run_leases WHERE expires_at > {_lease_clock_sql()} LIMIT 1")
+            busy = await cursor.fetchone()
+            if busy is not None:
+                return None
+            # Every pass either claims a run, parks a non-queue run, or
+            # hits a write the conditional statement rejected; the counter
+            # bounds the work so a row that cannot be advanced cannot spin.
+            # ``skipped`` accumulates the runs this transaction has already
+            # been refused: this transaction holds their ``FOR UPDATE`` locks
+            # and they are still ``queued``, and SKIP LOCKED does not skip
+            # locks held by the same transaction, so a plain re-read would
+            # hand back the same row forever. Excluding them is what lets the
+            # loop look further down the queue.
+            skipped: list[str] = []
+            for _ in range(self._CLAIM_MAX_PASSES):
+                # Candidate selection takes the write lock with
+                # ``FOR UPDATE SKIP LOCKED`` (MySQL 8+ / MariaDB 10.6+
+                # InnoDB): rows another claimer holds are skipped, so the
+                # two claimers walk the queue without blocking each other.
+                # The lock is NOT the win condition — InnoDB locking reads
+                # do not honour ``LIMIT`` under ``SKIP LOCKED`` (a skipped
+                # row can still be returned by the next read), so the
+                # atomic gate is the conditional ``UPDATE`` below: the
+                # winner's phase flip is what moves the run out of
+                # ``queued``, and every other caller's flip matches zero
+                # rows and falls through to the next pass.
+                candidate_sql = "SELECT id, config FROM morpheus_runs "
+                candidate_sql += "WHERE status = 'running' AND phase = %s "
+                if skipped:
+                    candidate_sql += "AND id NOT IN (" + ", ".join(["%s"] * len(skipped)) + ") "
+                candidate_sql += "ORDER BY started_at, id LIMIT 1 FOR UPDATE SKIP LOCKED"
+                candidate_params: tuple[Any, ...] = (QUEUED_PHASE, *skipped)
+                await cursor.execute(candidate_sql, candidate_params)
+                row = await _fetchone_dict(cursor)
+                if row is None:
+                    return None
+                run_id = str(row["id"])
+                config = parsed_run_config(row["config"])
+                if not config.get(DURABLE_QUEUE_KEY):
+                    # Only queued API jobs are claimable. A run parked in
+                    # the queued phase without the marker would be selected
+                    # again on the next pass, so it is promoted to
+                    # ``claimed`` (lifting it out of the queued set for
+                    # operator inspection) rather than skipped. Parking is
+                    # a one-way promotion, so such rows are consumed a
+                    # batch at a time; the pass counter bounds the work.
+                    await cursor.execute(
+                        "UPDATE morpheus_runs SET phase = %s WHERE id = %s AND phase = %s",
+                        (CLAIMED_PHASE, run_id, QUEUED_PHASE),
+                    )
+                    continue
+                # Ticket first: the lease row is the claim. The expiry is
+                # the server clock plus the lease interval, computed inside
+                # the statement. ``ON DUPLICATE KEY UPDATE run_id = run_id``
+                # means a run that still has a lease row (a stale row from
+                # an expired lease) is not taken; the phase flip below is
+                # the second half and only the winner reaches it.
+                await cursor.execute(
+                    "INSERT INTO morpheus_run_leases (run_id, owner, token, expires_at) "
+                    f"VALUES (%s, %s, %s, {_lease_expiry_sql(lease_seconds)}) "
+                    "ON DUPLICATE KEY UPDATE run_id = run_id",
+                    (run_id, owner, token),
+                )
+                if int(cursor.rowcount or 0) != 1:
+                    # A lease row we did not expect owns this run; treat it
+                    # as taken and let the next pass look further down the
+                    # queue. The run joins ``skipped`` because this
+                    # transaction already holds its row lock and it is still
+                    # ``queued``: SKIP LOCKED does not skip locks held by the
+                    # same transaction, so without the exclusion every pass
+                    # would re-select this same row until the counter ran out
+                    # and the claim answered None with runs still waiting.
+                    skipped.append(run_id)
+                    continue
+                await cursor.execute(
+                    "UPDATE morpheus_runs SET phase = %s WHERE id = %s AND phase = %s",
+                    (CLAIMED_PHASE, run_id, QUEUED_PHASE),
+                )
+                if int(cursor.rowcount or 0) != 1:
+                    # Someone moved the run out of ``queued`` between the
+                    # select and here; the lease we wrote describes no live
+                    # claim, so drop it and try the next candidate.
+                    await cursor.execute(
+                        "DELETE FROM morpheus_run_leases WHERE run_id = %s AND owner = %s AND token = %s",
+                        (run_id, owner, token),
+                    )
+                    continue
+                return run_id, config, token
+        return None
+
+    async def heartbeat_run(
+        self,
+        tx: Transaction,
+        run_id: str,
+        *,
+        owner: str,
+        token: str,
+        lease_seconds: float,
+    ) -> bool:
+        conn = tx.conn
+        # ``expires_at > now`` is part of the WHERE clause, not a read that
+        # precedes the write: a lease that already expired cannot be revived
+        # by the worker that slept through its renewal window, so the fence
+        # closes at the deadline rather than whenever the worker notices.
+        # Both the new deadline and the comparison read the server clock
+        # inside this one statement.
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "UPDATE morpheus_run_leases "
+                f"   SET expires_at = {_lease_expiry_sql(lease_seconds)} "
+                " WHERE run_id = %s AND owner = %s AND token = %s "
+                f"   AND expires_at > {_lease_clock_sql()}",
+                (run_id, owner, token),
+            )
+            return int(cursor.rowcount or 0) > 0
+
+    async def release_run(self, tx: Transaction, run_id: str, *, owner: str, token: str) -> bool:
+        conn = tx.conn
+        # An expired lease is recovery evidence, not something its former
+        # owner may delete: only a live lease is released.
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "DELETE FROM morpheus_run_leases "
+                " WHERE run_id = %s AND owner = %s AND token = %s "
+                f"   AND expires_at > {_lease_clock_sql()}",
+                (run_id, owner, token),
+            )
+            return int(cursor.rowcount or 0) > 0
+
+    async def verify_execution_lease(self, tx: Transaction, run_id: str, *, owner: str, token: str) -> bool:
+        """Whether ``owner``/``token`` hold a live lease on ``run_id`` right now.
+
+        The lease row is read under ``FOR UPDATE`` — the exclusive row lock
+        is held until the caller's transaction ends, so a concurrent release
+        or re-claim cannot commit between this check and the writes it
+        guards (the same ordering the Postgres fence takes). Liveness is
+        judged with the database clock at the check itself, not a value
+        captured when the transaction began: a transaction that waited on a
+        lock past the deadline sees the expiry, not the instant it began.
+        """
+        conn = tx.conn
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "SELECT owner, token FROM morpheus_run_leases "
+                f" WHERE run_id = %s AND expires_at > {_lease_clock_sql()} "
+                " FOR UPDATE",
+                (run_id,),
+            )
+            row = await _fetchone_dict(cursor)
+        if row is None:
+            return False
+        return str(row["owner"]) == str(owner) and str(row["token"]) == str(token)
+
+    async def rollback_blocked_by_lease(self, tx: Transaction, run_id: str) -> bool:
+        conn = tx.conn
+        # The lease rows are read under ``FOR UPDATE`` inside the same
+        # transaction that performs the rollback, so a concurrent claim
+        # cannot pass its own guard and commit a lease between this read
+        # and the rollback that follows. An expired lease does not block:
+        # its holder can no longer heartbeat and its writes are already
+        # fenced off by the failed heartbeat.
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "SELECT 1 AS live FROM morpheus_run_leases "
+                f" WHERE run_id = %s AND expires_at > {_lease_clock_sql()} "
+                " FOR UPDATE",
+                (run_id,),
+            )
+            row = await cursor.fetchone()
+        return row is not None
 
     async def update_counters(
         self,
@@ -5121,6 +7388,7 @@ class MysqlMorpheusRepository(MorpheusRepository):
         audit_path = "$.pre_consolidate_permission_mode"
         memories_consolidated = 0
         clusters_consolidated = 0
+        changed_memories: list[MorpheusConsolidationMemory] = []
         for cluster in clusters:
             member_ids = [str(mid) for mid in cluster.get("member_memory_ids", []) if mid]
             if len(member_ids) < min_size:
@@ -5130,7 +7398,8 @@ class MysqlMorpheusRepository(MorpheusRepository):
                 await cursor.execute(
                     f"""
                     SELECT id, recall_count, created, permission_mode,
-                           consolidated_into, morpheus_run_id, metadata
+                           consolidated_into, morpheus_run_id, metadata,
+                           content, category, subcategory
                       FROM memories
                      WHERE id IN ({placeholders}) AND {eligibility_clause}
                        AND (%s IS NULL OR namespace = %s)
@@ -5162,6 +7431,7 @@ class MysqlMorpheusRepository(MorpheusRepository):
             cluster_count = int(count_row[0] if count_row else 0)
             if len(rows) + cluster_count < min_size:
                 continue
+            changed_ids_in_cluster: list[str] = []
             for row in rows:
                 member_id = str(row[0])
                 if member_id == canonical_id:
@@ -5196,17 +7466,50 @@ class MysqlMorpheusRepository(MorpheusRepository):
                             namespace,
                         ),
                     )
-                    cluster_count += int(cursor.rowcount or 0)
+                    updated = int(cursor.rowcount or 0)
+                    cluster_count += updated
+                    if updated:
+                        changed_ids_in_cluster.append(member_id)
             if cluster_count:
                 memories_consolidated += cluster_count
                 clusters_consolidated += 1
+                # Fetch post-change data for the memories this cluster changed
+                # so the runner can write one per-memory audit entry. Bounded
+                # by the cluster's own member list, so one round trip per
+                # cluster keeps large runs from accumulating unbounded state.
+                if changed_ids_in_cluster:
+                    placeholders = ",".join("%s" for _ in changed_ids_in_cluster)
+                    async with conn.cursor() as cursor:
+                        await cursor.execute(
+                            f"""
+                            SELECT id, content, category, subcategory, metadata
+                              FROM memories
+                             WHERE id IN ({placeholders})
+                            """,
+                            tuple(changed_ids_in_cluster),
+                        )
+                        changed_rows = await cursor.fetchall() or []
+                    for r in changed_rows:
+                        changed_memories.append(
+                            MorpheusConsolidationMemory(
+                                id=str(r[0]),
+                                content=str(r[1] or ""),
+                                category=r[2],
+                                subcategory=r[3],
+                                metadata=_mysql_json_object(r[4]),
+                            )
+                        )
         await self.update_counters(
             tx,
             run_id,
             memories_consolidated=memories_consolidated,
             clusters_consolidated=clusters_consolidated,
         )
-        return MorpheusConsolidationResult(memories_consolidated, clusters_consolidated)
+        return MorpheusConsolidationResult(
+            memories_consolidated=memories_consolidated,
+            clusters_consolidated=clusters_consolidated,
+            changed_memories=tuple(changed_memories),
+        )
 
     async def phase_synthesise_load(
         self,
@@ -5918,6 +8221,55 @@ class MysqlWebhookRepository(WebhookRepository):
             params.append(owner_id)
             conditions.append("namespace = %s")
             params.append(namespace)
+        where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        params.append(int(limit))
+        sql = (
+            "SELECT id, url, events, description, owner_id, namespace, "
+            "created, revoked, revoked_at "
+            "FROM webhook_subscriptions "
+            f"{where} ORDER BY created DESC, id ASC LIMIT %s"
+        )
+        async with conn.cursor() as cursor:
+            await cursor.execute(sql, tuple(params))
+            rows = await _fetch_all_dicts(cursor)
+        return [_mysql_webhook_subscription(row) for row in rows]
+
+    async def list_subscriptions_page(
+        self,
+        tx: Transaction,
+        *,
+        owner_id: str | None,
+        namespace: str | None,
+        include_revoked: bool,
+        limit: int,
+        after: WebhookSubscriptionCursor | None = None,
+    ) -> list[WebhookSubscriptionRecord]:
+        """Bounded keyset page of newest subscriptions.
+
+        ``created`` is a ``DATETIME(6)`` column here and the session time
+        zone is pinned to UTC by ``MysqlBackend.open``, so the cursor's
+        instant is bound as a naive UTC datetime — the same domain the
+        column stores.
+
+        The listing order is ``created DESC, id ASC``; "strictly after
+        the cursor" therefore means an older ``created``, or the same
+        ``created`` with a greater ``id``.
+        """
+        _validate_webhook_scope(owner_id, namespace, "list_subscriptions_page")
+        conn = _mysql_tx(tx).conn
+        conditions: list[str] = []
+        params: list[Any] = []
+        if not include_revoked:
+            conditions.append("revoked = 0")
+        if owner_id is not None:
+            conditions.append("owner_id = %s")
+            params.append(owner_id)
+            conditions.append("namespace = %s")
+            params.append(namespace)
+        if after is not None:
+            cursor_ts = _mysql_webhook_cursor_naive_utc(after.created)
+            conditions.append("(created < %s OR (created = %s AND id > %s))")
+            params.extend((cursor_ts, cursor_ts, after.id))
         where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
         params.append(int(limit))
         sql = (
@@ -7043,6 +9395,29 @@ def _mysql_webhook_datetime(value: Any) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
+def _mysql_webhook_cursor_naive_utc(value: datetime | str) -> datetime:
+    """Normalize a webhook listing cursor position to a naive UTC datetime.
+
+    ``created`` is a ``DATETIME(6)`` column and the MySQL/MariaDB
+    session time zone is pinned to UTC, so the column stores a naive
+    UTC wall clock. The cursor position is normalized to that same
+    domain so the keyset comparison happens in one unit. An aware
+    value is converted to UTC first; a naive value is taken as UTC
+    already, never as a local wall clock.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, (bytes, bytearray)):
+        parsed = datetime.fromisoformat(value.decode("utf-8"))
+    elif isinstance(value, str):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    else:
+        raise ValueError(f"mysql: expected datetime, got {type(value).__name__}")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 def _mysql_webhook_subscription(row: Any) -> WebhookSubscriptionRecord:
     raw_events = row.get("events") if isinstance(row, dict) else None
     if raw_events is None:
@@ -7627,7 +10002,302 @@ class MysqlConsultationAuditRepository(ConsultationAuditRepository):
         return consultation, refs
 
 
+class MysqlConsultationsRepository(ConsultationsRepository):
+    """MySQL GRAEAE consultation persistence (the user-facing surface).
+
+    This is the ``ConsultationsRepository`` ABC — tier lineup and explicit
+    model resolution against the seeded ``model_registry``, the
+    write-with-audit path, and the owner/namespace-scoped read paths
+    (audit log, audit chain, one consultation, its memory refs, and the
+    assembled view). It is deliberately distinct from
+    ``MysqlConsultationAuditRepository`` (``backend.consultations_audit``),
+    which owns the audit-chain writes and the registry-backed model
+    recommendation surface; neither inherits from the other.
+
+    The SQL, the audit-chain link insert and the scoping rules mirror the
+    Postgres implementation one-for-one, with Postgres ``$n`` binds rendered
+    as ``%s`` and ``LIMIT``/``OFFSET`` kept as MySQL's native clauses.
+    """
+
+    async def resolve_tier_lineup(self, tx: Transaction, tier: str) -> list[Row]:
+        from mnemos.persistence.consultation_selection import select_tier_lineup
+
+        async with tx.conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                SELECT provider, model_id, input_cost_per_mtok, output_cost_per_mtok,
+                       graeae_weight, arena_rank
+                  FROM model_registry
+                 WHERE available = 1 AND deprecated = 0
+                """
+            )
+            rows = await _fetch_all_dicts(cursor)
+        return select_tier_lineup(rows, tier)
+
+    async def resolve_models(self, tx: Transaction, model_ids: Sequence[str]) -> list[Row]:
+        if not model_ids:
+            # No ids requested: nothing to resolve. Every backend shares this
+            # empty-input contract; it is not a backend stub.
+            return []
+        placeholders = ", ".join("%s" for _ in model_ids)
+        async with tx.conn.cursor() as cursor:
+            await cursor.execute(
+                "SELECT provider, model_id FROM model_registry "
+                f"WHERE model_id IN ({placeholders}) AND available = 1 AND deprecated = 0 "
+                "ORDER BY provider, model_id",
+                tuple(model_ids),
+            )
+            return await _fetch_all_dicts(cursor)
+
+    async def create_consultation_with_audit(self, tx: Transaction, **kwargs: Any) -> Any:
+        consultation_id = uuid.uuid4().hex
+        async with tx.conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                INSERT INTO graeae_consultations (
+                    id, prompt, task_type, consensus_response, consensus_score, winning_muse,
+                    cost, latency_ms, mode, owner_id, namespace
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    consultation_id,
+                    kwargs["prompt"],
+                    kwargs["task_type"],
+                    kwargs["consensus_response"],
+                    kwargs["consensus_score"],
+                    kwargs["winning_muse"],
+                    kwargs["cost"],
+                    kwargs["latency_ms"],
+                    kwargs["mode"],
+                    kwargs["owner_id"],
+                    kwargs["namespace"],
+                ),
+            )
+
+            prompt_hash = hashlib.sha256(kwargs["prompt"].encode()).hexdigest()
+            response_hash = hashlib.sha256(kwargs["consensus_response"].encode()).hexdigest()
+            await MysqlConsultationAuditRepository()._insert_audit_link_locked(
+                tx,
+                cursor,
+                audit_id=uuid.uuid4().hex,
+                consultation_id=consultation_id,
+                prompt=kwargs["prompt"],
+                prompt_hash=prompt_hash,
+                provider=kwargs["winning_muse"],
+                response_text=kwargs["consensus_response"],
+                response_hash=response_hash,
+                task_type=kwargs["task_type"],
+                quality_score=kwargs["consensus_score"],
+                genesis_hash=kwargs["genesis_hash"],
+            )
+            for memory_id in kwargs["memory_ids"]:
+                await cursor.execute(
+                    """
+                    INSERT INTO consultation_memory_refs (consultation_id, memory_id, injected_at)
+                    VALUES (%s, %s, CURRENT_TIMESTAMP(6))
+                    ON DUPLICATE KEY UPDATE consultation_id = consultation_id
+                    """,
+                    (consultation_id, memory_id),
+                )
+        return consultation_id
+
+    async def list_audit_log(
+        self, tx: Transaction, *, root: bool, user_id: str, namespace: str | None, limit: int, offset: int
+    ) -> list[Row]:
+        if root and namespace is None:
+            sql = """
+                SELECT id, sequence_num, consultation_id, prompt_hash, response_hash,
+                       chain_hash, prev_id, task_type, provider, quality_score, created_at
+                  FROM graeae_audit_log
+                 WHERE deleted_at IS NULL
+                 ORDER BY sequence_num DESC
+                 LIMIT %s OFFSET %s
+            """
+            params: tuple[Any, ...] = (limit, offset)
+        elif root:
+            sql = """
+                SELECT al.id, al.sequence_num, al.consultation_id, al.prompt_hash,
+                       al.response_hash, al.chain_hash, al.prev_id, al.task_type,
+                       al.provider, al.quality_score, al.created_at
+                  FROM graeae_audit_log al
+                  JOIN graeae_consultations c ON c.id = al.consultation_id
+                 WHERE c.namespace = %s
+                   AND c.deleted_at IS NULL
+                   AND al.deleted_at IS NULL
+                 ORDER BY al.sequence_num DESC
+                 LIMIT %s OFFSET %s
+            """
+            params = (namespace, limit, offset)
+        else:
+            sql = """
+                WITH visible AS (
+                    SELECT al.id, al.sequence_num AS global_sequence_num, al.consultation_id,
+                           al.prompt_hash, al.response_hash, al.task_type, al.provider,
+                           al.quality_score, al.created_at,
+                           ROW_NUMBER() OVER (ORDER BY al.sequence_num ASC) AS scoped_sequence_num,
+                           LAG(al.id) OVER (ORDER BY al.sequence_num ASC) AS scoped_prev_id
+                      FROM graeae_audit_log al
+                      JOIN graeae_consultations c ON c.id = al.consultation_id
+                     WHERE c.owner_id = %s
+                       AND c.namespace = %s
+                       AND c.deleted_at IS NULL
+                       AND al.deleted_at IS NULL
+                )
+                SELECT id, scoped_sequence_num AS sequence_num, consultation_id, prompt_hash,
+                       response_hash, NULL AS chain_hash, scoped_prev_id AS prev_id,
+                       task_type, provider, quality_score, created_at
+                  FROM visible
+                 ORDER BY global_sequence_num DESC
+                 LIMIT %s OFFSET %s
+            """
+            params = (user_id, namespace, limit, offset)
+        async with tx.conn.cursor() as cursor:
+            await cursor.execute(sql, params)
+            return await _fetch_all_dicts(cursor)
+
+    async def fetch_audit_chain(self, tx: Transaction, *, root: bool, user_id: str, namespace: str | None) -> list[Row]:
+        if root and namespace is None:
+            sql = """
+                SELECT sequence_num, prompt_hash, response_hash, chain_hash, prev_id
+                  FROM graeae_audit_log
+                 WHERE deleted_at IS NULL
+                 ORDER BY sequence_num ASC
+            """
+            params: tuple[Any, ...] = ()
+        else:
+            owner_sql = "" if root else "c.owner_id = %s AND "
+            params = (namespace,) if root else (user_id, namespace)
+            sql = (
+                "SELECT al.sequence_num, ROW_NUMBER() OVER (ORDER BY al.sequence_num ASC) AS scoped_sequence_num, "
+                "al.prompt_hash, al.response_hash, al.chain_hash, al.prev_id, al.prev_chain_hash, "
+                "(SELECT prev.chain_hash FROM graeae_audit_log prev WHERE prev.sequence_num < al.sequence_num "
+                "ORDER BY prev.sequence_num DESC LIMIT 1) AS expected_prev_hash "
+                "FROM graeae_audit_log al JOIN graeae_consultations c ON c.id = al.consultation_id "
+                f"WHERE {owner_sql}c.namespace = %s AND c.deleted_at IS NULL AND al.deleted_at IS NULL "
+                "ORDER BY al.sequence_num ASC"
+            )
+        async with tx.conn.cursor() as cursor:
+            await cursor.execute(sql, params)
+            return await _fetch_all_dicts(cursor)
+
+    async def get_consultation(
+        self, tx: Transaction, *, consultation_id: str, root: bool, user_id: str, namespace: str | None
+    ) -> Row | None:
+        select = """
+                SELECT id, prompt, task_type, consensus_response, consensus_score,
+                       winning_muse, cost, latency_ms, mode, created
+                  FROM graeae_consultations
+                 WHERE id = %s
+        """
+        if root and namespace is None:
+            sql = select + " AND deleted_at IS NULL"
+            params: tuple[Any, ...] = (consultation_id,)
+        elif root:
+            sql = select + "   AND namespace = %s\n                   AND deleted_at IS NULL"
+            params = (consultation_id, namespace)
+        else:
+            sql = (
+                select
+                + "   AND owner_id = %s\n                   AND namespace = %s\n                   AND deleted_at IS NULL"
+            )
+            params = (consultation_id, user_id, namespace)
+        async with tx.conn.cursor() as cursor:
+            await cursor.execute(sql, params)
+            return await _fetchone_dict(cursor)
+
+    async def get_consultation_artifacts(
+        self, tx: Transaction, *, consultation_id: str, root: bool, user_id: str, namespace: str | None
+    ) -> tuple[Row | None, list[Row]]:
+        consultation = await self.get_consultation(
+            tx,
+            consultation_id=consultation_id,
+            root=root,
+            user_id=user_id,
+            namespace=namespace,
+        )
+        if not consultation:
+            return None, []
+        async with tx.conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                SELECT memory_id, injected_at
+                  FROM consultation_memory_refs
+                 WHERE consultation_id = %s
+                 ORDER BY injected_at
+                """,
+                (consultation_id,),
+            )
+            refs = await _fetch_all_dicts(cursor)
+        return consultation, refs
+
+    async def fetch_consultation_full(
+        self,
+        tx: Transaction,
+        consultation_id: str,
+        *,
+        root: bool = False,
+        user_id: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any] | None:
+        """MySQL implementation of ``fetch_consultation_full``.
+
+        The MySQL ``graeae_consultations`` DDL carries the local column set
+        only (no ``context_uncompressed`` / ``context_compressed`` /
+        ``model_variants``), so those surface as ``None`` in the assembled
+        view — read-path only, no schema change. Owner-scoped like the
+        Postgres implementation: a non-root caller only resolves its own
+        consultations; an invisible or unknown id returns ``None``.
+        """
+        where = "id = %s AND deleted_at IS NULL"
+        params: list[Any] = [consultation_id]
+        if not root:
+            where += " AND owner_id = %s"
+            params.append(user_id)
+        if namespace is not None:
+            where += " AND namespace = %s"
+            params.append(namespace)
+        async with tx.conn.cursor() as cursor:
+            await cursor.execute(
+                "SELECT id, prompt, task_type, consensus_response, consensus_score, "
+                "winning_muse, cost, latency_ms, mode, created "
+                "FROM graeae_consultations WHERE " + where,
+                tuple(params),
+            )
+            consultation = await _fetchone_dict(cursor)
+            if not consultation:
+                return None
+            await cursor.execute(
+                "SELECT provider, model, response_text, response_hash, quality_score, "
+                "latency_ms, sequence_num "
+                "FROM graeae_audit_log WHERE consultation_id = %s AND deleted_at IS NULL "
+                "ORDER BY sequence_num ASC",
+                (consultation_id,),
+            )
+            audit_rows = await _fetch_all_dicts(cursor)
+        return assemble_consultation_full(consultation, audit_rows)
+
+
 class MysqlFederationRepository(FederationRepository):
+    def __init__(self, backend: Any | None = None) -> None:
+        # The backend handle lets ``compact_journal_all`` open one bounded
+        # transaction per batch. Repository methods that take a ``tx`` never
+        # touch it, so a repository built without one (test doubles, direct
+        # construction) still serves every per-transaction call.
+        self._backend = backend
+
+    def transactional(self, *, isolation: Any | None = None, readonly: bool = False) -> Any:
+        """Open a transaction on the backend this repository belongs to.
+
+        ``compact_journal_all`` is the one operation that spans transactions:
+        it commits each bounded batch before asking for the next. Every
+        per-transaction method takes the caller's ``tx`` and never reaches
+        for this, so a repository constructed without a backend still serves
+        them; only the draining form needs it.
+        """
+        if self._backend is None:
+            raise RuntimeError("this federation repository has no backend to open transactions on")
+        return self._backend.transactional(isolation=isolation, readonly=readonly)
+
     _journal_embedding_sql = "FROM_VECTOR(m.embedding)"
     _journal_embedding_join = ""
 
@@ -7657,6 +10327,7 @@ class MysqlFederationRepository(FederationRepository):
         "enabled",
         "sync_interval_secs",
         "compat_mode",
+        "power_managed",
     }
 
     @staticmethod
@@ -7666,6 +10337,8 @@ class MysqlFederationRepository(FederationRepository):
         out = dict(row)
         out["enabled"] = bool(out.get("enabled"))
         out["copy_embeddings"] = bool(out.get("copy_embeddings", False))
+        # Sleeping-peer state (docs/federation-sleeping-peers.md).
+        out["power_managed"] = _peer_flag(out.get("power_managed"))
         out["namespace_filter"] = _json_list(out.get("namespace_filter")) or None
         out["category_filter"] = _json_list(out.get("category_filter")) or None
         out["created"] = out.get("created") or out.get("created_at")
@@ -7716,6 +10389,7 @@ class MysqlFederationRepository(FederationRepository):
         enabled: bool,
         sync_interval_secs: int,
         compat_mode: str,
+        power_managed: bool = False,
     ) -> Row:
         peer_id = str(uuid.uuid4())
         async with tx.conn.cursor() as cursor:
@@ -7724,10 +10398,10 @@ class MysqlFederationRepository(FederationRepository):
                 INSERT INTO federation_peers
                   (id, name, base_url, auth_token, api_key, namespace_filter,
                    category_filter, enabled, sync_interval_secs, compat_mode,
-                   created, updated)
+                   power_managed, created, updated)
                 VALUES
                   (%s, %s, %s, %s, %s, {json_bind},
-                   {json_bind}, %s, %s, %s,
+                   {json_bind}, %s, %s, %s, %s,
                    CURRENT_TIMESTAMP(6), CURRENT_TIMESTAMP(6))
                 """.format(json_bind=self._JSON_BIND),
                 (
@@ -7741,6 +10415,7 @@ class MysqlFederationRepository(FederationRepository):
                     bool(enabled),
                     sync_interval_secs,
                     compat_mode,
+                    bool(power_managed),
                 ),
             )
         row = await self.get_peer(tx, peer_id)
@@ -7770,8 +10445,8 @@ class MysqlFederationRepository(FederationRepository):
             if col in {"namespace_filter", "category_filter"}:
                 assignments.append(f"{col} = {self._JSON_BIND}")
                 params.append(_json_array_text(value))
-            elif col == "enabled":
-                assignments.append("enabled = %s")
+            elif col in {"enabled", "power_managed"}:
+                assignments.append(f"{col} = %s")
                 params.append(bool(value))
             else:
                 assignments.append(f"{col} = %s")
@@ -7810,10 +10485,80 @@ class MysqlFederationRepository(FederationRepository):
                 (peer_id, base_url, name, bool(enabled)),
             )
 
-    async def delete_peer(self, tx: Transaction, peer_id: str) -> bool:
+    async def lock_peer_for_sync(self, tx: Transaction, peer_id: str) -> bool:
+        """Fence a sync against a concurrent deletion of the same peer.
+
+        ``FOR UPDATE`` takes the peer's row lock for the rest of the
+        transaction, so a deletion either committed before this call (the
+        peer is gone) or waits for this transaction and then purges what
+        it wrote.
+        """
         async with tx.conn.cursor() as cursor:
-            await cursor.execute("DELETE FROM federation_peers WHERE id = %s", (peer_id,))
-            return int(cursor.rowcount or 0) > 0
+            await cursor.execute(
+                "SELECT id FROM federation_peers WHERE id = %s FOR UPDATE",
+                (peer_id,),
+            )
+            row = await _fetchone_dict(cursor)
+        return row is not None
+
+    async def purge_peer_state(
+        self,
+        tx: Transaction,
+        *,
+        peer_id: str,
+        peer_name: str,
+    ) -> dict[str, int]:
+        """Remove every durable sync-state row scoped to one peer.
+
+        See :meth:`mnemos.persistence.base.FederationRepository.purge_peer_state`
+        for the retention policy: no peer-scoped row is retained.
+
+        MySQL records consolidation in-place on the row
+        (``memories.consolidated_into``), so it has no
+        ``federation_consolidation_tombstones`` table and nothing to delete
+        there. The key is still reported -- ``0`` -- so every backend returns
+        the same set of state kinds and the engines stay parity-equivalent.
+        """
+        removed: dict[str, int] = {}
+        statements = (
+            ("sync_log", "DELETE FROM federation_sync_log WHERE peer_id = %s", (peer_id,)),
+            ("peer_cursors", "DELETE FROM federation_peer_cursors WHERE peer_id = %s", (peer_id,)),
+            ("receive_state", "DELETE FROM federation_receive_state WHERE peer_name = %s", (peer_name,)),
+        )
+        for key, sql, params in statements:
+            async with tx.conn.cursor() as cursor:
+                await cursor.execute(sql, params)
+                removed[key] = int(getattr(cursor, "rowcount", 0) or 0)
+        removed["consolidation_tombstones"] = 0
+        return removed
+
+    async def delete_peer(self, tx: Transaction, peer_id: str) -> bool:
+        """Remove one peer and its durable sync state, holding the peer lock.
+
+        The peer row is selected ``FOR UPDATE`` on a cursor that stays open
+        for the whole method: MySQL holds the row lock until that cursor is
+        closed (not just for the statement), so the cursor is reused for the
+        purge and the peer DELETE and is closed exactly once in the
+        ``finally`` block -- only after the DELETE has run. This keeps the
+        lock held through the entire removal while guaranteeing the cursor
+        is released on every path, including the early return when the peer
+        is unknown.
+        """
+        cursor = await tx.conn.cursor()
+        removed = False
+        try:
+            await cursor.execute(
+                "SELECT id, name FROM federation_peers WHERE id = %s FOR UPDATE",
+                (peer_id,),
+            )
+            peer = await _fetchone_dict(cursor)
+            if peer is not None:
+                await self.purge_peer_state(tx, peer_id=peer_id, peer_name=peer["name"])
+                await cursor.execute("DELETE FROM federation_peers WHERE id = %s", (peer_id,))
+                removed = int(cursor.rowcount or 0) > 0
+            return removed
+        finally:
+            await cursor.close()
 
     async def fetch_sync_log(self, tx: Transaction, peer_id: str, limit: int) -> list[Row]:
         async with tx.conn.cursor() as cursor:
@@ -8031,10 +10776,17 @@ class MysqlFederationRepository(FederationRepository):
 
         return await get_feed_memory(self, tx, memory_id, namespaces=namespaces, categories=categories)
 
-    async def compact_journal(self, tx, *, older_than_days: int = 30) -> int:
+    async def compact_journal(self, tx, *, older_than_days: int = 30, batch: int | None = None) -> int:
         from mnemos.persistence.federation_journal import compact
 
-        return await compact(tx, older_than_days=older_than_days)
+        return await compact(tx, older_than_days=older_than_days, batch=batch)
+
+    async def compact_journal_all(
+        self, *, older_than_days: int = 30, batch: int | None = None, max_batches: int | None = None
+    ) -> int:
+        from mnemos.persistence.federation_journal import compact_all
+
+        return await compact_all(self, older_than_days=older_than_days, batch=batch, max_batches=max_batches)
 
     async def _legacy_get_feed_memory(
         self,
@@ -8072,7 +10824,9 @@ class MysqlFederationRepository(FederationRepository):
                 """
                 SELECT id, name, base_url, auth_token, namespace_filter,
                        category_filter, enabled, last_sync_cursor, compat_mode,
-                       COALESCE(copy_embeddings, 0) AS copy_embeddings
+                       COALESCE(copy_embeddings, 0) AS copy_embeddings,
+                       COALESCE(power_managed, 0) AS power_managed,
+                       last_sync_at, last_unreachable_at, last_unreachable_reason
                   FROM federation_peers
                  WHERE id = %s
                 """,
@@ -8137,6 +10891,36 @@ class MysqlFederationRepository(FederationRepository):
                 "UPDATE federation_peers SET consecutive_failures = %s WHERE id = %s",
                 (int(value), peer_id),
             )
+
+    # ── Sleeping-peer state (docs/federation-sleeping-peers.md) ───────────
+
+    async def record_unreachable_peer(self, tx: Transaction, peer_id: str, *, reason: str) -> None:
+        """Record a pass that never reached the peer. See the ABC docstring."""
+        async with tx.conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                UPDATE federation_peers
+                   SET last_unreachable_at = CURRENT_TIMESTAMP(6),
+                       last_unreachable_reason = %s
+                 WHERE id = %s
+                """,
+                (reason, peer_id),
+            )
+
+    async def list_peer_reachability(self, tx: Transaction) -> list[Row]:
+        async with tx.conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                SELECT id, name, sync_interval_secs, last_sync_at,
+                       last_unreachable_at, last_unreachable_reason,
+                       COALESCE(power_managed, 0) AS power_managed
+                  FROM federation_peers
+                 WHERE enabled = 1
+                 ORDER BY name
+                """
+            )
+            rows = await _fetch_all_dicts(cursor)
+        return [{**row, "power_managed": _peer_flag(row.get("power_managed"))} for row in rows]
 
     async def list_federated_memory_hashes(
         self,
@@ -8327,6 +11111,8 @@ class MysqlFederationRepository(FederationRepository):
                        cursor_updated = %s,
                        last_error = NULL,
                        last_error_at = NULL,
+                       last_unreachable_at = NULL,
+                       last_unreachable_reason = NULL,
                        total_pulled = total_pulled + %s
                  WHERE id = %s
                 """,
@@ -9304,6 +12090,569 @@ class MysqlNatsDispatchLogRepository(NatsDispatchLogRepository):
             return int(getattr(cursor, "rowcount", 0) or 0) > 0
 
 
+_AUDIT_ENTRY_COLUMNS = (
+    "entry_id, memory_id, prev_entry_id, prev_entry_hash, op, payload_hash, "
+    "writer_id, writer_pubkey, signature, signed_at, global_root, global_seq, actor"
+)
+
+
+def _audit_ts_text(value: Any) -> Any:
+    """Render a timestamp bind for a ``DATETIME(6)`` UTC column.
+
+    The backend pins the session time zone to UTC, so a ``datetime`` (aware
+    or naive) and an ISO 8601 string both mean UTC wall-clock. Aware values
+    are converted to UTC first; the offset is dropped because the column
+    has no zone component.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value.strftime("%Y-%m-%d %H:%M:%S.%f")
+    text = str(value).strip()
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+def _audit_ts_out(value: Any) -> Any:
+    """Normalize a stored ``signed_at`` / ``sealed_at`` for the audit layer.
+
+    The audit layer compares and re-derives ISO 8601 strings (the sealer
+    sorts claimed ``signed_at`` values as text), so a driver-returned
+    naive ``datetime`` is rendered with an explicit UTC offset rather than
+    returned as a bare ``datetime`` that would sort differently from the
+    string stored by other backends.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.isoformat()
+    return str(value)
+
+
+def _audit_row_out(row: Row | None, ts_columns: tuple[str, ...] = ("signed_at",)) -> Row | None:
+    if row is None:
+        return None
+    for column in ts_columns:
+        if column in row:
+            row[column] = _audit_ts_out(row[column])
+    if "actor" in row and row["actor"] is None:
+        row["actor"] = ""
+    return row
+
+
+class MysqlAclRepository(AclRepository):
+    """MySQL/MariaDB per-principal memory ACL grants.
+
+    Upsert via ``INSERT ... ON DUPLICATE KEY UPDATE`` on the
+    ``(memory_id, principal)`` primary key so a repeated grant updates
+    ``perm``/``granted_by`` rather than violating the unique constraint.
+    There is no ``RETURNING``, so the row is read back with a SELECT.
+    ``MariadbBackend`` inherits this class: the SQL is identical on both
+    engines. Tables: ``memory_acl`` (``migrations_mysql/0073``; the inline
+    DDL in ``_DDL_MEMORY_ACL`` is the path ``MysqlBackend.open()``
+    actually takes).
+    """
+
+    async def grant_acl(
+        self,
+        tx: Transaction,
+        *,
+        memory_id: str,
+        principal: str,
+        perm: int,
+        granted_by: str | None,
+    ) -> Row:
+        conn = _mysql_tx(tx).conn
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "INSERT INTO memory_acl (memory_id, principal, perm, granted_by) "
+                "VALUES (%s, %s, %s, %s) "
+                "ON DUPLICATE KEY UPDATE perm = VALUES(perm), granted_by = VALUES(granted_by)",
+                (memory_id, principal, perm, granted_by),
+            )
+            await cursor.execute(
+                "SELECT memory_id, principal, perm, granted_by, created_at AS created_at "
+                "FROM memory_acl WHERE memory_id = %s AND principal = %s",
+                (memory_id, principal),
+            )
+            return await _fetchone_dict(cursor)
+
+    async def revoke_acl(
+        self,
+        tx: Transaction,
+        *,
+        memory_id: str,
+        principal: str,
+    ) -> bool:
+        conn = _mysql_tx(tx).conn
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "DELETE FROM memory_acl WHERE memory_id = %s AND principal = %s",
+                (memory_id, principal),
+            )
+            return int(getattr(cursor, "rowcount", 0) or 0) > 0
+
+    async def list_acl(self, tx: Transaction, memory_id: str) -> list[Row]:
+        conn = _mysql_tx(tx).conn
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "SELECT memory_id, principal, perm, granted_by, created_at AS created_at "
+                "FROM memory_acl WHERE memory_id = %s ORDER BY principal",
+                (memory_id,),
+            )
+            return await _fetch_all_dicts(cursor)
+
+    async def is_group_admin(
+        self,
+        tx: Transaction,
+        *,
+        user_id: str,
+        group_id: str,
+    ) -> bool:
+        conn = _mysql_tx(tx).conn
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "SELECT 1 FROM user_groups WHERE user_id = %s AND group_id = %s AND is_admin = 1",
+                (user_id, group_id),
+            )
+            return await _fetchone_dict(cursor) is not None
+
+
+class MysqlAuditChainRepository(AuditChainRepository):
+    """MySQL 9.0+ impl of the v6.2 M-2.2.1 audit chain.
+
+    Tables: ``memory_audit_chain`` + ``memory_audit_roots``
+    (``migrations_mysql/0075_memory_audit_chain.sql``; the inline DDL in
+    ``_DDL_MEMORY_AUDIT_CHAIN`` is the path ``MysqlBackend.open()``
+    actually takes). ``MariadbBackend`` inherits this class: the SQL is
+    identical on both engines.
+
+    Chain semantics are the backend-agnostic ones from
+    ``mnemos/audit/``: the repository only persists bytes and keeps two
+    guarantees:
+
+    * ``insert_audit_entry`` runs in the caller's transaction, so a
+      memory row and its audit entry commit or roll back together;
+    * ``claim_unsealed_window`` takes a row lock (``FOR UPDATE SKIP
+      LOCKED``) on the entries it returns, so two sealers racing on one
+      server never claim the same entry and each unsealed entry ends up
+      under exactly one Merkle root.
+
+    Dialect notes:
+
+    * InnoDB accepts ``LIMIT`` before ``FOR UPDATE SKIP LOCKED``; the
+      ``FOR UPDATE OF <table>`` form is not available on MariaDB, so the
+      plain table-level ``FOR UPDATE`` is used on both engines.
+    * ``signed_at`` is ``DATETIME(6)`` in UTC (the connection pins
+      ``time_zone = '+00:00'``); ``UTC_TIMESTAMP(6)`` is the cutoff
+      anchor so the window does not depend on the process clock.
+    * Every INSERT/UPDATE/DELETE that changes a row verifies the
+      affected-row count and raises when it is zero, so a no-op bind
+      cannot be mistaken for a successful chain append.
+    """
+
+    async def get_latest_audit_entry(
+        self,
+        tx: Transaction,
+        memory_id: bytes,
+    ) -> Row | None:
+        async with _mysql_tx(tx).conn.cursor() as cursor:
+            await cursor.execute(
+                f"""
+                SELECT {_AUDIT_ENTRY_COLUMNS}
+                  FROM memory_audit_chain
+                 WHERE memory_id = %s
+                 ORDER BY signed_at DESC, entry_id DESC
+                 LIMIT 1 FOR UPDATE
+                """,
+                (memory_id,),
+            )
+            return _audit_row_out(await _fetchone_dict(cursor))
+
+    async def insert_audit_entry(
+        self,
+        tx: Transaction,
+        *,
+        entry_id: bytes,
+        memory_id: bytes,
+        prev_entry_id: bytes | None,
+        prev_entry_hash: bytes | None,
+        op: str,
+        payload_hash: bytes,
+        writer_id: str,
+        writer_pubkey: bytes,
+        signature: bytes,
+        signed_at: Any,
+        actor: str = "",
+    ) -> None:
+        async with _mysql_tx(tx).conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                INSERT INTO memory_audit_chain (
+                    entry_id, memory_id, prev_entry_id, prev_entry_hash,
+                    op, payload_hash, writer_id, writer_pubkey,
+                    signature, signed_at, actor
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    entry_id,
+                    memory_id,
+                    prev_entry_id,
+                    prev_entry_hash,
+                    op,
+                    payload_hash,
+                    writer_id,
+                    writer_pubkey,
+                    signature,
+                    _audit_ts_text(signed_at),
+                    actor,
+                ),
+            )
+            if int(getattr(cursor, "rowcount", 1) or 0) != 1:
+                raise RuntimeError(f"memory_audit_chain insert for entry {entry_id.hex()} affected no row")
+
+    async def claim_unsealed_window(
+        self,
+        tx: Transaction,
+        *,
+        max_window_seconds: int,
+        limit: int,
+    ) -> list[Row]:
+        """Claim the oldest unsealed entries past the window cutoff.
+
+        The rows returned are locked until the caller's transaction ends,
+        so a second sealer's ``SKIP LOCKED`` read steps over them and
+        claims a different window.
+        """
+        async with _mysql_tx(tx).conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                SELECT entry_id, signature, signed_at
+                  FROM memory_audit_chain
+                 WHERE global_root IS NULL
+                   AND signed_at <= UTC_TIMESTAMP(6) - INTERVAL %s SECOND
+                 ORDER BY signed_at ASC, entry_id ASC
+                 LIMIT %s
+                 FOR UPDATE SKIP LOCKED
+                """,
+                (int(max_window_seconds), int(limit)),
+            )
+            rows = await _fetch_all_dicts(cursor)
+            for row in rows:
+                row["signed_at"] = _audit_ts_out(row["signed_at"])
+            return rows
+
+    async def stamp_window_with_root(
+        self,
+        tx: Transaction,
+        *,
+        entry_ids: list[bytes],
+        global_root: bytes,
+        starting_seq: int,
+    ) -> None:
+        if not entry_ids:
+            return
+        async with _mysql_tx(tx).conn.cursor() as cursor:
+            for offset, eid in enumerate(entry_ids):
+                await cursor.execute(
+                    """
+                    UPDATE memory_audit_chain
+                       SET global_root = %s, global_seq = %s
+                     WHERE entry_id = %s
+                    """,
+                    (global_root, starting_seq + offset, eid),
+                )
+                if int(getattr(cursor, "rowcount", 1) or 0) != 1:
+                    raise RuntimeError(
+                        f"stamping audit entry {eid.hex()} affected no row; "
+                        "the claimed window is inconsistent with the chain table"
+                    )
+
+    async def insert_audit_root(
+        self,
+        tx: Transaction,
+        *,
+        global_root: bytes,
+        window_start: Any,
+        window_end: Any,
+        entry_count: int,
+        root_signature: bytes,
+        signer_pubkey: bytes,
+        sealed_at: Any,
+    ) -> None:
+        async with _mysql_tx(tx).conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                INSERT INTO memory_audit_roots (
+                    global_root, window_start, window_end, entry_count,
+                    root_signature, signer_pubkey, sealed_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    global_root,
+                    _audit_ts_text(window_start),
+                    _audit_ts_text(window_end),
+                    int(entry_count),
+                    root_signature,
+                    signer_pubkey,
+                    _audit_ts_text(sealed_at),
+                ),
+            )
+            if int(getattr(cursor, "rowcount", 1) or 0) != 1:
+                raise RuntimeError(f"memory_audit_roots insert for root {global_root.hex()} affected no row")
+
+    async def list_window_entries(
+        self,
+        tx: Transaction,
+        global_root: bytes,
+    ) -> list[Row]:
+        async with _mysql_tx(tx).conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                SELECT entry_id, memory_id, signature, signed_at,
+                       global_seq, payload_hash, op
+                  FROM memory_audit_chain
+                 WHERE global_root = %s
+                 ORDER BY signed_at ASC, entry_id ASC
+                """,
+                (global_root,),
+            )
+            rows = await _fetch_all_dicts(cursor)
+            for row in rows:
+                row["signed_at"] = _audit_ts_out(row["signed_at"])
+            return rows
+
+    async def get_audit_root(
+        self,
+        tx: Transaction,
+        global_root: bytes,
+    ) -> Row | None:
+        async with _mysql_tx(tx).conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                SELECT global_root, entry_count, root_signature, signer_pubkey, sealed_at
+                  FROM memory_audit_roots
+                 WHERE global_root = %s
+                """,
+                (global_root,),
+            )
+            return _audit_row_out(await _fetchone_dict(cursor), ("sealed_at",))
+
+    async def get_audit_entry_by_id(
+        self,
+        tx: Transaction,
+        entry_id: bytes,
+    ) -> Row | None:
+        async with _mysql_tx(tx).conn.cursor() as cursor:
+            await cursor.execute(
+                f"""
+                SELECT {_AUDIT_ENTRY_COLUMNS}
+                  FROM memory_audit_chain
+                 WHERE entry_id = %s
+                """,
+                (entry_id,),
+            )
+            return _audit_row_out(await _fetchone_dict(cursor))
+
+    async def get_chain_stats(self, tx: Transaction) -> dict:
+        async with _mysql_tx(tx).conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                SELECT COUNT(*) AS total_entries,
+                       COALESCE(SUM(CASE WHEN global_root IS NULL THEN 1 ELSE 0 END), 0) AS unsealed_count,
+                       MIN(CASE WHEN global_root IS NULL THEN signed_at END) AS oldest_unsealed_signed_at
+                  FROM memory_audit_chain
+                """
+            )
+            chain = (await _fetchone_dict(cursor)) or {}
+            await cursor.execute(
+                """
+                SELECT COUNT(*) AS sealed_root_count,
+                       MAX(sealed_at) AS last_sealed_at
+                  FROM memory_audit_roots
+                """
+            )
+            root = (await _fetchone_dict(cursor)) or {}
+        return {
+            "total_entries": int(chain.get("total_entries") or 0),
+            "unsealed_count": int(chain.get("unsealed_count") or 0),
+            "oldest_unsealed_signed_at": _audit_ts_out(chain.get("oldest_unsealed_signed_at")),
+            "sealed_root_count": int(root.get("sealed_root_count") or 0),
+            "last_sealed_at": _audit_ts_out(root.get("last_sealed_at")),
+        }
+
+    async def get_latest_audit_entries_batch(
+        self,
+        tx: Transaction,
+        memory_ids: list[bytes],
+    ) -> dict[bytes, Row]:
+        """Lock heads in sorted order to avoid deadlocks under REPEATABLE READ."""
+        if not memory_ids:
+            return {}
+        # Lock in deterministic order to avoid deadlocks when multiple
+        # transactions append to overlapping sets.
+        sorted_ids = sorted(set(memory_ids))
+        result: dict[bytes, Row] = {}
+        async with _mysql_tx(tx).conn.cursor() as cursor:
+            for memory_id in sorted_ids:
+                await cursor.execute(
+                    f"""
+                    SELECT {_AUDIT_ENTRY_COLUMNS}
+                      FROM memory_audit_chain
+                     WHERE memory_id = %s
+                     ORDER BY signed_at DESC, entry_id DESC
+                     LIMIT 1 FOR UPDATE
+                    """,
+                    (memory_id,),
+                )
+                row = await _fetchone_dict(cursor)
+                if row:
+                    result[memory_id] = _audit_row_out(row)
+        return result
+
+
+class MysqlKronosRepository(KronosRepository):
+    """Bounded recall-series read for KRONOS over MySQL/MariaDB.
+
+    Two stages, one shape: the read prefers the per-recall event log
+    (``memory_recall_log``) — one observation per recall, newest first, so
+    recalls on different days are never collapsed into one bucket — and
+    falls back to the per-memory counters on ``memories`` only when that
+    table is absent or empty for the window. The result reports which stage
+    served it (``source``).
+
+    Both statements are bounded three ways: namespace, the mandatory
+    half-open window, and ``limit + 1`` rows so a hit cap is detectable.
+    The window compares the stored DATETIME columns directly against
+    parameters at microsecond precision. No function wraps the columns,
+    so the comparison stays SARGable and an index on ``recalled_at`` /
+    ``last_recalled_at`` can satisfy the range. ``observations_from_rows``
+    re-checks the exact window in Python. Ordering normalises the comparison
+    so a same-instant tie is a true tie, broken by row id. Non-positive
+    counts are filtered in SQL *before* the cap, so an all-zero tail never
+    pushes a real observation past the limit.
+
+    The counter fallback reads ``COALESCE(last_recalled_at, created)``:
+    recall bookkeeping is optional, so a row without a recall instant is
+    attributed to the day it was created. That ``COALESCE`` — like the
+    event log's ``recalled_at`` — is compared as a DATETIME against a
+    window bound; the *range predicate* wraps no column in a function, so
+    a ``last_recalled_at`` range predicate on a recall-bearing row is
+    eligible for ``idx_memories_last_recalled_at``.
+    """
+
+    async def recall_series(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        since: datetime,
+        until: datetime,
+        limit: int = DEFAULT_RECALL_SERIES_LIMIT,
+    ) -> RecallSeries:
+        start, end = require_recall_series_window(since=since, until=until)
+        cap = require_recall_series_limit(limit)
+        event_rows = await self._read_event_rows(tx, namespace=namespace, start=start, end=end, cap=cap)
+        if event_rows is not None:
+            truncated = len(event_rows) > cap
+            return RecallSeries(
+                namespace=namespace,
+                since=start,
+                until=end,
+                limit=cap,
+                truncated=truncated,
+                rows=observations_from_rows(event_rows[:cap], since=start, until=end),
+                source=source_from_event_rows(event_rows),
+            )
+        rows = await self._read_counter_rows(tx, namespace=namespace, start=start, end=end, cap=cap)
+        truncated = len(rows) > cap
+        return RecallSeries(
+            namespace=namespace,
+            since=start,
+            until=end,
+            limit=cap,
+            truncated=truncated,
+            rows=observations_from_rows(rows[:cap], since=start, until=end),
+            source="counters",
+        )
+
+    async def _read_event_rows(
+        self, tx: Transaction, *, namespace: str, start: datetime, end: datetime, cap: int
+    ) -> list[Row] | None:
+        """Read the event log, or ``None`` when it is absent or empty there."""
+        conn = tx.conn
+        try:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    "SELECT 1 FROM information_schema.TABLES "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'memory_recall_log'"
+                )
+                table = await cursor.fetchone()
+        except Exception:
+            table = None
+        if not table:
+            return None
+        # Compare the stored DATETIME(6) directly against bounds. No function
+        # wraps the column, so the range predicate stays SARGable and an index
+        # on ``recalled_at`` can satisfy it; the exact window is re-checked in
+        # Python by ``observations_from_rows``.
+        #
+        # ORDER BY normalises the comparison: raw DATETIME ordering is already
+        # correct, but we break ties by row id so a capped read always keeps
+        # the newest instants and never drops a later row for an earlier one.
+        # Non-positive counts are filtered before the cap.
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "SELECT memory_id, recalled_at, 1 AS recall_count "
+                "FROM memory_recall_log "
+                "WHERE namespace = %s "
+                "AND recalled_at >= %s "
+                "AND recalled_at < %s "
+                "ORDER BY recalled_at DESC, id DESC "
+                "LIMIT %s",
+                (namespace, start, end, cap + 1),
+            )
+            rows = await _fetch_all_dicts(cursor)
+        return rows or None
+
+    async def _read_counter_rows(
+        self, tx: Transaction, *, namespace: str, start: datetime, end: datetime, cap: int
+    ) -> list[Row]:
+        """The per-memory counter fallback, bounded identically."""
+        conn = tx.conn
+        # Same window comparison as the event read — raw column against
+        # full-precision bounds, predicate SARGable. The ORDER BY breaks ties
+        # by row id rather than a same-instant ordering artefact.
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "SELECT id AS memory_id, "
+                "COALESCE(last_recalled_at, created) AS recalled_at, "
+                "COALESCE(recall_count, 0) AS recall_count "
+                "FROM memories "
+                "WHERE namespace = %s "
+                "AND deleted_at IS NULL "
+                "AND COALESCE(recall_count, 0) > 0 "
+                "AND COALESCE(last_recalled_at, created) IS NOT NULL "
+                "AND COALESCE(last_recalled_at, created) >= %s "
+                "AND COALESCE(last_recalled_at, created) < %s "
+                "ORDER BY COALESCE(last_recalled_at, created) DESC, id DESC "
+                "LIMIT %s",
+                (namespace, start, end, cap + 1),
+            )
+            return await _fetch_all_dicts(cursor)
+
+
 class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align with SqliteBackend/OracleBackend/Db2Backend/PostgresBackend bare-class pattern
     """MySQL 9.0+ persistence facade backed by an aiomysql connection pool.
 
@@ -9311,8 +12660,7 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
     implemented.
     All other repository surfaces (KG triples, versioning, compression,
     federation) are stubbed - ``NotImplementedError`` is raised at call time.
-    Webhooks are currently unsupported; callers should use ``supports_webhooks``
-    before dispatching.
+    Webhook delivery uses the backend-neutral repository lifecycle.
 
     The pool is managed externally (via ``create_mysql_pool``); callers
     must call ``await backend.close()`` at shutdown to drain the pool.
@@ -9323,6 +12671,8 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
     supports_row_level_security = False
     supports_pgvector = False
     supports_mysql_vector = True  # MySQL 9.0 native VECTOR
+    lock_dialect = "mysql"
+    # Claim/send/finalize has not yet been verified against this engine.
     supports_webhooks = False
     supports_nats_dispatch_log = True  # backed by MysqlNatsDispatchLogRepository, see .nats_dispatch_log
     # F-3: the local-embed queue (the durable backfill for pulled rows that
@@ -9331,21 +12681,61 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
     supports_federation_local_embed = True
     _supports_core_persistence = True
     _supports_oauth_persistence = True
+    # Chat-session persistence (``.sessions``), implemented in
+    # ``mysql_sessions``; MariaDB inherits the same repository.
+    _supports_sessions_persistence = True
+    # GRAEAE consultation persistence (``.consultations``), distinct from the
+    # audit-chain surface (``.consultations_audit``). MySQL and MariaDB share
+    # the implementation; MariaDB inherits both this flag and the facade.
+    _supports_consultations_persistence = True
+    _supports_pinakes_review_persistence = True
+    # PINAKES compiled-record layer (``pinakes_records``), served by the
+    # neutral adapter; MariaDB inherits both this flag and the facade.
+    _supports_pinakes_records_persistence = True
+    _supports_export_snapshot_persistence = True
+    # Per-principal ACL management (``.acl``), implemented in
+    # ``MysqlAclRepository``; MariaDB inherits both this flag and the facade.
+    _supports_acl_persistence = True
+    # Signed agent identity persistence (``.agent_identities``), implemented
+    # in ``MysqlAgentIdentityRepository`` on the 0084 tables; MariaDB
+    # inherits both this flag and the facade.
+    _supports_agent_identities_persistence = True
+    # Source-intake registration and content-hash index (``.source_intake``),
+    # implemented in ``MysqlSourceIntakeRepository`` on the 0089 tables;
+    # MariaDB inherits the flag and swaps in its own subclass.
+    _supports_source_intake_persistence = True
+    _supports_retrieval_weight_persistence = True
     # (table, column) the M8 startup dimension check inspects. MySQL keeps
     # embeddings inline on memories; MariaDB overrides this to its join table.
     _embedding_column_target = ("memories", "embedding")
 
-    def __init__(self, pool: Any, settings: Any) -> None:
+    def __init__(self, pool: Any, settings: Any, *, embedding_dim: int | None = None) -> None:
         self._pool = pool
         self._settings = settings
         self._closed = False
+        # Explicit provisioned width. ``open()`` provisions the embedding
+        # column at ``self._resolve_embedding_dim()``, so a caller that wants
+        # a NON-memo width on a schema it provisions itself (a contract test
+        # that seeds its own fixture vectors at the width it asks the backend
+        # to provision) passes it here. ``None`` keeps the historical
+        # behavior: the width comes from the live settings memo.
+        self._explicit_embedding_dim = embedding_dim
         self._memories_repo = MysqlMemoryRepository()
-        try:
-            self._memories_repo._expected_embedding_dim = int(
-                getattr(settings.database, "embedding_dim", _DEFAULT_EMBEDDING_DIM)
-            )
-        except (AttributeError, TypeError, ValueError):
-            self._memories_repo._expected_embedding_dim = _DEFAULT_EMBEDDING_DIM
+        # The memories repository reads its expected width from this
+        # attribute (``_require_dim``); the explicit provisioned width has to
+        # reach it too, or a width-8 fixture backend would reject its own
+        # seeded vectors against the memo width. With no explicit width the
+        # historical path stands: read the live settings, fall back to the
+        # fleet default.
+        if embedding_dim is not None:
+            self._memories_repo._expected_embedding_dim = int(embedding_dim)
+        else:
+            try:
+                self._memories_repo._expected_embedding_dim = int(
+                    getattr(settings.database, "embedding_dim", _DEFAULT_EMBEDDING_DIM)
+                )
+            except (AttributeError, TypeError, ValueError):
+                self._memories_repo._expected_embedding_dim = _DEFAULT_EMBEDDING_DIM
         self._kg_triples_repo = MysqlKGRepository()
         self._memory_versions_repo = MysqlVersionRepository()
         self._memory_branches_repo = MysqlBranchRepository()
@@ -9355,10 +12745,31 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
         self._webhooks_repo = MysqlWebhookRepository()
         self._nats_dispatch_log_repo = MysqlNatsDispatchLogRepository()
         self._consultations_audit_repo = MysqlConsultationAuditRepository()
+        self._consultations_repo = MysqlConsultationsRepository()
+        self._admin_lifecycle = AdminLifecycleRepository()
+        self._deletion_fence = DeletionFenceAdapter()
+        self._shared_lock = SharedLockRepository(self)
+        self._pinakes_review = PinakesReviewAdapter()
+        self._pinakes_records = CompiledRecordAdapter()
+        self._export_snapshots = ExportSnapshotAdapter()
         self._model_registry_repo = MysqlModelRegistryRepository()
-        self._federation_repo = MysqlFederationRepository()
+        self._sessions_repo = MysqlSessionsRepository()
+        self._federation_repo = MysqlFederationRepository(self)
         self._state_kv_repo = MysqlStateRepository()
+        self._replica_consistency_repo = UnsupportedReplicaConsistencyRepository()
         self._oauth_repo = MysqlOAuthRepository()
+        self._audit_chain_repo = MysqlAuditChainRepository()
+        self._kronos_repo = MysqlKronosRepository()
+        self._acl_repo = MysqlAclRepository()
+        self._retention = MysqlRetentionRepository(self)
+        self._agent_identities = MysqlAgentIdentityRepository(self._pool)
+        self._source_intake = MysqlSourceIntakeRepository(self._pool)
+        _rw_settings = getattr(self._settings, "retrieval_weight", None)
+        _rw_default = getattr(_rw_settings, "default_weight", None)
+        self._retrieval_weights = MysqlRetrievalWeightRepository(
+            self._pool,
+            default_weight="1.0000" if _rw_default is None else str(_rw_default),
+        )
 
     @property
     def settings(self) -> Any:
@@ -9374,38 +12785,78 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
         Reads the live settings (config.toml included) so a TOML-only
         ``database.embedding_dim`` reaches the DDL; falls back to the
         environment when no settings object was supplied (lite/test paths).
+        An explicit ``embedding_dim`` supplied to ``__init__`` wins: a
+        contract test that provisions its own schema and seeds its own
+        fixture vectors must be able to provision the width it tests at,
+        independently of whatever the process-wide settings memo says.
         """
+        if self._explicit_embedding_dim is not None:
+            return int(self._explicit_embedding_dim)
         return resolve_embedding_dim(self._settings)
 
     @property
     def capabilities(self) -> set[str]:
-        return {CORE_CAPABILITY, STATE_CAPABILITY, FEDERATION_CAPABILITY, "oauth"}
+        # ``pinakes_review`` is served by the neutral adapter on this engine
+        # and its tables ship in 0076_pinakes_review_lifecycle.sql, so the
+        # facade must advertise it or ``require_pinakes_review`` answers 503
+        # on a backend that can in fact serve the capability.
+        # ``pinakes_records`` is served the same way (the neutral
+        # ``CompiledRecordAdapter`` on the 0082 tables, advertised here and
+        # through ``PinakesRecordsPersistence`` below).
+        return {
+            CORE_CAPABILITY,
+            STATE_CAPABILITY,
+            FEDERATION_CAPABILITY,
+            CONSULTATIONS_CAPABILITY,
+            AUDIT_CAPABILITY,
+            PINAKES_REVIEW_CAPABILITY,
+            PINAKES_RECORDS_CAPABILITY,
+            EXPORT_SNAPSHOT_CAPABILITY,
+            SESSIONS_CAPABILITY,
+            "oauth",
+            ACL_CAPABILITY,
+            AGENT_IDENTITY_CAPABILITY,
+            SOURCE_INTAKE_CAPABILITY,
+            RETRIEVAL_WEIGHT_CAPABILITY,
+        }
 
     @property
-    def audit_chain(self) -> Any | None:
-        """No audit-chain implementation on the MySQL family yet.
+    def agent_identities(self) -> AgentIdentityRepository:
+        # Signed agent identity and replay-nonce persistence (V8-O08 J3).
+        # The repository serves the 0084 tables with the MySQL dialect;
+        # MariaDB inherits the same accessor.
+        return self._agent_identities
 
-        ``None`` is the documented contract for a backend that has not
-        shipped the audit-chain rows -- callers treat it as
-        ``MNEMOS_AUDIT_CHAIN=off``, and federation already guards with
-        ``backend.audit_chain is not None``.
+    @property
+    def source_intake(self) -> SourceIntakeRepository:
+        return self._source_intake
 
-        The property has to exist for that guard to work. The backends are
-        bare classes rather than subclasses of the ABC that declares it, so
-        SqliteBackend / PostgresBackend / OracleBackend each define their
-        own; Db2Backend inherits OracleBackend's. MysqlBackend defined
-        neither, so the guard raised
+    @property
+    def retrieval_weights(self) -> RetrievalWeightRepository:
+        return self._retrieval_weights
 
-          AttributeError: 'MariadbBackend' object has no attribute 'audit_chain'
+    @property
+    def audit_chain(self) -> AuditChainRepository:
+        """Per-memory append-only audit chain (MySQL family).
 
-        and every federation sync that applied a mutation failed with HTTP
-        503. Measured on a live MariaDB host: it could pull nothing at all.
+        ``memory_audit_chain`` + ``memory_audit_roots`` are provisioned by
+        ``_DDL_MEMORY_AUDIT_CHAIN`` / ``_DDL_MEMORY_AUDIT_ROOTS`` during
+        ``open()`` (mirrored by ``migrations_mysql/0075``), so the accessor
+        always returns a live repository. ``MariadbBackend`` inherits both
+        the tables and this accessor. Whether the chain is actually
+        written and sealed is the runtime ``MNEMOS_AUDIT_CHAIN`` switch,
+        not a property of the backend.
         """
-        return None
+        return self._audit_chain_repo
+
+    @property
+    def kronos_series(self) -> KronosRepository:
+        """KRONOS bounded recall-series repository."""
+        return self._kronos_repo
 
     @property
     def capability_details(self) -> set[str]:
-        return {*MYSQL_CAPABILITY_DETAILS, KG_CAPABILITY, STATE_DETAIL_CAPABILITY, "oauth"}
+        return {*MYSQL_CAPABILITY_DETAILS, KG_CAPABILITY, STATE_DETAIL_CAPABILITY, "oauth", KRONOS_SERIES_CAPABILITY}
 
     async def record_usage_ledger(self, tx: Transaction, record: Any) -> Any:
         """Record model-token usage (KNEMON), mirroring the Postgres recorder.
@@ -9648,6 +13099,13 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
             table, column = self._embedding_column_target
             return await read_mysql_embedding_column_dim(conn, table, column)
 
+    async def recall_series(
+        self, *, namespace: str, since: datetime, until: datetime, limit: int = DEFAULT_RECALL_SERIES_LIMIT
+    ) -> RecallSeries:
+        """Facade exposure of the KRONOS recall-series ABC (own read tx)."""
+        async with self.transactional(readonly=True) as tx:
+            return await self._kronos_repo.recall_series(tx, namespace=namespace, since=since, until=until, limit=limit)
+
     @asynccontextmanager
     async def transactional(
         self,
@@ -9774,12 +13232,61 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
         return self._nats_dispatch_log_repo
 
     @property
+    def admin_lifecycle(self) -> AdminLifecycleRepository:
+        """Operator archive/restore + deletion lifecycle storage contract."""
+        return self._admin_lifecycle
+
+    @property
+    def shared_lock(self) -> SharedLockRepository:
+        """Engine-native PINAKES lifecycle shared lock."""
+        return self._shared_lock
+
+    @property
+    def deletion_fence(self) -> DeletionFenceRepository:
+        """Non-memory deletion write fence (KG / journal / state / entities / sessions)."""
+        return self._deletion_fence
+
+    @property
+    def pinakes_review(self) -> PinakesReviewRepository:
+        """PINAKES letter review lifecycle storage contract."""
+        return self._pinakes_review
+
+    @property
+    def pinakes_records(self) -> CompiledRecordRepository:
+        """PINAKES compiled-record storage contract (header, claims, provenance).
+
+        Served by the neutral ``CompiledRecordAdapter`` (the same class
+        SQLite and PostgreSQL use) on the 0082 tables; the MySQL-family
+        ``INSERT IGNORE`` conflict-safe rendering keeps the first-creation
+        race a zero-row statement rather than an exception.
+        """
+        return self._pinakes_records
+
+    @property
+    def export_snapshots(self) -> ExportSnapshotRepository:
+        """Resumable MPF v0.3 export snapshots (CROSS-T29)."""
+        return self._export_snapshots
+
+    @property
     def consultations_audit(self) -> ConsultationAuditRepository:
         return self._consultations_audit_repo
 
     @property
+    def consultations(self) -> ConsultationsRepository:
+        return self._consultations_repo
+
+    @property
+    def sessions(self) -> SessionsRepository:
+        # Stateful chat sessions (``mysql_sessions``). The session tables are
+        # provisioned in ``open()`` and the statements carry the MySQL/MariaDB
+        # dialect, so the same repository serves both engines.
+        return self._sessions_repo
+
+    @property
     def model_registry(self) -> ModelRegistryRepository:
-        # Phase 2: raises ModelRegistryNotSupported("mysql") on every call.
+        # Model-registry contract (phase 2), implemented in
+        # ``mysql_model_registry`` with the same semantics as the SQLite
+        # reference.
         return self._model_registry_repo
 
     @property
@@ -9794,6 +13301,20 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
     def state_kv(self) -> StateRepository:
         return self._state_kv_repo
 
+    @property
+    def replica_consistency(self) -> ReplicaConsistencyRepository:
+        return self._replica_consistency_repo
+
+    @property
+    def acl(self) -> AclRepository:
+        """Per-principal memory ACL grant/revoke/list (``memory_acl``).
+
+        The table is provisioned by ``_DDL_MEMORY_ACL`` during ``open()``
+        (mirrored by ``migrations_mysql/0073``), and ``MariadbBackend``
+        inherits both the table and this accessor.
+        """
+        return self._acl_repo
+
     async def open(self) -> None:
         """Validate pool connectivity and apply UTC + init DDL.
 
@@ -9804,12 +13325,26 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
             return
         try:
             async with self._pool.acquire() as conn:
+                # PINAKES source trust: the review adapter's column list names
+                # ``source_metadata``, so a node provisioned before the column
+                # existed fails every review read until it is added. MySQL has
+                # no ADD COLUMN IF NOT EXISTS, so this probe-and-ALTER is the
+                # path that guarantees it on every open (fresh installs get it
+                # from _DDL_PINAKES_REVIEW, upgraded ones from 0080). It runs
+                # before the init DDL: ``CREATE TABLE IF NOT EXISTS`` cannot add
+                # a column to a table that already exists.
+                await _ensure_mysql_columns(
+                    conn,
+                    "pinakes_review",
+                    {"source_metadata": "source_metadata JSON NULL"},
+                )
                 async with conn.cursor() as cursor:
                     await cursor.execute("SET time_zone = '+00:00'")
                     await cursor.execute("SELECT 1")
                     embedding_dim = self._resolve_embedding_dim()
                     for ddl in _init_ddls(embedding_dim):
                         await cursor.execute(ddl)
+                await _ensure_mysql_pinakes_slug_collation(conn)
                 await _ensure_embedding_column_dim(
                     conn,
                     table=self._embedding_column_target[0],
@@ -9819,8 +13354,16 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
                 )
                 await _ensure_mysql_oauth_schema(conn)
                 await _ensure_mysql_webhook_schema(conn)
+                await _ensure_mysql_acl_schema(conn)
                 await _ensure_mysql_federation_journal(conn)
                 await _ensure_mysql_federation_replica_health(conn)
+                await _ensure_mysql_federation_power_managed(conn)
+                await _ensure_mysql_model_registry_schema(conn)
+                await _ensure_mysql_agent_identity_schema(conn)
+                await _ensure_mysql_source_intake_schema(conn)
+                await _ensure_mysql_retrieval_weight_schema(conn)
+                await _ensure_mysql_audit_actor_schema(conn)
+                await _ensure_mysql_pinakes_lock_schema(conn)
                 await _ensure_mysql_columns(
                     conn,
                     "memories",
@@ -9828,17 +13371,17 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
                         "federation_remote_updated": "federation_remote_updated DATETIME(6)",
                         "consolidated_at": "consolidated_at DATETIME(6)",
                         "federation_last_pushed_at": "federation_last_pushed_at DATETIME(6)",
-                        "federation_push_peer": "federation_push_peer VARCHAR(512)",
-                        "morpheus_run_id": "morpheus_run_id CHAR(36)",
+                        "federation_push_peer": "federation_push_peer VARCHAR(512) COLLATE utf8mb4_unicode_ci",
+                        "morpheus_run_id": "morpheus_run_id CHAR(36) COLLATE utf8mb4_unicode_ci",
                         "source_memories": "source_memories JSON",
-                        "provenance": "provenance VARCHAR(64)",
+                        "provenance": "provenance VARCHAR(64) COLLATE utf8mb4_unicode_ci",
                         "triples_extracted_at": "triples_extracted_at DATETIME(6)",
                     },
                 )
                 await _ensure_mysql_columns(
                     conn,
                     "kg_triples",
-                    {"extracted_by_run_id": "extracted_by_run_id CHAR(36)"},
+                    {"extracted_by_run_id": "extracted_by_run_id CHAR(36) COLLATE utf8mb4_unicode_ci"},
                 )
                 # F-1/F-5: wire events vs applied rows, and the embedding gap.
                 await _ensure_mysql_columns(
@@ -9860,8 +13403,8 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
                     conn,
                     "entities",
                     {
-                        "owner_id": "owner_id VARCHAR(256) NOT NULL DEFAULT 'default'",
-                        "namespace": "namespace VARCHAR(256) NOT NULL DEFAULT 'default'",
+                        "owner_id": "owner_id VARCHAR(256) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'default'",
+                        "namespace": "namespace VARCHAR(256) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'default'",
                         "deleted_at": "deleted_at TIMESTAMP(6) NULL",
                     },
                 )
@@ -9869,36 +13412,54 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
                     conn,
                     "sessions",
                     {
-                        "namespace": "namespace VARCHAR(256) NOT NULL DEFAULT 'default'",
+                        "namespace": "namespace VARCHAR(256) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'default'",
                         "deleted_at": "deleted_at TIMESTAMP(6) NULL",
+                        # The session repository writes/reads these on every
+                        # turn; a database created before they were declared
+                        # gains them here (replay-safe, MySQL has no
+                        # ADD COLUMN IF NOT EXISTS).
+                        "model": "model VARCHAR(200) COLLATE utf8mb4_unicode_ci",
+                        "last_activity": "last_activity TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
+                        "message_count": "message_count INT NOT NULL DEFAULT 0",
+                        "total_tokens": "total_tokens INT NOT NULL DEFAULT 0",
                     },
                 )
                 await _ensure_mysql_columns(
                     conn,
                     "session_messages",
-                    {"deleted_at": "deleted_at TIMESTAMP(6) NULL"},
+                    {
+                        "deleted_at": "deleted_at TIMESTAMP(6) NULL",
+                        "timestamp": "timestamp TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
+                        "model": "model VARCHAR(200) COLLATE utf8mb4_unicode_ci NULL",
+                        "tokens_used": "tokens_used INT NULL",
+                        "memories_injected": "memories_injected INT NULL",
+                    },
                 )
                 await _ensure_mysql_columns(
                     conn,
                     "session_memory_injections",
-                    {"deleted_at": "deleted_at TIMESTAMP(6) NULL"},
+                    {
+                        "deleted_at": "deleted_at TIMESTAMP(6) NULL",
+                        "message_id": "message_id VARCHAR(64) COLLATE utf8mb4_unicode_ci NULL",
+                        "relevance_score": "relevance_score DOUBLE NULL",
+                    },
                 )
                 await _ensure_mysql_columns(
                     conn,
                     "federation_peers",
                     {
-                        "auth_token": "auth_token TEXT",
-                        "api_key": "api_key TEXT",
+                        "auth_token": "auth_token TEXT COLLATE utf8mb4_unicode_ci",
+                        "api_key": "api_key TEXT COLLATE utf8mb4_unicode_ci",
                         "namespace_filter": "namespace_filter JSON",
                         "category_filter": "category_filter JSON",
                         "sync_interval_secs": "sync_interval_secs INT NOT NULL DEFAULT 300",
-                        "last_sync_cursor": "last_sync_cursor TEXT",
-                        "cursor_updated": "cursor_updated TEXT",
-                        "last_error": "last_error TEXT",
+                        "last_sync_cursor": "last_sync_cursor TEXT COLLATE utf8mb4_unicode_ci",
+                        "cursor_updated": "cursor_updated TEXT COLLATE utf8mb4_unicode_ci",
+                        "last_error": "last_error TEXT COLLATE utf8mb4_unicode_ci",
                         "last_error_at": "last_error_at TIMESTAMP(6) NULL",
                         "total_pulled": "total_pulled INT NOT NULL DEFAULT 0",
-                        "compat_mode": "compat_mode VARCHAR(32) NOT NULL DEFAULT 'strict'",
-                        "peer_mnemos_version": "peer_mnemos_version VARCHAR(128)",
+                        "compat_mode": "compat_mode VARCHAR(32) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'strict'",
+                        "peer_mnemos_version": "peer_mnemos_version VARCHAR(128) COLLATE utf8mb4_unicode_ci",
                         "last_schema_check_at": "last_schema_check_at TIMESTAMP(6) NULL",
                         "copy_embeddings": "copy_embeddings BOOLEAN NOT NULL DEFAULT FALSE",
                         "created": "created TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
@@ -9912,17 +13473,24 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
                         "lag_seconds": "lag_seconds DOUBLE NULL",
                         "rows_last_sync": "rows_last_sync INT NULL",
                         "consecutive_failures": "consecutive_failures INT NOT NULL DEFAULT 0",
-                        "peer_embed_model": "peer_embed_model VARCHAR(256) NULL",
+                        "peer_embed_model": "peer_embed_model VARCHAR(256) COLLATE utf8mb4_unicode_ci NULL",
                         "peer_embed_dim": "peer_embed_dim INT NULL",
-                        "embedding_status": "embedding_status TEXT NULL",
+                        "embedding_status": "embedding_status TEXT COLLATE utf8mb4_unicode_ci NULL",
+                        # Sleeping-peer state (docs/federation-sleeping-peers.md):
+                        # the per-peer flag plus the reachability sample the
+                        # bounded-backoff gate reads. Same inline-ensure path as
+                        # the health columns above.
+                        "power_managed": "power_managed TINYINT(1) NOT NULL DEFAULT 0",
+                        "last_unreachable_at": "last_unreachable_at TIMESTAMP(6) NULL",
+                        "last_unreachable_reason": "last_unreachable_reason TEXT COLLATE utf8mb4_unicode_ci NULL",
                     },
                 )
                 await _ensure_mysql_columns(
                     conn,
                     "federation_sync_log",
                     {
-                        "direction": "direction VARCHAR(16) NOT NULL DEFAULT 'pull'",
-                        "status": "status VARCHAR(32) NOT NULL DEFAULT 'started'",
+                        "direction": "direction VARCHAR(16) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pull'",
+                        "status": "status VARCHAR(32) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'started'",
                         "started_at": "started_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
                         "finished_at": "finished_at TIMESTAMP(6) NULL",
                         "memories_pulled": "memories_pulled INT NOT NULL DEFAULT 0",
@@ -9930,8 +13498,8 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
                         "memories_updated": "memories_updated INT NOT NULL DEFAULT 0",
                         "records_seen": "records_seen INT NOT NULL DEFAULT 0",
                         "records_written": "records_written INT NOT NULL DEFAULT 0",
-                        "cursor_before": "cursor_before TEXT",
-                        "cursor_after": "cursor_after TEXT",
+                        "cursor_before": "cursor_before TEXT COLLATE utf8mb4_unicode_ci",
+                        "cursor_after": "cursor_after TEXT COLLATE utf8mb4_unicode_ci",
                     },
                 )
                 await conn.commit()

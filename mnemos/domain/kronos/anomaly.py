@@ -208,7 +208,10 @@ async def _fetch_recall_events(pool: Any, namespace: str, baseline_days: int) ->
     async with pool.acquire() as conn:
         try:
             return list(await conn.fetch(_RECALL_LOG_EVENTS_SQL, namespace, baseline_days))
-        except Exception:
+        except Exception as exc:
+            # Older PostgreSQL schemas without the event table use memory counters only.
+            if getattr(exc, "sqlstate", None) != "42P01":
+                raise
             return []
 
 

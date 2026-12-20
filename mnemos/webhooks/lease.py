@@ -18,13 +18,15 @@ keeps:
    ``asyncpg`` route (test back-compat while ``test_webhook_retry_state.py``
    migrates to the ABC).
 
-All raw asyncpg and chain.py helpers used by the legacy lease path are
-re-exported at the bottom of this file so the test suite keeps
-importing them. The migrated runtime does not enter the legacy code.
+The chain-status and chain-abandon helpers this module used to
+define are now the single implementations in :mod:`mnemos.webhooks.chain`
+and are imported from there. The legacy raw ``asyncpg`` path in this
+module therefore runs the very same helper bodies as the finalize path,
+and the names stay importable from here for compatibility. The migrated
+runtime does not enter the legacy code.
 """
 from __future__ import annotations
 
-import hashlib
 import logging
 import time
 from dataclasses import dataclass
@@ -34,6 +36,20 @@ from typing import Any, Mapping, Optional
 from mnemos.core import lifecycle as _lc  # noqa: WPS433
 
 from . import types as webhook_types
+from .chain import _CONSOLIDATED_CHAIN_HELPERS
+from .chain import (
+    _abandon_current_attempt_after_succeeded_chain_peer,
+    _abandon_owned_attempt_after_live_successor,
+    _abandon_owned_attempt_after_succeeded_chain_peer,
+    _delivery_chain_lock_key,  # noqa: F401 - legacy re-export
+    _has_live_successor_attempt,
+    _has_succeeded_chain_attempt,
+    _has_successor_attempt,
+    _is_sqlite_connection,  # noqa: F401 - legacy re-export
+    _load_delivery_for_claim,
+    _lock_delivery_chain,
+    _record_value,  # noqa: F401 - legacy re-export
+)
 
 logger = logging.getLogger(__name__)
 
@@ -142,7 +158,24 @@ class _ClaimedRecordView(_RecordView):
     have made every ABC claim on every backend a delivery crash.
     """
 
-    __slots__ = ("claim_db_now", "lease_expires_at")
+    __slots__ = ("claim_db_now", "lease_expires_at", "_claim")
+
+    def __init__(self, claim: Any) -> None:
+        super().__init__(claim.delivery)
+        self._claim = claim
+
+    def __getitem__(self, key: str) -> Any:
+        claim_fields = {
+            "url": "url",
+            "secret": "secret",
+            "revoked": "subscription_revoked",
+            "owner_id": "owner_id",
+            "namespace": "namespace",
+        }
+        claim_field = claim_fields.get(key)
+        if claim_field is not None:
+            return getattr(self._claim, claim_field)
+        return super().__getitem__(key)
 
 
 async def _claim_delivery(
@@ -151,6 +184,7 @@ async def _claim_delivery(
     *,
     lease_token: str,
     lease_seconds: int | None = None,
+    backend: Any = None,
 ) -> Optional[_ClaimedDelivery]:
     """Acquire a lease for one due delivery row.
 
@@ -167,7 +201,8 @@ async def _claim_delivery(
     if lease_seconds is None:
         lease_seconds = webhook_types.WEBHOOK_LEASE_SECONDS
 
-    backend = _lc._persistence_backend
+    if backend is None:
+        backend = _lc._persistence_backend
     if backend is not None:
         pre_claim_monotonic = time.monotonic()
         async with backend.transactional() as tx:
@@ -181,7 +216,7 @@ async def _claim_delivery(
             )
         if claim is None:
             return None
-        record_view = _ClaimedRecordView(claim.delivery)
+        record_view = _ClaimedRecordView(claim)
         record_view.lease_expires_at = claim.lease_expires_at  # type: ignore[attr-defined]
         record_view.claim_db_now = claim.claim_db_now  # type: ignore[attr-defined]
         return _ClaimedDelivery(
@@ -206,6 +241,8 @@ async def _guard_preclaimed_delivery_before_send(
     pool_or_backend: Any,
     delivery: Any,
     lease_token: str,
+    *,
+    backend: Any = None,
 ) -> bool:
     """Fence a recovery-preclaimed attempt.
 
@@ -213,7 +250,8 @@ async def _guard_preclaimed_delivery_before_send(
     legacy pre-item-7 chain path.
     """
     delivery_id = str(delivery["id"]) if hasattr(delivery, "__getitem__") else str(delivery.id)
-    backend = _lc._persistence_backend
+    if backend is None:
+        backend = _lc._persistence_backend
     if backend is not None:
         async with backend.transactional() as tx:
             return bool(
@@ -357,217 +395,6 @@ async def _legacy_guard_preclaimed_delivery_before_send(
             return True
 
 
-async def _load_delivery_for_claim(conn: Any, delivery_id: str) -> Optional[Any]:
-    return await conn.fetchrow(
-        """
-        SELECT d.id, d.subscription_id, d.event_type, d.payload,
-               d.payload_hash, d.attempt_num, d.status,
-               s.url, s.secret, s.revoked
-        FROM webhook_deliveries d
-        JOIN webhook_subscriptions s ON s.id = d.subscription_id
-        WHERE d.id = $1::uuid
-          AND d.scheduled_at <= clock_timestamp()
-          AND d.attempt_num <= $2
-          AND NOT d.superseded
-          AND d.status IN ('pending', 'retrying')
-          AND (d.lease_token IS NULL OR d.lease_expires_at < clock_timestamp())
-        """,
-        delivery_id, webhook_types.MAX_ATTEMPTS,
-    )
-
-
-async def _lock_delivery_chain(conn: Any, delivery: Any) -> None:
-    """Stable signed-int64 advisory lock per chain (Postgres)."""
-    if _is_sqlite_connection(conn):
-        return
-    await conn.execute("SELECT pg_advisory_xact_lock($1)", _delivery_chain_lock_key(delivery))
-
-
-def _delivery_chain_lock_key(delivery: Any) -> int:
-    """Mirror of PostgresWebhookRepository._delivery_chain_lock_key.
-
-    The Postgres backend's ABC impl derives the SAME int with this
-    algorithm so in-flight leases held by old code and the new code
-    mutually exclude each other during a rolling deploy.
-    """
-    digest = hashlib.sha256(
-        (
-            "webhook-chain:"
-            f"{delivery['subscription_id']}:{delivery['event_type']}:{delivery['payload_hash']}"
-        ).encode("utf-8")
-    ).digest()[:8]
-    key = int.from_bytes(digest, "big", signed=False)
-    if key >= 2**63:
-        key -= 2**64
-    return key
-
-
-def _is_sqlite_connection(conn: Any) -> bool:
-    module = type(conn).__module__
-    return module.startswith("sqlite3") or module.startswith("aiosqlite")
-
-
-async def _has_successor_attempt(conn: Any, delivery: Any) -> bool:
-    return await conn.fetchval(
-        """
-        SELECT EXISTS (
-          SELECT 1
-          FROM webhook_deliveries newer
-          WHERE newer.subscription_id = $1
-            AND newer.event_type = $2
-            AND newer.payload_hash = $3
-            AND newer.attempt_num > $4
-        )
-        """,
-        delivery["subscription_id"],
-        delivery["event_type"],
-        delivery["payload_hash"],
-        delivery["attempt_num"],
-    )
-
-
-async def _has_live_successor_attempt(conn: Any, delivery: Any) -> bool:
-    return await conn.fetchval(
-        """
-        SELECT EXISTS (
-          SELECT 1
-          FROM webhook_deliveries newer
-          WHERE newer.subscription_id = $1
-            AND newer.event_type = $2
-            AND newer.payload_hash = $3
-            AND newer.attempt_num > $4
-            AND newer.status IN ('pending', 'retrying')
-            AND NOT newer.superseded
-        )
-        """,
-        delivery["subscription_id"],
-        delivery["event_type"],
-        delivery["payload_hash"],
-        delivery["attempt_num"],
-    )
-
-
-async def _has_succeeded_chain_attempt(
-    conn: Any, delivery: Any, delivery_id: str
-) -> bool:
-    return await conn.fetchval(
-        """
-        SELECT EXISTS (
-          SELECT 1
-          FROM webhook_deliveries peer
-          WHERE peer.subscription_id = $1
-            AND peer.event_type = $2
-            AND peer.payload_hash = $3
-            AND peer.status = 'succeeded'
-            AND peer.id <> $4::uuid
-        )
-        """,
-        delivery["subscription_id"],
-        delivery["event_type"],
-        delivery["payload_hash"],
-        delivery_id,
-    )
-
-
-async def _abandon_owned_attempt_after_live_successor(
-    conn: Any, delivery_id: str, lease_token: str
-) -> Optional[Any]:
-    return await conn.fetchrow(
-        """
-        UPDATE webhook_deliveries
-        SET status='abandoned',
-            superseded=TRUE,
-            status_updated_at=clock_timestamp(),
-            lease_token=NULL,
-            lease_expires_at=NULL
-        WHERE id=$1::uuid
-          AND lease_token=$2::uuid
-          AND lease_expires_at > clock_timestamp()
-          AND status IN ('pending', 'retrying')
-          AND NOT superseded
-        RETURNING id
-        """,
-        delivery_id,
-        lease_token,
-    )
-
-
-async def _abandon_current_attempt_after_succeeded_chain_peer(
-    conn: Any, delivery_id: str
-) -> None:
-    await conn.execute(
-        """
-        UPDATE webhook_deliveries
-        SET status='abandoned',
-            superseded=TRUE,
-            status_updated_at=clock_timestamp(),
-            lease_token=NULL,
-            lease_expires_at=NULL
-        WHERE id=$1::uuid
-          AND status IN ('pending', 'retrying')
-          AND NOT superseded
-          AND (lease_token IS NULL OR lease_expires_at < clock_timestamp())
-        """,
-        delivery_id,
-    )
-
-
-async def _abandon_owned_attempt_after_succeeded_chain_peer(
-    conn: Any,
-    delivery_id: str,
-    lease_token: str,
-    result: Any,
-    *,
-    require_unexpired_lease: bool = True,
-) -> Optional[Any]:
-    if require_unexpired_lease:
-        return await conn.fetchrow(
-            """
-            UPDATE webhook_deliveries
-            SET status='abandoned',
-                superseded=TRUE,
-                response_status=$3,
-                response_body=$4,
-                error=$5,
-                lease_token=NULL,
-                lease_expires_at=NULL
-            WHERE id=$1::uuid
-              AND lease_token=$2::uuid
-              AND lease_expires_at >= clock_timestamp()
-              AND status IN ('pending', 'retrying')
-              AND NOT superseded
-            RETURNING id
-            """,
-            delivery_id,
-            lease_token,
-            result.response_status,
-            result.response_body,
-            result.error,
-        )
-    return await conn.fetchrow(
-        """
-        UPDATE webhook_deliveries
-        SET status='abandoned',
-            superseded=TRUE,
-            response_status=$3,
-            response_body=$4,
-            error=$5,
-            lease_token=NULL,
-            lease_expires_at=NULL
-        WHERE id=$1::uuid
-          AND lease_token=$2::uuid
-          AND status IN ('pending', 'retrying')
-          AND NOT superseded
-        RETURNING id
-        """,
-        delivery_id,
-        lease_token,
-        result.response_status,
-        result.response_body,
-        result.error,
-    )
-
-
 async def _preclaimed_delivery_is_live_and_owned(
     conn: Any, delivery_id: str, lease_token: str
 ) -> bool:
@@ -647,15 +474,6 @@ def _as_aware_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def _record_value(record: Any, key: str) -> Any:
-    try:
-        if hasattr(record, "__getitem__") and not isinstance(record, type):
-            return record[key]
-        return getattr(record, key)
-    except (KeyError, AttributeError, TypeError):
-        return None
-
-
 async def _clear_stale_owned_lease_after_terminal_finalize(
     conn: Any, delivery_id: str, lease_token: str
 ) -> None:
@@ -693,18 +511,16 @@ async def _clear_stale_owned_lease_after_terminal_finalize(
     )
 
 
+# The chain-status / chain-abandon names below are re-exports of the
+# single implementations in mnemos.webhooks.chain (imported at the top
+# of this module). The legacy export surface is kept unchanged: every
+# name that used to be defined here stays importable from here. The
+# consolidated names are spliced in from the chain module's own tuple,
+# so this surface cannot drift away from the implementation.
 __all__ = (
     "_claim_delivery",
     "_guard_preclaimed_delivery_before_send",
-    "_load_delivery_for_claim",
-    "_lock_delivery_chain",
-    "_delivery_chain_lock_key",
-    "_has_successor_attempt",
-    "_has_live_successor_attempt",
-    "_has_succeeded_chain_attempt",
-    "_abandon_owned_attempt_after_live_successor",
-    "_abandon_current_attempt_after_succeeded_chain_peer",
-    "_abandon_owned_attempt_after_succeeded_chain_peer",
+    *_CONSOLIDATED_CHAIN_HELPERS,
     "_release_owned_lease_for_reclaim",
     "_claim_remaining_send_window_seconds",
     "_as_aware_utc",
@@ -712,5 +528,4 @@ __all__ = (
     "_ClaimedRecordView",
     "_RecordView",
     "_preclaimed_delivery_is_live_and_owned",
-    "_record_value",
 )

@@ -42,7 +42,7 @@ import logging
 import secrets
 import time
 import sys
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -118,6 +118,7 @@ NATS_SSE_MAX_CONSECUTIVE_DROPS = 1000
 class MCPClientPrincipal:
     user_id: str | None
     api_key: str | None
+    agent_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -275,8 +276,16 @@ def _verify_presented_token(presented: str) -> MCPClientPrincipal | None:
     return MCPClientPrincipal(user_id=user_id, api_key=api_key)
 
 
+def _agent_principal_id(agent_id: str) -> str:
+    """The stable session-binding id for a verified signed agent identity."""
+    digest = hashlib.sha256(agent_id.encode("utf-8")).hexdigest()
+    return f"agent:{digest}"
+
+
 def _principal_id(principal: MCPClientPrincipal) -> str:
     """Return the stable caller identity used to bind SSE sessions."""
+    if principal.agent_id:
+        return _agent_principal_id(principal.agent_id)
     api_key_fingerprint = hashlib.sha256((principal.api_key or "").encode()).hexdigest()
     if principal.user_id:
         return f"user:{principal.user_id}:api:{api_key_fingerprint}"
@@ -304,6 +313,9 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             request.state.mnemos_mcp_principal_id = _principal_id(principal)
             return await call_next(request)
         auth = request.headers.get("authorization", "")
+        scheme = auth.partition(" ")[0].strip().lower()
+        if scheme == "agent":
+            return await self._dispatch_agent(request, call_next)
         if not auth.lower().startswith("bearer "):
             return JSONResponse(
                 {"error": "missing or malformed Authorization header"},
@@ -320,6 +332,78 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             )
         request.state.mnemos_mcp_principal = principal
         request.state.mnemos_mcp_principal_id = _principal_id(principal)
+        return await call_next(request)
+
+    async def _dispatch_agent(self, request, call_next):
+        """Accept an ``Agent``-scheme credential on the HTTP/SSE edge.
+
+        The request is verified through the merged persistence path (the same
+        branch the REST surface uses), so the caller principal is the
+        enrolled principal narrowed by the identity's scopes. The feature is
+        off unless the operator enabled it; when off, ``Agent`` requests get
+        the same 401 shape as every other refusal, and bearer handling is
+        unchanged.
+        """
+        from fastapi import HTTPException as _FastAPIHTTPException
+
+        from mnemos.api import agent_auth as _agent_auth
+
+        if getattr(get_settings().auth, "agent_identity_enabled", False) is not True:
+            return JSONResponse(
+                {"error": "invalid bearer token"},
+                status_code=401,
+                headers={"WWW-Authenticate": 'Bearer realm="mnemos-mcp"'},
+            )
+        try:
+            verified = await _agent_auth.authenticate_agent_request(request)
+        except _FastAPIHTTPException as exc:
+            status = int(exc.status_code) if isinstance(exc.status_code, int) else 401
+            if status == 401:
+                return JSONResponse(
+                    {"detail": _agent_auth.AGENT_AUTH_FAILED_DETAIL},
+                    status_code=401,
+                    headers={"WWW-Authenticate": 'Agent realm="mnemos-mcp"'},
+                )
+            if status == 429:
+                return JSONResponse(
+                    {"detail": _agent_auth.AGENT_AUTH_FAILED_DETAIL},
+                    status_code=429,
+                    headers={
+                        "WWW-Authenticate": 'Agent realm="mnemos-mcp"',
+                        "Retry-After": str((exc.headers or {}).get("Retry-After", "60")),
+                    },
+                )
+            if status == 503:
+                return JSONResponse(
+                    {"detail": _agent_auth.AGENT_AUTH_UNAVAILABLE_DETAIL},
+                    status_code=503,
+                    headers={"WWW-Authenticate": 'Agent realm="mnemos-mcp"'},
+                )
+            return JSONResponse(
+                {"detail": _agent_auth.AGENT_AUTH_FAILED_DETAIL},
+                status_code=401,
+                headers={"WWW-Authenticate": 'Agent realm="mnemos-mcp"'},
+            )
+        if verified is None:
+            return JSONResponse(
+                {"detail": _agent_auth.AGENT_AUTH_FAILED_DETAIL},
+                status_code=401,
+                headers={"WWW-Authenticate": 'Agent realm="mnemos-mcp"'},
+            )
+        principal = MCPClientPrincipal(
+            user_id=verified.user_id,
+            api_key=None,
+            agent_id=verified.agent_id,
+        )
+        # Only the verified identity is visible below: these assignments
+        # overwrite any value an earlier layer may have set.
+        request.state.mnemos_mcp_principal = principal
+        request.state.mnemos_mcp_principal_id = _principal_id(principal)
+        request.state.mnemos_mcp_agent_context = MCPUserContext(
+            user_id=verified.user_id,
+            role=verified.role,
+            namespace=verified.namespace,
+        )
         return await call_next(request)
 
 
@@ -392,8 +476,11 @@ class _StreamableHTTPMCP:
 
     async def _expire_idle(self):
         async with self._lock:
-            expired = [key for key, session in self._sessions.items()
-                       if not session.active_requests and time.monotonic() - session.last_activity >= self.idle_seconds]
+            expired = [
+                key
+                for key, session in self._sessions.items()
+                if not session.active_requests and time.monotonic() - session.last_activity >= self.idle_seconds
+            ]
             sessions = [self._sessions.pop(key) for key in expired]
         await self._stop_sessions(sessions)
 
@@ -451,15 +538,18 @@ class _StreamableHTTPMCP:
         async with self._lock:
             if self._closing:
                 return PlainTextResponse("MCP session unavailable", status_code=503)
-            if len(self._sessions) >= self.max_sessions or sum(
-                item.principal_id == principal_id for item in self._sessions.values()
-            ) >= self.max_principal_sessions:
+            if (
+                len(self._sessions) >= self.max_sessions
+                or sum(item.principal_id == principal_id for item in self._sessions.values())
+                >= self.max_principal_sessions
+            ):
                 return PlainTextResponse("MCP session limit reached", status_code=429)
             session_id = uuid4().hex
             ready = asyncio.get_running_loop().create_future()
             transport = StreamableHTTPServerTransport(session_id)
-            session = _StreamableSession(transport, principal_id, principal, context, ready,
-                                         last_activity=time.monotonic())
+            session = _StreamableSession(
+                transport, principal_id, principal, context, ready, last_activity=time.monotonic()
+            )
             self._sessions[session_id] = session
             session.task = asyncio.create_task(self._run_session(session_id, session))
             if self._reaper is None:
@@ -894,6 +984,15 @@ def _is_operator_context(context: MCPUserContext) -> bool:
 async def _resolve_mcp_user_context(request) -> MCPUserContext:
     principal = getattr(getattr(request, "state", None), "mnemos_mcp_principal", None)
     principal_id = getattr(getattr(request, "state", None), "mnemos_mcp_principal_id", None)
+    agent_context = getattr(getattr(request, "state", None), "mnemos_mcp_agent_context", None)
+    if isinstance(agent_context, MCPUserContext):
+        # A verified signed identity: the edge middleware already resolved
+        # the enrolled principal through the merged persistence path, so no
+        # bearer round-trip runs for it. The verified context is authoritative
+        # and is cached under the session-binding id like any other.
+        if principal_id:
+            _principal_cache_set(principal_id, agent_context)
+        return agent_context
     if principal_id:
         cached = _principal_cache_get(principal_id)
         if cached is not None:
@@ -1206,7 +1305,6 @@ def _sse_row_visibility(context: MCPUserContext) -> _SSERowVisibility:
 
 _ROW_VISIBILITY_CACHE_TTL_SECONDS = 60.0
 _row_visibility_cache: dict[tuple[Any, ...], tuple[_SSERowVisibility, float]] = {}
-
 _SSE_ROW_CACHE_TTL_SECONDS = 60.0
 _SSE_ROW_CACHE_MAX = 1024
 # Bounded allow-cache for delete frames (review finding 2). A ``memory.deleted``
@@ -1313,6 +1411,7 @@ def _enforce_sse_row_cache_limit() -> None:
     # For small max (1024) this is acceptable and avoids O(N log N) sort.
     # Use heapq.nsmallest for O(N log K) where K is max.
     import heapq
+
     items = list(_sse_row_cache.items())
     # Keep the newest entries: those with largest expires_at.
     # nsmallest on negative expires_at gives largest expires_at.
@@ -1800,58 +1899,53 @@ async def _nats_sse_event_source(
     subscriptions: list[Any],
     visibility: _SSERowVisibility | None = None,
 ):
-    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=NATS_SSE_QUEUE_MAXSIZE)
-    dropped_total = 0
-
-    def enqueue(kind: str, item: Any) -> int:
-        nonlocal dropped_total
-        try:
-            queue.put_nowait((kind, item))
-            return dropped_total
-        except asyncio.QueueFull:
-            try:
-                queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-            dropped_total += 1
-            queue.put_nowait((kind, item))
-            return dropped_total
+    queue: deque[Any] = deque(maxlen=NATS_SSE_QUEUE_MAXSIZE)
+    ready = asyncio.Event()
+    pending_drops = 0
+    terminal_error: Exception | None = None
 
     async def pump(sub: Any) -> None:
-        while True:
+        nonlocal pending_drops, terminal_error
+        while terminal_error is None:
             try:
                 msg = await sub.next_msg(timeout=1)
-                dropped = enqueue("message", msg)
-                if dropped:
-                    enqueue("dropped", dropped)
+                if len(queue) == queue.maxlen:
+                    pending_drops += 1
+                queue.append(msg)
+                ready.set()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 if _is_nats_sse_timeout(exc):
                     continue
-                enqueue("error", exc)
+                terminal_error = terminal_error or exc
+                ready.set()
                 return
 
     tasks = [asyncio.create_task(pump(sub)) for sub in subscriptions]
     consecutive_drops = 0
     try:
         while True:
-            kind, item = await queue.get()
-            if kind == "error":
-                logger.warning("NATS SSE stream closing after subscription error: %s", item)
+            await ready.wait()
+            if terminal_error is not None:
+                logger.warning("NATS SSE stream closing after subscription error: %s", terminal_error)
                 yield _sse_frame(
                     "error",
-                    json.dumps({"error": "nats_connection_lost", "detail": str(item)}),
+                    json.dumps({"error": "nats_connection_lost", "detail": str(terminal_error)}),
                 )
                 return
-            if kind == "dropped":
+            if pending_drops:
+                dropped, pending_drops = pending_drops, 0
                 consecutive_drops += 1
-                yield _sse_frame("dropped", json.dumps({"count": item}))
+                yield _sse_frame("dropped", json.dumps({"count": dropped}))
                 if consecutive_drops >= NATS_SSE_MAX_CONSECUTIVE_DROPS:
                     yield _sse_frame("error", json.dumps({"reason": "lagging"}))
                     return
                 continue
             consecutive_drops = 0
+            item = queue.popleft()
+            if not queue:
+                ready.clear()
             if visibility is not None and not await _nats_sse_row_allowed(item, visibility):
                 continue
             yield _sse_frame(getattr(item, "subject", "mnemos.event"), _nats_sse_data(item))
@@ -1898,11 +1992,13 @@ async def handle_nats_event_stream(request):
     try:
         for subject in subjects:
             subscriptions.append(await _subscribe_nats_sse_subject(js, subject))
-    except Exception as exc:
+    except (asyncio.CancelledError, Exception) as exc:
         await asyncio.gather(
             *(_unsubscribe_nats_sse(sub) for sub in subscriptions),
             return_exceptions=True,
         )
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         logger.warning("NATS SSE subscription failed for subjects=%s: %s", subjects, exc)
         return PlainTextResponse("NATS unavailable", status_code=503)
 
@@ -1989,6 +2085,64 @@ def _unregister_budget_ledger() -> None:
     _registered_ledger_backend = None
 
 
+async def _prepare_agent_identity_edge(_app: Starlette, settings):
+    """The persistence backend the signed-identity edge verifies against.
+
+    Reuses the app's, then the lifecycle's, backend; otherwise opens the
+    configured one (``built`` is True and the caller owns closing it). A
+    backend that cannot serve agent identities, or no backend at all, stops
+    startup with a clear log line: with the flag on, every ``Agent`` request
+    would otherwise be refused with no explanation.
+    """
+    from mnemos.core.lifecycle import build_configured_persistence_backend, get_persistence_backend
+    from mnemos.persistence.base import require_agent_identities
+
+    built = False
+    backend = getattr(_app.state, "persistence_backend", None)
+    try:
+        if backend is None:
+            try:
+                backend = get_persistence_backend()
+            except HTTPException as exc:
+                if exc.status_code != 503:
+                    raise
+                _backend_type, backend = await build_configured_persistence_backend(settings)
+                built = True
+        require_agent_identities(backend)
+    except Exception as exc:
+        logger.error(
+            "MNEMOS_AGENT_IDENTITY_ENABLED is on but the MCP HTTP server cannot serve signed agent "
+            "requests (%s); refusing to start. Configure MNEMOS_DATABASE_DSN for a backend with agent "
+            "identity support, or turn the flag off.",
+            type(exc).__name__,
+            exc_info=True,
+        )
+        raise RuntimeError("agent identity is enabled but its persistence backend is unavailable") from exc
+    return backend, built
+
+
+def _configure_agent_identity_edge(settings) -> bool:
+    """Configure signed-request verification for this process; True when this call did it.
+
+    A process that already configured it (the REST app hosting this edge)
+    keeps its own state and failure budgets.
+    """
+    from mnemos.api import agent_auth
+
+    if agent_auth._enabled is True:
+        return False
+    agent_auth.configure_agent_auth(
+        settings.auth, body_max_bytes=getattr(getattr(settings, "server", None), "max_body_bytes", None)
+    )
+    if agent_auth._enabled is not True:
+        logger.error(
+            "MNEMOS_AGENT_IDENTITY_ENABLED is on but signed-request verification did not enable; refusing to start."
+        )
+        raise RuntimeError("agent identity verification could not be enabled")
+    logger.info("Signed agent identity enabled on the MCP HTTP edge.")
+    return True
+
+
 @asynccontextmanager
 async def _mcp_http_lifespan(_app: Starlette):
     """Use the node's shared backend for durable OAuth state.
@@ -2004,6 +2158,7 @@ async def _mcp_http_lifespan(_app: Starlette):
     registered_oauth_service = None
     attached_backend = None
     registered_backend = None
+    agent_auth_configured = False
     settings = get_settings()
     streamable_mcp._closing = False
     try:
@@ -2048,6 +2203,14 @@ async def _mcp_http_lifespan(_app: Starlette):
             oauth_module.set_oauth_service(service)
             registered_oauth_service = service
             logger.info("OAuth store wired to %s (MNEMOS_DATABASE_DSN).", type(backend).__name__)
+        if getattr(getattr(settings, "auth", None), "agent_identity_enabled", False) is True:
+            backend, built = await _prepare_agent_identity_edge(_app, settings)
+            if built:
+                owned_backend = backend
+            if getattr(_app.state, "persistence_backend", None) is None:
+                attached_backend = backend
+                _app.state.persistence_backend = backend
+            agent_auth_configured = _configure_agent_identity_edge(settings)
         from mnemos.core import lifecycle
 
         prior_backend = lifecycle._persistence_backend
@@ -2065,10 +2228,23 @@ async def _mcp_http_lifespan(_app: Starlette):
         if sse_tasks:
             await asyncio.gather(*sse_tasks, return_exceptions=True)
         await _drain_audit_tasks_on_shutdown()
+        try:
+            from mnemos.mcp.tools import hive as _hive_tools
+
+            await _hive_tools.close_client()
+        except Exception:  # noqa: BLE001 - never block the rest of shutdown
+            logger.exception("hive client close on http shutdown failed")
         if registered_backend is not None and _registered_ledger_backend is registered_backend:
             _unregister_budget_ledger()
         if registered_oauth_service is not None and oauth_module._service is registered_oauth_service:
             oauth_module.set_oauth_service(previous_oauth_service)
+        if agent_auth_configured:
+            from types import SimpleNamespace
+
+            from mnemos.api import agent_auth as _agent_auth
+
+            # Back to the feature-off defaults this process started with.
+            _agent_auth.configure_agent_auth(SimpleNamespace())
         try:
             if owned_backend is not None:
                 await owned_backend.close()

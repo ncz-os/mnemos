@@ -1,0 +1,12 @@
+{
+  "id": "v8-g02-postgresql-19-replica-reads-with-wait",
+  "title": "PostgreSQL 19: replica reads with WAIT FOR LSN and a 16-safe fallback",
+  "kind": "port",
+  "status": "open",
+  "area": "postgresql-19",
+  "refs": [
+    "V8-G02",
+    "postgresql-19"
+  ],
+  "note": "V8 punch list item V8-G02 (postgresql-19; engines: postgres)."
+}

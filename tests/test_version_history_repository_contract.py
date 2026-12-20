@@ -280,3 +280,241 @@ def test_assert_readable_still_gates_live_memory() -> None:
     asyncio.run(PostgresMemoryRepository().assert_memory_readable(_tx(conn), "mem-1", _alice()))
     with pytest.raises(PermissionError):
         asyncio.run(PostgresMemoryRepository().assert_memory_readable(_tx(conn), "nope", _alice()))
+
+
+# ── Live SQLite execution ─────────────────────────────────────────────────────
+#
+# CROSS-T08: the SQLite ``VersionRepository`` reads run against a REAL
+# migrated database here, not a fake connection. The fixture seeds the shape
+# the contract names: two authorized snapshots on ``main``, one private
+# snapshot on a ``feature`` branch, a vault-namespace snapshot, a snapshot
+# that was private before a public flip, and an ACL grant for a third party.
+#
+# Every assertion below fails on the pre-fix SQLite repository:
+#   * a namespace-None non-root caller was handed every snapshot (the
+#     namespace pin was appended inside the builder for a non-None namespace
+#     only, but the None check happened after two parameters were already
+#     recorded, so the fail-closed branch was unreachable on the list path);
+#   * ``exclude_namespaces`` was never subtracted, so the vault snapshot was
+#     returned to a non-root caller and only masked on the way out;
+#   * the ACL escape hatch was rendered but every bind was misaligned by the
+#     duplicated namespace pin, so a grant never widened the read.
+
+import asyncio
+from collections.abc import Iterator
+from types import SimpleNamespace
+
+from mnemos.persistence.sqlite import SqliteBackend as _SqliteBackend
+from mnemos.persistence.visibility import (
+    DEFAULT_EXCLUDED_NAMESPACES as _DEFAULT_EXCLUDED_NAMESPACES,
+)
+
+_LIVE_OWNER = "alice"
+_LIVE_OTHER = "bob"
+_LIVE_STRANGER = "carol"
+_LIVE_NS = "acme-ns"
+_LIVE_MEMORY = "mem-live-1"
+
+
+def _live_readable(user_id: str, *, groups: tuple[str, ...] = (), namespace: str = _LIVE_NS):
+    return VisibilityFilter(
+        scope=VisibilityScope.READABLE,
+        user_id=user_id,
+        group_ids=groups,
+        namespace=namespace,
+        exclude_namespaces=_DEFAULT_EXCLUDED_NAMESPACES,
+    )
+
+
+def _live_root():
+    return VisibilityFilter(
+        scope=VisibilityScope.ROOT_BYPASS,
+        user_id=None,
+        group_ids=(),
+        namespace=None,
+        exclude_namespaces=_DEFAULT_EXCLUDED_NAMESPACES,
+    )
+
+
+@pytest.fixture()
+def live_sqlite(tmp_path) -> Iterator[_SqliteBackend]:
+    backend = _SqliteBackend(
+        tmp_path / "history-contract.db",
+        SimpleNamespace(database=SimpleNamespace(embedding_dim=8)),
+    )
+    asyncio.run(backend.open())
+
+    async def _seed() -> None:
+        async with backend.transactional() as tx:
+            conn = backend.memory_versions._conn(tx)
+            await conn.execute(
+                "INSERT INTO memories (id, content, owner_id, namespace, permission_mode) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (_LIVE_MEMORY, "content v2", _LIVE_OWNER, _LIVE_NS, 644),
+            )
+            rows = [
+                # (id, version_num, content, owner, namespace, mode, branch)
+                ("live-v1", 1, "content v1", _LIVE_OWNER, _LIVE_NS, 600, "main"),
+                ("live-v2", 2, "content v2", _LIVE_OWNER, _LIVE_NS, 644, "main"),
+                ("live-f1", 1, "private work", _LIVE_OWNER, _LIVE_NS, 600, "feature-branch"),
+                ("live-ve", 3, "vaulted secret", _LIVE_OWNER, "vault", 644, "main"),
+            ]
+            for vid, num, content, owner, ns, mode, branch in rows:
+                await conn.execute(
+                    "INSERT INTO memory_versions "
+                    "(id, memory_id, version_num, content, owner_id, namespace, "
+                    " permission_mode, branch) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (vid, _LIVE_MEMORY, num, content, owner, ns, mode, branch),
+                )
+            # ACL grant on the PARENT memory: bob has read on it even though
+            # he is neither the owner nor a group member.
+            await conn.execute(
+                "INSERT INTO memory_acl (memory_id, principal, perm) VALUES (?, ?, 4)",
+                (_LIVE_MEMORY, f"user:{_LIVE_OTHER}"),
+            )
+            await conn.commit()
+
+    asyncio.run(_seed())
+    try:
+        yield backend
+    finally:
+        asyncio.run(backend.close())
+
+
+def _live_list(backend, branch: str, visibility) -> list[int]:
+    async def _run() -> list[int]:
+        async with backend.transactional() as tx:
+            rows = await backend.memory_versions.list_memory_versions(
+                tx, _LIVE_MEMORY, branch, visibility
+            )
+            return [r["version_num"] for r in rows]
+
+    return asyncio.run(_run())
+
+
+def _live_get(backend, version_num: int, branch: str, visibility):
+    async def _run():
+        async with backend.transactional() as tx:
+            return await backend.memory_versions.get_memory_version(
+                tx, _LIVE_MEMORY, version_num, branch, visibility
+            )
+
+    return asyncio.run(_run())
+
+
+def _live_contents(backend, nums, branch: str, visibility) -> list[tuple[int, str]]:
+    async def _run():
+        async with backend.transactional() as tx:
+            rows = await backend.memory_versions.fetch_version_contents(
+                tx, _LIVE_MEMORY, nums, branch, visibility
+            )
+            return [(r["version_num"], r["content"]) for r in rows]
+
+    return asyncio.run(_run())
+
+
+#: Snapshot rows the main-branch history reads may return: the two
+#: authorized ``main`` snapshots. The vault snapshot is deliberately absent
+#: from EVERY expectation here (see ``test_live_sqlite_vault_snapshot_*``).
+_MAIN_SNAPSHOTS = [1, 2]
+
+
+def test_live_sqlite_list_is_ordered_and_authorized(live_sqlite) -> None:
+    """Owner, ACL grantee and root all get main's snapshots, oldest first.
+
+    None of them sees the vault-namespace snapshot: the root bypass still
+    applies the ``exclude_namespaces`` subtraction, so version history
+    never returns a credential row.
+    """
+    assert _live_list(live_sqlite, "main", _live_readable(_LIVE_OWNER)) == _MAIN_SNAPSHOTS
+    assert _live_list(live_sqlite, "main", _live_readable(_LIVE_OTHER)) == _MAIN_SNAPSHOTS
+    assert _live_list(live_sqlite, "main", _live_root()) == _MAIN_SNAPSHOTS
+
+
+def test_live_sqlite_private_branch_is_separate(live_sqlite) -> None:
+    """The private branch's snapshot never appears in a main read."""
+    assert _live_list(live_sqlite, "feature-branch", _live_readable(_LIVE_OWNER)) == [1]
+    assert _live_list(live_sqlite, "main", _live_readable(_LIVE_OWNER)) == _MAIN_SNAPSHOTS
+
+
+def test_live_sqlite_private_snapshot_hidden_after_public_flip(live_sqlite) -> None:
+    """v1 was private at snapshot time; the v2 public flip must not expose it."""
+    assert _live_list(live_sqlite, "main", _live_readable(_LIVE_STRANGER)) == [2]
+    assert _live_get(live_sqlite, 1, "main", _live_readable(_LIVE_STRANGER)) is None
+    v2 = _live_get(live_sqlite, 2, "main", _live_readable(_LIVE_STRANGER))
+    assert v2 is not None and v2["version_num"] == 2
+    v1 = _live_get(live_sqlite, 1, "main", _live_readable(_LIVE_OWNER))
+    assert v1 is not None and v1["version_num"] == 1
+
+
+def test_live_sqlite_foreign_namespace_does_not_leak(live_sqlite) -> None:
+    """A caller pinned to another namespace sees nothing."""
+    assert _live_list(live_sqlite, "main", _live_readable(_LIVE_OWNER, namespace="other-ns")) == []
+    assert _live_get(live_sqlite, 1, "main", _live_readable(_LIVE_OWNER, namespace="other-ns")) is None
+    assert (
+        _live_contents(
+            live_sqlite, [1, 2], "main", _live_readable(_LIVE_OWNER, namespace="other-ns")
+        )
+        == []
+    )
+
+
+def test_live_sqlite_namespace_none_fails_closed(live_sqlite) -> None:
+    """A non-root principal without a namespace never widens to every tenant."""
+    none_vis = VisibilityFilter(
+        scope=VisibilityScope.READABLE,
+        user_id=_LIVE_OWNER,
+        group_ids=(),
+        namespace=None,
+        exclude_namespaces=_DEFAULT_EXCLUDED_NAMESPACES,
+    )
+    assert _live_list(live_sqlite, "main", none_vis) == []
+    assert _live_get(live_sqlite, 1, "main", none_vis) is None
+    assert _live_contents(live_sqlite, [1, 2], "main", none_vis) == []
+
+
+def test_live_sqlite_vault_snapshot_never_surfaces(live_sqlite) -> None:
+    """A vault-namespace snapshot is absent from list/get/diff for non-root."""
+    vis = _live_readable(_LIVE_OWNER)
+    assert 3 not in _live_list(live_sqlite, "main", vis)
+    assert _live_get(live_sqlite, 3, "main", vis) is None
+    assert [n for n, _ in _live_contents(live_sqlite, [1, 2, 3], "main", vis)] == _MAIN_SNAPSHOTS
+
+
+def test_live_sqlite_root_history_subtracts_the_vault(live_sqlite) -> None:
+    """The root bypass still subtracts the vault unless it is pinned.
+
+    The history routes never unlock a vault snapshot: the explicit
+    credential fetch is ``GET /v1/memories/{id}``, so ``ROOT_BYPASS`` with
+    no namespace pin drops the vault-namespace snapshot. Pinning the vault
+    namespace (the root-only opt-in) is the one way it becomes visible.
+    """
+    assert 3 not in _live_list(live_sqlite, "main", _live_root())
+    assert _live_get(live_sqlite, 3, "main", _live_root()) is None
+    pinned = VisibilityFilter(
+        scope=VisibilityScope.ROOT_BYPASS,
+        user_id=None,
+        group_ids=(),
+        namespace="vault",
+    )
+    assert _live_get(live_sqlite, 3, "main", pinned) is not None
+
+
+def test_live_sqlite_diff_omits_unreadable_sides(live_sqlite) -> None:
+    """The diff read omits a snapshot the caller could not open directly."""
+    assert _live_contents(live_sqlite, [1, 2], "main", _live_readable(_LIVE_OWNER)) == [
+        (1, "content v1"),
+        (2, "content v2"),
+    ]
+    assert [
+        n for n, _ in _live_contents(live_sqlite, [1, 2], "main", _live_readable(_LIVE_STRANGER))
+    ] == [2]
+
+
+def test_live_sqlite_acl_grant_expands_the_read(live_sqlite) -> None:
+    """The ACL escape hatch joins on the parent memory and binds in order."""
+    granted = _live_readable(_LIVE_OTHER)
+    ungranted = _live_readable(_LIVE_STRANGER)
+    assert _live_get(live_sqlite, 1, "main", granted) is not None
+    assert _live_get(live_sqlite, 1, "main", ungranted) is None
+    assert _live_list(live_sqlite, "main", granted) == _MAIN_SNAPSHOTS

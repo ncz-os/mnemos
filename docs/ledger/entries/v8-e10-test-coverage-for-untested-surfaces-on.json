@@ -1,0 +1,12 @@
+{
+  "id": "v8-e10-test-coverage-for-untested-surfaces-on",
+  "title": "Test coverage for untested surfaces on Oracle",
+  "kind": "docs",
+  "status": "open",
+  "area": "engine-parity",
+  "refs": [
+    "V8-E10",
+    "engine-parity"
+  ],
+  "note": "V8 punch list item V8-E10 (engine-parity; engines: oracle)."
+}

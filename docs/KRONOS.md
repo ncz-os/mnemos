@@ -61,12 +61,18 @@ distinct conditions:
    detail carries the install hint.
 2. **Feature gate off** — `MNEMOS_KRONOS_ENABLED` is not true. Detail:
    `KRONOS disabled in this profile`.
-3. **Non-PostgreSQL backend** — the routes go through
-   `require_postgres_pool_or_503`. KRONOS queries are Postgres-only by design,
-   so on a SQLite or edge profile the 503 says the endpoint requires a Postgres
-   backend rather than reporting a phantom outage. The same guard returns 503
-   with a transient-sounding detail when the backend *is* Postgres but the pool
-   is not up (startup race or terminated pool).
+3. **Backend that does not serve the recall series** — the routes read the
+   bounded recall series through the repository ABC
+   (`mnemos/persistence/kronos_series.py`) wherever the backend advertises
+   the `kronos_series` capability. Every shipped engine serves the read now
+   (SQLite, Postgres, MySQL, MariaDB, Oracle and Db2); a backend that does
+   not advertise it answers `503` with the capability named, rather than
+   reporting a phantom outage.
+
+Every served payload names the `source` that fed it: `'events'` for the
+per-recall recall log (`memory_recall_log`), `'counters'` for the per-memory
+recall counters on `memories` — which a served engine reports only when its
+event log holds nothing for the window.
 
 ## MCP Tools
 

@@ -89,11 +89,24 @@ def database_disconnected_detail(exc: BaseException) -> dict:
 
 
 
+#: Stable, client-safe identifiers for backend capabilities that are
+#: advertised but not implemented on the active backend. Used to keep an
+#: actionable hint in the 503 detail (per AGENTS.md: responses for absent
+#: subsystems should carry the capability/pip extra, not just a generic
+#: string) without ever exposing raw exception text or tracebacks.
+_CAPABILITY_NOT_IMPLEMENTED: dict[str, str] = {
+    "ModelRegistryNotSupported": "model-registry",
+}
+
+
 def translate_persistence_error(exc: BaseException) -> HTTPException:
     """Map a persistence-layer exception to the HTTP error a route raises.
 
     * ``NotImplementedError`` -> 503: the capability is advertised but the
-      active backend has no implementation.
+      active backend has no implementation. The detail carries a stable
+      capability identifier (e.g. ``model-registry``) when the exception
+      class is known, so operators know which backend/extra is missing
+      without leaking internal error text.
     * a lost connection -> 503 with the ``database_disconnected`` body.
     * everything else -> 500 with a fixed detail (exception text is not
       client-visible).
@@ -101,7 +114,15 @@ def translate_persistence_error(exc: BaseException) -> HTTPException:
     if isinstance(exc, HTTPException):
         return exc
     if isinstance(exc, NotImplementedError):
-        return HTTPException(status_code=503, detail="Capability temporarily unavailable")
+        detail = "Capability temporarily unavailable"
+        capability = _CAPABILITY_NOT_IMPLEMENTED.get(type(exc).__name__)
+        if capability is not None:
+            detail = (
+                f"Capability temporarily unavailable: {capability} is not "
+                "supported by the active backend (see docs for the pip "
+                "extra that enables it)"
+            )
+        return HTTPException(status_code=503, detail=detail)
     if is_db_disconnect(exc):
         return HTTPException(status_code=503, detail=database_disconnected_detail(exc))
     return HTTPException(status_code=500, detail="Internal server error")

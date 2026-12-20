@@ -116,7 +116,7 @@ WORKDIR /app
 # Runtime system deps only. libgomp1 is required by llama-cpp-python's
 # libllama.so (OpenMP); curl fetches the embedding GGUF below + powers
 # HEALTHCHECK fallbacks. NO compiler in the runtime stage.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get -y upgrade && apt-get install -y --no-install-recommends \
     libpq5 libgomp1 curl && \
     rm -rf /var/lib/apt/lists/*
 

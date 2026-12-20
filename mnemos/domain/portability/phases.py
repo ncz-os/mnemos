@@ -12,6 +12,7 @@ from fastapi import HTTPException
 
 from mnemos.core.persisted_text_classification import classify_persisted_text_fields
 from mnemos.core.secret_detection import redact
+from mnemos.persistence.row_types import normalize_integer_row_value
 
 from .allowlist import _is_allowed_reference
 from .ids import _derive_caller_scoped_uuid, _row_owner_ns
@@ -257,6 +258,19 @@ async def _import_memory_versions(
     }
     for entry in sidecar:
         record_id_for_tracking = entry.get("record_id")
+        # version_num / permission_mode are integer-typed on every engine.
+        # An envelope entry that carries them as a fractional number is
+        # refused here instead of being bound to an integer column (which
+        # the driver would reject) or silently rounded.
+        try:
+            entry["version_num"] = normalize_integer_row_value("version_num", entry.get("version_num"))
+            entry["permission_mode"] = normalize_integer_row_value("permission_mode", entry.get("permission_mode"))
+        except ValueError as exc:
+            _bump(stats.sidecars_failed, surface)
+            stats.errors.append(f"[{surface}] {entry.get('id')}: {exc}; skipped")
+            if record_id_for_tracking:
+                failed_record_ids.add(record_id_for_tracking)
+            continue
         for required in ("id", "record_id", "version_num", "content"):
             if entry.get(required) in (None, ""):
                 _bump(stats.sidecars_failed, surface)

@@ -1,13 +1,27 @@
-"""Pin: federation replica owner literal.
+"""Documented pin: federation replica owner literal (moved out of the SSE suite).
 
-Standalone source-reading check, kept out of the MCP NATS SSE bridge suite
-(tests/test_mcp_nats_sse.py) because it is unrelated to the bridge: it
-asserts against the source tree of the persistence backends and therefore
-needs a source layout.
+Standalone source-reading check, deliberately NOT part of the MCP NATS SSE
+bridge suite (``tests/test_mcp_nats_sse.py``) because it is unrelated to the
+bridge and brittle: it asserts against the source tree of the persistence
+backends and therefore fails on any installed/wheel layout without sources,
+and it will fail on purpose if someone fixes the bug it documents.
 
-A federated-memory INSERT stamps the row's owner_id with the literal
-'federation' in every backend that carries its own INSERT. Update or
-delete this file together with any change to that literal.
+The documented behaviour
+-------------------------
+A federated-memory INSERT stamps the row's ``owner_id`` with the hardcoded
+literal ``'federation'`` in every backend that carries its own INSERT.
+Consequence: a real account whose user id is exactly ``'federation'`` would
+own (or appear to own) every replica.
+
+Why it is pinned and not fixed
+------------------------------
+The blast radius is outside the SSE bridge. In Postgres the replicated row is
+also stamped ``federation_source``, which makes it readable by EVERY caller
+via the federation disjunct of ``read_visibility_predicate`` -- so widening a
+replica to one more owner changes nothing in an RLS-carrying deployment, while
+changing the owner literal would touch six backends, the RLS predicate and
+every federation test. Keep this file; update or delete it only as a
+deliberate, documented change when the literal is actually replaced.
 """
 
 import re

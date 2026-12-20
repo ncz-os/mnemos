@@ -252,11 +252,16 @@ def _resolve_export_version(requested: Optional[str]) -> str:
         return MPF_VERSION
     if raw == "0.2" or raw.startswith("0.2."):
         return MPF_VERSION_V0_2
+    if raw == "0.3" or raw.startswith("0.3."):
+        from mnemos.domain.portability.schemas import MPF_VERSION_V0_3
+
+        return MPF_VERSION_V0_3
     raise HTTPException(
         status_code=400,
         detail=(
             f"Unsupported mpf_version={requested!r}. Supported: 0.1.x "
-            "(default, legacy), 0.2.x (PROV-DM provenance + bi-temporal)."
+            "(default, legacy), 0.2.x (PROV-DM provenance + bi-temporal), "
+            "0.3.x (resumable cross-request export snapshots)."
         ),
     )
 
@@ -450,7 +455,7 @@ async def _iter_page_records(
         if not row_dicts:
             return
         records = [_memory_to_record(r, mpf_version=emit_version, redact_secrets=redact_secrets) for r in row_dicts]
-        if emit_version.startswith("0.2"):
+        if emit_version.startswith(("0.2", "0.3")):
             await _scope_record_provenance(
                 backend,
                 tx,
@@ -510,7 +515,7 @@ def _resolve_deletion_log_cursor(
                     "pagination from page 1."
                 ),
             )
-        if not emit_version.startswith("0.2"):
+        if not emit_version.startswith(("0.2", "0.3")):
             raise HTTPException(
                 status_code=400,
                 detail=("deletion_log_cursor is a v0.2-only field; pass mpf_version=0.2 to use cursor pagination."),
@@ -686,7 +691,7 @@ async def _build_export_sidecars(
         # are resolved above (before the transaction) — see cursor
         # decode block. effective_owner / effective_ns above are
         # already cursor-bound when a cursor is present.
-        if emit_version.startswith("0.2"):
+        if emit_version.startswith(("0.2", "0.3")):
             # Window from cursor (page 2+) or request (page 1).
             effective_dl_from = cursor_dl_from if cursor_data is not None else deletion_log_from
             effective_dl_to = cursor_dl_to if cursor_data is not None else deletion_log_to

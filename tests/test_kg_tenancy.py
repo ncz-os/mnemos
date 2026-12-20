@@ -18,6 +18,7 @@ the test to request/response serialization details.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -25,6 +26,23 @@ import pytest
 from mnemos.api.dependencies import UserContext
 from mnemos.api.routes import kg as kg_handlers
 from mnemos.domain.models import KGTripleCreate, KGTripleUpdate
+
+
+async def _no_active_fence(tx, *, target_user_id, target_namespace):
+    """Deletion-fence probe answering "no active request" (the baseline)."""
+    return None
+
+
+def _fence_backend():
+    """Minimal persistence facade the fenced KG routes resolve.
+
+    ``create_triple``/``update_triple`` resolve the backend through
+    ``backend_or_503`` and probe the deletion fence through
+    ``backend.deletion_fence`` on the write's own transaction; this stub
+    wires the same shape every shipped facade exposes and answers "no
+    active request", the baseline these tenancy tests characterise.
+    """
+    return SimpleNamespace(deletion_fence=SimpleNamespace(active_for_scope=_no_active_fence))
 
 
 def _alice() -> UserContext:
@@ -157,9 +175,14 @@ class _PoolCtx:
 def _install_pool(monkeypatch, conn):
     """Wire a fake pool.acquire() that yields `conn` into mnemos.core.lifecycle."""
     import mnemos.core.lifecycle as lc
+
     pool = MagicMock()
     pool.acquire = lambda: _PoolCtx(conn)
     monkeypatch.setattr(lc, "_pool", pool)
+    # The fenced KG routes also resolve the persistence backend and probe
+    # the deletion fence through it; install the no-active-request stub so
+    # these tenancy tests characterise ownership, not the fence.
+    monkeypatch.setattr(lc, "_persistence_backend", _fence_backend())
 
 
 # ---- create_triple ---------------------------------------------------------

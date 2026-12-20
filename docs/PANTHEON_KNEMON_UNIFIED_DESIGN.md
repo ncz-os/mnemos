@@ -70,7 +70,7 @@ gateway to read.
 
 mnemos-core ships the ops surface for this:
 `systemd/pantheon-catalog-sync.service` and `.timer` (daily, `Persistent=true`,
-randomized delay), `scripts/refresh_pantheon_catalog.py` as the unit's
+randomized delay), `refresh-pantheon-catalog` as the unit's
 entrypoint, and `mnemos/tools/refresh_pantheon_catalog.py` as the console-script
 shim that exits 2 with an install hint when the add-on is absent.
 

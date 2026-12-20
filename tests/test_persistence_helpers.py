@@ -305,7 +305,11 @@ def test_require_pg_pool_returns_pool_when_present(monkeypatch):
     from mnemos.api.persistence_helpers import require_postgres_pool_or_503
 
     sentinel = object()
-    monkeypatch.setattr(_lc, "_pool", sentinel)
+
+    class _FakeBackend:
+        pool = sentinel
+
+    monkeypatch.setattr(_lc, "_persistence_backend", _FakeBackend())
     out = require_postgres_pool_or_503()
     assert out is sentinel
 

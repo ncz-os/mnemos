@@ -1,0 +1,12 @@
+{
+  "id": "digest-bool-rejection-and-bundle-identity-mapping",
+  "title": "Reject boolean digest values and map bundle import identities",
+  "kind": "fix",
+  "status": "open",
+  "area": "portability",
+  "refs": [
+    "forward-port",
+    "charon"
+  ],
+  "note": "Queued for forward-port: digest fields that arrive as booleans are rejected, and bundle import maps identities consistently."
+}

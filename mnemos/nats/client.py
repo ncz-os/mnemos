@@ -96,18 +96,30 @@ async def connect_nats(url: Optional[str], token: Optional[str]):
         if token:
             connect_kwargs["token"] = token
         nc = await nats.connect(**connect_kwargs)
-        js = nc.jetstream()
     except Exception as exc:
         logger.warning("NATS connect to %s failed: %s — publishing disabled", url, exc)
         return None
 
-    streams_ready = await ensure_streams(js)
-    if not streams_ready:
-        logger.error(
-            "NATS connected to %s but required streams were not verified; publishing disabled",
-            url,
-        )
-        return None
+    streams_ready = False
+    try:
+        try:
+            js = nc.jetstream()
+        except Exception as exc:
+            logger.warning("NATS JetStream setup failed: %s", exc)
+            return None
+        streams_ready = await ensure_streams(js)
+        if not streams_ready:
+            logger.error(
+                "NATS connected to %s but required streams were not verified; publishing disabled",
+                url,
+            )
+            return None
+    finally:
+        if not streams_ready:
+            try:
+                await nc.close()
+            except Exception as exc:
+                logger.warning("NATS close failed: %s", exc)
     _jetstream = js
     _publishing_enabled = True
     logger.info("NATS connected to %s, JetStream context ready", url)

@@ -369,7 +369,7 @@ async def _reset_rows_for_infra_retry(
 
     Empty queue_ids is a no-op (nothing to reset).
     """
-    from mnemos.core.pool import is_infrastructure_error
+    from mnemos.persistence.pool import is_infrastructure_error
 
     if not queue_ids:
         return
@@ -551,7 +551,7 @@ async def process_contest_queue(
 
     counts["dequeued"] = len(rows)
 
-    from mnemos.core.pool import is_infrastructure_error
+    from mnemos.persistence.pool import is_infrastructure_error
 
     for row_idx, row in enumerate(rows):
         queue_id = row["id"]
@@ -851,7 +851,7 @@ async def _process_one(
         #    since the failed txn's connection is being released).
         #    The dequeue's next pass won't touch it because status
         #    is now 'failed' not 'pending'.
-        from mnemos.core.pool import is_infrastructure_error
+        from mnemos.persistence.pool import is_infrastructure_error
 
         if is_infrastructure_error(exc):
             logger.warning(

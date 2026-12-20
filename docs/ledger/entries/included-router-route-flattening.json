@@ -1,0 +1,12 @@
+{
+  "id": "included-router-route-flattening",
+  "title": "Flatten included router routes",
+  "kind": "refactor",
+  "status": "merged",
+  "area": "api",
+  "refs": [
+    "v8-cross",
+    "backport-review"
+  ],
+  "note": "Merged, solved differently: route registration flattens included routers at assembly time."
+}

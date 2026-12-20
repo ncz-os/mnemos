@@ -29,6 +29,7 @@ from mnemos.domain.compression.gpu_guard import get_guard
 
 # ── helpers ─────────────────────────────────────────────────────────────────
 
+
 def _fresh_gpu_url() -> str:
     """Unique per-test URL so the gpu_guard singleton registry hands
     out a fresh CLOSED-state guard each time."""
@@ -53,10 +54,14 @@ class _FakeResponse:
 
 
 class _FakeClient:
-    """Duck-type of httpx.AsyncClient that returns canned responses."""
+    """Duck-type of httpx.AsyncClient that returns canned responses.
 
-    def __init__(self, response: Optional[_FakeResponse] = None,
-                 raise_on_post: Optional[Exception] = None):
+    Updated for round 3: the fallback path now uses ``client.stream``
+    instead of a buffered ``post``, so this double exposes a ``stream``
+    context manager that yields the same canned response.
+    """
+
+    def __init__(self, response: Optional[_FakeResponse] = None, raise_on_post: Optional[Exception] = None):
         self._response = response
         self._raise = raise_on_post
         self.is_closed = False
@@ -69,23 +74,55 @@ class _FakeClient:
         assert self._response is not None
         return self._response
 
+    def stream(self, method, url, **kwargs):  # noqa: ARG002
+        self.calls.append({"url": url, "method": method, **kwargs})
+        if self._raise is not None:
+            return _RaisingStream(self._raise)
+        assert self._response is not None
+        return _StreamContext(self._response)
+
     async def aclose(self) -> None:
         self.is_closed = True
+
+
+class _StreamContext:
+    """Async context manager yielding a canned response for ``stream``."""
+
+    def __init__(self, response: _FakeResponse):
+        self._response = response
+
+    async def __aenter__(self) -> _FakeResponse:
+        return self._response
+
+    async def __aexit__(self, *args: Any) -> bool:
+        return False
+
+
+class _RaisingStream:
+    """Async context manager that raises on entry for failure paths."""
+
+    def __init__(self, exc: Exception):
+        self._exc = exc
+
+    async def __aenter__(self) -> None:
+        raise self._exc
+
+    async def __aexit__(self, *args: Any) -> bool:
+        return False
 
 
 def _install_fake_client(engine: APOLLOEngine, client: _FakeClient) -> None:
     async def _get(_self=engine):
         return client
+
     engine._get_client = _get  # type: ignore[assignment]
 
 
 # ── parser ─────────────────────────────────────────────────────────────────
 
+
 def test_normalize_accepts_exact_shape():
-    good = (
-        "summary=alice visited bob;facts=[alice-visited-bob|bob-confirmed];"
-        "entities=[alice|bob];concepts=[visit]"
-    )
+    good = "summary=alice visited bob;facts=[alice-visited-bob|bob-confirmed];entities=[alice|bob];concepts=[visit]"
     assert _normalize_fallback_output(good) == good
 
 
@@ -93,11 +130,7 @@ def test_normalize_accepts_shape_inside_preamble():
     """LLMs sometimes emit an extra explanatory line before the
     payload; the parser should scan lines and accept the first
     match."""
-    raw = (
-        "Here is the encoded form:\n"
-        "summary=s;facts=[f];entities=[e];concepts=[c]\n"
-        "Hope that helps!"
-    )
+    raw = "Here is the encoded form:\nsummary=s;facts=[f];entities=[e];concepts=[c]\nHope that helps!"
     assert _normalize_fallback_output(raw) == "summary=s;facts=[f];entities=[e];concepts=[c]"
 
 
@@ -110,20 +143,16 @@ def test_normalize_accepts_pipe_as_section_separator():
     distinction — see the updated _FALLBACK_PROMPT for the
     operator-side fix (concrete example + explicit section-vs-list
     punctuation call-out)."""
-    pipe_shape = (
-        "summary=Bob shipped v1.2|facts=[v1.2-shipped|CI-passed]"
-        "|entities=[Bob|CI]|concepts=[release|deploy]"
-    )
+    pipe_shape = "summary=Bob shipped v1.2|facts=[v1.2-shipped|CI-passed]|entities=[Bob|CI]|concepts=[release|deploy]"
     out = _normalize_fallback_output(pipe_shape)
     assert out is not None, (
-        "parser must accept pipe-separated top-level sections — "
-        "gemma4-consult empirically produces this form"
+        "parser must accept pipe-separated top-level sections — gemma4-consult empirically produces this form"
     )
     assert out == pipe_shape
 
 
 def test_normalize_rejects_missing_section():
-    bad = "summary=s;facts=[f];entities=[e]"   # no concepts
+    bad = "summary=s;facts=[f];entities=[e]"  # no concepts
     assert _normalize_fallback_output(bad) is None
 
 
@@ -144,13 +173,11 @@ def test_normalize_rejects_empty_input():
 
 # ── engine: successful fallback ─────────────────────────────────────────────
 
+
 def test_fallback_success_produces_dense_compressed_result():
     gpu_url = _fresh_gpu_url()
     engine = APOLLOEngine(gpu_url=gpu_url)
-    dense = (
-        "summary=alice joined acme;facts=[alice-joined-acme|acme-hiring];"
-        "entities=[alice|acme];concepts=[hire]"
-    )
+    dense = "summary=alice joined acme;facts=[alice-joined-acme|acme-hiring];entities=[alice|acme];concepts=[hire]"
     fake = _FakeClient(_FakeResponse({"choices": [{"text": dense}]}))
     _install_fake_client(engine, fake)
 
@@ -231,6 +258,7 @@ def test_fallback_short_circuits_when_circuit_open():
 
 # ── schema path wins over fallback when both would work ───────────────────
 
+
 def test_schema_match_wins_over_llm_fallback():
     """When the portfolio schema matches, APOLLO never invokes the
     LLM fallback — the fast path is preferred."""
@@ -252,11 +280,11 @@ def test_schema_match_wins_over_llm_fallback():
 
 # ── close() housekeeping ────────────────────────────────────────────────────
 
+
 def test_close_releases_client():
     gpu_url = _fresh_gpu_url()
     engine = APOLLOEngine(gpu_url=gpu_url)
-    fake = _FakeClient(_FakeResponse({"choices": [{"text":
-        "summary=s;facts=[];entities=[];concepts=[]"}]}))
+    fake = _FakeClient(_FakeResponse({"choices": [{"text": "summary=s;facts=[];entities=[];concepts=[]"}]}))
     _install_fake_client(engine, fake)
     # Touch the fallback path so the engine holds a client reference.
     asyncio.run(engine.compress(_req("Some arbitrary prose.")))

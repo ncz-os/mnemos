@@ -1,0 +1,8 @@
+{
+  "fixture_version": 1,
+  "generator": "benchmarks.compiled_retrieval.eval.fixture_records",
+  "seed": 731,
+  "question_generation": "fixed synthetic cases; no model calls",
+  "stratum_weights": "equal across represented strata",
+  "record_count": 8
+}

@@ -71,7 +71,13 @@ async def ingest_session(request: SessionIngestRequest, user: UserContext = Depe
         async with _lc.get_pool_manager().acquire() as conn:
             nats_intents = []
             async with _rls_context(conn, user):
-                async with conn.transaction():
+                async with conn.transaction() as raw_tx:
+                    from mnemos.persistence.postgres import PostgresTransaction
+
+                    # Wrap the open raw transaction in its backend shape so
+                    # the audit-chain write and webhook dispatch join it
+                    # through the repositories.
+                    tx = PostgresTransaction(conn, raw_tx)
                     for key, fallback_key, item_type, label, category in (
                         ("messages", "prompts", "messages", "messages", "session_activity"),
                         ("code_blocks", None, "code", "code blocks", "session_code"),
@@ -107,6 +113,7 @@ async def ingest_session(request: SessionIngestRequest, user: UserContext = Depe
                         nats_intents.extend(
                             await _insert_memory_with_created_webhook(
                                 conn=conn,
+                                tx=tx,
                                 mem_id=mem_id,
                                 content=content,
                                 category=category,
@@ -121,6 +128,7 @@ async def ingest_session(request: SessionIngestRequest, user: UserContext = Depe
                                 source_session=request.session_id,
                                 source_agent=request.agent_id,
                                 audit_writer_id=user.user_id,
+                                audit_actor=getattr(user, "agent_id", None),
                             )
                         )
                         stored_ids.append(mem_id)

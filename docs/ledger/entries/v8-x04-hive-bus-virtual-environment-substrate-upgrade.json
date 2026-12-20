@@ -1,0 +1,12 @@
+{
+  "id": "v8-x04-hive-bus-virtual-environment-substrate-upgrade",
+  "title": "Hive bus virtual-environment substrate upgrade",
+  "kind": "hardening",
+  "status": "open",
+  "area": "security",
+  "refs": [
+    "V8-X04",
+    "security"
+  ],
+  "note": "V8 punch list item V8-X04 (security; engines: postgres)."
+}

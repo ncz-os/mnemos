@@ -7,6 +7,8 @@ import logging
 import os
 import sys
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional, Protocol
@@ -24,7 +26,7 @@ from mnemos.core.config import (
     oracle_dsn_env,
     required_capabilities_env,
 )
-from mnemos.core.pool import PoolManager
+from mnemos.persistence.pool import PoolManager
 from mnemos.core.replica_mode import replica_mode_enabled
 
 # Redis is not a runtime dependency. The optional aioredis cache this shim
@@ -35,6 +37,18 @@ from mnemos.core.replica_mode import replica_mode_enabled
 logger = logging.getLogger(__name__)
 _SEARCH_FILTER_COLUMNS = ("category", "subcategory", "source_provider", "source_model", "source_agent", "namespace")
 _SEARCH_FILTER_COLUMN_ALLOWLIST = frozenset(_SEARCH_FILTER_COLUMNS)
+
+
+def _search_filter_pairs(category, subcategory, source_provider, source_model, source_agent, namespace):
+    """Bind search filter values to their fixed, allowlisted column names.
+
+    The columns come only from ``_SEARCH_FILTER_COLUMNS`` — never from caller
+    input — and the values are bound as parameters, never interpolated. Using
+    explicit ``zip(..., strict=True)`` makes a column/value length mismatch
+    raise instead of silently dropping a filter clause.
+    """
+    values = (category, subcategory, source_provider, source_model, source_agent, namespace)
+    return list(zip(_SEARCH_FILTER_COLUMNS, values, strict=True))
 
 
 class PersistenceBackend(Protocol):
@@ -293,14 +307,12 @@ _rls_enabled: bool = False  # set from config at startup; read by handlers
 
 def _build_postgres_backend(pool, settings):
     """Build the current persistence backend without a static core -> db edge."""
-    postgres_module = importlib.import_module("mnemos.persistence.postgres")
-    return postgres_module.PostgresBackend(pool, settings)
+    return ENGINES["postgres"].backend_class()(pool, settings)
 
 
 async def _build_sqlite_backend(db_path, settings):
     """Build and open the SQLite persistence backend."""
-    sqlite_module = importlib.import_module("mnemos.persistence.sqlite")
-    backend = sqlite_module.SqliteBackend(db_path, settings)
+    backend = ENGINES["sqlite"].backend_class()(db_path, settings)
     await backend.open()
     return backend
 
@@ -388,18 +400,9 @@ def _select_persistence_backend(settings) -> str:
 
 
 def _normalize_backend_name(configured: str) -> str:
-    if configured in {"postgres", "postgresql", "pg"}:
-        return "postgres"
-    if configured in {"sqlite", "sqlite3"}:
-        return "sqlite"
-    if configured in {"oracle", "oracledb", "oracle+oracledb"}:
-        return "oracle"
-    if configured in {"db2", "ibm_db2", "ibmdb2", "db2+ibm_db"}:
-        return "db2"
-    if configured in {"mysql", "mysql+aiomysql"}:
-        return "mysql"
-    if configured in {"mariadb", "mariadb+aiomysql"}:
-        return "mariadb"
+    for spec in ENGINES.values():
+        if configured == spec.name or configured in spec.aliases:
+            return spec.name
     if configured == "auto":
         return "auto"
     raise ValueError(
@@ -408,18 +411,11 @@ def _normalize_backend_name(configured: str) -> str:
 
 
 def _backend_from_database_url(database_url: str) -> str | None:
-    if database_url.startswith("sqlite:"):
-        return "sqlite"
-    if database_url.startswith(("postgres:", "postgresql:")):
-        return "postgres"
-    if database_url.startswith(("oracle:", "oracle+oracledb:")):
-        return "oracle"
-    if database_url.startswith(("db2:", "ibm_db2:", "db2+ibm_db:")):
-        return "db2"
-    if database_url.startswith(("mysql:", "mysql+aiomysql:")):
-        return "mysql"
-    if database_url.startswith(("mariadb:", "mariadb+aiomysql:")):
-        return "mariadb"
+    scheme, separator, _ = database_url.partition(":")
+    if separator:
+        for spec in ENGINES.values():
+            if scheme == spec.name or scheme in spec.scheme_aliases:
+                return spec.name
     return None
 
 
@@ -455,7 +451,7 @@ def _parse_required_capabilities(raw: str) -> set[str]:
 
 
 def _log_and_validate_backend_capabilities(backend_type: str, backend: object) -> None:
-    capabilities = set(getattr(backend, "capabilities", set()))
+    capabilities = set(getattr(backend, ENGINES[backend_type].capability_attribute, set()))
     logger.info(
         "%s persistence capabilities: %s",
         backend_type,
@@ -521,18 +517,7 @@ async def _build_oracle_backend(dsn, settings):
     request. Mirrors the SQLite and Db2 startup contracts so all
     backends share the same factory shape.
     """
-    oracle_module = importlib.import_module("mnemos.persistence.oracle")
-    min_size = PG_CONFIG.get("pool_min_size", 1)
-    max_size = PG_CONFIG.get("pool_max_size", 8)
-    pool = await oracle_module.create_oracle_pool(
-        dsn,
-        min_size=min_size,
-        max_size=max_size,
-        settings=settings,
-    )
-    backend = oracle_module.OracleBackend(pool, settings)
-    await backend.open()
-    return backend
+    return await _open_pooled_backend(ENGINES["oracle"], dsn, settings)
 
 
 def _db2_dsn_from_settings(settings) -> str:
@@ -569,7 +554,8 @@ async def _build_db2_backend(dsn, settings):
 
     _db2_log = _build_logging.getLogger(__name__)
 
-    db2_module = importlib.import_module("mnemos.persistence.db2")
+    spec = ENGINES["db2"]
+    db2_module = importlib.import_module(spec.module_path)
     min_size = PG_CONFIG.get("pool_min_size", 1)
     max_size = PG_CONFIG.get("pool_max_size", 8)
 
@@ -588,7 +574,7 @@ async def _build_db2_backend(dsn, settings):
         backend = db2_module.Db2BackendNative(pool, settings)
     else:
         pool = await db2_module.create_db2_pool(dsn, min_size=min_size, max_size=max_size)
-        backend = db2_module.Db2Backend(pool, settings)
+        backend = getattr(db2_module, spec.class_name)(pool, settings)
 
     await backend.open()
     return backend
@@ -618,86 +604,46 @@ def _mariadb_dsn_from_settings(settings) -> str:
 
 async def _build_mysql_backend(dsn: str, settings: Any):
     """Build and open the MySQL 9.0+ persistence backend."""
-    mysql_module = importlib.import_module("mnemos.persistence.mysql")
-    min_size = PG_CONFIG.get("pool_min_size", 1)
-    max_size = PG_CONFIG.get("pool_max_size", 8)
-    pool = await mysql_module.create_mysql_pool(dsn, min_size=min_size, max_size=max_size, settings=settings)
-    backend = mysql_module.MysqlBackend(pool, settings)
-    await backend.open()
-    return backend
+    return await _open_pooled_backend(ENGINES["mysql"], dsn, settings)
 
 
 async def _build_mariadb_backend(dsn: str, settings: Any):
     """Build and open the MariaDB 11.7+ persistence backend."""
-    mariadb_module = importlib.import_module("mnemos.persistence.mariadb")
-    min_size = PG_CONFIG.get("pool_min_size", 1)
-    max_size = PG_CONFIG.get("pool_max_size", 8)
-    pool = await mariadb_module.create_mariadb_pool(dsn, min_size=min_size, max_size=max_size, settings=settings)
-    backend = mariadb_module.MariadbBackend(pool, settings)
-    await backend.open()
-    return backend
+    return await _open_pooled_backend(ENGINES["mariadb"], dsn, settings)
 
 
 async def build_configured_persistence_backend(settings: Any | None = None) -> tuple[str, Any]:
     """Open the configured persistence backend without starting the API lifespan."""
     settings = settings or get_settings()
     backend_type = _select_persistence_backend(settings)
-    if backend_type == "sqlite":
-        return backend_type, await _build_sqlite_backend(_sqlite_path_from_settings(settings), settings)
-    if backend_type == "oracle":
-        oracle_dsn = _oracle_dsn_from_settings(settings)
-        if not oracle_dsn:
-            raise RuntimeError(
-                "Oracle backend selected but no oracle:// DSN configured. "
-                "Set MNEMOS_DATABASE_DSN=oracle://user:pass@host:port/service"
-            )
-        return backend_type, await _build_oracle_backend(oracle_dsn, settings)
-    if backend_type == "db2":
-        db2_dsn = _db2_dsn_from_settings(settings)
-        if not db2_dsn:
-            raise RuntimeError(
-                "Db2 backend selected but no db2:// DSN configured. "
-                "Set MNEMOS_DATABASE_DSN=db2://user:pass@host:port/database"
-            )
-        return backend_type, await _build_db2_backend(db2_dsn, settings)
-    if backend_type == "mysql":
-        mysql_dsn = _mysql_dsn_from_settings(settings)
-        if not mysql_dsn:
-            raise RuntimeError(
-                "MySQL backend selected but no mysql:// DSN configured. "
-                "Set MNEMOS_DATABASE_DSN=mysql://user:pass@host:3306/mnemos"
-            )
-        return backend_type, await _build_mysql_backend(mysql_dsn, settings)
-    if backend_type == "mariadb":
-        mariadb_dsn = _mariadb_dsn_from_settings(settings)
-        if not mariadb_dsn:
-            raise RuntimeError(
-                "MariaDB backend selected but no mariadb:// DSN configured. "
-                "Set MNEMOS_DATABASE_DSN=mariadb://user:pass@host:3306/mnemos"
-            )
-        return backend_type, await _build_mariadb_backend(mariadb_dsn, settings)
+    spec = ENGINES[backend_type]
+    connection = spec.connection(settings)
+    if spec.name != "postgres":
+        return backend_type, await spec.build(connection, settings)
 
-    database_dsn = _database_dsn_from_settings(settings)
+    raw_pool = await _create_postgres_pool(connection)
+    from mnemos.persistence.pool import wrap_pool_with_timeout
+
+    backend = spec.build(wrap_pool_with_timeout(raw_pool), settings)
+    await backend.open()
+    return backend_type, backend
+
+
+async def _create_postgres_pool(database_dsn):
     pool_kwargs = {
         "min_size": PG_CONFIG["pool_min_size"],
         "max_size": PG_CONFIG["pool_max_size"],
     }
     if database_dsn:
-        raw_pool = await asyncpg.create_pool(database_dsn, **pool_kwargs)
-    else:
-        raw_pool = await asyncpg.create_pool(
-            user=PG_CONFIG["user"],
-            password=PG_CONFIG["password"],
-            database=PG_CONFIG["database"],
-            host=PG_CONFIG["host"],
-            port=PG_CONFIG["port"],
-            **pool_kwargs,
-        )
-    from mnemos.core.pool import wrap_pool_with_timeout
-
-    backend = _build_postgres_backend(wrap_pool_with_timeout(raw_pool), settings)
-    await backend.open()
-    return backend_type, backend
+        return await asyncpg.create_pool(database_dsn, **pool_kwargs)
+    return await asyncpg.create_pool(
+        user=PG_CONFIG["user"],
+        password=PG_CONFIG["password"],
+        database=PG_CONFIG["database"],
+        host=PG_CONFIG["host"],
+        port=PG_CONFIG["port"],
+        **pool_kwargs,
+    )
 
 
 def _sqlite_path_from_settings(settings):
@@ -716,6 +662,123 @@ def _sqlite_path_from_settings(settings):
             return parsed.netloc or ":memory:"
         return parsed.path
     return Path(getattr(database_settings, "sqlite_path", "~/.mnemos/mnemos.db")).expanduser()
+
+
+@dataclass(frozen=True)
+class EngineSpec:
+    name: str
+    label: str
+    aliases: tuple[str, ...]
+    scheme_aliases: tuple[str, ...]
+    module_path: str
+    class_name: str
+    read_connection: Callable
+    missing_dsn: str | None
+    migration_dir: str
+    build: Callable
+    capability_attribute: str = "capabilities"
+
+    def backend_class(self):
+        return getattr(importlib.import_module(self.module_path), self.class_name)
+
+    def connection(self, settings):
+        value = self.read_connection(settings)
+        if self.missing_dsn and not value:
+            raise RuntimeError(self.missing_dsn)
+        return value
+
+
+async def _open_pooled_backend(spec, dsn, settings):
+    module = importlib.import_module(spec.module_path)
+    create_pool = getattr(module, f"create_{spec.name}_pool")
+    pool = await create_pool(
+        dsn,
+        min_size=PG_CONFIG.get("pool_min_size", 1),
+        max_size=PG_CONFIG.get("pool_max_size", 8),
+        settings=settings,
+    )
+    backend = getattr(module, spec.class_name)(pool, settings)
+    await backend.open()
+    return backend
+
+
+ENGINES = {
+    spec.name: spec
+    for spec in (
+        EngineSpec(
+            "postgres",
+            "Postgres",
+            ("postgresql", "pg"),
+            ("postgresql",),
+            "mnemos.persistence.postgres",
+            "PostgresBackend",
+            _database_dsn_from_settings,
+            None,
+            "migrations",
+            lambda connection, settings: _build_postgres_backend(connection, settings),
+        ),
+        EngineSpec(
+            "sqlite",
+            "SQLite",
+            ("sqlite3",),
+            (),
+            "mnemos.persistence.sqlite",
+            "SqliteBackend",
+            _sqlite_path_from_settings,
+            None,
+            "migrations_sqlite",
+            lambda connection, settings: _build_sqlite_backend(connection, settings),
+        ),
+        EngineSpec(
+            "oracle",
+            "Oracle",
+            ("oracledb", "oracle+oracledb"),
+            ("oracle+oracledb",),
+            "mnemos.persistence.oracle",
+            "OracleBackend",
+            _oracle_dsn_from_settings,
+            "Oracle backend selected but no oracle:// DSN configured. Set MNEMOS_DATABASE_DSN=oracle://user:pass@host:port/service",
+            "migrations_oracle",
+            lambda connection, settings: _build_oracle_backend(connection, settings),
+        ),
+        EngineSpec(
+            "db2",
+            "Db2",
+            ("ibm_db2", "ibmdb2", "db2+ibm_db"),
+            ("ibm_db2", "db2+ibm_db"),
+            "mnemos.persistence.db2",
+            "Db2Backend",
+            _db2_dsn_from_settings,
+            "Db2 backend selected but no db2:// DSN configured. Set MNEMOS_DATABASE_DSN=db2://user:pass@host:port/database",
+            "migrations_db2",
+            lambda connection, settings: _build_db2_backend(connection, settings),
+        ),
+        EngineSpec(
+            "mysql",
+            "MySQL",
+            ("mysql+aiomysql",),
+            ("mysql+aiomysql",),
+            "mnemos.persistence.mysql",
+            "MysqlBackend",
+            _mysql_dsn_from_settings,
+            "MySQL backend selected but no mysql:// DSN configured. Set MNEMOS_DATABASE_DSN=mysql://user:pass@host:3306/mnemos",
+            "migrations_mysql",
+            lambda connection, settings: _build_mysql_backend(connection, settings),
+        ),
+        EngineSpec(
+            "mariadb",
+            "MariaDB",
+            ("mariadb+aiomysql",),
+            ("mariadb+aiomysql",),
+            "mnemos.persistence.mariadb",
+            "MariadbBackend",
+            _mariadb_dsn_from_settings,
+            "MariaDB backend selected but no mariadb:// DSN configured. Set MNEMOS_DATABASE_DSN=mariadb://user:pass@host:3306/mnemos",
+            "migrations_mariadb",
+            lambda connection, settings: _build_mariadb_backend(connection, settings),
+        ),
+    )
+}
 
 
 def _load_config() -> dict:
@@ -848,111 +911,36 @@ async def _lifespan_resources(app):
 
     backend_type = _select_persistence_backend(settings)
     try:
-        if backend_type == "sqlite":
+        spec = ENGINES[backend_type]
+        if spec.name != "postgres":
+            if spec.name == "sqlite":
+                _pool = None
+                _pool_manager = None
+            connection = spec.connection(settings)
             _pool = None
             _pool_manager = None
-            sqlite_path = _sqlite_path_from_settings(settings)
-            _persistence_backend = await _build_sqlite_backend(sqlite_path, settings)
+            _persistence_backend = await spec.build(connection, settings)
             app.state.pool = None
             app.state.pool_manager = None
             app.state.persistence_backend = _persistence_backend
-            logger.info("SQLite persistence backend initialized (%s)", sqlite_path)
-        elif backend_type == "oracle":
-            oracle_dsn = _oracle_dsn_from_settings(settings)
-            if not oracle_dsn:
-                raise RuntimeError(
-                    "Oracle backend selected but no oracle:// DSN configured. "
-                    "Set MNEMOS_DATABASE_DSN=oracle://user:pass@host:port/service"
-                )
-            _pool = None
-            _pool_manager = None
-            _persistence_backend = await _build_oracle_backend(oracle_dsn, settings)
-            app.state.pool = None
-            app.state.pool_manager = None
-            app.state.persistence_backend = _persistence_backend
-            logger.info(
-                "Oracle persistence backend initialized (pool min=%s max=%s)",
-                PG_CONFIG.get("pool_min_size"),
-                PG_CONFIG.get("pool_max_size"),
-            )
-        elif backend_type == "db2":
-            db2_dsn = _db2_dsn_from_settings(settings)
-            if not db2_dsn:
-                raise RuntimeError(
-                    "Db2 backend selected but no db2:// DSN configured. "
-                    "Set MNEMOS_DATABASE_DSN=db2://user:pass@host:port/database"
-                )
-            _pool = None
-            _pool_manager = None
-            _persistence_backend = await _build_db2_backend(db2_dsn, settings)
-            app.state.pool = None
-            app.state.pool_manager = None
-            app.state.persistence_backend = _persistence_backend
-            logger.info(
-                "Db2 persistence backend initialized (pool min=%s max=%s)",
-                PG_CONFIG.get("pool_min_size"),
-                PG_CONFIG.get("pool_max_size"),
-            )
-        elif backend_type == "mysql":
-            mysql_dsn = _mysql_dsn_from_settings(settings)
-            if not mysql_dsn:
-                raise RuntimeError(
-                    "MySQL backend selected but no mysql:// DSN configured. "
-                    "Set MNEMOS_DATABASE_DSN=mysql://user:pass@host:3306/mnemos"
-                )
-            _pool = None
-            _pool_manager = None
-            _persistence_backend = await _build_mysql_backend(mysql_dsn, settings)
-            app.state.pool = None
-            app.state.pool_manager = None
-            app.state.persistence_backend = _persistence_backend
-            logger.info(
-                "MySQL persistence backend initialized (pool min=%s max=%s)",
-                PG_CONFIG.get("pool_min_size"),
-                PG_CONFIG.get("pool_max_size"),
-            )
-        elif backend_type == "mariadb":
-            mariadb_dsn = _mariadb_dsn_from_settings(settings)
-            if not mariadb_dsn:
-                raise RuntimeError(
-                    "MariaDB backend selected but no mariadb:// DSN configured. "
-                    "Set MNEMOS_DATABASE_DSN=mariadb://user:pass@host:3306/mnemos"
-                )
-            _pool = None
-            _pool_manager = None
-            _persistence_backend = await _build_mariadb_backend(mariadb_dsn, settings)
-            app.state.pool = None
-            app.state.pool_manager = None
-            app.state.persistence_backend = _persistence_backend
-            logger.info(
-                "MariaDB persistence backend initialized (pool min=%s max=%s)",
-                PG_CONFIG.get("pool_min_size"),
-                PG_CONFIG.get("pool_max_size"),
-            )
-        else:
-            database_dsn = _database_dsn_from_settings(settings)
-            pool_kwargs = {
-                "min_size": PG_CONFIG["pool_min_size"],
-                "max_size": PG_CONFIG["pool_max_size"],
-            }
-            if database_dsn:
-                _raw_pool = await asyncpg.create_pool(database_dsn, **pool_kwargs)
+            if spec.name == "sqlite":
+                logger.info("SQLite persistence backend initialized (%s)", connection)
             else:
-                _raw_pool = await asyncpg.create_pool(
-                    user=PG_CONFIG["user"],
-                    password=PG_CONFIG["password"],
-                    database=PG_CONFIG["database"],
-                    host=PG_CONFIG["host"],
-                    port=PG_CONFIG["port"],
-                    **pool_kwargs,
+                logger.info(
+                    "%s persistence backend initialized (pool min=%s max=%s)",
+                    spec.label,
+                    PG_CONFIG.get("pool_min_size"),
+                    PG_CONFIG.get("pool_max_size"),
                 )
+        else:
+            _raw_pool = await _create_postgres_pool(spec.connection(settings))
             # Wrap the raw asyncpg pool so direct ``_pool.acquire()``
             # call sites inherit the configured acquire timeout
             # uniformly. PoolManager already applies the timeout on
             # its ``.acquire()`` method; the wrap closes the gap for
             # the legacy paths that still acquire directly off the
             # lifecycle pool (the direct ``._pool`` access documented
-            # in mnemos.core.pool's TimeoutPool docstring).
+            # in mnemos.persistence.pool's TimeoutPool docstring).
             # Recounted 2026-10-23 against master 0073bb49 with
             # ``grep -rc '_lc\\._pool' mnemos --include=*.py``
             # (outside mnemos/persistence/): 27 references (this
@@ -961,12 +949,12 @@ async def _lifespan_resources(app):
             # docs/FEATURES_TO_BE_DONE.md, counted 2026-10-18, reads
             # 28. The count that doc tracks converges further under
             # F-06, so the number is stated there, not repeated in
-            # code. See mnemos.core.pool.TimeoutPool docstring.
-            from mnemos.core.pool import wrap_pool_with_timeout
+            # code. See mnemos.persistence.pool.TimeoutPool docstring.
+            from mnemos.persistence.pool import wrap_pool_with_timeout
 
             _pool = wrap_pool_with_timeout(_raw_pool)
             _pool_manager = PoolManager(_pool)
-            _persistence_backend = _build_postgres_backend(_pool, settings)
+            _persistence_backend = spec.build(_pool, settings)
             await _persistence_backend.open()
             app.state.pool = _pool  # auth.py reads this via request.app.state.pool
             app.state.pool_manager = _pool_manager
@@ -1109,6 +1097,7 @@ async def _lifespan_resources(app):
             if _pool is None and worker_name not in {
                 "deletion_request_worker",
                 "hard_deletion_request_worker",
+                "retention_worker",
                 "persephone archival worker",
                 "audit_sealer_worker",
             }:
@@ -1454,9 +1443,7 @@ async def _vector_search(
     # Dynamic WHERE builder: $1=vec_str, filter params at $2+, limit always last
     params: list = [vec_str]
     conditions: list = ["embedding IS NOT NULL", "deleted_at IS NULL", "archived_at IS NULL"]
-    filter_values = (category, subcategory, source_provider, source_model, source_agent, namespace)
-    for col, val in zip(_SEARCH_FILTER_COLUMNS, filter_values):
-        assert col in _SEARCH_FILTER_COLUMN_ALLOWLIST
+    for col, val in _search_filter_pairs(category, subcategory, source_provider, source_model, source_agent, namespace):
         if val is not None:
             params.append(val)
             conditions.append(f"{col}=${len(params)}")
@@ -1525,9 +1512,9 @@ async def _fts_fetch(
         """
         params = list(start_params)
         conditions: list = []
-        filter_values = (category, subcategory, source_provider, source_model, source_agent, namespace)
-        for col, val in zip(_SEARCH_FILTER_COLUMNS, filter_values):
-            assert col in _SEARCH_FILTER_COLUMN_ALLOWLIST
+        for col, val in _search_filter_pairs(
+            category, subcategory, source_provider, source_model, source_agent, namespace
+        ):
             if val is not None:
                 params.append(val)
                 conditions.append(f"{col}=${len(params)}")

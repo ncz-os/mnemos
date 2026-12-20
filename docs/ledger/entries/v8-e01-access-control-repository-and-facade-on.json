@@ -1,0 +1,12 @@
+{
+  "id": "v8-e01-access-control-repository-and-facade-on",
+  "title": "Access control repository and facade on MySQL, MariaDB, and SQLite",
+  "kind": "port",
+  "status": "open",
+  "area": "engine-parity",
+  "refs": [
+    "V8-E01",
+    "engine-parity"
+  ],
+  "note": "V8 punch list item V8-E01 (engine-parity; engines: mysql, mariadb, sqlite). See CROSS-T15."
+}

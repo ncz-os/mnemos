@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import weakref
 from datetime import datetime, timezone
@@ -29,12 +30,57 @@ import httpx
 
 from mnemos.core import eligibility as _eligibility
 from mnemos.core.persisted_text_classification import classify_persisted_text_fields
-from mnemos.core.safe_http import make_safe_client
+from mnemos.core.safe_http import (
+    FEDERATION_POLICY,
+    OutboundResponseTooLarge,
+    ResponseBodyLimit,
+    make_safe_client,
+    max_response_bytes_from_settings,
+    read_bounded_body,
+)
+from mnemos.domain.federation_peer_state import (
+    classify_contact_failure,
+    describe_state_change,
+)
+from mnemos.domain.memory_origin import (
+    OriginValidationError,
+    extract_origin,
+    origin_metadata_update,
+    reject_malformed_reserved_origin,
+)
 from mnemos.persistence.base import AuditPersistence, FederationPersistence, FederationRepository, Transaction
+from mnemos.persistence.row_types import NonIntegralValueError, normalize_integer_row_value
 
 FederationBackend = Union[FederationPersistence, AuditPersistence]
 
 logger = logging.getLogger(__name__)
+
+
+def _validated_replicated_metadata(meta_raw: Any, *, local_id: str) -> Dict[str, Any]:
+    """Re-validate the reserved ``origin`` key on replicated metadata.
+
+    A peer's feed item carries its metadata verbatim. Before the row is
+    stored, the ``origin`` block is re-checked through the shared validator:
+    a validated block is re-merged, and a malformed block is refused — the
+    record is not stored and the refusal is surfaced in the replication result.
+    """
+    try:
+        reject_malformed_reserved_origin(meta_raw, field="metadata.origin")
+        origin_block = extract_origin(meta_raw)
+        if origin_block is not None:
+            meta_raw = origin_metadata_update(meta_raw, origin_block)
+    except OriginValidationError as exc:
+        logger.warning(
+            "federation pull for memory %s carries a malformed origin; record refused: %s",
+            local_id,
+            exc,
+        )
+        # Refuse the record by raising a sentinel that callers can catch.
+        raise OriginValidationError(
+            f"federation record {local_id} refused due to malformed origin",
+            field="metadata.origin",
+        ) from exc
+    return meta_raw
 
 
 # ── Per-peer sync lock (F-1) ─────────────────────────────────────────────────
@@ -69,6 +115,28 @@ _SYNC_LOCKS: "weakref.WeakKeyDictionary[Any, Dict[str, asyncio.Lock]]" = weakref
 _SYNC_LOCKS_NO_LOOP: Dict[str, "asyncio.Lock"] = {}
 _SYNC_LOCKS_GUARD = threading.Lock()
 
+# Per-process lock for metrics publish to serialize acquire+publish and avoid
+# stale snapshots from concurrent refreshes or peer deletion.
+_METRICS_PUBLISH_LOCK = asyncio.Lock()
+
+
+async def _peer_still_present(repo: Any, tx: Any, peer_id: str) -> bool:
+    """Whether the peer still exists, under the lock that fences a deletion.
+
+    A peer can be removed while a sync of that peer is in flight. The
+    repository takes the peer's row lock here, so the answer is stable for
+    the rest of the transaction: either the deletion already committed (the
+    peer is gone and this sync must write nothing), or the deletion waits
+    for this transaction and then purges whatever this transaction wrote.
+
+    Repositories that predate the fence do not implement the method; for
+    those the sync keeps its previous behaviour rather than failing.
+    """
+    lock = getattr(repo, "lock_peer_for_sync", None)
+    if lock is None:
+        return True
+    return bool(await lock(tx, peer_id))
+
 
 def _peer_sync_lock(peer_id: str) -> "asyncio.Lock":
     """Return the in-process lock guarding syncs of one peer."""
@@ -99,6 +167,45 @@ def _federation_allow_private() -> bool:
     from mnemos.core.config import get_settings
 
     return get_settings().federation.allow_private
+
+
+def _replica_staleness_bound_secs() -> float:
+    """The read-side staleness bound, lazily read from configuration.
+
+    Sleeping-peer runtime (docs/federation-sleeping-peers.md): the bound
+    ``replica_read_allowed()`` / ``stale_replica_reason()`` apply when no
+    explicit bound is passed. ``0`` (or anything non-positive) falls back to
+    the module default, exactly as the guard itself does.
+    """
+    from mnemos.core.config import get_settings
+
+    try:
+        return float(get_settings().federation.replica_staleness_secs)
+    except (TypeError, ValueError):
+        from mnemos.domain.federation_peer_state import REPLICA_STALENESS_SECS
+
+        return float(REPLICA_STALENESS_SECS)
+
+
+def _backoff_cap_secs() -> float:
+    """The sleeping-peer retry cap, lazily read from configuration.
+
+    A non-positive value falls back to the module default
+    (:data:`~mnemos.domain.federation_peer_state.BACKOFF_CAP_SECS`): the
+    config field rejects ``0`` at validation, but a hand-built settings
+    double must not collapse every delay to the peer's own interval.
+    """
+    from mnemos.core.config import get_settings
+
+    try:
+        cap = float(get_settings().federation.backoff_cap_secs)
+    except (TypeError, ValueError):
+        cap = 0.0
+    if cap > 0:
+        return cap
+    from mnemos.domain.federation_peer_state import BACKOFF_CAP_SECS
+
+    return float(BACKOFF_CAP_SECS)
 
 
 # Keep this legacy module import-compatible while allowing additive
@@ -139,15 +246,17 @@ def _federation_max_response_bytes() -> int:
     constant: an unreadable settings must never widen the bound to
     "unlimited".
     """
-    try:
-        from mnemos.core.config import get_settings
+    return max_response_bytes_from_settings("federation", FEDERATION_DEFAULT_MAX_RESPONSE_BYTES)
 
-        cap = int(getattr(get_settings().federation, "max_response_bytes", 0) or 0)
-    except Exception:
-        cap = 0
-    if cap <= 0:
-        return FEDERATION_DEFAULT_MAX_RESPONSE_BYTES
-    return cap
+
+def _federation_body_limit() -> ResponseBodyLimit:
+    """The :class:`ResponseBodyLimit` every peer read is measured against.
+
+    Built from ``FEDERATION_POLICY`` (the untrusted-peer policy) and the
+    live settings cap above; the reader below is the only place a peer
+    body is counted.
+    """
+    return FEDERATION_POLICY.body_limit(_federation_max_response_bytes(), decoded=True)
 
 
 async def _read_bounded_json(
@@ -248,31 +357,47 @@ async def _stream_bounded_json(
 
     Raises ``FederationPeerResponseTooLarge`` when the cap is exceeded.
     """
-    limit = int(max_bytes) if max_bytes else _federation_max_response_bytes()
-    chunks: List[bytes] = []
-    received = 0
+    limit = FEDERATION_POLICY.body_limit(
+        int(max_bytes) if max_bytes else _federation_max_response_bytes(),
+        decoded=True,
+    )
     request_kwargs: Dict[str, Any] = {"params": params, "headers": headers}
     if json_body is not None:
         request_kwargs["json"] = json_body
     async with client.stream(method, url, **request_kwargs) as response:
         status_code = response.status_code
         content_length = response.headers.get("content-length")
-        if content_length and content_length.isdigit() and int(content_length) > limit:
+        encoding_header = str(response.headers.get("content-encoding", "") or "").strip().lower()
+        encoded_transfer = bool(encoding_header) and encoding_header not in ("", "identity")
+        if (
+            not encoded_transfer
+            and content_length
+            and content_length.isdigit()
+            and int(content_length) > limit.max_bytes
+        ):
             # A declared length over the cap needs no read at all; the
             # stream is abandoned before a byte of the body is consumed.
+            # An ENCODED answer's declared length is the wire size, not
+            # the size the peer sends this process, so it says nothing
+            # about the decoded body: such an answer is always counted as
+            # it is decoded rather than cleared on its header alone.
             raise FederationPeerResponseTooLarge(
-                f"peer response exceeds {limit} bytes (content-length {int(content_length)})"
+                f"peer response exceeds {limit.max_bytes} bytes (read 0 of content-length {int(content_length)})"
             )
         if status_code >= 300 and not read_error_body:
             # 3xx included: the safe client never follows a redirect, so a
             # redirect is a failure and its body is not ours to parse.
             return None, status_code
-        async for chunk in response.aiter_bytes():
-            received += len(chunk)
-            if received > limit:
-                raise FederationPeerResponseTooLarge(f"peer response exceeds {limit} bytes (read {received})")
-            chunks.append(chunk)
-    raw = b"".join(chunks)
+        try:
+            raw = await read_bounded_body(response, limit)
+        except OutboundResponseTooLarge as e:
+            # Decoded-body bound (a small compressed answer cannot expand
+            # past the cap). Cancellation is not caught here: it reaches
+            # the caller unchanged. The exception keeps the word "exceeds"
+            # so both over-cap paths read the same to an operator.
+            raise FederationPeerResponseTooLarge(
+                f"peer response exceeds {limit.max_bytes} bytes (read {e.received})"
+            ) from e
     try:
         return json.loads(raw.decode("utf-8")), status_code
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -361,6 +486,58 @@ def _decode_feed_cursor(raw: str) -> FederationFeedCursor:
         raise ValueError("invalid federation cursor")
 
 
+# Canonical quality_rating string: optional '-' sign (but not '-0'), then
+# ASCII digits, no leading zeros (except a bare "0"). Refuses '+80', '-0',
+# Unicode digits, whitespace, exponents, and fractions.
+_QUALITY_RATING_STR_RE = re.compile(r"(0|-?[1-9][0-9]{0,2})", re.ASCII)
+
+
+def _replicated_quality_rating(value: Any) -> int:
+    """Normalize the wire ``quality_rating`` for a replicated memory.
+
+    ``None`` keeps the historical default of 75. An integral value
+    (including a ``Decimal`` or an exactly-integral ``float``) becomes a
+    plain ``int``; a fractional or otherwise non-integer value is refused
+    with ``ValueError`` rather than coerced, so a peer cannot store a
+    quality_rating the integer-typed column cannot hold.
+
+    A numeric STRING from an older peer is accepted only when it is a
+    canonical integer string: an optional ``-`` sign followed by ASCII
+    digits, with no leading zeros beyond a bare ``0``. Unicode digits
+    (Arabic-Indic, Devanagari, etc.), ``+`` signs, ``-0``, whitespace,
+    exponents, and fractions are all refused. ``bool`` is refused even
+    though it is an ``int`` subclass, because a peer sending ``true``/
+    ``false`` for a rating is malformed, not zero/one. The result must
+    fall within ``0..100``; a value outside that range is refused.
+    Note ``0`` now stays ``0`` — it used to become 75 through a
+    truthiness fallback (``value or 75``), which is a deliberate fix: a
+    peer that genuinely rated a record 0 must not be silently rewritten
+    to the default.
+    """
+    if value is None:
+        return 75
+    # bool is a subclass of int; refuse it explicitly before any int check.
+    if type(value) is bool:
+        raise NonIntegralValueError("quality_rating", value)
+    if type(value) is int:
+        result = value
+    elif type(value) is str:
+        # Canonical integer string only: optional '-' + ASCII digits, no
+        # leading zeros (except a bare "0"), no '+', no exponent, no
+        # fraction, no whitespace, no Unicode digits.
+        if not _QUALITY_RATING_STR_RE.fullmatch(value):
+            raise NonIntegralValueError("quality_rating", value)
+        result = int(value)
+    else:
+        # Decimal / float / anything else: integral-or-refuse.
+        result = normalize_integer_row_value("quality_rating", value)
+        if not isinstance(result, int) or isinstance(result, bool):
+            raise NonIntegralValueError("quality_rating", value)
+    if not (0 <= result <= 100):
+        raise NonIntegralValueError("quality_rating", value)
+    return result
+
+
 def _cap(value, limit: int):
     """Truncate strings above `limit`. Pass-through for None/non-string."""
     if isinstance(value, str) and len(value) > limit:
@@ -424,6 +601,22 @@ class FederationSyncError(RuntimeError):
     """
 
 
+class FederationPeerUnreachable(RuntimeError):
+    """The peer never answered. Recorded, logged at INFO, and NOT a fault.
+
+    Sleeping-peer runtime (``docs/federation-sleeping-peers.md``). Raised by
+    ``sync_peer`` only when ``raise_on_unreachable=True``. The manual trigger
+    route sets that flag so an operator gets an explicit 504; the background
+    worker also sets it and converts the exception into a bounded backoff
+    streak rather than treating it as a sync fault. Either way the pass is
+    recorded through the repository and no wake packet is sent.
+
+    Subclasses ``RuntimeError`` for the same reason
+    :class:`FederationSyncError` does: existing callers that treat "a
+    ``RuntimeError`` from a pull means skip this peer" must keep working.
+    """
+
+
 def _peer_field(peer: Any, key: str, default: Any = None) -> Any:
     """Read an optional federation_peers column without exploding on old rows.
 
@@ -441,6 +634,24 @@ def _peer_field(peer: Any, key: str, default: Any = None) -> Any:
 def _utcnow() -> datetime:
     """Wall clock for lag maths. Indirected so tests can pin it."""
     return datetime.now(timezone.utc)
+
+
+def _classify_schema_abort(
+    abort_kind: Optional[str],
+    schema_resp: Optional[Dict[str, Any]],
+):
+    """Classify a strict schema abort as unreachable, or None when it is a fault.
+
+    Only a *transient* abort whose recorded reason says the peer never answered
+    is unreachable. A 5xx, an unparseable body, a 4xx and a schema mismatch are
+    all answered peers or configuration problems — those stay faults, so the
+    manual trigger route keeps returning 503/409 for them.
+    """
+    if abort_kind != "transient" or not schema_resp:
+        return None
+    reason = str(schema_resp.get("reason") or "")
+    classification = classify_contact_failure(reason)
+    return classification if classification.unreachable else None
 
 
 def _local_embedding_fingerprint() -> Dict[str, Optional[Any]]:
@@ -860,9 +1071,94 @@ def _local_migrations_fingerprint() -> str:
     return _MIGRATIONS_FINGERPRINT_CACHE
 
 
+def _peer_row_name(row: Any) -> Optional[str]:
+    """The peer name of a persisted peer row, whatever shape it has.
+
+    Rows reach the domain as dicts (SQLite/Oracle/MySQL), driver records
+    (asyncpg) or test doubles, so the lookup is shape-agnostic.
+    """
+    getter = getattr(row, "get", None)
+    name = None
+    if callable(getter):
+        try:
+            name = getter("name", None)
+        except Exception:
+            name = None
+    if name is None:
+        name = getattr(row, "name", None)
+    return str(name) if name else None
+
+
+async def publish_peer_metrics(backend: FederationBackend) -> None:
+    """Publish the per-peer gauges from the persisted peer rows.
+
+    Called after a sync pass so a ``/metrics`` scrape reflects the newest
+    persisted result without anybody having to call GET /status first. The
+    rows are the ones the database holds, so the gauges and the status
+    payload cannot drift apart.
+
+    Peers that are no longer configured have their labelled series dropped
+    here, so a stale peer name does not linger in the metric surface (and
+    the label cardinality stays bounded by the configured peers).
+    """
+    from mnemos.core.observability import (
+        federation_peer_metric_values,
+        publish_federation_peer_metrics,
+    )
+
+    # Serialize acquire+publish to avoid stale snapshots from concurrent
+    # refreshes or peer deletion. Gauges are process-local.
+    async with _METRICS_PUBLISH_LOCK:
+        try:
+            async with backend.transactional() as tx:
+                rows = await backend.federation.list_peers(tx)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("federation: could not read peers for metrics")
+            return
+        try:
+            publish_federation_peer_metrics(
+                [
+                    (name, federation_peer_metric_values(row))
+                    for row, name in ((row, _peer_row_name(row)) for row in rows)
+                    if name
+                ],
+                prune_missing=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("federation: metrics publication failed")
+            # Best-effort: never raise, preserve sync outcome
+            return
+
+
+async def delete_peer(backend: FederationBackend, peer_id: str) -> bool:
+    """Delete one peer and drop its labelled metric series.
+
+    The name is read inside the same transaction as the delete, so the
+    series of the deleted peer stops being reported by the next scrape
+    instead of lingering under a stale label.
+    """
+    from mnemos.core.observability import remove_federation_peer_metrics
+
+    async with backend.transactional() as tx:
+        row = await backend.federation.get_peer(tx, peer_id)
+        deleted = await backend.federation.delete_peer(tx, peer_id)
+    if not deleted:
+        return False
+    name = _peer_row_name(row) if row is not None else None
+    if name:
+        remove_federation_peer_metrics([name])
+    return True
+
+
 async def sync_peer(
     backend: FederationBackend,
     peer_id: str,
+    *,
+    raise_on_unreachable: bool = False,
 ) -> Tuple[int, int, int]:
     """Run a full sync against one peer. Returns (pulled, new, updated).
 
@@ -874,14 +1170,31 @@ async def sync_peer(
 
     F-1: the per-peer lock keeps the manual trigger route and the
     background worker from syncing the same peer at the same time.
+
+    ``raise_on_unreachable`` (sleeping-peer runtime, see
+    ``docs/federation-sleeping-peers.md``) lets a caller distinguish "the peer
+    never answered" from "the peer answered with an error". The manual trigger
+    route sets it and returns 504 when the peer does not answer. The background
+    worker also sets it, catches :class:`FederationPeerUnreachable`, and uses
+    it to build a bounded backoff streak without counting the pass as a fault.
+    Either way the pass is recorded through the repository and no wake packet is
+    sent.
     """
     async with _peer_sync_lock(peer_id):
-        return await _sync_peer_locked(backend, peer_id)
+        try:
+            return await _sync_peer_locked(backend, peer_id, raise_on_unreachable=raise_on_unreachable)
+        finally:
+            # The gauges are refreshed from the persisted peer rows after
+            # every pass — successful or failed — so a scrape reflects the
+            # newest result without waiting for a GET /status.
+            await publish_peer_metrics(backend)
 
 
 async def _sync_peer_locked(
     backend: FederationBackend,
     peer_id: str,
+    *,
+    raise_on_unreachable: bool = False,
 ) -> Tuple[int, int, int]:
     """The body of :func:`sync_peer`, run under the per-peer lock."""
     repo = backend.federation
@@ -992,6 +1305,46 @@ async def _sync_peer_locked(
         # and update peer metadata, but skip the last_sync_at advance
         # so the next 60s worker tick can re-attempt. Durable failures
         # (incompat, 4xx, parse) advance last_sync_at as normal.
+        #
+        # Sleeping peers (docs/federation-sleeping-peers.md) — a transient
+        # probe failure whose reason says the peer never answered at all is
+        # NOT a fault. It is recorded through the repository's
+        # unreachable path (no failure streak, no last_error, no ERROR log)
+        # and the pass returns instead of raising, so the worker loop does
+        # not log a traceback for a host that is merely suspended. Every
+        # other transient failure (a 5xx, an unparseable body) is still a
+        # real failure and still raises, so the manual trigger route keeps
+        # its 503.
+        schema_failed = schema_resp is not None and not schema_resp.get("ok")
+        unreachable = _classify_schema_abort(schema_abort_kind, schema_resp if schema_failed else None)
+        if unreachable is not None:
+            async with backend.transactional() as tx:
+                await repo.record_unreachable_peer(tx, peer_id, reason=unreachable.reason)
+                # The pass stays auditable: one sync-log row with the recorded
+                # reason (marker included) and no fault surface touched. The
+                # log row is opened here because create_sync_log runs later in
+                # the body than this strict-abort branch.
+                log_id = await repo.create_sync_log(tx, peer_id, cursor_before)
+                await repo.finish_sync_log(
+                    tx,
+                    log_id=log_id,
+                    memories_pulled=0,
+                    memories_new=0,
+                    memories_updated=0,
+                    error=unreachable.marked(),
+                    cursor_after=None,
+                    events_received=0,
+                    rows_without_embedding=0,
+                    skipped_deleted=0,
+                )
+            logger.info(
+                "%s",
+                describe_state_change(peer, unreachable),
+            )
+            if raise_on_unreachable:
+                raise FederationPeerUnreachable(unreachable.reason)
+            return 0, 0, 0
+
         is_transient = schema_abort_kind == "transient"
         async with backend.transactional() as tx:
             await repo.record_schema_abort(
@@ -1085,6 +1438,8 @@ async def _sync_peer_locked(
                 fingerprint_status = f"copy_embeddings disabled: {local_reason}"
 
     async with backend.transactional() as tx:
+        if not await _peer_still_present(repo, tx, peer_id):
+            raise ValueError(f"peer {peer_id} not found")
         log_id = await repo.create_sync_log(tx, peer_id, cursor_before)
 
     total_pulled = 0
@@ -1139,6 +1494,11 @@ async def _sync_peer_locked(
                 peer["name"],
             )
     err: Optional[str] = None
+    # Sleeping-peer runtime: set when the pass never reached the peer. Carried
+    # forward from the classification so the tail records the reason through
+    # the repository's unreachable path rather than recovering it from an
+    # error string.
+    unreachable_reason: Optional[str] = None
 
     # v6.1 F-1: per-peer copy_embeddings flag (added by migration 0028).
     # Pass via _pull_batch query param so source emits embedding bytes.
@@ -1177,6 +1537,15 @@ async def _sync_peer_locked(
                 if has_more and (next_cursor is None or next_cursor == cursor_request):
                     raise RuntimeError("federation peer returned a non-advancing cursor")
                 async with backend.transactional() as tx:
+                    # Fence: the peer may have been removed while this
+                    # pull was in flight. The check holds the peer's row
+                    # lock for the rest of this transaction, so a removal
+                    # either already happened (nothing is written) or
+                    # waits and then purges what is written here.
+                    if not await _peer_still_present(repo, tx, peer_id):
+                        raise FederationSyncError(
+                            f"federation peer {peer['name']} was removed while the sync was in flight"
+                        )
                     new_n, upd_n = await _store_memories(
                         repo,
                         tx,
@@ -1208,8 +1577,21 @@ async def _sync_peer_locked(
                 if not has_more:
                     break
     except Exception as e:
-        err = f"{type(e).__name__}: {e}"
-        logger.exception("federation: pull from %s failed", peer["name"])
+        # Sleeping peers (docs/federation-sleeping-peers.md): a pull that
+        # never reached the peer is classified before anything is logged.
+        # Unreachable is a state, not a fault — no traceback, no ERROR — and
+        # the reason is carried forward so the tail records it through the
+        # repository's unreachable path instead of the fault path.
+        _classification = classify_contact_failure(e)
+        err = _classification.marked()
+        if _classification.unreachable:
+            unreachable_reason = _classification.reason
+            logger.info(
+                "%s",
+                describe_state_change(peer, _classification),
+            )
+        else:
+            logger.exception("federation: pull from %s failed", peer["name"])
 
     if no_journal_cursor:
         # F-2: now that the pages have landed, the size of the replay is
@@ -1274,6 +1656,19 @@ async def _sync_peer_locked(
         }
 
     async with backend.transactional() as tx:
+        # A peer removed mid-sync has no log row and no peer row left, so
+        # the finalisation writes below would land on nothing. Skipping
+        # them keeps the deletion the last word on the peer's state.
+        if not await _peer_still_present(repo, tx, peer_id):
+            raise FederationSyncError(f"federation peer {peer['name']} was removed while the sync was in flight")
+        # Sleeping peers (docs/federation-sleeping-peers.md): the reachability
+        # sample is written BEFORE the sync-log row, in this same
+        # transaction, so the reason never has to be recovered from an error
+        # string. An unreachable pass moves the peer's fault surface not at
+        # all: no failure streak, no ``last_error``. Every other failure keeps
+        # the fault path unchanged.
+        if unreachable_reason is not None:
+            await repo.record_unreachable_peer(tx, peer_id, reason=unreachable_reason)
         await repo.finish_sync_log(
             tx,
             log_id=log_id,
@@ -1287,12 +1682,13 @@ async def _sync_peer_locked(
             skipped_deleted=total_skipped_deleted,
         )
         if err:
-            await repo.record_sync_error(tx, peer_id, err)
-            await repo.record_consecutive_failures(
-                tx,
-                peer_id,
-                int(_peer_field(peer, "consecutive_failures", 0) or 0) + 1,
-            )
+            if unreachable_reason is None:
+                await repo.record_sync_error(tx, peer_id, err)
+                await repo.record_consecutive_failures(
+                    tx,
+                    peer_id,
+                    int(_peer_field(peer, "consecutive_failures", 0) or 0) + 1,
+                )
         else:
             await repo.record_sync_success(tx, peer_id, cursor_persisted, total_pulled)
             await repo.record_sync_lag(tx, peer_id, **(lag_fields or {}))
@@ -1301,6 +1697,13 @@ async def _sync_peer_locked(
             await repo.record_consecutive_failures(tx, peer_id, 0)
 
     if err:
+        if unreachable_reason is not None:
+            # The peer never answered. MNEMOS sends no wake packet and has no
+            # wake mechanism: the pass is recorded as unreachable and returns.
+            # The worker's backoff gate is what decides when to probe again.
+            if raise_on_unreachable:
+                raise FederationPeerUnreachable(unreachable_reason)
+            return 0, 0, 0
         raise FederationSyncError(f"federation sync with {peer['name']} failed: {err}")
 
     # F-5: one summary line per sync, so an operator sees the embedding
@@ -1510,6 +1913,12 @@ async def _repair_locally_damaged_replica(
         meta_raw = {**meta_raw, "federation_remote_id": remote_id}
     else:
         meta_raw = {"federation_remote_id": remote_id}
+    # Re-validate the reserved ``origin`` key on the replicated metadata.
+    try:
+        meta_raw = _validated_replicated_metadata(meta_raw, local_id=f"{FEDERATION_ID_PREFIX}{peer_name}:{remote_id}")
+    except OriginValidationError:
+        # Record refused; do not store.
+        return False
     classified = classify_persisted_text_fields(
         content=content,
         verbatim_content=verbatim,
@@ -1611,6 +2020,10 @@ async def _store_memories(
     embed_declined = 0
     embed_absent = 0
     skipped_deleted = 0
+    refused_origin = 0
+    refused_origin_ids: List[str] = []
+    refused_quality = 0
+    refused_quality_ids: List[str] = []
     local_ids = [
         f"{FEDERATION_ID_PREFIX}{peer_name}:{remote_id}"
         for mem in memories
@@ -1686,6 +2099,24 @@ async def _store_memories(
         namespace = _cap(mem.get("namespace") or "default", FEDERATION_MAX_NAME)
         local_id = f"{FEDERATION_ID_PREFIX}{peer_name}:{remote_id}"
         remote_updated = _coerce_datetime(mem.get("updated") or mem.get("created"))
+        # The wire field is an integer; a peer that sent a fractional,
+        # out-of-range, boolean, or otherwise non-numeric quality_rating is
+        # refused here rather than stored as a coerced value. ``None`` keeps
+        # the historical default of 75. A single bad record must not wedge
+        # the whole page: refuse ONLY that record (skip it, count it, log a
+        # bounded message) exactly like the origin refusal below, so the rest
+        # of the batch still stores and the sync is not re-fetched forever.
+        try:
+            quality_rating = _replicated_quality_rating(mem.get("quality_rating"))
+        except ValueError as exc:
+            refused_quality += 1
+            refused_quality_ids.append(local_id)
+            logger.warning(
+                "federation record %s refused: quality_rating not a valid integer in 0..100: %s",
+                local_id,
+                _cap(str(exc), 200),
+            )
+            continue
 
         # Check existing.
         #
@@ -1736,6 +2167,15 @@ async def _store_memories(
         else:
             meta_raw = {"federation_remote_id": remote_id}
         meta_raw.update(source_audit_provenance)
+        # Re-validate the reserved ``origin`` key on the replicated metadata.
+        try:
+            meta_raw = _validated_replicated_metadata(meta_raw, local_id=local_id)
+        except OriginValidationError:
+            # The record is not stored. Count it once and carry its local id
+            # so the replication result can report the per-record refusal.
+            refused_origin += 1
+            refused_origin_ids.append(local_id)
+            continue
         meta_json = json.dumps(meta_raw)
         if len(meta_json) > FEDERATION_MAX_METADATA:
             # Drop metadata if it's absurdly large; keep the remote_id pointer.
@@ -1775,7 +2215,7 @@ async def _store_memories(
                 subcategory=subcategory,
                 metadata_json=meta_json,
                 verbatim_content=verbatim,
-                quality_rating=mem.get("quality_rating") or 75,
+                quality_rating=quality_rating,
                 namespace=namespace,
                 source_model=mem.get("source_model"),
                 source_provider=mem.get("source_provider"),
@@ -1832,7 +2272,7 @@ async def _store_memories(
                     subcategory=subcategory,
                     metadata_json=meta_json,
                     verbatim_content=verbatim,
-                    quality_rating=mem.get("quality_rating") or 75,
+                    quality_rating=quality_rating,
                     namespace=namespace,
                     remote_updated=remote_updated,
                 )
@@ -2046,6 +2486,12 @@ async def _store_memories(
         counters["embed_declined"] = embed_declined
         counters["embed_absent"] = embed_absent
         counters["skipped_deleted"] = skipped_deleted
+        counters["refused_origin"] = refused_origin
+        if refused_origin_ids:
+            counters["refused_origin_ids"] = list(refused_origin_ids)
+        counters["refused_quality"] = refused_quality
+        if refused_quality_ids:
+            counters["refused_quality_ids"] = list(refused_quality_ids)
     return new_n, upd_n
 
 
@@ -2184,9 +2630,22 @@ async def federation_worker_loop(backend: FederationPersistence) -> None:
 
     from mnemos.core.config import get_settings
     from mnemos.domain.anti_entropy import AntiEntropyError, run_anti_entropy
+    from mnemos.domain.federation_peer_state import SleepingPeerBackoff, consecutive_unreachable_count
 
     logger.info("federation worker started")
     last_pass: dict[str, float] = {}
+    # Sleeping peers (docs/federation-sleeping-peers.md): the backoff gate.
+    # Keyed by peer id, holding the streak of consecutive unanswered probes.
+    # It is in-process state on purpose — the durable half is the peer's
+    # ``last_unreachable_at`` sample, which the repository stores and which
+    # survives a restart, so a node that comes back up does not immediately
+    # re-probe every host that was asleep when it went down.
+    unreachable_streak: dict[str, int] = {}
+    # The cap is read once when the loop starts (the same way the
+    # anti-entropy interval is): an operator restarts the node to change it,
+    # and a per-tick read would let a settings reload move the gate under a
+    # streak that was computed against the old cap.
+    backoff = SleepingPeerBackoff(cap_secs=_backoff_cap_secs())
     while True:
         try:
             await asyncio.sleep(60)  # check every minute
@@ -2201,14 +2660,43 @@ async def federation_worker_loop(backend: FederationPersistence) -> None:
                 # let 10 long-interval transient-failing peers starve
                 # short-interval healthy peers every 60s tick.
                 due = await backend.federation.list_due_peers(tx)
+                reachability = {row["name"]: row for row in await backend.federation.list_peer_reachability(tx)}
             interval = int(getattr(get_settings().federation, "anti_entropy_interval_secs", 0) or 0)
             now = time.monotonic()
             for p in due:
+                # Bounded backoff for a peer that is not answering. While the
+                # delay has not elapsed the peer is skipped WITHOUT a probe —
+                # a sleeping host is contacted rarely, never in a tight loop.
+                # The gate never shortens a healthy peer's cadence: the delay
+                # is floored at the peer's own sync_interval_secs.
+                sample = reachability.get(p["name"]) or {}
+                # Use the in-process streak when available, but fall back to the
+                # durable reachability sample so a process restart does not
+                # immediately re-probe a sleeping peer.
+                streak = max(
+                    unreachable_streak.get(p["id"], 0),
+                    consecutive_unreachable_count(sample),
+                )
+                if streak:
+                    remaining = backoff.seconds_until_next_probe(
+                        consecutive_unreachable=streak,
+                        last_unreachable_at=sample.get("last_unreachable_at"),
+                        sync_interval_secs=int(sample.get("sync_interval_secs") or p.get("sync_interval_secs") or 300),
+                    )
+                    if remaining > 0:
+                        continue
                 try:
-                    await sync_peer(backend, p["id"])
+                    await sync_peer(backend, p["id"], raise_on_unreachable=True)
+                except FederationPeerUnreachable:
+                    # Already recorded and logged at INFO by the sync body.
+                    # Counting the streak here is all the worker adds.
+                    unreachable_streak[p["id"]] = streak + 1
+                    continue
                 except Exception:
                     logger.exception("federation: sync failed for peer %s", p["name"])
+                    unreachable_streak.pop(p["id"], None)
                     continue
+                unreachable_streak.pop(p["id"], None)
                 if interval <= 0:
                     continue
                 if now - last_pass.get(p["name"], 0.0) < interval:

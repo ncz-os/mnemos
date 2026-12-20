@@ -94,6 +94,7 @@ _KNOWN_INDIRECT_REFERENCES: set[tuple[str, str]] = {
     ("FederationPeerCreateRequest", "enabled"),
     ("FederationPeerCreateRequest", "sync_interval_secs"),
     ("FederationPeerCreateRequest", "compat_mode"),
+    ("FederationPeerCreateRequest", "power_managed"),
     # FederationPeerUpdateRequest is round-tripped via model_dump.
     ("FederationPeerUpdateRequest", "base_url"),
     ("FederationPeerUpdateRequest", "auth_token"),
@@ -102,6 +103,7 @@ _KNOWN_INDIRECT_REFERENCES: set[tuple[str, str]] = {
     ("FederationPeerUpdateRequest", "enabled"),
     ("FederationPeerUpdateRequest", "sync_interval_secs"),
     ("FederationPeerUpdateRequest", "compat_mode"),
+    ("FederationPeerUpdateRequest", "power_managed"),
     # OAuthProvider* fields handled via the same pattern.
     ("OAuthProviderCreateRequest", "name"),
     ("OAuthProviderCreateRequest", "display_name"),

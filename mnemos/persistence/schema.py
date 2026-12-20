@@ -13,11 +13,15 @@ import logging
 import os
 import re
 from collections.abc import Mapping
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from mnemos.core.config import db2_vector_indexing_override, embedding_dim_env
+from mnemos.db_migrations import postgres_bootstrap_paths
+from mnemos.persistence import _epimone_path  # noqa: F401
 from mnemos.persistence.vector_tuning import hnsw_index_options_fragment
+from epimone.migrate import split_migration_sql  # noqa: E402
 
 _LOG = logging.getLogger(__name__)
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -49,72 +53,6 @@ _POSTGRES_SCHEMA_LOCK_KEY: int = (
     int.from_bytes(hashlib.sha256(b"mnemos_schema_migration").digest()[:8], "big", signed=False) & 0x7FFFFFFFFFFFFFFF
 )
 
-_POSTGRES_LEGACY_MIGRATIONS: tuple[Path, ...] = (
-    _DB_DIR / "migrations.sql",
-    _DB_DIR / "migrations_v1_multiuser.sql",
-    _DB_DIR / "migrations_v2_versioning.sql",
-    _DB_DIR / "migrations_v2_sessions.sql",
-    _DB_DIR / "migrations_model_registry.sql",
-    _DB_DIR / "migrations_v3_dag.sql",
-    _DB_DIR / "migrations_v3_graeae_unified.sql",
-    _DB_DIR / "migrations_v3_webhooks.sql",
-    _DB_DIR / "migrations_v3_oauth.sql",
-    _DB_DIR / "migrations_v3_federation.sql",
-    _DB_DIR / "migrations_v3_ownership.sql",
-    _DB_DIR / "migrations_v3_1_compression.sql",
-    _DB_DIR / "migrations_v3_1_versioning_fix.sql",
-    _DB_DIR / "migrations_v3_1_2_kg_tenancy.sql",
-    _DB_DIR / "migrations_v3_1_2_audit_log_columns.sql",
-    _DB_DIR / "migrations_v3_2_user_namespace.sql",
-    _DB_DIR / "migrations_v3_2_entities_namespace.sql",
-    _DB_DIR / "migrations_v3_2_2_version_snapshot_new_values.sql",
-    _DB_DIR / "migrations_v3_3_morpheus.sql",
-    _DB_DIR / "migrations_v3_3_morpheus_namespace.sql",
-    _DB_DIR / "migrations_v3_3_recall_tracking.sql",
-    _DB_DIR / "migrations_charon_trigger_guard.sql",
-    _DB_DIR / "migrations_v3_4_federation_compat.sql",
-    _DB_DIR / "migrations_v3_5_trigger_same_memory_parent.sql",
-    _DB_DIR / "migrations_v3_5_rls_group_select_unix_bits.sql",
-    _DB_DIR / "migrations_v3_5_webhook_retry_terminal_state.sql",
-    _DB_DIR / "migrations_v3_5_webhook_attempt_lease.sql",
-    _DB_DIR / "migrations_v3_5_webhook_writer_revision.sql",
-    _DB_DIR / "migrations_v3_5_webhook_status_updated_at.sql",
-    _DB_DIR / "migrations_v3_5_webhook_superseded_marker.sql",
-    _DB_DIR / "migrations_v3_5_webhook_attempt_unique.sql",
-    _DB_DIR / "migrations_v3_5_webhook_succeeded_unique.sql",
-    _DB_DIR / "migrations_v3_5_webhook_succeeded_terminal_trigger.sql",
-    _DB_DIR / "migrations_v3_5_entities_namespace_unique.sql",
-    _DB_DIR / "migrations_v3_5_state_journal_namespace.sql",
-    _DB_DIR / "migrations_v3_5_session_compression_ratio_drop.sql",
-    _DB_DIR / "migrations_v3_5_session_compression_legacy_drop.sql",
-    _DB_DIR / "migrations_v3_5_sessions_consultations_namespace.sql",
-    _DB_DIR / "migrations_v4_2_users_username.sql",
-    _DB_DIR / "migrations_v4_2_compression_candidates_nullable_tokens.sql",
-    _DB_DIR / "migrations_v4_2_state_value_text.sql",
-    _DB_DIR / "migrations_v4_2_document_import_chunk_idempotency.sql",
-    _DB_DIR / "migrations_v4_2_deletion_requests.sql",
-    _DB_DIR / "migrations_v4_2_deletion_requests_blank_namespace_cleanup.sql",
-    _DB_DIR / "migrations_v4_2_deletion_requests_soft_delete_columns.sql",
-    _DB_DIR / "migrations_v4_2_deletion_requests_sweep_verifying.sql",
-    _DB_DIR / "migrations_v4_2_compression_dag.sql",
-    _DB_DIR / "migrations_v4_2_morpheus_consolidate.sql",
-    _DB_DIR / "migrations_v4_2_morpheus_extract.sql",
-    _DB_DIR / "migrations_v4_2_persephone.sql",
-    _DB_DIR / "migrations_v4_2_pantheon_routing_audit.sql",
-    _DB_DIR / "migrations_v5_0_consolidated_at.sql",
-    _DB_DIR / "migrations_v5_0_morpheus_extract_run_memories.sql",
-    _DB_DIR / "migrations_v5_0_2_artemis_dedup.sql",
-    _DB_DIR / "migrations_v5_0_3_timestamp_tz_upgrade.sql",
-    _DB_DIR / "migrations_v5_1_0_deletion_log.sql",
-    _DB_DIR / "migrations_v5_2_0_nats_outbox_idempotency.sql",
-    _DB_DIR / "migrations_v5_2_2_fts_gin_index.sql",
-    _DB_DIR / "migrations_v5_3_3_deletion_log_export_index.sql",
-    _DB_DIR / "migrations_v5_3_4_mcp_audit_log.sql",
-    _DB_DIR / "migrations_v5_3_5_model_registry_capabilities_gin.sql",
-    _POSTGRES_OAUTH_MIGRATION,
-    _DB_DIR / "migrations_v5_4_1_morpheus_extract_failures.sql",
-)
-
 _POSTGRES_NUMBERED_DIR = _DB_DIR / "migrations"
 _ORACLE_MIGRATIONS_DIR = _DB_DIR / "migrations_oracle"
 _DB2_MIGRATIONS_DIR = _DB_DIR / "migrations_db2"
@@ -138,6 +76,28 @@ _DB2_BENIGN_STATES = {"42710", "42P07", "42701", "42711", "01550"}
 _DB2_VECTOR_INDEX_BENIGN_CODES = {"42601", "56098", "SQL0104N", "SQL0270N"}
 
 
+def _is_db2_deadlock_or_timeout(exc: Exception) -> bool:
+    """Return True when the exception is a Db2 SQL0911N (deadlock/timeout).
+
+    Db2 raises SQL0911N with SQLSTATE 40001 on deadlock or lock timeout.
+    This is NOT benign for a single statement (it means the transaction
+    was rolled back server-side), but the whole migration file can be
+    retried safely from statement 1 after a rollback.
+
+    Check structured attributes first (sqlstate/pgcode), then fall back to
+    string matching only for SQL0911N (the Db2 error code, which is specific
+    enough to avoid false positives).
+    """
+    # Check structured SQLSTATE attribute first
+    state = getattr(exc, "sqlstate", "") or getattr(exc, "pgcode", "")
+    if state == "40001":
+        return True
+    # Fall back to string matching for SQL0911N only (not bare '40001' which
+    # could appear in other contexts)
+    text = str(exc)
+    return "SQL0911N" in text
+
+
 def resolve_embedding_dim(settings: Any | None = None) -> int:
     """Resolve the embedding dimension used for schema DDL."""
     try:
@@ -150,6 +110,34 @@ def resolve_embedding_dim(settings: Any | None = None) -> int:
         return int(raw)
     except (TypeError, ValueError):
         return embedding_dim_env()
+
+
+class EmbeddingDimMismatch(RuntimeError):
+    """A live embedding column width disagrees with the configured width.
+
+    Subclass of :class:`RuntimeError` so every existing ``except
+    RuntimeError`` caller keeps working. The structured fields the review
+    asked for — ``configured_dim``, ``column_dim``, ``engine`` and
+    ``code='embedding_dim_mismatch'`` — are real attributes on the instance,
+    not only fragments of the message. The message itself never carries a
+    DSN, a password or a host: it names only the engine, the two widths and
+    the configuration variable.
+    """
+
+    code = "embedding_dim_mismatch"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        configured_dim: int | None,
+        column_dim: int | None,
+        engine: str,
+    ) -> None:
+        super().__init__(message)
+        self.configured_dim = configured_dim
+        self.column_dim = column_dim
+        self.engine = engine
 
 
 def embedding_dimension_mismatch(
@@ -175,6 +163,11 @@ def embedding_dimension_mismatch(
     An unknown config (``None``) still yields a message: the column is then
     sized by something other than the running configuration, which is exactly
     the silent drift the check exists to catch.
+
+    The structured companion :func:`embedding_dimension_mismatch_attributes`
+    carries the same finding as machine-readable fields for callers that log
+    or route the error (``configured_dim``, ``column_dim``, ``engine``,
+    ``code='embedding_dim_mismatch'``).
     """
     width = _column_embed_dim(column)
     if width is None:
@@ -195,23 +188,175 @@ def embedding_dimension_mismatch(
     )
 
 
-_COLUMN_EMBED_DIM_RE = re.compile(r"(\d+)")
+def embedding_dimension_mismatch_attributes(
+    configured: int | None,
+    column: Any,
+    *,
+    engine: str,
+) -> dict[str, Any]:
+    """The structured attributes that accompany a dimension-mismatch finding.
+
+    The mismatch message alone is human-facing; these fields let every
+    consumer (structured logging, error routing, the startup report) read the
+    same three numbers the message carries: the configured dimension, the
+    live column dimension, and the engine the read came from. The ``code``
+    field is the stable identifier ``'embedding_dim_mismatch'``.
+    """
+    return {
+        "configured_dim": configured,
+        "column_dim": _column_embed_dim(column),
+        "engine": engine,
+        "code": "embedding_dim_mismatch",
+    }
+
+
+#: The inclusive width range a live embedding column may report. Stated once
+#: here and enforced by :func:`validate_embedding_width` for EVERY reader
+#: (SQLite, Postgres, MySQL, MariaDB, Oracle and Db2): a catalog value below
+#: 1 or above the largest vector width the engines accept (Oracle's 16000
+#: floats per vector, the ceiling the engines we ship share) is not a width
+#: this product can serve, so the readers report it as unreadable instead of
+#: passing it through as a live dimension.
+EMBEDDING_WIDTH_MIN = 1
+EMBEDDING_WIDTH_MAX = 16000
+
+#: Stable reason codes for every unreadable-width outcome. Each reader logs
+#: exactly one WARNING carrying ``embedding_dim_unreadable:<reason>`` when it
+#: cannot report a width, so a silently-skipped startup check leaves a trace
+#: in the log instead of passing with zero lines.
+EMBEDDING_DIM_UNREADABLE_REASONS = (
+    "no_table",
+    "no_column",
+    "not_vector",
+    "flexible_dimension",
+    "ambiguous",
+    "out_of_range",
+    "probe_error",
+    "unreadable",
+)
+
+
+def _log_unreadable_embedding_dim(engine: str, reason: str) -> None:
+    """Log one bounded WARNING for an unreadable embedding width.
+
+    ``reason`` is one of :data:`EMBEDDING_DIM_UNREADABLE_REASONS`; the logged
+    line carries the stable code ``embedding_dim_unreadable:<reason>`` so a
+    reader can grep for the exact outcome. Callers log at most once per
+    probe: the readers return ``None`` immediately after this call.
+    """
+    _LOG.warning(
+        "%s embedding column width unreadable: embedding_dim_unreadable:%s",
+        engine,
+        reason,
+    )
+
+
+#: The digit-run cap for a width read out of a type string or a DDL argument.
+#: ``int()`` on a multi-thousand-digit string is refused by CPython's
+#: int-string conversion limit (and is quadratic anyway), so the digit run is
+#: capped here and anything longer is refused as out of range instead of
+#: raising ``ValueError`` from ``int()``.
+_WIDTH_DIGIT_CAP = 6
+
+
+def _width_from_digits(digits: str) -> int | None:
+    """``int`` an ASCII digit run, refusing an overlong one instead of raising.
+
+    A digit run longer than :data:`_WIDTH_DIGIT_CAP` (six digits, so up to
+    999999 — far above the shared width ceiling of 16000) is refused as
+    ``None``; shorter runs convert normally. ``int()`` never sees an
+    overlong string, so the reader never raises the int-string-limit
+    ``ValueError`` on a malformed DDL.
+
+    The run must be ASCII ``0-9`` ONLY: ``str.isdigit`` also accepts Unicode
+    ``No`` category digits (superscripts like ``²``, Arabic-Indic ``١٠٢٤``)
+    that ``int()`` then rejects with a ``ValueError``. An ASCII-only check
+    (the caller matches ``[0-9]{1,6}`` or this helper re-checks) refuses
+    those as typed outcomes instead of raising.
+    """
+    if not digits or not digits.isascii() or not digits.isdigit():
+        return None
+    if len(digits) > _WIDTH_DIGIT_CAP:
+        return None
+    return int(digits)
+
+
+def _vector_type_width(text: str) -> int | None:
+    """The fixed width of one vector type string, or ``None``.
+
+    Accepts exactly the shapes the engines we ship report for a vector
+    column: ``vector(N)``, ``VECTOR(N)``, ``VECTOR(N, <element type>)``, the
+    vec0-style ``float[N]`` / ``halfvec[N]`` / ``sparsevec[N]`` forms, and a
+    bare ``VECTOR`` / ``vector`` with no width at all. Postgres'
+    ``format_type`` schema-qualifies the type it reports, so an optional
+    ``identifier.`` prefix (``public.vector(33)``) is accepted before the
+    type name. Everything else (``varchar(255)``, ``decimal(10,2)``,
+    ``bit(8)``, ``tinyint(1)``, an enum, a non-vector string that merely
+    contains digits) carries no vector width and reads as ``None``. A digit
+    run above :data:`_WIDTH_DIGIT_CAP` reads as ``None`` (out of range)
+    instead of raising.
+
+    A flexible declaration (``VECTOR(*)``, ``VECTOR(*, FLOAT32)``,
+    ``VECTOR(*, *)``) also reads as ``None`` here: this helper answers
+    "fixed width or nothing", and the Oracle DDL reader labels the flexible
+    shapes ``flexible_dimension`` separately.
+    """
+    stripped = text.strip()
+    match = re.match(r"^(?:vector|halfvec|sparsevec|float)\s*\[\s*(\d+)\s*\]$", stripped, re.IGNORECASE)
+    if match is None:
+        # ``format_type`` schema-qualifies the type it reports (``public.vector(33)``),
+        # so an optional ``identifier.`` prefix is accepted before the type name.
+        match = re.match(
+            r"^(?:[A-Za-z_][A-Za-z0-9_$]*\.)?vector\s*\(\s*(\d+)\s*(?:,\s*[^,()]+)?\s*\)$",
+            stripped,
+            re.IGNORECASE,
+        )
+    if match is None:
+        return None
+    return _width_from_digits(match.group(1))
+
+
+def validate_embedding_width(value: Any, engine: str) -> int | None:
+    """One shared validator for every reader's width, or ``None``.
+
+    Accepts an exact ``int`` only — ``type(value) is int``. Hostile inputs
+    are refused, never raised: ``bool`` (an int subclass but never a
+    width), ``float`` (even an integral one), ``Decimal`` (including
+    ``Decimal('Infinity')`` / ``Decimal('sNaN')``, whose conversions raise),
+    a digit-string, and any int subclass whose comparison or conversion
+    overrides misbehave all read as ``None`` with one WARNING carrying
+    ``embedding_dim_unreadable:out_of_range``. The accepted value must fall
+    inside ``[EMBEDDING_WIDTH_MIN, EMBEDDING_WIDTH_MAX]`` (see
+    :data:`EMBEDDING_WIDTH_MIN` / :data:`EMBEDDING_WIDTH_MAX`); anything
+    else returns ``None``.
+    """
+    if type(value) is not int:
+        _log_unreadable_embedding_dim(engine, "out_of_range")
+        return None
+    if not EMBEDDING_WIDTH_MIN <= value <= EMBEDDING_WIDTH_MAX:
+        _log_unreadable_embedding_dim(engine, "out_of_range")
+        return None
+    return value
 
 
 def _column_embed_dim(column: Any) -> int | None:
-    """Extract the integer width from a column width or a backend type string."""
+    """The fixed vector width of a column reading, or ``None``.
+
+    Only the vector type strings give a width: an ``int`` column reading is
+    accepted through :func:`validate_embedding_width` (exact int, in range),
+    and a type string is accepted only through :func:`_vector_type_width`
+    (``vector(1024)``, ``VECTOR(1024, FLOAT32)``, ``float[1024]`` and the
+    other vector shapes). Everything else — ``varchar(255)``,
+    ``decimal(10,2)``, ``bit(8)``, ``tinyint(1)`` — carries no vector width
+    and reads as ``None``; the old "first integer anywhere in the string"
+    scan read 255, 10, 8 and 1 out of those as if they were embedding
+    widths.
+    """
     if column is None or isinstance(column, bool):
         return None
     if isinstance(column, int):
-        return column if column > 0 else None
-    match = _COLUMN_EMBED_DIM_RE.search(str(column))
-    if match is None:
-        return None
-    try:
-        width = int(match.group(1))
-    except ValueError:  # pragma: no cover - the regex only admits digits
-        return None
-    return width if width > 0 else None
+        return validate_embedding_width(column, "column")
+    return _vector_type_width(str(column))
 
 
 def warn_embedding_dimension_mismatch(
@@ -228,11 +373,17 @@ def warn_embedding_dimension_mismatch(
 
 
 def postgres_migration_paths() -> list[Path]:
-    """Return the full Postgres runtime schema order."""
-    numbered = sorted(_POSTGRES_NUMBERED_DIR.glob("*.sql"))
-    paths = [path for path in _POSTGRES_LEGACY_MIGRATIONS if path.exists()]
+    """Return the full Postgres runtime schema order.
+
+    The legacy (non-numbered) entries of ``postgres_manifest.txt`` run first,
+    in manifest order; then every numbered migration under ``migrations/``
+    runs in filename order. The manifest also lists some numbered files for
+    the installer's required-file check, but that does not move them ahead
+    of the numbered sequence.
+    """
+    paths = [path for path in postgres_bootstrap_paths() if not path.name[:1].isdigit() and path.exists()]
     seen = {path.resolve() for path in paths}
-    for path in numbered:
+    for path in sorted(_POSTGRES_NUMBERED_DIR.glob("*.sql")):
         resolved = path.resolve()
         if resolved not in seen:
             paths.append(path)
@@ -276,44 +427,15 @@ def render_migration_sql(path: Path, *, backend: str, embedding_dim: int) -> str
 
 
 def split_postgres_statements(sql: str) -> list[str]:
-    return _split_semicolon_statements(sql)
+    return split_migration_sql(sql, backend="postgres")
 
 
 def split_oracle_statements(sql: str) -> list[str]:
-    statements: list[str] = []
-    buffer: list[str] = []
-    in_plsql = False
-    for raw in sql.splitlines():
-        line = raw.rstrip()
-        stripped = line.strip()
-        upper = stripped.upper()
-        if upper.startswith(("WHENEVER ", "PROMPT ", "REM ", "SET DEFINE ")):
-            continue
-        if upper.startswith(("DECLARE", "BEGIN", "CREATE OR REPLACE TRIGGER", "CREATE OR REPLACE FUNCTION")):
-            in_plsql = True
-        if stripped == "/" and in_plsql:
-            block = "\n".join(buffer).strip()
-            if block and _has_executable_sql(block):
-                statements.append(block)
-            buffer = []
-            in_plsql = False
-            continue
-        buffer.append(line)
-        if stripped.endswith(";") and not in_plsql:
-            statement = _strip_trailing_semicolon("\n".join(buffer).strip())
-            if statement and _has_executable_sql(statement):
-                statements.append(statement)
-            buffer = []
-    tail = "\n".join(buffer).strip()
-    if tail and _has_executable_sql(tail):
-        statements.append(_strip_trailing_semicolon(tail))
-    return statements
+    return split_migration_sql(sql, backend="oracle")
 
 
 def split_db2_statements(sql: str) -> list[str]:
-    if _uses_db2_at_terminator(sql):
-        return _split_db2_at_statements(sql)
-    return _split_semicolon_statements(sql)
+    return split_migration_sql(sql, backend="db2")
 
 
 async def _pg_advisory_session_lock(conn: Any, key: int) -> None:
@@ -520,38 +642,123 @@ async def ensure_oracle_schema(pool: Any, settings: Any | None = None) -> None:
 
 
 async def ensure_db2_schema(pool: Any, settings: Any | None = None) -> None:
-    """Apply every Db2 migration through the configured Db2 pool."""
+    """Apply every Db2 migration through the configured Db2 pool.
+
+    On SQL0911N (deadlock or lock timeout, SQLSTATE 40001) the whole
+    migration file is rolled back server-side and must be replayed from
+    statement 1. Retry up to 3 times with a short backoff. If the file
+    still fails after retries, raise RuntimeError.
+
+    Each retry attempt acquires a fresh connection from the pool to ensure
+    a clean session state. The connection may be left in an unusable state
+    after a deadlock, so reusing it could cause subsequent attempts to fail
+    immediately.
+    """
     embedding_dim = resolve_embedding_dim(settings)
+    for path in db2_migration_paths():
+        await _run_db2_migration_with_retry(pool, path, embedding_dim)
+    # M8: same catalog check as Oracle (Db2 reports the width through
+    # SYSCAT.COLUMNS.TYPENAME as ``VECTOR(768, FLOAT32)``).
+    # Acquire a fresh connection for the final check.
     async with pool.acquire() as conn:
-        for path in db2_migration_paths():
-            sql = render_migration_sql(path, backend="db2", embedding_dim=embedding_dim)
-            for statement in split_db2_statements(sql):
-                cursor = conn.cursor()
-                try:
-                    await _execute_cursor_statement(cursor, statement, path, "db2")
-                finally:
-                    await _maybe_await(cursor.close)
-            await _commit_if_available(conn)
-        # M8: same catalog check as Oracle (Db2 reports the width through
-        # SYSCAT.COLUMNS.TYPENAME as ``VECTOR(768, FLOAT32)``).
         await check_db2_embedding_dim(conn, embedding_dim)
 
 
-#: Oracle reports a ``VECTOR(768, FLOAT32)`` column through
-#: ``ALL_TAB_COLUMNS.DATA_TYPE``. The width is the first integer in the type
-#: name, so ``_column_embed_dim`` reads it directly.
+async def _run_db2_migration_with_retry(
+    pool: Any,
+    path: Path,
+    embedding_dim: int,
+    max_retries: int = 3,
+) -> None:
+    """Run one Db2 migration file, retrying up to max_retries on deadlock.
+
+    On SQL0911N (deadlock/timeout), the Db2 server has ALREADY rolled back the
+    transaction. The connection may be in an unusable state, so we must:
+    1. Acquire a fresh connection from the pool for each attempt
+    2. Retry the entire migration file from statement 1
+    3. If retries exhausted, raise RuntimeError
+
+    Non-deadlock exceptions (syntax errors, etc.) are not retryable and
+    raise immediately. We catch Exception (not just RuntimeError) to ensure
+    database-specific exceptions from drivers are properly evaluated by the
+    deadlock detector.
+    """
+    sql = render_migration_sql(path, backend="db2", embedding_dim=embedding_dim)
+    statements = split_db2_statements(sql)
+
+    for attempt in range(max_retries + 1):
+        # Acquire a fresh connection for each attempt to ensure clean state.
+        # After a deadlock, the connection may be unusable or require a reset.
+        async with pool.acquire() as conn:
+            try:
+                for statement in statements:
+                    cursor = conn.cursor()
+                    try:
+                        await _execute_cursor_statement(cursor, statement, path, "db2")
+                    finally:
+                        await _maybe_await(cursor.close)
+                await _commit_if_available(conn)
+                return  # success
+            except Exception as exc:
+                # Check if this is a deadlock/timeout error and we can retry.
+                # The check must be specific: use structured attributes first,
+                # string matching only as a last resort.
+                if attempt < max_retries and _is_db2_deadlock_or_timeout(exc):
+                    _LOG.warning(
+                        "Db2 migration %s hit deadlock/timeout (attempt %d/%d); retrying from statement 1.",
+                        path.name,
+                        attempt + 1,
+                        max_retries + 1,
+                    )
+                    # Attempt to rollback the failed transaction. This is safe even
+                    # if the server already rolled back (SQL0911N). We wrap it in
+                    # try/except to ensure a secondary error from rollback does not
+                    # mask the original deadlock or prevent the retry loop from continuing.
+                    try:
+                        await _rollback_if_available(conn)
+                    except Exception:
+                        # Rollback failed, but we still want to retry. The fresh
+                        # connection in the next attempt will have a clean state.
+                        _LOG.debug(
+                            "Rollback after deadlock failed (attempt %d); continuing with retry.",
+                            attempt + 1,
+                            exc_info=True,
+                        )
+                else:
+                    # Not a deadlock or out of retries: raise immediately
+                    raise
+        # Short backoff before retry (only reached if we didn't raise)
+        await asyncio.sleep(0.1 * (attempt + 1))
+
+    # Should never reach here, but if we do, raise
+    raise RuntimeError(
+        f"Db2 schema migration {path.name} failed after {max_retries + 1} attempts due to deadlock/timeout."
+    )
+
+
+#: Oracle 23ai reports ``ALL_TAB_COLUMNS.DATA_TYPE`` as the bare string
+#: ``VECTOR`` with no width. ``DBMS_METADATA.GET_DDL`` returns the current
+#: owner's DDL and requires no privileges beyond access to that owner's own
+#: objects. The query calls the metadata function once per owned table row;
+#: Python collects the rows and parses the EMBEDDING declaration without
+#: wrapping the raw DDL in XML nodes. The alias is ``t``: ``TABLE`` is a
+#: reserved word in Oracle SQL and cannot be used as an alias (the live
+#: probe failed with ORA-00936 while it was).
 _ORACLE_EMBEDDING_DIM_SQL = """
-SELECT DATA_TYPE
-  FROM ALL_TAB_COLUMNS
- WHERE UPPER(TABLE_NAME) = 'MEMORIES'
-   AND UPPER(COLUMN_NAME) = 'EMBEDDING'
+SELECT DBMS_METADATA.GET_DDL('TABLE', t.table_name) AS ddl
+  FROM all_tables t
+ WHERE t.owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
+   AND t.table_name = 'MEMORIES'
 """
 
-#: Db2 exposes the same column type through ``SYSCAT.COLUMNS.TYPENAME``.
+#: Db2 exposes the vector width through ``SYSCAT.COLUMNS.LENGTH`` when
+#: ``TYPENAME`` is ``'VECTOR'``. Restrict the catalog read to the current
+#: schema so a same-named table in another schema cannot be selected.
 _DB2_EMBEDDING_DIM_SQL = """
-SELECT TYPENAME
+SELECT TYPENAME, LENGTH
   FROM SYSCAT.COLUMNS
- WHERE TABNAME = 'MEMORIES'
+ WHERE TABSCHEMA = CURRENT SCHEMA
+   AND TABNAME = 'MEMORIES'
    AND COLNAME = 'EMBEDDING'
 """
 
@@ -564,25 +771,120 @@ async def check_oracle_embedding_dim(conn: Any, embedding_dim: int) -> None:
     changed ``MNEMOS_EMBEDDING_DIM`` would otherwise run searches and writes
     against a column the embedder cannot fill. An unreadable catalog (no
     privilege, table not yet visible) is treated as "unknown" — a failed probe
-    is not evidence of a mismatch.
+    is not evidence of a mismatch, and refusing startup on an unreadable
+    catalog would take a healthy node down for a permissions quirk.
+
+    Every unreadable-width outcome (no table, no column, non-vector column,
+    flexible ``VECTOR(*, ...)``, ambiguous match, out-of-range width, probe
+    error) logs exactly one WARNING carrying the stable reason code
+    ``embedding_dim_unreadable:<reason>`` — the fail-open-with-warning policy
+    stays, but it is no longer silent. The mismatch RuntimeError carries the
+    structured attributes ``configured_dim``, ``column_dim``, ``engine`` and
+    ``code='embedding_dim_mismatch'`` besides the message.
     """
-    await _check_catalog_embedding_dim(
-        conn,
-        _ORACLE_EMBEDDING_DIM_SQL,
-        embedding_dim,
-        label="memories.embedding",
-        backend="Oracle",
+    width = await read_oracle_embedding_column_dim(conn)
+    if width is None:
+        return
+    if not warn_embedding_dimension_mismatch(embedding_dim, width, label="memories.embedding"):
+        return
+    error = embedding_dim_mismatch_error(embedding_dim, width, engine="oracle")
+    if error is not None:
+        raise error
+    raise EmbeddingDimMismatch(
+        _mismatch_message("Oracle", embedding_dim, width),
+        configured_dim=embedding_dim,
+        column_dim=width,
+        engine="oracle",
     )
 
 
 async def check_db2_embedding_dim(conn: Any, embedding_dim: int) -> None:
-    """M8: Db2 counterpart of :func:`check_oracle_embedding_dim`."""
-    await _check_catalog_embedding_dim(
-        conn,
-        _DB2_EMBEDDING_DIM_SQL,
-        embedding_dim,
-        label="memories.embedding",
-        backend="Db2",
+    """M8: Db2 counterpart of :func:`check_oracle_embedding_dim`.
+
+    Same contract: an unreadable width logs one WARNING with a reason code
+    and never raises; a width that disagrees with the configuration raises a
+    RuntimeError carrying the structured mismatch attributes.
+    """
+    width = await read_db2_embedding_column_dim(conn)
+    if width is None:
+        return
+    if not warn_embedding_dimension_mismatch(embedding_dim, width, label="memories.embedding"):
+        return
+    error = embedding_dim_mismatch_error(embedding_dim, width, engine="db2")
+    if error is not None:
+        raise error
+    raise EmbeddingDimMismatch(
+        _mismatch_message("Db2", embedding_dim, width),
+        configured_dim=embedding_dim,
+        column_dim=width,
+        engine="db2",
+    )
+
+
+def _mismatch_message(engine: str, embedding_dim: int, width: int) -> str:
+    """The mismatch RuntimeError message, with its structured attributes.
+
+    ``width`` is the already-validated live column width (an exact int from
+    the reader), so the structured fields are computed directly from it — no
+    re-parse through :func:`_column_embed_dim`, which would run a regex over
+    ``str(width)`` and merely return the same number. The attributes
+    (``configured_dim``, ``column_dim``, ``engine``,
+    ``code='embedding_dim_mismatch'``) are rendered into the message so the
+    structured finding survives every consumer that only sees the message
+    text (the startup log, a crash report), while
+    :func:`embedding_dimension_mismatch_attributes` remains the machine-readable
+    form for callers that hold a raw column object and log the error
+    themselves.
+    """
+    attributes = {
+        "configured_dim": embedding_dim,
+        "column_dim": width,
+        "engine": engine,
+        "code": "embedding_dim_mismatch",
+    }
+    return (
+        f"{engine} memories.embedding is {width}-dimensional but "
+        f"MNEMOS_EMBEDDING_DIM={int(embedding_dim)}; refusing to start against an "
+        "embedding column whose width disagrees with the configured embedder. "
+        "Re-embed (or retype) the column before changing dims. "
+        f"[{attributes['code']}: configured_dim={attributes['configured_dim']}, "
+        f"column_dim={attributes['column_dim']}, engine={attributes['engine']}]"
+    )
+
+
+def embedding_dim_mismatch_error(
+    configured: int | None,
+    column: Any,
+    *,
+    engine: str,
+    label: str = "memories.embedding",
+) -> EmbeddingDimMismatch | None:
+    """Build the shared :class:`EmbeddingDimMismatch`, or ``None``.
+
+    One constructor for EVERY engine's startup dimension check: SQLite,
+    Postgres, MySQL, MariaDB, Oracle and Db2 all raise through it, so the
+    exception type and its four structured attributes (``configured_dim``,
+    ``column_dim``, ``engine``, ``code='embedding_dim_mismatch'``) are
+    identical across engines. ``column`` is whatever the engine could read
+    (an ``int`` width or a backend type string); when no width can be
+    determined there is nothing to compare and ``None`` is returned — a
+    failed probe is not evidence of a mismatch.
+
+    The message is built by :func:`embedding_dimension_mismatch` and names
+    only the engine, the two widths and the configuration variable: it never
+    carries a DSN, a password or a host.
+    """
+    width = _column_embed_dim(column)
+    if width is None:
+        return None
+    message = embedding_dimension_mismatch(configured, column, label)
+    if message is None:
+        return None
+    return EmbeddingDimMismatch(
+        message,
+        configured_dim=configured,
+        column_dim=width,
+        engine=engine,
     )
 
 
@@ -612,11 +914,610 @@ SELECT COLUMN_TYPE
 #: row is the catalog entry that holds it.
 _SQLITE_EMBEDDING_DIM_SQL = "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?"
 
-#: The vec0 ``float[N]`` declaration — a more specific shape than the
-#: generic width scan, because a vec0 DDL also carries numbers that are
-#: NOT the width (rowids, metric ids) that a generic scan could pick up
-#: instead.
-_VEC0_FLOAT_DIM_RE = re.compile(r"float\[(\d+)\]", re.IGNORECASE)
+#: The vec0 column-declaration pattern. A vec0 DDL has the shape
+#: ``CREATE VIRTUAL TABLE name USING vec0(column TEXT PRIMARY KEY, embedding
+#: float[N] ...[, other decls])``; the width lives in the **declared
+#: embedding column**, never in an arbitrary ``float[...]`` token. Matching
+#: the column declaration exactly means a decoy ``float[512]`` inside a
+#: comment, a ``distance_metric`` argument or an unrelated column is not read
+#: as the width. The element type is one of the vec0 vector types
+#: (``float`` / ``halfvec`` / ``sparsevec``) followed by ``[N]``.
+_VEC0_EMBEDDING_COLUMN_RE = re.compile(
+    r"(?:^|,|\()\s*\"?[A-Za-z_][A-Za-z0-9_]*\"?\s+(?:float|halfvec|sparsevec)\s*\[\s*(\d+)\s*\]",
+    re.IGNORECASE,
+)
+
+#: The ``embedding`` column declaration inside a vec0 DDL specifically.
+_VEC0_DECLARED_EMBEDDING_RE = re.compile(
+    r"(?:^|,|\()\s*\"?embedding\"?\s+(?:float|halfvec|sparsevec)\s*\[\s*(\d+)\s*\]",
+    re.IGNORECASE,
+)
+
+
+#: One single-pass DDL tokenizer. It walks the DDL once and classifies every
+#: span as one of: plain code, a single-quoted string literal (with ``''``
+#: escapes), an Oracle alternative-quote literal (``q'[...]'`` and every
+#: ``q<delimiter>...<delimiter>`` form), a double-quoted identifier (with
+#: ``""`` escapes), a ``--`` line comment (ends at the next newline), or a
+#: ``/* */`` block comment (an unterminated one swallows the remainder).
+#: Comment stripping and top-level comma splitting BOTH consume this
+#: tokenization, so a comment marker inside a literal or a quoted identifier
+#: is inert and a comma inside a literal or a quoted identifier never splits
+#: a column entry.
+#:
+#: The implementation is linear: spans are collected as ``(kind, start,
+#: end)`` tuples over the input and joined with ``str.join`` at the end —
+#: no per-character Python string concatenation, and every structural region
+#: (code, literal, identifier, comment) is jumped with ``str.find`` /
+#: compiled-regex ``search`` calls instead of a character loop.
+_DDL_NORMAL = 0
+_DDL_STRING = 1
+_DDL_QUOTED = 2
+_DDL_LINE_COMMENT = 3
+_DDL_BLOCK_COMMENT = 4
+
+#: The characters that can start a token: ``q``/``Q``/``n``/``N`` may open an
+#: Oracle alternative-quote literal (``q'[...]'``), a quote opens a literal
+#: or a quoted identifier, ``--`` a line comment, ``/*`` a block comment.
+#: The tokenizer jumps normal regions with one ``search`` per region using
+#: this class, so the scan never walks the code text character by character.
+_DDL_SPECIAL_RE = re.compile(r"['\"\-/qQnN]")
+
+#: The fast-path probe for :func:`_strip_ddl_comments`: a ``--`` or ``/*``
+#: marker anywhere in the text. Real ``GET_DDL`` output carries no comments,
+#: so one compiled search over the whole text decides whether the slow
+#: tokenizing path is needed at all. A marker INSIDE a literal is still
+#: caught here (the probe is deliberately over-inclusive); the tokenizer then
+#: classifies it as inert and the text is rebuilt unchanged.
+_DDL_COMMENT_MARKER_RE = re.compile(r"--|/\*")
+
+#: The structural characters the column-list body scanner jumps between:
+#: only the parentheses that open and close the column list. One compiled
+#: ``finditer`` per NORMAL region replaces the per-character Python loop.
+_DDL_PAREN_RE = re.compile(r"[()]")
+
+#: The structural characters the column-list splitter jumps between: a comma
+#: (entry boundary at depth 0), an opening or closing parenthesis (depth
+#: change). One compiled ``finditer`` per NORMAL region replaces the
+#: per-character Python loop, so a comma-heavy or paren-heavy DDL costs one
+#: C-level scan per region instead of one Python iteration per character.
+_DDL_STRUCTURE_RE = re.compile(r"[(),]")
+
+#: The Oracle alternative-quote delimiter pairs. A bracket delimiter (``[``,
+#: ``{``, ``(``, ``<``) closes with its mirror; every other character closes
+#: with itself. ``q'X...X'`` and ``nq'X...X'`` are both recognized, upper or
+#: lower case (Oracle accepts ``Q`` and ``q``, and the national form ``N``).
+_Q_LIT_MIRROR = {"[": "]", "{": "}", "(": ")", "<": ">"}
+
+#: A word boundary is needed after the optional ``n``/``N``: ``inq'['`` is an
+#: identifier, not a national alternative-quote literal. The longest spelling
+#: must be tried first (``nq`` before ``n``), or the regex engine would stop
+#: at the single-character form and leave the ``q`` to the plain-literal
+#: path.
+_Q_LIT_START_RE = re.compile(r"(?:n[qQ]|[nN])?[qQ]'", re.IGNORECASE)
+
+
+def _q_literal_end(ddl: str, open_quote: int) -> int | None:
+    """The end index of an Oracle alternative-quote literal, or ``None``.
+
+    ``open_quote`` is the index of the ``'`` that opens the literal (the
+    ``q``/``nq`` prefix was already recognized by the caller). The delimiter
+    is the character right after the opening quote; a bracket delimiter
+    (``[``/``{``/``(``/``<``) closes with its mirror, every other character
+    closes with itself.
+
+    Oracle's alternative-quote literal has the shape ``q'<delim>text<close>'``
+    — the closing sequence is the closing delimiter IMMEDIATELY FOLLOWED BY a
+    single quote (verified against live Oracle 23ai: ``q'[a]b]'`` stores
+    ``a]b``, so the first ``]`` does not close the literal; only ``]'`` does).
+    The literal therefore ends at the first occurrence of
+    ``closing_delimiter + "'"``; the returned index is one past that trailing
+    quote. Comment markers, commas, parentheses and quotes INSIDE the literal
+    are inert — the scan is a single ``str.find`` jump per closing-delimiter
+    candidate, never a character loop. An unterminated literal (no
+    ``closing_delimiter + "'"`` before end of input) returns ``None`` so the
+    caller can fall back to plain-literal handling.
+    """
+    n = len(ddl)
+    if open_quote + 1 >= n:
+        return None
+    delimiter = ddl[open_quote + 1]
+    closing = _Q_LIT_MIRROR.get(delimiter, delimiter)
+    # The terminator is the closing delimiter followed by a single quote.
+    terminator = closing + "'"
+    search_from = open_quote + 2
+    while search_from < n:
+        found = ddl.find(terminator, search_from)
+        if found == -1:
+            return None
+        # One past the trailing quote of the terminator.
+        return found + len(terminator)
+    return None
+
+
+def _tokenize_ddl(ddl: str) -> list[tuple[int, int, int]]:
+    """Classify one DDL text into ``(kind, start, end)`` spans, linear time.
+
+    ``kind`` is one of :data:`_DDL_NORMAL`, :data:`_DDL_STRING`,
+    :data:`_DDL_QUOTED`, :data:`_DDL_LINE_COMMENT` or
+    :data:`_DDL_BLOCK_COMMENT`. Spans never overlap and cover the whole
+    input. The scan is one pass: normal (code) regions are jumped over with
+    one compiled-regex ``search`` per region (the regex finds the next quote,
+    comment marker or alternative-quote prefix), and literals / identifiers /
+    comments are walked with ``str.find`` jumps over their own boundaries.
+    The cost is proportional to the number of tokens plus one regex pass
+    over the code text — no per-character Python loop over the whole input.
+
+    Oracle alternative-quote literals (``q'[...]'``, ``q'{...}'``,
+    ``q'(...)'``, ``q'<...>'``, ``q'!...!'`` and every other
+    ``q<delimiter>...<delimiter>`` form, plus the ``nq`` national spelling,
+    upper or lower case) are classified as :data:`_DDL_STRING` spans: their
+    contents are inert for comment stripping and comma splitting, exactly
+    like a plain single-quoted literal.
+    """
+    spans: list[tuple[int, int, int]] = []
+    n = len(ddl)
+    i = 0
+    code_start = 0
+    while i < n:
+        # Jump to the next special character inside the normal region.
+        special = _DDL_SPECIAL_RE.search(ddl, i)
+        if special is None:
+            break
+        j = special.start()
+        ch = ddl[j]
+        if ch in ("q", "Q", "n", "N"):
+            # Maybe an Oracle alternative-quote literal: q'X...X', nq'X...X',
+            # Q'X...X', NQ'X...X'. The prefix must sit at a word boundary so
+            # an identifier ending in n (``inq'['``) is not misread.
+            qmatch = _Q_LIT_START_RE.match(ddl, j)
+            qend: int | None = None
+            if qmatch is not None:
+                # ``qmatch.end() - 1`` is the index of the opening ``'``;
+                # ``_q_literal_end`` reads the delimiter right after it.
+                qend = _q_literal_end(ddl, qmatch.end() - 1)
+            if qend is not None:
+                # A recognized alternative-quote literal: one STRING span
+                # from the q/nq prefix through the closing delimiter. The
+                # span starts at the q/nq prefix (j), not at the quote.
+                end = qend
+                kind = _DDL_STRING
+            else:
+                # Not an alternative-quote literal (or an unterminated one):
+                # the q/nq is ordinary code. Advance past it WITHOUT touching
+                # code_start, so the region before it is still flushed as one
+                # NORMAL span when the next real token or the end is reached.
+                i = j + 1
+                continue
+        elif ch == "'":
+            # Single-quoted literal: ``''`` is an escaped quote inside it.
+            end = j + 1
+            while end < n:
+                quote = ddl.find("'", end)
+                if quote == -1:
+                    end = n  # an unterminated literal swallows the remainder
+                    break
+                if quote + 1 < n and ddl[quote + 1] == "'":
+                    end = quote + 2
+                    continue
+                end = quote + 1
+                break
+            kind = _DDL_STRING
+        elif ch == '"':
+            # Double-quoted identifier: ``""`` is an escaped quote inside it.
+            end = j + 1
+            while end < n:
+                quote = ddl.find('"', end)
+                if quote == -1:
+                    end = n  # an unterminated identifier swallows the remainder
+                    break
+                if quote + 1 < n and ddl[quote + 1] == '"':
+                    end = quote + 2
+                    continue
+                end = quote + 1
+                break
+            kind = _DDL_QUOTED
+        elif ch == "-" and ddl.startswith("--", j):
+            end = ddl.find("\n", j)
+            if end == -1:
+                end = n  # an unterminated line comment ends at end of input
+            kind = _DDL_LINE_COMMENT
+        elif ch == "/" and ddl.startswith("/*", j):
+            found = ddl.find("*/", j + 2)
+            if found == -1:
+                # An unterminated block comment swallows the remainder.
+                end = n
+                kind = _DDL_BLOCK_COMMENT
+            else:
+                end = found + 2
+                kind = _DDL_BLOCK_COMMENT
+        else:  # pragma: no cover - the regex only matches the token starters
+            i = j + 1
+            continue
+        if code_start < j:
+            spans.append((_DDL_NORMAL, code_start, j))
+        spans.append((kind, j, end))
+        i = end
+        code_start = end
+        if kind == _DDL_BLOCK_COMMENT and end == n:
+            break
+    if code_start < n:
+        spans.append((_DDL_NORMAL, code_start, n))
+    return spans
+
+
+def _strip_ddl_comments(ddl: str) -> str:
+    """Remove ``--`` line and ``/* */`` block comments from Oracle DDL.
+
+    Comments can carry digits (``-- width 77``) or the word VECTOR that a
+    whole-text scan would read as a column declaration. A ``--`` comment
+    ends at the next newline; an unterminated one ends at end of input.
+    String literals and quoted identifiers are left in place, and a comment
+    marker INSIDE a literal or a quoted identifier is inert: the
+    tokenization (:func:`_tokenize_ddl`) classifies every span first, so
+    ``DEFAULT '--'`` and ``"A--B"`` keep their contents and never steer
+    the parse.
+
+    Fast path: real ``GET_DDL`` output carries no comments, and the common
+    case is decided by one compiled-regex search for a comment marker that
+    is NOT inside a literal or identifier. When the search finds nothing the
+    text is returned unchanged — no tokenization, no span rebuild.
+    """
+    if _DDL_COMMENT_MARKER_RE.search(ddl) is None:
+        return ddl
+    parts: list[str] = []
+    for kind, start, end in _tokenize_ddl(ddl):
+        if kind in (_DDL_LINE_COMMENT, _DDL_BLOCK_COMMENT):
+            # Both comment types are removed. A line comment's terminating
+            # newline is NOT part of the comment span (the tokenizer ends
+            # the span at the newline position), so the newline remains in
+            # the following NORMAL span and line structure is preserved
+            # without adding an extra character here.
+            continue
+        parts.append(ddl[start:end])
+    return "".join(parts)
+
+
+def _oracle_ddl_column_list_body(ddl: str, spans: list[tuple[int, int, int]] | None = None) -> str | None:
+    """The text inside the ``CREATE TABLE`` column-list parentheses, or None.
+
+    ``DBMS_METADATA.GET_DDL`` returns ``CREATE TABLE "OWNER"."NAME" (...)``
+    with storage clauses after the closing parenthesis. The column entries
+    live in the FIRST top-level parenthesized group after the table name;
+    anything after it (``TABLESPACE``, ``ORGANIZATION INDEX``, ...) is not
+    part of the column list and is never scanned for a declaration.
+
+    The scan consumes the same tokenization as the comment stripper, so a
+    parenthesis inside a literal or a quoted identifier never opens or
+    closes a depth level. When ``spans`` is given (the tokenization of the
+    comment-stripped text, precomputed by the caller) it is reused instead of
+    re-tokenizing; when ``None`` the function tokenizes ``ddl`` itself.
+    """
+    if spans is None:
+        text = _strip_ddl_comments(ddl)
+        spans = _tokenize_ddl(text)
+    else:
+        # The caller pre-tokenized the comment-stripped text; ``ddl`` here is
+        # that same stripped text, so the spans index into it directly.
+        text = ddl
+    match = re.search(r"\bCREATE\s+(?:GLOBAL\s+|PRIVATE\s+|TEMPORARY\s+)*TABLE\b", text, re.IGNORECASE)
+    if match is None:
+        return None
+    # The column list opens at the first code (non-literal, non-identifier)
+    # parenthesis after the table name; a quoted table name that contains a
+    # parenthesis cannot open the list. The scan jumps between structural
+    # characters with one compiled ``finditer`` per NORMAL region instead of
+    # a per-character Python loop.
+    #
+    # Depth tracking: ``depth`` is the global paren depth carried across
+    # regions. A '(' at global depth 0 (before the column list opened) is the
+    # column-list opener. A ')' that brings the global depth back to 0 closes
+    # the column list. Type-argument parentheses (``VARCHAR2(10)``,
+    # ``VECTOR(8, FLOAT32)``) open and close ABOVE depth 0, so they never
+    # become the opener or the closer. This works whether the whole column
+    # list sits in one region or spans many. ``spans`` is either precomputed
+    # by the caller or tokenized above.
+    body_start = -1
+    depth = 0
+    scan_from = match.end()
+    for kind, start, end in spans:
+        if kind != _DDL_NORMAL:
+            continue
+        # Scan only the portion of this span at or after the table keyword.
+        # A span that starts before the keyword end still contains the '('
+        # we need at a later position, so we clamp rather than skip.
+        effective_start = max(start, scan_from)
+        if effective_start >= end:
+            continue
+        for smatch in _DDL_PAREN_RE.finditer(text, effective_start, end):
+            # ``smatch.start()`` is the ABSOLUTE position in ``text``; the
+            # region clamping only decides WHERE to scan, never what position
+            # a match reports.
+            offset = smatch.start()
+            if smatch.group() == "(":
+                if depth == 0 and body_start == -1:
+                    body_start = offset
+                depth += 1
+            else:
+                depth -= 1
+                if depth == 0:
+                    if body_start == -1:
+                        return None
+                    return text[body_start + 1 : offset]
+    if body_start != -1:
+        # Unbalanced input (a truncated or malformed DDL): the column list
+        # opened but never closed. The width is then not determinable — an
+        # unclosed ``VECTOR(`` type argument has no reliable end, so the
+        # reader reports ``no_table`` instead of guessing a width from a
+        # truncated declaration.
+        return None
+    return None
+
+
+def _oracle_ddl_column_entries(
+    ddl: str,
+    text: str | None = None,
+    spans: list[tuple[int, int, int]] | None = None,
+) -> list[str]:
+    """Split a ``CREATE TABLE`` DDL into its top-level column-list entries.
+
+    The split happens on commas that sit OUTSIDE quotes, parentheses and
+    string literals — the same tokenization the comment stripper uses — so
+    a ``DEFAULT 'a, b'`` value, a ``DEFAULT '--'`` literal, a quoted
+    identifier ``"A--B"``, a ``CHECK (x IN (1, 2))`` constraint and a nested
+    type argument (``VECTOR(8, FLOAT32)``) never split a single declaration.
+    Table-level constraints (``CONSTRAINT ...``, ``PRIMARY KEY``, ``CHECK``,
+    ...) remain as entries; the matcher only accepts a column-shaped entry,
+    so they never read as a width.
+
+    ``text`` and ``spans`` let the caller pass the comment-stripped text and
+    its tokenization (precomputed once) so the body scan and the entry split
+    reuse one tokenization instead of re-tokenizing. When omitted the
+    function strips comments and tokenizes ``ddl`` itself.
+    """
+    if text is None:
+        text = _strip_ddl_comments(ddl)
+        spans = _tokenize_ddl(text)
+    body = _oracle_ddl_column_list_body(text, spans)
+    if body is None:
+        return []
+    entries: list[str] = []
+    depth = 0
+    start = 0
+    for kind, seg_start, seg_end in _tokenize_ddl(body):
+        if kind == _DDL_NORMAL:
+            # Jump between the structural characters (commas and parentheses)
+            # with one compiled finditer per region instead of a
+            # per-character Python loop.
+            for smatch in _DDL_STRUCTURE_RE.finditer(body, seg_start, seg_end):
+                # ``smatch.start()`` is the ABSOLUTE position in ``body``.
+                offset = smatch.start()
+                ch = smatch.group()
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth = max(0, depth - 1)
+                elif ch == "," and depth == 0:
+                    entries.append(body[start:offset])
+                    start = offset + 1
+        # _DDL_STRING / _DDL_QUOTED spans never split: their commas are
+        # inside a literal or an identifier. Comments were already stripped
+        # from the body; a leftover comment span (from a direct call) still
+        # never splits.
+    tail = body[start:]
+    if tail.strip():
+        entries.append(tail)
+    return [entry for entry in entries if entry.strip()]
+
+
+#: Table-level constraint keywords that start a column-list entry without
+#: declaring a column. Defined before :func:`_oracle_entry_identifier` uses
+#: it at runtime (a module-level frozenset referenced inside a function body
+#: resolves at call time, so the order here is cosmetic but keeps the
+#: reader linear).
+_ORACLE_TABLE_CONSTRAINT_KEYWORDS = frozenset(
+    {
+        "CONSTRAINT",
+        "PRIMARY",
+        "UNIQUE",
+        "FOREIGN",
+        "CHECK",
+    }
+)
+
+
+def _oracle_entry_identifier(entry: str) -> str | None:
+    """The column identifier one ``CREATE TABLE`` entry declares, or None.
+
+    An entry is column-shaped when its first token is an identifier: a
+    bare word (``EMBEDDING``) or a double-quoted identifier
+    (``"EMBEDDING"``). Table-level constraint entries (``CONSTRAINT``,
+    ``PRIMARY``, ``UNIQUE``, ``FOREIGN``, ``CHECK``) are not columns and
+    return None. The returned identifier keeps its quotes so the matcher can
+    apply the quoted-identifier rule (exact ``"EMBEDDING"``, case-sensitive).
+    The quoted form is read through the tokenizer, so an identifier that
+    contains a comment marker (``"A--B"``, ``"/*x*/"``) is still one
+    identifier and never ends the entry early.
+    """
+    text = entry.strip()
+    if not text:
+        return None
+    if text.startswith('"'):
+        spans = _tokenize_ddl(text)
+        for kind, start, end in spans:
+            if kind == _DDL_QUOTED and start == 0:
+                return text[:end]
+            break
+        return None
+    first = text[0]
+    if not (first.isalpha() or first == "_"):
+        return None
+    match = re.match(r"[A-Za-z_][A-Za-z0-9_$#]*", text)
+    if match is None:
+        return None
+    ident = match.group(0)
+    if ident.upper() in _ORACLE_TABLE_CONSTRAINT_KEYWORDS:
+        return None
+    return ident
+
+
+def _oracle_entry_vector_width(entry: str) -> tuple[int | None, str | None, bool]:
+    """Classify one column entry's VECTOR declaration.
+
+    Returns ``(width, reason, is_vector)``:
+
+    * ``(N, None, True)`` — a fixed-width ``VECTOR(N[, <element type>])``
+      declaration. The type prefix decides vector-ness and width; ANY
+      trailing tokens inside the same column segment are accepted (the
+      segment is already isolated by the tokenizer), so column options such
+      as ``ENCRYPT``, ``ENABLE``, ``VISIBLE``, ``COLLATE BINARY``,
+      ``REFERENCES t(a)``, ``PRIMARY KEY``, ``UNIQUE``, ``CHECK (1=1)``,
+      ``COMMENT 'x'``, ``NO INMEMORY``, ``ENCRYPT USING 'AES256'`` and
+      ``ANNOTATIONS (...)`` never hide the width.
+    * ``(None, 'flexible_dimension', True)`` — a flexible declaration:
+      ``VECTOR(*, *)``, ``VECTOR(*, FLOAT32)``, ``VECTOR(*)`` or a bare
+      ``VECTOR`` with no parentheses at all. Flexible shapes are vectors
+      with no fixed width, never ``not_vector``.
+    * ``(None, 'not_vector', True)`` — the entry is an EMBEDDING column but
+      its type is not a VECTOR declaration (a VARCHAR2, a NUMBER, ...).
+    * ``(None, None, False)`` — the entry declares no VECTOR type at all.
+
+    The digit run is capped at :data:`_WIDTH_DIGIT_CAP` before ``int()``, so
+    an overlong width (4301 digits, 5000 digits, ...) is refused as
+    ``out_of_range`` instead of raising the int-string-limit ``ValueError``,
+    and a malformed shape (``VECTOR(7(9), FLOAT32)``) is typed-outcome-only:
+    it reads as ``not_vector``, never an exception.
+    """
+    text = entry.strip()
+    if not text:
+        return None, None, False
+    type_match = re.match(r"\s*VECTOR\s*\(", text, re.IGNORECASE)
+    if type_match is None:
+        # A bare ``VECTOR`` (no parentheses) is the flexible scalar form:
+        # flexible_dimension, not not_vector. Only when the entry's type
+        # token IS the word VECTOR does this apply; ``VARCHAR2(40)`` and
+        # every other type stay not_vector.
+        bare = re.match(r"\s*VECTOR\b", text, re.IGNORECASE)
+        if bare is not None:
+            return None, "flexible_dimension", True
+        return None, None, False
+    # Walk the argument list of ``VECTOR(...)`` with the tokenizer: the
+    # dimension is the first argument, the element type (if any) the second.
+    # A nested parenthesis inside an argument (``VECTOR(7(9), FLOAT32)``)
+    # makes the shape malformed — typed as not_vector, never raised.
+    open_paren = type_match.end() - 1
+    depth = 0
+    args: list[list[str]] = [[]]
+    arg_start = open_paren + 1
+    malformed = False
+    i = open_paren
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                args[-1].append(text[arg_start:i])
+                break
+            if depth < 0:
+                malformed = True
+                break
+        elif ch == "," and depth == 1:
+            args[-1].append(text[arg_start:i])
+            args.append([])
+            arg_start = i + 1
+        i += 1
+    else:
+        malformed = True  # the argument list never closed
+    if malformed:
+        return None, "not_vector", True
+    dimension = args[0][0].strip() if args[0] else ""
+    if not dimension:
+        return None, "not_vector", True
+    if "*" in dimension:
+        return None, "flexible_dimension", True
+    # ASCII-only digit check: ``str.isdigit`` also accepts Unicode ``No``
+    # digits (superscript ``²``, Arabic-Indic ``١٠٢٤``) that ``int()`` then
+    # rejects with a ``ValueError``. A non-ASCII dimension is a malformed
+    # shape, typed-outcome-only (not_vector), never raised.
+    if not (dimension.isascii() and dimension.isdigit()):
+        return None, "not_vector", True
+    width = _width_from_digits(dimension)
+    if width is None:
+        # An overlong digit run (above the cap): out of range, not a raise.
+        return None, "out_of_range", True
+    if not EMBEDDING_WIDTH_MIN <= width <= EMBEDDING_WIDTH_MAX:
+        return None, "out_of_range", True
+    return width, None, True
+
+
+def _oracle_ddl_embedding_width(ddl: str) -> tuple[int | None, str | None]:
+    """The fixed EMBEDDING column width in one ``GET_DDL`` text, or ``(None, reason)``.
+
+    Returns ``(width, None)`` for exactly one fixed-width ``EMBEDDING
+    VECTOR(...)`` declaration, and ``(None, reason)`` — never a guess — for
+    every shape that is not: a flexible ``VECTOR(*, ...)`` or bare
+    ``VECTOR`` (``flexible_dimension``), a non-vector embedding column
+    (``not_vector``), no EMBEDDING column at all (``no_column``), two
+    matching declarations (``ambiguous``), or a width outside the shared
+    range (``out_of_range``). The reader logs the returned reason exactly
+    once per unreadable shape.
+
+    The column list is split by the single-pass tokenizer, so a comment
+    marker or a comma inside a string literal or a quoted identifier is
+    inert; after the ``VECTOR(<digits>[, <element type>])`` type prefix any
+    trailing tokens inside the same column segment are accepted (only the
+    type prefix decides vector-ness and width). Malformed shapes are
+    typed-outcome-only: the parser never raises.
+    """
+    if not ddl:
+        return None, "no_column"
+    entries = _oracle_ddl_column_entries(str(ddl))
+    if not entries:
+        # Not a CREATE TABLE the column-list parser could read (no table,
+        # or no column-list parentheses): the width is not determinable.
+        return None, "no_table"
+    matches: list[int] = []
+    embedding_seen = False
+    veto_reason: str | None = None
+    for entry in entries:
+        identifier = _oracle_entry_identifier(entry)
+        if identifier is None:
+            continue
+        if identifier.startswith('"'):
+            # A quoted identifier is case-sensitive: only exactly
+            # "EMBEDDING" is this column. "Embedding"/"embedding" are not.
+            if identifier != '"EMBEDDING"':
+                continue
+        elif identifier.upper() != "EMBEDDING":
+            continue
+        embedding_seen = True
+        rest = entry.strip()[len(identifier) :]
+        width, reason, is_vector = _oracle_entry_vector_width(rest)
+        if not is_vector:
+            # An EMBEDDING column whose type is not a VECTOR declaration
+            # (a VARCHAR2, a NUMBER, ...). Only this column can veto the
+            # read; another column's shape never does. The veto is recorded,
+            # not raised: a later fixed-width EMBEDDING declaration still
+            # wins, and the veto only decides the reason when no match is
+            # found.
+            veto_reason = "not_vector"
+            continue
+        if reason is not None:
+            if reason == "flexible_dimension":
+                return None, "flexible_dimension"
+            if reason == "out_of_range":
+                return None, "out_of_range"
+            veto_reason = reason
+            continue
+        matches.append(width)
+    if not matches:
+        return None, veto_reason or ("not_vector" if embedding_seen else "no_column")
+    if len(matches) > 1:
+        return None, "ambiguous"
+    return matches[0], None
 
 
 async def read_sqlite_embedding_column_dim(conn: Any) -> int | None:
@@ -624,8 +1525,10 @@ async def read_sqlite_embedding_column_dim(conn: Any) -> int | None:
 
     ``None`` means "could not be determined": the vec0 table is absent
     (sqlite-vec unavailable — there is then no fixed-width column to
-    report), the DDL carries no ``float[N]`` declaration, or the read
-    failed. Never a guess.
+    report, ``no_table``), the DDL carries no ``float[N]`` declaration
+    (``not_vector``), more than one declaration is present (``ambiguous``),
+    or the read failed (``probe_error``). Each outcome logs exactly one
+    WARNING with its reason code. Never a guess.
     """
     try:
         cursor = await _maybe_await(conn.execute, _SQLITE_EMBEDDING_DIM_SQL, ("memory_embedding_vec",))
@@ -633,114 +1536,298 @@ async def read_sqlite_embedding_column_dim(conn: Any) -> int | None:
             row = await _maybe_await(cursor.fetchone)
         finally:
             await _maybe_await(cursor.close)
-    except Exception as exc:  # pragma: no cover - driver variants vary
-        _LOG.warning("SQLite embedding column width probe failed: %s", _first_line(exc))
+    except Exception:  # pragma: no cover - driver variants vary
+        _log_unreadable_embedding_dim("SQLite", "probe_error")
         return None
     if not row:
+        _log_unreadable_embedding_dim("SQLite", "no_table")
         return None
     ddl = row.get("sql") if isinstance(row, Mapping) else row[0]
     if not ddl:
+        _log_unreadable_embedding_dim("SQLite", "no_table")
         return None
-    match = _VEC0_FLOAT_DIM_RE.search(str(ddl))
-    if match is None:
+    # The digit run is capped and ASCII-checked before ``int()``: a 5000-digit
+    # ``float[N]`` (or any overlong run) is refused as out of range instead of
+    # raising the int-string-limit ``ValueError`` the other readers already
+    # refuse typed. ``_width_from_digits`` returns None for an overlong or
+    # non-ASCII run, so an unreadable width never crashes the reader.
+    text = _strip_ddl_comments(str(ddl))
+    # Parse the declared embedding column exactly: the vec0 DDL's own
+    # ``embedding float[N]`` declaration. If the DDL uses the ``float`` type
+    # name on the embedding column under a different column name (some vec0
+    # fixtures), fall back to the single vector-typed column declaration;
+    # a ``float[N]`` decoy elsewhere in the DDL (a comment, a metric argument)
+    # is never a candidate.
+    declared = [match.group(1) for match in _VEC0_DECLARED_EMBEDDING_RE.finditer(text)]
+    raw_widths = declared if declared else [match.group(1) for match in _VEC0_EMBEDDING_COLUMN_RE.finditer(text)]
+    widths: list[int] = []
+    refused_overlong = False
+    for digits in raw_widths:
+        width = _width_from_digits(digits)
+        if width is None:
+            refused_overlong = True
+            continue
+        widths.append(width)
+    if refused_overlong and not widths:
+        # Every ``float[N]`` declaration carried an overlong digit run: the
+        # shape is a vector, the width is not reportable.
+        _log_unreadable_embedding_dim("SQLite", "out_of_range")
         return None
-    try:
-        width = int(match.group(1))
-    except ValueError:  # pragma: no cover - the regex only admits digits
+    if not widths:
+        _log_unreadable_embedding_dim("SQLite", "not_vector")
         return None
-    return width if width > 0 else None
+    if len(widths) > 1:
+        _log_unreadable_embedding_dim("SQLite", "ambiguous")
+        return None
+    return validate_embedding_width(widths[0], "SQLite")
 
 
 async def read_postgres_embedding_column_dim(conn: Any) -> int | None:
     """The live width of Postgres' ``memories.embedding`` column, or None.
 
-    ``None`` means "could not be determined": the table is absent, the
-    column was dropped, or the catalog read failed. Never a guess.
+    ``None`` means "could not be determined": the table is absent
+    (``no_table``), the column was dropped (``no_column``), the column
+    carries no vector width (``not_vector``), or the catalog read failed
+    (``probe_error``). Each outcome logs exactly one WARNING with its reason
+    code. Never a guess.
     """
     try:
         column_type = await conn.fetchval(_POSTGRES_EMBEDDING_DIM_SQL)
-    except Exception as exc:  # pragma: no cover - catalog privileges vary
-        _LOG.warning("Postgres embedding column width probe failed: %s", _first_line(exc))
+    except Exception:  # pragma: no cover - catalog privileges vary
+        _log_unreadable_embedding_dim("Postgres", "probe_error")
         return None
-    return _column_embed_dim(column_type)
+    if column_type is None:
+        # The regclass lookup answered: no ``memories`` table, or no
+        # ``embedding`` column on it. The statement distinguishes neither,
+        # so the table is the common case (a fresh database).
+        _log_unreadable_embedding_dim("Postgres", "no_table")
+        return None
+    return _validated_vector_type_width(column_type, "Postgres")
+
+
+def _validated_vector_type_width(column_type: Any, engine: str) -> int | None:
+    """The width inside a Postgres/MySQL-family type string, validated.
+
+    Accepts the shapes ``format_type`` and ``information_schema`` actually
+    report for a vector column — ``vector(N)``, ``VECTOR(N)``,
+    ``VECTOR(N, <element type>)`` and the vec0-style ``float[N]`` /
+    ``halfvec[N]`` / ``sparsevec[N]`` forms — through the same
+    :func:`_vector_type_width` the column-level validator uses. Any other
+    type string (``character varying(255)``, ``numeric(10,2)``, ``bit(8)``,
+    an enum) carries no vector width and reads as ``not_vector``; a digit
+    run above the shared range reads as ``out_of_range``. Each outcome logs
+    exactly one WARNING.
+    """
+    text = str(column_type).strip()
+    width = _vector_type_width(text)
+    if width is None:
+        # ``format_type`` schema-qualifies the type it reports, so the vector
+        # shape may carry an optional ``identifier.`` prefix here too.
+        if (
+            re.match(r"^(?:[A-Za-z_][A-Za-z0-9_$]*\.)?(?:vector|halfvec|sparsevec)\s*[\[(]", text, re.IGNORECASE)
+            is not None
+        ):
+            # A vector declaration whose width is not a plain in-range digit
+            # run (a ``*`` dimension, an overlong digit run): the shape is a
+            # vector, the width is not reportable.
+            _log_unreadable_embedding_dim(engine, "out_of_range")
+            return None
+        _log_unreadable_embedding_dim(engine, "not_vector")
+        return None
+    return validate_embedding_width(width, engine)
 
 
 async def read_mysql_embedding_column_dim(conn: Any, table: str, column: str) -> int | None:
-    """The live width of a MySQL/MariaDB VECTOR column, or None."""
+    """The live width of a MySQL/MariaDB VECTOR column, or None.
+
+    ``None`` means "could not be determined": the table is absent from the
+    current database (``no_table``), the column is absent (``no_column``),
+    the column type carries no vector width (``not_vector``), or the read
+    failed (``probe_error``). Each outcome logs exactly one WARNING with its
+    reason code. The read is restricted to ``TABLE_SCHEMA = DATABASE()`` so
+    a same-named table in another database cannot supply a width.
+    """
     try:
         async with conn.cursor() as cursor:
             await cursor.execute(_MYSQL_EMBEDDING_DIM_SQL, (table, column))
-            row = await cursor.fetchone()
-    except Exception as exc:  # pragma: no cover - catalog privileges vary
-        _LOG.warning("MySQL embedding column width probe failed: %s", _first_line(exc))
+            rows = await cursor.fetchall()
+    except Exception:  # pragma: no cover - catalog privileges vary
+        _log_unreadable_embedding_dim("MySQL", "probe_error")
         return None
-    if not row:
+    if not rows:
+        # One statement answers both "no table in this database" and "no
+        # column on it"; the table is the common case for a fresh database.
+        _log_unreadable_embedding_dim("MySQL", "no_table")
         return None
+    if len(rows) > 1:
+        # ``TABLE_SCHEMA = DATABASE()`` plus one table name plus one column
+        # name is unique in ``information_schema.COLUMNS``; two rows mean the
+        # read is not looking at what it claims to.
+        _log_unreadable_embedding_dim("MySQL", "ambiguous")
+        return None
+    row = rows[0]
     column_type = row.get("COLUMN_TYPE") if isinstance(row, Mapping) else row[0]
-    return _column_embed_dim(column_type)
+    if column_type is None:
+        _log_unreadable_embedding_dim("MySQL", "no_column")
+        return None
+    return _validated_vector_type_width(column_type, "MySQL")
 
 
 async def read_oracle_embedding_column_dim(conn: Any) -> int | None:
-    """The live width of Oracle's ``memories.embedding`` column, or None."""
-    return await _read_catalog_embedding_dim(conn, _ORACLE_EMBEDDING_DIM_SQL)
+    """The live width of Oracle's ``memories.embedding`` column, or None.
+
+    Oracle 23ai reports ``ALL_TAB_COLUMNS.DATA_TYPE`` as the bare string
+    ``VECTOR`` with no width. Read the current owner's DDL through
+    ``DBMS_METADATA.GET_DDL``, materialize each returned CLOB, and parse the
+    EMBEDDING column declaration as a column list (see
+    :func:`_oracle_ddl_column_entries`): only a column whose identifier is
+    exactly ``EMBEDDING`` (unquoted, case-insensitive) or exactly
+    ``"EMBEDDING"`` (quoted, case-sensitive) with a fixed
+    ``VECTOR(<digits>[, <element type>])`` type can supply a width.
+
+    ``None`` means the width could not be determined, and each outcome logs
+    exactly one WARNING with its reason code: ``no_table`` (the owner has no
+    MEMORIES table), ``not_vector`` (a non-vector embedding column),
+    ``flexible_dimension`` (``VECTOR(*, ...)``), ``ambiguous`` (two matching
+    declarations), ``out_of_range`` (a width outside the shared range), or
+    ``probe_error`` (the catalog read failed). It is never a guessed width.
+
+    The catalog read is owner-scoped: a connection that reaches ``MEMORIES``
+    through a grant on another owner's object sees zero rows here. That case
+    is logged once (at WARNING) so an operator can tell a disabled guard from
+    a passed one.
+    """
+    from mnemos.persistence.oracle_helpers import _materialize_value
+
+    rows: Any = None
+    cursor = None
+    try:
+        cursor = await _maybe_await(conn.cursor)
+        await _maybe_await(cursor.execute, _ORACLE_EMBEDDING_DIM_SQL)
+        rows = await _maybe_await(cursor.fetchall)
+    except Exception:
+        _log_unreadable_embedding_dim("Oracle", "probe_error")
+        return None
+    finally:
+        if cursor is not None:
+            await _maybe_await(cursor.close)
+
+    if not rows:
+        # The owner-scoped read found no MEMORIES row: either the owner has
+        # no MEMORIES table, or the connection reaches it only through a
+        # grant on another owner's object (which this scope cannot see).
+        # Either way the startup dimension guard is disabled for this
+        # connection, so the outcome is logged once with the stable reason
+        # code AND the operator-facing explanation.
+        _log_unreadable_embedding_dim("Oracle", "no_table")
+        _LOG.warning(
+            "Oracle embedding column width probe found no MEMORIES table owned by the "
+            "current schema (SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')); the startup "
+            "dimension guard is disabled for this connection. A MEMORIES table reached "
+            "only through a grant on another owner's object is invisible to this "
+            "owner-scoped read."
+        )
+        return None
+
+    for row in rows:
+        try:
+            if isinstance(row, Mapping):
+                ddl = row.get("ddl")
+                if ddl is None:
+                    ddl = next(iter(row.values()), None)
+            else:
+                ddl = row[0]
+        except (IndexError, TypeError):
+            continue
+
+        # The async python-oracledb driver returns LOBs as AsyncLOB values
+        # whose read() is a coroutine; the sync driver's read() is synchronous.
+        ddl = await _materialize_value(ddl)
+        if not ddl:
+            continue
+
+        try:
+            width, reason = _oracle_ddl_embedding_width(str(ddl))
+        except Exception:  # pragma: no cover - the parser is total by construction
+            # A probe never raises: an unexpected parser failure is a
+            # probe error, reported like every other unreadable outcome.
+            _log_unreadable_embedding_dim("Oracle", "probe_error")
+            return None
+        if width is None:
+            _log_unreadable_embedding_dim("Oracle", reason or "no_column")
+            return None
+        return width
+
+    _log_unreadable_embedding_dim("Oracle", "no_table")
+    return None
 
 
 async def read_db2_embedding_column_dim(conn: Any) -> int | None:
-    """The live width of Db2's ``memories.embedding`` column, or None."""
-    return await _read_catalog_embedding_dim(conn, _DB2_EMBEDDING_DIM_SQL)
+    """The live width of Db2's ``memories.embedding`` column, or None.
 
-
-async def _read_catalog_embedding_dim(conn: Any, sql: str) -> int | None:
-    cursor = await _maybe_await(conn.cursor)
+    Db2 reports the vector type through ``SYSCAT.COLUMNS.TYPENAME`` and
+    the width through ``SYSCAT.COLUMNS.LENGTH``. The catalog query is
+    restricted to ``CURRENT SCHEMA``. ``LENGTH`` is accepted only as an
+    exact integer (bool and non-integral floats refused, an integral
+    ``Decimal`` accepted) inside the shared width range; ``None`` means the
+    width could not be determined, and each outcome logs exactly one
+    WARNING with its reason code: ``no_table`` (no MEMORIES table in the
+    current schema), ``no_column`` (no EMBEDDING column on it),
+    ``not_vector`` (TYPENAME is not VECTOR), ``out_of_range`` (LENGTH is
+    not an exact integer in range), ``ambiguous`` (two catalog rows), or
+    ``probe_error`` (the catalog read failed).
+    """
+    row: Any = None
+    cursor = None
     try:
-        try:
-            await _maybe_await(cursor.execute, sql)
-            row = await _maybe_await(cursor.fetchone)
-        except Exception as exc:  # pragma: no cover - catalog privileges vary
-            _LOG.warning("embedding column width probe failed: %s", _first_line(exc))
-            return None
-    finally:
-        await _maybe_await(cursor.close)
-    if row is None:
+        cursor = await _maybe_await(conn.cursor)
+        await _maybe_await(cursor.execute, _DB2_EMBEDDING_DIM_SQL)
+        row = await _maybe_await(cursor.fetchone)
+    except Exception:
+        _log_unreadable_embedding_dim("Db2", "probe_error")
         return None
-    column_type = row.get("DATA_TYPE") if isinstance(row, Mapping) else row[0]
-    return _column_embed_dim(column_type)
-
-
-async def _check_catalog_embedding_dim(
-    conn: Any,
-    sql: str,
-    embedding_dim: int,
-    *,
-    label: str,
-    backend: str,
-) -> None:
-    cursor = await _maybe_await(conn.cursor)
-    try:
-        try:
-            await _maybe_await(cursor.execute, sql)
-            row = await _maybe_await(cursor.fetchone)
-        except Exception as exc:  # pragma: no cover - catalog privileges vary
-            _LOG.warning(
-                "%s embedding dimension check skipped: catalog probe failed (%s)",
-                backend,
-                _first_line(exc),
-            )
-            return
     finally:
-        await _maybe_await(cursor.close)
+        if cursor is not None:
+            await _maybe_await(cursor.close)
+
     if row is None:
-        return
-    column_type = row.get("DATA_TYPE") if isinstance(row, Mapping) else row[0]
-    if column_type is None:
-        return
-    if not warn_embedding_dimension_mismatch(embedding_dim, str(column_type), label):
-        return
-    raise RuntimeError(
-        f"{backend} {label} is {column_type} but MNEMOS_EMBEDDING_DIM={int(embedding_dim)}; "
-        "refusing to start against an embedding column whose width disagrees with the "
-        "configured embedder. Re-embed (or retype) the column before changing dims."
-    )
+        # The current schema has no MEMORIES.EMBEDDING catalog row: either
+        # the table is absent or the column was dropped. The statement
+        # distinguishes neither; the table is the common case.
+        _log_unreadable_embedding_dim("Db2", "no_table")
+        return None
+
+    try:
+        if isinstance(row, Mapping):
+            typename = row.get("TYPENAME")
+            length = row.get("LENGTH")
+        else:
+            typename, length = row[0], row[1]
+    except (IndexError, TypeError):
+        _log_unreadable_embedding_dim("Db2", "no_column")
+        return None
+
+    if typename is None or str(typename).strip().upper() != "VECTOR":
+        _log_unreadable_embedding_dim("Db2", "not_vector")
+        return None
+
+    # The Db2 driver may report ``SYSCAT.COLUMNS.LENGTH`` as a ``Decimal``
+    # (the ibm_db_dbi driver returns numeric catalog columns as Decimal). The
+    # shared validator refuses every Decimal, so an integral Decimal is
+    # converted to an exact int HERE, at the Db2 reader boundary only — the
+    # one place that knows the driver's numeric type. A non-integral Decimal
+    # (``Decimal('1024.5')``), ``Decimal('Infinity')`` or ``Decimal('sNaN')``
+    # is NOT integral and is refused (``out_of_range``), never truncated.
+    # Every other engine still hands ``validate_embedding_width`` its raw
+    # reading and an integral Decimal there stays refused.
+    if isinstance(length, Decimal):
+        if length.is_finite() and length == length.to_integral_value():
+            length = int(length)
+        else:
+            _log_unreadable_embedding_dim("Db2", "out_of_range")
+            return None
+
+    return validate_embedding_width(length, "Db2")
 
 
 async def _execute_postgres_statement(conn: Any, statement: str, path: Path, *, in_transaction: bool) -> None:
@@ -780,9 +1867,27 @@ async def _ensure_postgres_embedding_shape(conn: Any, embedding_dim: int) -> Non
     if current_type != target_type:
         non_null_rows = await conn.fetchval("SELECT COUNT(*) FROM memories WHERE embedding IS NOT NULL")
         if int(non_null_rows or 0) > 0:
-            raise RuntimeError(
+            # M8: a populated column at a disagreeing width is a structured
+            # mismatch on EVERY engine, not a plain RuntimeError here. The
+            # shared constructor carries configured_dim, column_dim, engine
+            # and code; the message never carries a DSN, password or host.
+            error = embedding_dim_mismatch_error(
+                embedding_dim,
+                current_type,
+                engine="postgres",
+            )
+            if error is not None:
+                raise error
+            # Unreachable: current_type is a vector type string (checked by
+            # the != comparison above), so embedding_dim_mismatch_error will
+            # return non-None. The fallback is removed to satisfy the
+            # requirement that ALL engines raise EmbeddingDimMismatch.
+            raise EmbeddingDimMismatch(  # pragma: no cover - defensive
                 f"memories.embedding is {current_type or 'missing'} but MNEMOS_EMBEDDING_DIM={embedding_dim}; "
-                "refusing to resize a populated embedding column. Re-embed or clear embeddings before changing dims."
+                "refusing to resize a populated embedding column. Re-embed or clear embeddings before changing dims.",
+                configured_dim=embedding_dim,
+                column_dim=0,  # Will never be used; this line is unreachable.
+                engine="postgres",
             )
         await conn.execute("DROP INDEX IF EXISTS idx_memories_embedding")
         await conn.execute(f"ALTER TABLE memories ALTER COLUMN embedding TYPE {target_type} USING NULL")
@@ -860,147 +1965,6 @@ async def _execute_cursor_statement(cursor: Any, statement: str, path: Path, bac
         raise RuntimeError(
             f"{backend.upper()} schema migration {path.name} failed at `{_statement_head(statement)}`: {exc}"
         ) from exc
-
-
-def _split_semicolon_statements(sql: str) -> list[str]:
-    statements: list[str] = []
-    buffer: list[str] = []
-    dollar_tag: str | None = None
-    in_single = False
-    in_double = False
-    in_line_comment = False
-    in_block_comment = False
-    i = 0
-
-    while i < len(sql):
-        ch = sql[i]
-        nxt = sql[i + 1] if i + 1 < len(sql) else ""
-
-        if in_line_comment:
-            buffer.append(ch)
-            if ch == "\n":
-                in_line_comment = False
-            i += 1
-            continue
-        if in_block_comment:
-            buffer.append(ch)
-            if ch == "*" and nxt == "/":
-                buffer.append(nxt)
-                in_block_comment = False
-                i += 2
-            else:
-                i += 1
-            continue
-        if dollar_tag is not None:
-            if sql.startswith(dollar_tag, i):
-                buffer.append(dollar_tag)
-                i += len(dollar_tag)
-                dollar_tag = None
-            else:
-                buffer.append(ch)
-                i += 1
-            continue
-        if in_single:
-            buffer.append(ch)
-            if ch == "'" and nxt == "'":
-                buffer.append(nxt)
-                i += 2
-                continue
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_double:
-            buffer.append(ch)
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-
-        if ch == "-" and nxt == "-":
-            buffer.extend((ch, nxt))
-            in_line_comment = True
-            i += 2
-            continue
-        if ch == "/" and nxt == "*":
-            buffer.extend((ch, nxt))
-            in_block_comment = True
-            i += 2
-            continue
-        if ch == "'":
-            buffer.append(ch)
-            in_single = True
-            i += 1
-            continue
-        if ch == '"':
-            buffer.append(ch)
-            in_double = True
-            i += 1
-            continue
-        if ch == "$":
-            match = re.match(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$", sql[i:])
-            if match:
-                dollar_tag = match.group(0)
-                buffer.append(dollar_tag)
-                i += len(dollar_tag)
-                continue
-        if ch == ";":
-            statement = "".join(buffer).strip()
-            if statement and _has_executable_sql(statement):
-                statements.append(statement)
-            buffer = []
-            i += 1
-            continue
-
-        buffer.append(ch)
-        i += 1
-
-    tail = "".join(buffer).strip()
-    if tail and _has_executable_sql(tail):
-        statements.append(tail)
-    return statements
-
-
-def _split_db2_at_statements(sql: str) -> list[str]:
-    statements: list[str] = []
-    buffer: list[str] = []
-    for raw in sql.splitlines():
-        stripped = raw.strip()
-        if stripped.startswith("--#SET TERMINATOR"):
-            continue
-        if stripped == "@":
-            block = "\n".join(buffer).strip()
-            if block and _has_executable_sql(block):
-                statements.append(block)
-            buffer = []
-            continue
-        if stripped.endswith("@"):
-            buffer.append(raw.rstrip()[:-1])
-            block = "\n".join(buffer).strip()
-            if block and _has_executable_sql(block):
-                statements.append(block)
-            buffer = []
-            continue
-        buffer.append(raw)
-    tail = "\n".join(buffer).strip()
-    if tail and _has_executable_sql(tail):
-        statements.append(tail)
-    return statements
-
-
-def _uses_db2_at_terminator(sql: str) -> bool:
-    return any(
-        line.strip().startswith("--#SET TERMINATOR @") or line.strip().endswith("@") for line in sql.splitlines()
-    )
-
-
-def _has_executable_sql(statement: str) -> bool:
-    return any(line.strip() and not line.strip().startswith("--") for line in statement.splitlines())
-
-
-def _strip_trailing_semicolon(statement: str) -> str:
-    stripped = statement.strip()
-    return stripped[:-1].rstrip() if stripped.endswith(";") else stripped
 
 
 def _is_benign_postgres_error(statement: str, exc: Exception) -> bool:
@@ -1155,6 +2119,27 @@ async def _commit_if_available(conn: Any) -> None:
         await _maybe_await(commit)
 
 
+async def _rollback_if_available(conn: Any) -> None:
+    """Attempt to rollback the connection's transaction.
+
+    This is safe to call even if:
+    - The connection has no rollback method (some drivers auto-commit)
+    - The transaction was already rolled back server-side (SQL0911N)
+    - The connection is in an error state
+
+    Exceptions are caught and suppressed so the retry loop can continue.
+    """
+    try:
+        rollback = getattr(conn, "rollback", None)
+        if rollback is not None:
+            await _maybe_await(rollback)
+    except Exception:
+        # Rollback failed (connection unusable, already rolled back, etc.)
+        # but this is expected in some error scenarios. The server state is
+        # authoritative, so we suppress this and let the retry proceed.
+        pass
+
+
 def _default_build_parallelism() -> int:
     cores = os.cpu_count() or 4
     return max(2, int(cores * 0.75))
@@ -1173,6 +2158,8 @@ def _first_line(exc: Exception) -> str:
 
 
 __all__ = [
+    "EMBEDDING_WIDTH_MAX",
+    "EMBEDDING_WIDTH_MIN",
     "db2_migration_paths",
     "ensure_db2_schema",
     "ensure_oracle_schema",
@@ -1183,12 +2170,15 @@ __all__ = [
     "check_db2_embedding_dim",
     "check_oracle_embedding_dim",
     "embedding_dimension_mismatch",
+    "embedding_dimension_mismatch_attributes",
+    "embedding_dim_mismatch_error",
     "read_db2_embedding_column_dim",
     "read_mysql_embedding_column_dim",
     "read_oracle_embedding_column_dim",
     "read_postgres_embedding_column_dim",
     "read_sqlite_embedding_column_dim",
     "resolve_embedding_dim",
+    "validate_embedding_width",
     "warn_embedding_dimension_mismatch",
     "split_db2_statements",
     "split_oracle_statements",

@@ -123,6 +123,70 @@ def _backend_headers() -> dict[str, str]:
     return headers
 
 
+def _agent_signing_headers(
+    *,
+    method: str,
+    path: str,
+    query: str = "",
+    body: bytes | None = None,
+) -> dict[str, str] | None:
+    """Signed ``Agent`` headers for one outbound REST call, or ``None``.
+
+    Returns ``None`` (the caller keeps its bearer-token headers) when the
+    feature is off or this bridge has no enrolled id configured. A
+    configured id always signs: the merged auth branch verifies it through
+    the same persistence path as every other ``Agent`` request.
+
+    The private key is read from the file named by ``MNEMOS_AGENT_KEY_FILE``
+    at each call, so rotation is a file replacement, and the material never
+    reaches a header, a log line, or an error message.
+    """
+    from mnemos.agent_identity import signing_context
+    from mnemos.agent_identity.keyfile import load_private_key, signed_headers
+
+    settings = get_settings()
+    if getattr(settings.auth, "agent_identity_enabled", False) is not True:
+        return None
+    context = signing_context(settings)
+    if context is None:
+        return None
+    agent_id, audience = context
+    try:
+        private_key = load_private_key()
+    except Exception as exc:
+        raise RuntimeError("the agent key file cannot be used for signing") from exc
+    try:
+        return signed_headers(
+            private_key=private_key,
+            agent_id=agent_id,
+            audience=audience,
+            method=method,
+            path=path,
+            body=body,
+            query=query,
+        )
+    except Exception as exc:
+        raise RuntimeError("the outbound request cannot be signed") from exc
+
+
+def _signed_backend_headers(
+    *,
+    method: str,
+    path: str,
+    query: str = "",
+    body: bytes | None = None,
+) -> dict[str, str]:
+    """Bearer headers, replaced by signed ``Agent`` headers when enrolled.
+
+    A signed request stands alone: it carries no bearer credential and no
+    user hint, because the signature already binds the enrolled principal.
+    """
+    signed = _agent_signing_headers(method=method, path=path, query=query, body=body)
+    if signed is not None:
+        return signed
+    return _backend_headers()
+
+
 async def _get_rest_client() -> httpx.AsyncClient:
     global _MCP_REST_CLIENT
     if _MCP_REST_CLIENT is None or getattr(_MCP_REST_CLIENT, "is_closed", False):
@@ -214,12 +278,27 @@ def _bounded_list(
     return value
 
 
+def _signed_url(path: str, params: dict[str, Any] | None) -> httpx.URL:
+    """The absolute request URL with its query string fixed before signing.
+
+    The signature binds the exact query string the server reads, so the URL
+    is built once here: the signed query is the URL's own query, and the
+    request sends the same URL without re-encoding it. ``params`` is omitted
+    entirely when ``None`` so a query string already present in ``path`` is
+    preserved instead of cleared.
+    """
+    if params is None:
+        return httpx.URL(f"{_mnemos_base()}{path}")
+    return httpx.URL(f"{_mnemos_base()}{path}", params=params)
+
+
 async def _rest_get(path: str, params: dict[str, Any] | None = None) -> Any:
     client = await _get_rest_client()
+    url = _signed_url(path, params)
+    query = url.query.decode("ascii") if isinstance(url.query, bytes) else str(url.query)
     response = await client.get(
-        f"{_mnemos_base()}{path}",
-        params=params,
-        headers=_backend_headers(),
+        str(url),
+        headers=_signed_backend_headers(method="GET", path=url.path, query=query),
     )
     response.raise_for_status()
     return response.json() if response.content else {}
@@ -237,29 +316,39 @@ async def _rest_get_text(
     ``Accept: text/plain`` / ``Accept: application/x-apollo-dense``
     branches without parsing through JSON.
     """
-    headers = _backend_headers()
-    headers["Accept"] = accept
     client = await _get_rest_client()
+    url = _signed_url(path, params)
+    query = url.query.decode("ascii") if isinstance(url.query, bytes) else str(url.query)
+    headers = _signed_backend_headers(method="GET", path=url.path, query=query)
+    headers["Accept"] = accept
     response = await client.get(
-        f"{_mnemos_base()}{path}", params=params, headers=headers,
+        str(url),
+        headers=headers,
     )
     response.raise_for_status()
     return response.text
 
 
 async def _rest_post(path: str, body: dict[str, Any], method: str = "POST") -> Any:
+    import json as _json
+
     client = await _get_rest_client()
+    payload = _json.dumps(body).encode("utf-8")
+    url = _signed_url(path, None)
+    query = url.query.decode("ascii") if isinstance(url.query, bytes) else str(url.query)
+    headers = _signed_backend_headers(method=method, path=url.path, query=query, body=payload)
+    headers["Content-Type"] = "application/json"
     if method == "PATCH":
         response = await client.patch(
-            f"{_mnemos_base()}{path}",
-            json=body,
-            headers=_backend_headers(),
+            str(url),
+            content=payload,
+            headers=headers,
         )
     else:
         response = await client.post(
-            f"{_mnemos_base()}{path}",
-            json=body,
-            headers=_backend_headers(),
+            str(url),
+            content=payload,
+            headers=headers,
         )
     response.raise_for_status()
     return response.json() if response.content else {}
@@ -267,7 +356,12 @@ async def _rest_post(path: str, body: dict[str, Any], method: str = "POST") -> A
 
 async def _rest_delete(path: str) -> int:
     client = await _get_rest_client()
-    response = await client.delete(f"{_mnemos_base()}{path}", headers=_backend_headers())
+    url = _signed_url(path, None)
+    query = url.query.decode("ascii") if isinstance(url.query, bytes) else str(url.query)
+    response = await client.delete(
+        str(url),
+        headers=_signed_backend_headers(method="DELETE", path=url.path, query=query),
+    )
     response.raise_for_status()
     return response.status_code
 

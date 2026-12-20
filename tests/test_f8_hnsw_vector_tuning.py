@@ -18,7 +18,7 @@ looked like:
 * "``ef_search`` is never set" — CONFIRMED. ``semantic_search`` went
   straight from the dim guard to the ``SELECT``; no ``hnsw.*`` GUC was
   set anywhere in the repository (the only ``SET hnsw.ef_search`` in
-  the tree was in ``scripts/bench_v4.py``, a benchmark).
+  the tree was in ``scripts/archive/bench_v4.py``, a benchmark).
 * "HNSW is created with defaults" — CONFIRMED. Three separate DDL sites
   created the index with no options: the legacy PG bootstrap
   (``mnemos/db_migrations/migrations.sql``), the runtime shape repair

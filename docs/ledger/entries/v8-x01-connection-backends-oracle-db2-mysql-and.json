@@ -1,0 +1,12 @@
+{
+  "id": "v8-x01-connection-backends-oracle-db2-mysql-and",
+  "title": "Connection backends: Oracle, Db2, MySQL, and MariaDB",
+  "kind": "feature",
+  "status": "open",
+  "area": "epimone",
+  "refs": [
+    "V8-X01",
+    "epimone"
+  ],
+  "note": "V8 punch list item V8-X01 (epimone; engines: oracle, db2, mysql, mariadb)."
+}

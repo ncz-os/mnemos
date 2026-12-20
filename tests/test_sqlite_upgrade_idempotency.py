@@ -6,6 +6,7 @@ raises ``OperationalError: duplicate column name`` which the loader
 previously surfaced. The fix tolerates that specific error so
 upgrade-from-old-schema and fresh-install paths both work.
 """
+
 from __future__ import annotations
 
 
@@ -26,6 +27,7 @@ async def test_fresh_install_has_reject_reason_column(tmp_path):
     try:
         async with backend.transactional() as tx:
             from mnemos.persistence.sqlite import _fetch_all
+
             cols = await _fetch_all(
                 tx.conn,
                 "PRAGMA table_info(memory_compression_candidates)",

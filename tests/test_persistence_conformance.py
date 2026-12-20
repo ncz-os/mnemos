@@ -97,6 +97,11 @@ BACKENDS: dict[str, tuple[str, Any]] = {
     "sqlite": ("SqliteBackend", lambda C: C(":memory:", SimpleNamespace())),
     "postgres": ("PostgresBackend", lambda C: C(None, SimpleNamespace())),
     "mysql": ("MysqlBackend", lambda C: C(None, SimpleNamespace())),
+    # MariaDB subclasses MysqlBackend; it must be enumerated alongside MySQL
+    # so a divergence in an inherited repository (or a MariaDB-only override)
+    # is caught here rather than in a live test. The dummy pool opens no
+    # connection, so this arm is offline like the others.
+    "mariadb": ("MariadbBackend", lambda C: C(None, SimpleNamespace())),
     "oracle": ("OracleBackend", lambda C: C(None, SimpleNamespace())),
     "db2": ("Db2Backend", lambda C: C(None, SimpleNamespace())),
 }

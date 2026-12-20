@@ -19,9 +19,9 @@
 # already installed in the base image and satisfies the add-ons' first-party
 # dependency, so it is not reinstalled.
 # ─────────────────────────────────────────────────────────────────────────────
-# Supply a versioned digest for standalone builds. Release builds provide the
-# in-graph core target through the named context below.
-ARG MNEMOS_CORE_IMAGE
+# Defaults to the in-graph named context used by release builds; override with
+# --build-arg MNEMOS_CORE_IMAGE=<ref> for standalone builds.
+ARG MNEMOS_CORE_IMAGE=mnemos-core-build
 FROM ${MNEMOS_CORE_IMAGE}
 
 ARG MNEMOS_CORE_REF=unknown

@@ -34,12 +34,14 @@ Still ahead (S-II tail and S-III):
 
 See ROADMAP.md "Apollo Program" for the full staged plan.
 """
+
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import httpx
 
@@ -63,6 +65,7 @@ from .base import (
     IdentifierPolicy,
 )
 from .gpu_guard import get_guard
+from mnemos.core.safe_http import OutboundResponseTooLarge, PROVIDER_POLICY, make_provider_client, read_bounded_body
 
 logger = logging.getLogger(__name__)
 require_extra("apollo")
@@ -173,6 +176,41 @@ _FALLBACK_RE = re.compile(
 _FALLBACK_QUALITY_SCORE = 0.55
 
 
+async def _parse_provider_answer(response: Any) -> Any:
+    """Parse the GPU provider's answer under ``PROVIDER_POLICY``'s bound.
+
+    The provider is operator-configured, so it is not fenced as a peer;
+    but its answer is still bounded. The shared reader counts the DECODED
+    bytes as they arrive, so a compressed answer cannot expand past the
+    bound, and it then parses that same byte string. An answer that
+    carries no readable stream (a buffered transport or a test double)
+    is size-checked from its materialised form instead of being trusted.
+    """
+    try:
+        raw = await read_bounded_body(response, PROVIDER_POLICY.body_limit(decoded=True))
+    except AttributeError:
+        # A materialised answer with no byte stream (a buffered transport
+        # or a test double): there is nothing to stream, so the answer is
+        # size-checked from its materialised form instead.
+        raw = b""
+    if raw:
+        return json.loads(raw)
+    payload = response.json()
+    if isinstance(payload, dict):
+        # A buffered client answer (a test double, or a transport that
+        # handed back a materialised response) still gets the size check
+        # its advertised bytes make possible.
+        encoded = len(json.dumps(payload).encode("utf-8"))
+        if encoded > PROVIDER_POLICY.max_response_bytes:
+            raise OutboundResponseTooLarge(
+                f"decoded response exceeds {PROVIDER_POLICY.max_response_bytes} bytes (buffered {encoded})",
+                received=encoded,
+                max_bytes=PROVIDER_POLICY.max_response_bytes,
+                decoded=True,
+            )
+    return payload
+
+
 class APOLLOEngine(CompressionEngine):
     """APOLLO under the CompressionEngine ABC.
 
@@ -212,9 +250,7 @@ class APOLLOEngine(CompressionEngine):
         timeout: float = _GPU_PROVIDER_TIMEOUT,
     ) -> None:
         super().__init__()
-        self._schemas: List[Schema] = (
-            schemas if schemas is not None else list(_DEFAULT_SCHEMAS)
-        )
+        self._schemas: List[Schema] = schemas if schemas is not None else list(_DEFAULT_SCHEMAS)
         self._enable_llm_fallback = enable_llm_fallback
         if gpu_url:
             self.gpu_url = gpu_url.rstrip("/")
@@ -234,13 +270,14 @@ class APOLLOEngine(CompressionEngine):
         if self._enable_llm_fallback:
             return True
         content = request.content or ""
-        return any(
-            schema.detect(content) is not None for schema in self._schemas
-        )
+        return any(schema.detect(content) is not None for schema in self._schemas)
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=self._timeout)
+            # The GPU endpoint is operator configuration, so provider
+            # policy applies (not the peer fence); the answer is read
+            # under its byte bound where it is consumed.
+            self._client = make_provider_client(timeout=self._timeout)
         return self._client
 
     async def close(self) -> None:
@@ -405,7 +442,11 @@ class APOLLOEngine(CompressionEngine):
 
         try:
             client = await self._get_client()
-            response = await client.post(
+            # Streamed request: the body is read through the bounded
+            # reader under PROVIDER_POLICY, so the decoded answer is
+            # counted as it arrives on every status code.
+            async with client.stream(
+                "POST",
                 f"{self.gpu_url}/v1/completions",
                 json={
                     "prompt": _FALLBACK_PROMPT.format(
@@ -417,18 +458,16 @@ class APOLLOEngine(CompressionEngine):
                     "top_p": 0.9,
                 },
                 timeout=self._timeout,
-            )
-            response.raise_for_status()
-            payload = response.json()
-            raw = (
-                payload.get("choices", [{}])[0].get("text", "")
-                if isinstance(payload, dict) else ""
-            ).strip()
+            ) as response:
+                response.raise_for_status()
+                payload = await _parse_provider_answer(response)
+                raw = (payload.get("choices", [{}])[0].get("text", "") if isinstance(payload, dict) else "").strip()
         except Exception as exc:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             logger.warning(
                 "[APOLLO fallback] LLM call failed for %s: %s",
-                request.memory_id, exc,
+                request.memory_id,
+                exc,
             )
             await guard.record_failure(exc, probe_token=probe_token)
             return CompressionResult(
@@ -558,9 +597,7 @@ def _normalize_fallback_output(raw: str) -> Optional[str]:
 # routes to the right one; unknown shapes pass through verbatim.
 
 # Portfolio-shape sniff (single-position regex — schema has the full grammar).
-_PORTFOLIO_SHAPE_RE = re.compile(
-    r"^[A-Z]{1,5}:\d+(?:\.\d+)?@\d+(?:\.\d+)?/\d+(?:\.\d+)?:\S+"
-)
+_PORTFOLIO_SHAPE_RE = re.compile(r"^[A-Z]{1,5}:\d+(?:\.\d+)?@\d+(?:\.\d+)?/\d+(?:\.\d+)?:\S+")
 
 
 def looks_like_portfolio(encoded: str) -> bool:

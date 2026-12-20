@@ -4,6 +4,7 @@ Contest-integration tests (judge replaces engine-reported score,
 judge None leaves engine score, judge raise is swallowed) live in
 test_contest_judge.py.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -42,9 +43,7 @@ def test_parse_accepts_minimal_shape():
 def test_parse_accepts_preamble_and_suffix():
     """LLMs often emit prose around the JSON; parser should still
     find the object."""
-    out = _parse_judge_output(
-        'Here is the rating:\n{"fidelity": 0.72, "reasoning": "decent"}\nDone.'
-    )
+    out = _parse_judge_output('Here is the rating:\n{"fidelity": 0.72, "reasoning": "decent"}\nDone.')
     assert out is not None
     assert out.fidelity == 0.72
 
@@ -90,12 +89,14 @@ def test_parse_truncates_long_reasoning():
 
 def test_null_judge_returns_none():
     j = NullJudge()
-    out = asyncio.run(j.score(
-        original="o",
-        candidate_encoded="e",
-        candidate_narrated="n",
-        candidate_engine_id="artemis",
-    ))
+    out = asyncio.run(
+        j.score(
+            original="o",
+            candidate_encoded="e",
+            candidate_narrated="n",
+            candidate_engine_id="artemis",
+        )
+    )
     assert out is None
 
 
@@ -109,12 +110,14 @@ def test_deterministic_score_python_known_values():
 
 def test_deterministic_judge_returns_composite_score():
     j = DeterministicJudge()
-    out = asyncio.run(j.score(
-        original="abcd",
-        candidate_encoded="ignored",
-        candidate_narrated="abxd",
-        candidate_engine_id="artemis",
-    ))
+    out = asyncio.run(
+        j.score(
+            original="abcd",
+            candidate_encoded="ignored",
+            candidate_narrated="abxd",
+            candidate_engine_id="artemis",
+        )
+    )
     assert out is not None
     assert abs(out.fidelity - 0.58) < 1e-12
     assert out.model_id == "deterministic-fast"
@@ -185,6 +188,31 @@ class _FakeClient:
         assert self._response is not None
         return self._response
 
+    def stream(self, method, url, json=None, timeout=None):  # noqa: ARG002
+        """The judge streams its request so the answer is read under a byte bound."""
+        import json as _json
+
+        import httpx
+
+        self.calls.append({"url": url, "json": json})
+        if self._raise is not None:
+            raise self._raise
+        assert self._response is not None
+        response = httpx.Response(
+            self._response.status_code,
+            stream=httpx.ByteStream(_json.dumps(self._response.json()).encode()),
+            request=httpx.Request("POST", url),
+        )
+
+        class _Streamed:
+            async def __aenter__(self):
+                return response
+
+            async def __aexit__(self, *_exc):
+                return False
+
+        return _Streamed()
+
     async def aclose(self) -> None:
         self.is_closed = True
 
@@ -192,27 +220,28 @@ class _FakeClient:
 def _install_fake_client(judge: LLMJudge, client: _FakeClient) -> None:
     async def _get(_self=judge):
         return client
+
     judge._get_client = _get  # type: ignore[assignment]
 
 
 def test_llmjudge_success_stamps_fidelity_and_model_id():
     gpu_url = _fresh_gpu_url()
     j = LLMJudge(model_id="judge-test-1", gpu_url=gpu_url)
-    fake = _FakeClient(_FakeResponse({
-        "choices": [{"text": '{"fidelity": 0.91, "reasoning": "preserved"}'}]
-    }))
+    fake = _FakeClient(_FakeResponse({"choices": [{"text": '{"fidelity": 0.91, "reasoning": "preserved"}'}]}))
     _install_fake_client(j, fake)
 
-    out = asyncio.run(j.score(
-        original="Alice joined Acme as a senior engineer last week.",
-        candidate_encoded="summary=Alice joined Acme;facts=[];entities=[];concepts=[]",
-        candidate_narrated="Alice joined Acme.",
-        candidate_engine_id="apollo",
-    ))
+    out = asyncio.run(
+        j.score(
+            original="Alice joined Acme as a senior engineer last week.",
+            candidate_encoded="summary=Alice joined Acme;facts=[];entities=[];concepts=[]",
+            candidate_narrated="Alice joined Acme.",
+            candidate_engine_id="apollo",
+        )
+    )
 
     assert out is not None
     assert out.fidelity == 0.91
-    assert out.model_id == "judge-test-1"   # LLMJudge stamps its own id
+    assert out.model_id == "judge-test-1"  # LLMJudge stamps its own id
     assert out.reasoning == "preserved"
     assert len(fake.calls) == 1
     # The prompt must include both the original and the narrated form.
@@ -229,12 +258,14 @@ def test_llmjudge_parse_failure_returns_none():
     fake = _FakeClient(_FakeResponse({"choices": [{"text": "I cannot rate this."}]}))
     _install_fake_client(j, fake)
 
-    out = asyncio.run(j.score(
-        original="something",
-        candidate_encoded="x",
-        candidate_narrated="x",
-        candidate_engine_id="artemis",
-    ))
+    out = asyncio.run(
+        j.score(
+            original="something",
+            candidate_encoded="x",
+            candidate_narrated="x",
+            candidate_engine_id="artemis",
+        )
+    )
     assert out is None
 
 
@@ -244,12 +275,14 @@ def test_llmjudge_http_failure_returns_none():
     fake = _FakeClient(raise_on_post=RuntimeError("connection refused"))
     _install_fake_client(j, fake)
 
-    out = asyncio.run(j.score(
-        original="something",
-        candidate_encoded="x",
-        candidate_narrated="x",
-        candidate_engine_id="artemis",
-    ))
+    out = asyncio.run(
+        j.score(
+            original="something",
+            candidate_encoded="x",
+            candidate_narrated="x",
+            candidate_engine_id="artemis",
+        )
+    )
     assert out is None
 
 
@@ -260,15 +293,23 @@ def test_llmjudge_empty_inputs_short_circuit():
     fake = _FakeClient(_FakeResponse({"choices": [{"text": "unused"}]}))
     _install_fake_client(j, fake)
 
-    out = asyncio.run(j.score(
-        original="", candidate_encoded="x", candidate_narrated="x",
-        candidate_engine_id="artemis",
-    ))
+    out = asyncio.run(
+        j.score(
+            original="",
+            candidate_encoded="x",
+            candidate_narrated="x",
+            candidate_engine_id="artemis",
+        )
+    )
     assert out is None
-    out = asyncio.run(j.score(
-        original="x", candidate_encoded="x", candidate_narrated="",
-        candidate_engine_id="artemis",
-    ))
+    out = asyncio.run(
+        j.score(
+            original="x",
+            candidate_encoded="x",
+            candidate_narrated="",
+            candidate_engine_id="artemis",
+        )
+    )
     assert out is None
     assert fake.calls == []
 
@@ -277,6 +318,7 @@ def test_llmjudge_circuit_open_short_circuits():
     """Pre-open the guard — judge should return None without HTTP."""
     gpu_url = _fresh_gpu_url()
     from mnemos.domain.compression.gpu_guard import get_guard
+
     guard = get_guard(gpu_url)
     for _ in range(10):
         asyncio.run(guard.record_failure(RuntimeError("probe fail")))
@@ -285,10 +327,14 @@ def test_llmjudge_circuit_open_short_circuits():
     fake = _FakeClient(_FakeResponse({"choices": [{"text": "unused"}]}))
     _install_fake_client(j, fake)
 
-    out = asyncio.run(j.score(
-        original="x", candidate_encoded="x", candidate_narrated="x",
-        candidate_engine_id="artemis",
-    ))
+    out = asyncio.run(
+        j.score(
+            original="x",
+            candidate_encoded="x",
+            candidate_narrated="x",
+            candidate_engine_id="artemis",
+        )
+    )
     assert out is None
     assert fake.calls == []  # no HTTP attempt while circuit open
 
@@ -299,16 +345,18 @@ def test_llmjudge_truncates_long_prompts():
     each is a conservative cap)."""
     gpu_url = _fresh_gpu_url()
     j = LLMJudge(gpu_url=gpu_url)
-    fake = _FakeClient(_FakeResponse({
-        "choices": [{"text": '{"fidelity": 0.5, "reasoning": "x"}'}]
-    }))
+    fake = _FakeClient(_FakeResponse({"choices": [{"text": '{"fidelity": 0.5, "reasoning": "x"}'}]}))
     _install_fake_client(j, fake)
 
     long = "x" * 10000
-    asyncio.run(j.score(
-        original=long, candidate_encoded=long, candidate_narrated=long,
-        candidate_engine_id="artemis",
-    ))
+    asyncio.run(
+        j.score(
+            original=long,
+            candidate_encoded=long,
+            candidate_narrated=long,
+            candidate_engine_id="artemis",
+        )
+    )
 
     prompt = fake.calls[0]["json"]["prompt"]
     # Prompt itself will be longer than 4000 because of the scaffolding,

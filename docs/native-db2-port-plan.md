@@ -195,9 +195,9 @@ running customized Oracle-shape repository overrides. Recipe:
 
 | File | Role |
 |---|---|
-| `scripts/db2_proof_run.py` | Repository-surface proof harness; should pass against both dialect modes |
+| `scripts/archive/db2_proof_run.py` | Repository-surface proof harness; should pass against both dialect modes |
 | `scripts/db2_apply_migration.py` | Splits on `@` regardless of `--#SET TERMINATOR` directives |
-| `scripts/bench_three_backends.py`, `scripts/bench_four_backends.py` | Cross-backend latency benches |
+| `scripts/archive/bench_three_backends.py`, `scripts/archive/bench_four_backends.py` | Cross-backend latency benches |
 | `mnemos/core/lifecycle.py::_build_db2_backend` | Dialect selector (§2.2) |
 | `tests/test_db2_dialect_parity.py` | Compat-vs-native emitted-SQL parity |
 
@@ -278,7 +278,7 @@ covered the row shape and not the exact predicate. What guards against that:
 
 **Gap:** there is no dedicated native-vs-compat *latency* benchmark. The plan
 called for a `scripts/bench_v5.py`; it was never written and the file does not
-exist. `scripts/bench_three_backends.py` and `scripts/bench_four_backends.py`
+exist. `scripts/archive/bench_three_backends.py` and `scripts/archive/bench_four_backends.py`
 cover cross-backend comparison but not the native/compat A/B on one engine.
 This is the one genuinely outstanding item from the original plan — it matters
 only for quantifying the translation-layer overhead described in §1, not for

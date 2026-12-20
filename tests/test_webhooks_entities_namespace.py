@@ -66,6 +66,32 @@ class _Conn:
         return "OK"
 
 
+class _PostgresTransaction:
+    """CROSS-T33: transaction-shaped stand-in the lifecycle dialect
+    resolver accepts. The resolver keys off the type NAME, so this class
+    is literally named ``PostgresTransaction``; ``conn`` gives the fence
+    probe (and routes reading the pool directly) the recording conn."""
+
+    def __init__(self, conn: _Conn) -> None:
+        self._conn = conn
+
+    @property
+    def conn(self) -> _Conn:
+        return self._conn
+
+    async def fetch(self, sql: str, *args):
+        return await self._conn.fetch(sql, *args)
+
+    async def fetchrow(self, sql: str, *args):
+        return await self._conn.fetchrow(sql, *args)
+
+    async def fetchval(self, sql: str, *args):
+        return await self._conn.fetchval(sql, *args)
+
+    async def execute(self, sql: str, *args):
+        return await self._conn.execute(sql, *args)
+
+
 class _PoolCtx:
     def __init__(self, conn): self.conn = conn
     async def __aenter__(self): return self.conn
@@ -75,8 +101,42 @@ class _PoolCtx:
 def _install(monkeypatch, conn):
     import mnemos.core.lifecycle as lc
     pool = MagicMock()
-    pool.acquire = lambda: _PoolCtx(conn)
+    # The fenced entity create route probes the deletion fence inside its
+    # write transaction; hand routes a transaction-shaped stand-in the
+    # lifecycle dialect resolver accepts (``PostgresTransaction`` exposes
+    # ``conn`` and forwards the recording surface).
+    pool.acquire = lambda: _PoolCtx(_PostgresTransaction(conn))
     monkeypatch.setattr(lc, "_pool", pool)
+    # The entity routes gate on a PostgresBackend instance and resolve the
+    # backend through ``backend_or_503``; install the shared pool-backed
+    # fake (a PostgresBackend subclass) so those gates pass. The fake
+    # leaves the deletion-fence repository UNWIRED (its inherited property
+    # raises), which the domain resolver treats as "not wired".
+    from tests._fake_backend import FakePoolBackedBackend
+
+    monkeypatch.setattr(lc, "_persistence_backend", FakePoolBackedBackend(None))
+
+
+class _UnwiredBackend:
+    """Pool-less facade: no deletion-fence repository wired.
+
+    The domain fence resolver treats ``NotImplementedError`` from the
+    ``deletion_fence`` property as "not wired" and falls back to the worker
+    probe — which the fenced-create test patches to "no active request".
+    The read-only tests in this file never reach the probe at all.
+    """
+
+    supports_webhooks = False
+
+    @property
+    def deletion_fence(self):
+        raise NotImplementedError("deletion fence repository is not implemented")
+
+
+def _install_unwired_backend(monkeypatch):
+    import mnemos.core.lifecycle as lc
+
+    monkeypatch.setattr(lc, "_persistence_backend", _UnwiredBackend())
 
 
 class _WebhookRepo:
@@ -112,6 +172,33 @@ class _WebhookRepo:
             ]
         if not kwargs["include_revoked"]:
             rows = [row for row in rows if not row.revoked]
+        return rows[: kwargs["limit"]]
+
+    async def list_subscriptions_page(self, _tx, **kwargs):
+        self.calls.append(("list_subscriptions_page", kwargs))
+        rows = self.subscriptions
+        if kwargs["owner_id"] is not None:
+            rows = [
+                row
+                for row in rows
+                if row.owner_id == kwargs["owner_id"]
+                and row.namespace == kwargs["namespace"]
+            ]
+        if not kwargs["include_revoked"]:
+            rows = [row for row in rows if not row.revoked]
+        after = kwargs.get("after")
+        if after is not None:
+            # Newest-first by ``created``, ascending ``id`` within one
+            # instant — the same total order the real repositories use.
+            rows = sorted(rows, key=lambda row: (-row.created.timestamp(), row.id))
+            rows = [
+                row
+                for row in rows
+                if (
+                    row.created < after.created
+                    or (row.created == after.created and row.id > after.id)
+                )
+            ]
         return rows[: kwargs["limit"]]
 
     async def get_subscription(self, _tx, **kwargs):
@@ -189,6 +276,22 @@ def test_entities_create_stamps_caller_namespace(monkeypatch):
     conn = _Conn(row=row)
     _install(monkeypatch, conn)
 
+    # CROSS-T33: the route probes the deletion fence on the write's own
+    # transaction and fails closed when the facade leaves it unwired. Wire a
+    # "no active request" fence on the shared fake so this test characterises
+    # the tenancy stamp, not the fence.
+    from types import SimpleNamespace
+
+    async def _no_active_fence(tx, *, target_user_id, target_namespace):
+        return None
+
+    import mnemos.core.lifecycle as lc
+
+    monkeypatch.setattr(
+        type(lc._persistence_backend),
+        "deletion_fence",
+        property(lambda self: SimpleNamespace(active_for_scope=_no_active_fence)),
+    )
     req = ent.EntityCreateRequest(entity_type="person", name="alice")
     asyncio.run(ent.create_entity(req, user=_alice("alice-ns")))
 

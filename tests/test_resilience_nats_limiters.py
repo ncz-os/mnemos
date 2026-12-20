@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import sys
 import threading
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 
@@ -200,10 +203,7 @@ def test_nats_rate_limiter_concurrent_callers_do_not_over_admit(
     async def run() -> None:
         kv = FakeNatsKv()
         monkeypatch.setattr(resilience.time, "time", lambda: 1000.0)
-        pools = [
-            resilience.NatsRateLimiterPool(kv, "rate.", overrides={"openai": 3})
-            for _index in range(6)
-        ]
+        pools = [resilience.NatsRateLimiterPool(kv, "rate.", overrides={"openai": 3}) for _index in range(6)]
         try:
             results = await asyncio.gather(*(pool.acquire("openai") for pool in pools))
             assert sum(results) == 3
@@ -245,10 +245,7 @@ def test_nats_concurrency_limiter_concurrent_callers_do_not_over_admit(
     async def run() -> None:
         kv = FakeNatsKv()
         monkeypatch.setattr(resilience.time, "time", lambda: 1000.0)
-        pools = [
-            resilience.NatsConcurrencyLimiterPool(kv, "conc.", overrides={"openai": 2})
-            for _index in range(5)
-        ]
+        pools = [resilience.NatsConcurrencyLimiterPool(kv, "conc.", overrides={"openai": 2}) for _index in range(5)]
         try:
             results = await asyncio.gather(*(pool.acquire("openai") for pool in pools))
             assert sum(results) == 2
@@ -312,9 +309,9 @@ def test_nats_concurrency_reserve_releases_its_exact_token_out_of_order() -> Non
         second = pool.reserve("openai")
         try:
             assert await first.__aenter__()
-            first_token = pool._tokens["openai"][0]
+            first_token = next(iter(kv.payload("conc.openai")["leases"]))
             assert await second.__aenter__()
-            second_token = pool._tokens["openai"][1]
+            second_token = next(t for t in kv.payload("conc.openai")["leases"] if t != first_token)
 
             await first.__aexit__(None, None, None)
             leases = kv.payload("conc.openai")["leases"]
@@ -362,6 +359,8 @@ def test_nats_limiters_use_local_fallback_when_nats_py_is_absent(
 ) -> None:
     async def run() -> None:
         monkeypatch.setitem(sys.modules, "nats", None)
+        settings = _nats_settings()
+        settings.resilience = SimpleNamespace(allow_in_process_fallback=True)
         rate = resilience.NatsRateLimiterPool(
             None,
             "rate.",
@@ -372,7 +371,7 @@ def test_nats_limiters_use_local_fallback_when_nats_py_is_absent(
             None,
             "conc.",
             overrides={"openai": 1},
-            settings=_nats_settings(),
+            settings=settings,
         )
         try:
             assert await rate.acquire("openai")
@@ -405,3 +404,229 @@ def test_nats_local_fallback_limits_across_caller_threads_and_event_loops() -> N
     finally:
         rate.close()
         concurrency.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, OSError("NATS unavailable")])
+async def test_nats_concurrency_initialization_recovers_after_fallback(monkeypatch, failure):
+    clock = SimpleNamespace(now=0.0)
+    kv = FakeNatsKv()
+    connect = AsyncMock(side_effect=[failure, kv])
+    monkeypatch.setattr(resilience, "time", SimpleNamespace(time=lambda: 1000.0, monotonic=lambda: clock.now))
+    monkeypatch.setattr(resilience.NatsConcurrencyLimiter, "_connect_jetstream", connect)
+    pool = resilience.NatsConcurrencyLimiterPool(None, overrides={"openai": 1})
+    peer = resilience.NatsConcurrencyLimiterPool(kv, overrides={"openai": 1})
+    try:
+        async with pool.reserve("openai") as admitted:
+            assert admitted
+            assert not await pool.acquire("openai")
+        assert connect.await_count == 1
+
+        clock.now += 2.0
+        async with pool.reserve("openai") as admitted:
+            assert admitted
+            assert not await peer.acquire("openai")
+        assert connect.await_count == 2
+        async with peer.reserve("openai") as admitted:
+            assert admitted
+    finally:
+        pool.close()
+        peer.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_fallback", [False, True])
+async def test_nats_limiter_factories_apply_configured_outage_policy(monkeypatch, allow_fallback):
+    monkeypatch.setitem(sys.modules, "nats", None)
+    settings = _nats_settings()
+    settings.resilience = SimpleNamespace(allow_in_process_fallback=allow_fallback)
+    rate = resilience.make_rate_limiter_pool(settings, overrides={"openai": 1})
+    concurrency = resilience.make_concurrency_limiter(settings, overrides={"openai": 1})
+    try:
+        assert await rate.acquire("openai") is allow_fallback
+        assert not await rate.acquire("openai")
+        async with concurrency.reserve("openai") as admitted:
+            assert admitted is allow_fallback
+            assert not await concurrency.acquire("openai")
+    finally:
+        rate.close()
+        concurrency.close()
+
+
+@pytest.mark.asyncio
+async def test_nats_concurrency_fallback_is_isolated_from_shared_reservations(monkeypatch):
+    kv = FakeNatsKv()
+    pool = resilience.NatsConcurrencyLimiterPool(kv, "conc.", overrides={"openai": 2})
+    limiter = pool._limiter
+    try:
+        shared_token = await limiter.acquire("openai", 2)
+        assert shared_token is not None
+        assert limiter._in_flight["openai"] == 1
+        assert limiter._local_in_flight["openai"] == 0
+        assert "conc.openai" in kv._values
+
+        with monkeypatch.context() as outage:
+            outage.setattr(kv, "get", AsyncMock(side_effect=OSError("NATS unavailable")))
+            fallback_token = await limiter.acquire("openai", 1)
+
+        assert fallback_token is not None
+        assert limiter._in_flight["openai"] == 2
+        assert limiter._local_in_flight["openai"] == 1
+        assert limiter._local_tokens
+        assert "conc.openai" in kv._values
+
+        assert not await limiter.acquire("openai", 1)
+        with limiter._lock:
+            assert limiter._in_flight["openai"] == 2
+            assert limiter._local_in_flight["openai"] == 1
+
+        await limiter.release("openai", fallback_token)
+        assert limiter._in_flight["openai"] == 1
+        assert limiter._local_in_flight["openai"] == 0
+        assert kv.payload("conc.openai")["leases"]
+
+        await limiter.release("openai", shared_token)
+        assert limiter._in_flight["openai"] == 0
+        assert limiter._local_in_flight["openai"] == 0
+        assert kv.payload("conc.openai")["leases"] == {}
+
+        await limiter.release("openai", fallback_token)
+        assert limiter._in_flight["openai"] == 0
+        assert limiter._local_in_flight["openai"] == 0
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nats_concurrency_fallback_releases_all_concurrent_reservations(monkeypatch):
+    kv = FakeNatsKv()
+    pool = resilience.NatsConcurrencyLimiterPool(kv, "conc.", overrides={"openai": 2})
+    limiter = pool._limiter
+    tokens: list[str] = []
+    try:
+        with monkeypatch.context() as outage:
+            outage.setattr(kv, "get", AsyncMock(side_effect=OSError("NATS unavailable")))
+            tokens = [await limiter.acquire("openai", 2) for _ in range(2)]
+
+        assert all(token is not None for token in tokens)
+        await asyncio.gather(*(limiter.release("openai", token) for token in tokens))
+        assert limiter._in_flight["openai"] == 0
+        assert limiter._local_in_flight["openai"] == 0
+        assert limiter._local_tokens == set()
+
+        assert await limiter.acquire("openai", 2)
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nats_concurrency_rolls_back_local_and_shared_counters_together(monkeypatch):
+    kv = FakeNatsKv()
+    pool = resilience.NatsConcurrencyLimiterPool(kv, "conc.", overrides={"openai": 2})
+    limiter = pool._limiter
+    try:
+        shared_token = await limiter.acquire("openai", 2)
+        with monkeypatch.context() as outage:
+            outage.setattr(kv, "get", AsyncMock(side_effect=OSError("NATS unavailable")))
+            fallback_token = await limiter.acquire("openai", 1)
+
+        assert shared_token is not None and fallback_token is not None
+        assert limiter._in_flight["openai"] == 2
+        assert limiter._local_in_flight["openai"] == 1
+        assert fallback_token in limiter._local_tokens
+
+        await limiter.release("openai", fallback_token)
+        assert limiter._in_flight["openai"] == 1
+        assert limiter._local_in_flight["openai"] == 0
+        assert fallback_token not in limiter._local_tokens
+        assert kv.payload("conc.openai")["leases"]
+
+        await limiter.release("openai", shared_token)
+        assert limiter._in_flight["openai"] == 0
+        assert limiter._local_in_flight["openai"] == 0
+        assert kv.payload("conc.openai")["leases"] == {}
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nats_concurrency_rolls_back_when_heartbeat_start_fails(monkeypatch):
+    kv = FakeNatsKv()
+    pool = resilience.NatsConcurrencyLimiterPool(kv, "conc.", overrides={"openai": 2})
+    limiter = pool._limiter
+    try:
+        with monkeypatch.context() as failure:
+            failure.setattr(pool._limiter, "_start_heartbeat", Mock(side_effect=RuntimeError("loop stopped")))
+            token = await limiter.acquire("openai", 2)
+
+        assert token is None
+        assert limiter._in_flight["openai"] == 0
+        assert limiter._local_in_flight["openai"] == 0
+        assert limiter._local_tokens == set()
+        assert kv.payload("conc.openai")["leases"] == {}
+
+        token = await limiter.acquire("openai", 2)
+        assert token is not None
+        assert limiter._in_flight["openai"] == 1
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nats_limiters_share_live_jetstream_and_reclaim_abandoned_lease():
+    url = os.getenv("MNEMOS_NATS_TEST_URL")
+    if not url:
+        pytest.skip("MNEMOS_NATS_TEST_URL is unset")
+    nats = pytest.importorskip("nats")
+    token = os.getenv("MNEMOS_NATS_TEST_TOKEN")
+    settings = SimpleNamespace(nats=SimpleNamespace(url=url, token=token))
+    connection = await nats.connect(url, token=token)
+    suffix = uuid4().hex
+    rate_bucket = f"TEST_RATE_{suffix}"
+    concurrency_bucket = f"TEST_CONC_{suffix}"
+    rate_pools = [
+        resilience.NatsRateLimiterPool(
+            None, bucket=rate_bucket, overrides={"openai": 1}, settings=settings, allow_fallback=False
+        )
+        for _ in range(2)
+    ]
+    concurrency_pools = [
+        resilience.NatsConcurrencyLimiterPool(
+            None,
+            bucket=concurrency_bucket,
+            overrides={"openai": 2},
+            lease_seconds=3,
+            settings=settings,
+            allow_fallback=False,
+        )
+        for _ in range(3)
+    ]
+    abandoned, active, contender = concurrency_pools
+    try:
+        assert await rate_pools[0].acquire("openai")
+        assert not await rate_pools[1].acquire("openai")
+        assert await rate_pools[1].acquire("gemini")
+
+        assert await abandoned.acquire("openai")
+        async with active.reserve("openai") as admitted:
+            assert admitted
+            assert not await contender.acquire("openai")
+            abandoned.close()  # Stop heartbeats without releasing the reservation.
+            async with asyncio.timeout(8):
+                while not await contender.acquire("openai"):
+                    await asyncio.sleep(0.1)
+            assert not await contender.acquire("openai")
+            await contender.release("openai")
+        async with contender.reserve("openai") as first, contender.reserve("openai") as second:
+            assert first and second
+    finally:
+        for pool in (*rate_pools, *concurrency_pools):
+            pool.close()
+        try:
+            for bucket in (rate_bucket, concurrency_bucket):
+                try:
+                    await connection.jetstream().delete_key_value(bucket)
+                except nats.js.errors.NotFoundError:
+                    pass
+        finally:
+            await connection.close()

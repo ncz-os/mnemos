@@ -1,0 +1,279 @@
+# Remote access — internet-facing clients and remote agents
+
+This page is the single entry point for reaching MNEMOS from outside the local
+network: OAuth/OIDC login, MCP OAuth for connectors, tunnel services
+(ngrok, Cloudflare Tunnel, Tailscale Funnel, generic reverse proxy), VPN /
+Tailscale overlay access, and the `graeae-oauth-shim` service.
+
+Related pages:
+
+- [docs/connectors/README.md](connectors/README.md) — connector guide with tunnel setup (ngrok, Cloudflare named tunnel, Cloudflare quick tunnel) and VPN/Tailscale overlay access
+- [docs/connectors/chatgpt-pro-developer-mode.md](connectors/chatgpt-pro-developer-mode.md) — full walkthrough for ChatGPT / Codex remote OAuth
+- [docs/INSTALL.md](INSTALL.md) — installation, environment variables, and authentication setup
+
+---
+
+## Built-in OAuth / OIDC login
+
+MNEMOS ships its own OpenID Connect provider. The core implementation lives in
+`mnemos/core/oauth.py`; the HTTP endpoints are in `mnemos/api/routes/oauth.py`.
+
+Key endpoints (relative to the server root):
+
+| Endpoint | Purpose |
+|---|---|
+| `/.well-known/oauth-authorization-server` | Discovery document (`authorization_endpoint`, `token_endpoint`, `introspection_endpoint`, `registration_endpoint`, `client_registration_endpoint`) |
+| `/oauth/authorize` | Authorization endpoint |
+| `/oauth/token` | Token endpoint |
+| `/oauth/register` | Dynamic client registration |
+| `/oauth/introspect` | Token introspection (RFC 7662) |
+| `/oauth/revoke` | Token revocation (RFC 7009) |
+| `/oauth/login` | Login page for OIDC users |
+| `/oauth/logout` | Logout endpoint |
+| `/oauth/userinfo` | User info endpoint |
+| `/admin/oauth/*` | Admin routes: provider management, client management, token management, session management, token rotation, token revocation |
+
+Admin routes (`mnemos/api/routes/oauth_admin.py`) cover:
+
+- **Providers** — `POST /admin/oauth/providers`, `PUT /admin/oauth/providers/{provider_id}`, `DELETE /admin/oauth/providers/{provider_id}`, `POST /admin/oauth/providers/{provider_id}/rotate-secrets`
+- **Clients** — `POST /admin/oauth/clients`, `PUT /admin/oauth/clients/{client_id}`, `DELETE /admin/oauth/clients/{client_id}`
+- **Tokens / sessions / rotation / revocation** — `POST /admin/oauth/tokens/rotate`, `POST /admin/oauth/tokens/revoke`, plus session list/get endpoints
+
+Schema migrations: `0004_oauth_providers`, `0005_oauth_clients`, `0006_oauth_tokens`,
+`0038_oauth_providers`, `0053_mcp_oauth`.
+
+**Environment variables** (`mnemos/core/oauth.py`):
+
+- `MNEMOS_OAUTH_ISSUER` — public issuer URL, used for discovery and redirects
+- `MNEMOS_OAUTH_CLIENT_ID` — pre-configured client ID (skips dynamic registration)
+- `MNEMOS_OAUTH_ADMIN_PASSPHRASE` — admin authentication for `/admin/oauth/*`
+
+---
+
+## MCP OAuth for connectors
+
+When `MNEMOS_MCP_AUTH_ENABLED` is `true`, the MCP endpoint requires OAuth 2.1.
+This is covered by migration `0053_mcp_oauth.sql` and documented in
+[docs/connectors/chatgpt-pro-developer-mode.md](connectors/chatgpt-pro-developer-mode.md).
+
+To enable remote connectors (ChatGPT, Codex, etc.):
+
+1. Enable Developer Mode on your OpenAI account (ChatGPT → Settings → Connectors → Advanced → Enable Developer Mode).
+2. Set `MNEMOS_MCP_AUTH_ENABLED=true` and `MNEMOS_OAUTH_ISSUER` to your public HTTPS URL.
+3. Set `MNEMOS_OAUTH_ADMIN_PASSPHRASE`.
+4. Start the server with `mnemos serve mcp-http`.
+
+`mnemos serve mcp-http` listens on **port 5004** by default. That single
+process serves both the MCP transport (`/sse`, `/mcp`, `/messages/`) and the
+OAuth endpoints the connector needs (`/.well-known/oauth-authorization-server`,
+`/.well-known/oauth-protected-resource`, `/oauth/authorize`, `/oauth/token`,
+`/oauth/register`). Publish **5004** through your tunnel or reverse proxy — not
+5002. Port 5002 is the REST API; exposing it instead sends connector traffic to
+the wrong listener. Because both surfaces share the one port, no path-based
+split between two listeners is needed.
+
+The connectors page (`docs/connectors/chatgpt-pro-developer-mode.md`) walks
+through registering the connector URL, redirect URIs, and client settings.
+
+---
+
+## Tunnels
+
+MNEMOS has an admin tunnel management interface (`mnemos/api/routes/tunnels.py`):
+
+- `GET /admin/tunnels` — list tunnels
+- `POST /admin/tunnels` — create tunnel
+- `GET /admin/tunnels/{tunnel_id}` — get tunnel
+- `DELETE /admin/tunnels/{tunnel_id}` — delete tunnel
+- `POST /admin/tunnels/{tunnel_id}/token` — generate token
+- `POST /admin/tunnels/{tunnel_id}/rotate-token` — rotate token
+- `POST /admin/tunnels/{tunnel_id}/pause` — pause tunnel
+- `POST /admin/tunnels/{tunnel_id}/resume` — resume tunnel
+
+The connector docs (`docs/connectors/README.md`) describe two external tunnel
+modes for remote OAuth. Every example forwards to the MCP edge on **5004**
+(the process started by `mnemos serve mcp-http`), because that is where the
+connector's MCP and OAuth endpoints are served:
+
+- **Cloudflare Tunnel** (named tunnel) — stable URL, API-scriptable. Configured via `cloudflared tunnel run <name>` with a `config.yml` containing `hostname`, `service: http://localhost:5004`, `httpHostHeader`, and `ingress`.
+- **Cloudflare Tunnel** (quick tunnel) — temporary URL via `cloudflared tunnel --url http://localhost:5004`. The URL rotates each run.
+- **ngrok** — free tier rotates the URL on every restart (`ngrok http 5004`).
+
+Tailscale Funnel is listed in the connector docs as another tunnel option for
+exposing a local port.
+
+---
+
+## Reaching a private server over VPN / Tailscale overlay
+
+The connector docs (`docs/connectors/README.md`) describe accessing a private
+MNEMOS instance over an overlay network without publishing the port to the
+internet:
+
+- **Tailscale** — run `tailscale serve --bg 5004` to serve HTTPS over the
+  tailnet, proxying the MCP edge on port 5004. (Tailscale Serve takes the
+  local target port as its argument; it then publishes on HTTPS for the
+  tailnet.) Set `MNEMOS_OAUTH_ISSUER` to the resulting Tailscale HTTPS URL,
+  which uses the tailnet-specific `https://<machine>.<tailnet>.ts.net` form
+  (or a configured custom domain) — not `*.tailscale.net`. This keeps the
+  server reachable only within the tailnet.
+- **Tailscale Funnel** — exposes the tailnet server to the internet via
+  `tailscale funnel`. This is public exposure; keep auth on.
+- **Generic VPN** — if the server is reachable via VPN, point the connector
+  URL and `MNEMOS_OAUTH_ISSUER` at the VPN IP or hostname.
+
+Streaming replication (`docs/STREAMING_REPLICATION.md`) and node relay
+(`docs/NODE_RELAY_BRIDGE.md`) describe related network patterns but do not
+change the OAuth or tunnel configuration above.
+
+---
+
+## The graeae-oauth-shim service
+
+`deploy/graeae-oauth-shim` is a **loopback-only inference shim**. It is not an
+internet gateway and does not serve MNEMOS API routes to remote clients. It
+binds to `127.0.0.1`, proxies inference requests, and handles local OAuth flow
+for the graeae router. It should not be exposed via tunnel or reverse proxy.
+
+---
+
+## Checklist for remote access
+
+- Keep `MNEMOS_MCP_AUTH_ENABLED=true` and `MNEMOS_OAUTH_ISSUER` set.
+- Bind the server to `127.0.0.1` or a private interface; do not bind to `0.0.0.0`.
+- Terminate TLS in front (tunnel, reverse proxy, or load balancer). MNEMOS itself listens on HTTP.
+- Restrict origins: configure the tunnel or proxy to allow only the expected connector domains.
+- Rotate tokens regularly via `POST /admin/oauth/tokens/rotate`.
+- Do not publish the plain HTTP port to the internet. This applies to both the
+  REST API (`5002`) and the MCP edge (`5004`); terminate TLS in a tunnel or
+  proxy in front, and publish only the MCP edge (`5004`) where a connector
+  needs it.
+
+---
+
+## Tunnel and proxy services — URL mapping
+
+MNEMOS builds its OAuth issuer, authorization endpoints, token endpoints, and
+discovery metadata from `MNEMOS_OAUTH_ISSUER`, not from the incoming request
+host. Behind a tunnel or reverse proxy, set `MNEMOS_OAUTH_ISSUER` to the
+**public** URL, and keep the origin on `http://127.0.0.1:5004` — the
+`mnemos serve mcp-http` listener that serves the connector's MCP and OAuth
+endpoints.
+
+### ngrok
+
+```bash
+ngrok http 5004
+```
+
+The free tier rotates the URL on each restart. When the URL changes:
+
+- Update `MNEMOS_OAUTH_ISSUER` to the new `https://<id>.ngrok-free.app`.
+- Point the connector's resource/connector URL at the new host (keep the
+  `/sse` path, e.g. `https://<id>.ngrok-free.app/sse`).
+- The connector's `redirect_uris` (its callback URLs) do not change unless
+  the client's own callback changes; leave them alone.
+
+### Cloudflare Tunnel — quick
+
+```bash
+cloudflared tunnel --url http://localhost:5004
+```
+
+The URL is printed in the terminal and rotates on each run. Update
+`MNEMOS_OAUTH_ISSUER` and the connector's resource URL whenever it changes.
+The connector's `redirect_uris` normally stay the same.
+
+### Cloudflare Tunnel — named
+
+```yaml
+# ~/.cloudflared/config.yml
+tunnel: <tunnel-id>
+credentials-file: /root/.cloudflared/<tunnel-id>.json
+ingress:
+  - hostname: mnemos.example.com
+    service: http://localhost:5004
+    httpHostHeader: "mnemos.example.com"
+  - service: http_status:404
+```
+
+```bash
+cloudflared tunnel run <tunnel-id>
+```
+
+Set `MNEMOS_OAUTH_ISSUER=https://mnemos.example.com`. The URL is stable; only
+update it if you rename the hostname or tunnel.
+
+### Tailscale Funnel
+
+```bash
+tailscale funnel 5004
+```
+
+This exposes the tailnet server to the public internet via Tailscale's funnel
+endpoint. Set `MNEMOS_OAUTH_ISSUER` to the funnel URL, which uses the
+tailnet-specific form `https://<machine>.<tailnet>.ts.net` (or a configured
+custom domain). Update the issuer and connector resource URL if the machine
+name or tailnet changes; the connector's `redirect_uris` only change if the
+client's callback changes.
+
+### Generic reverse proxy
+
+Any reverse proxy (nginx, Caddy, Traefik) that terminates TLS and forwards to
+`http://127.0.0.1:5004` works. Set `MNEMOS_OAUTH_ISSUER` to the proxy's public
+HTTPS URL.
+
+---
+
+## What to change when the URL rotates
+
+When a free-tier tunnel URL changes (ngrok quick, Cloudflare quick), two
+distinct URLs are involved:
+
+- the **resource/connector URL** and `MNEMOS_OAUTH_ISSUER` — these follow the
+  tunnel's public host, so they must be updated; and
+- the client's **`redirect_uris`** (callback URLs, e.g.
+  `https://chatgpt.com/connector_platform_oauth_redirect` or a Codex
+  loopback callback) — these belong to the client, not to the tunnel, and do
+  not normally change when the tunnel host rotates. Changing them in response
+  to a tunnel rotation can itself cause `redirect_uri_mismatch`.
+
+Steps when a free-tier tunnel URL changes:
+
+1. Restart MNEMOS with the new `MNEMOS_OAUTH_ISSUER`.
+2. Update the connector's resource URL (ChatGPT connector URL ending in
+   `/sse`, Codex MCP URL, etc.) to the new host.
+3. Change the registered `redirect_uri` only if the client's own callback URL
+   actually changed.
+4. Re-register or update the client if using dynamic client registration.
+
+For stable named tunnels (Cloudflare named, Tailscale serve, static reverse
+proxy), the URL should not change; only update the issuer and resource URL if
+the hostname or certificate changes.
+
+---
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| `Invalid OAuth issuer` in ChatGPT / Codex | `MNEMOS_OAUTH_ISSUER` is not set, or does not match the tunnel/proxy public URL. Restart with the correct URL. |
+| `redirect_uri_mismatch` | The `redirect_uri` the client sent does not match one registered for that OAuth client. Fix the client's registered `redirect_uris` (via `/admin/oauth/clients` or the connector settings) — do not change them merely because the tunnel host rotated. |
+| Discovery endpoint returns wrong URL | The server is behind a proxy but `MNEMOS_OAUTH_ISSUER` still points to a local URL such as `http://localhost:5004`. Set it to the public HTTPS URL. |
+| `401` / `403` on MCP endpoint | `MNEMOS_MCP_AUTH_ENABLED` is `true` but the connector has no valid token, or the token is stale. Rotate via `/admin/oauth/tokens/rotate`. |
+| Tunnel drops connections | The tunnel process died or the free-tier URL expired. Restart the tunnel and update `MNEMOS_OAUTH_ISSUER`. |
+| Server unreachable over VPN | The VPN tunnel is not up, or the server is bound to loopback only. Check `curl http://localhost:5004/healthz` on the server host (the MCP edge; `http://localhost:5002/health` for the REST API). |
+
+---
+
+## OAuth gateway for internet-facing services
+
+There is no dedicated "OAuth gateway" component in MNEMOS beyond the built-in
+OAuth/OIDC provider (`mnemos/core/oauth.py`) and the tunnel/reverse-proxy
+pattern described above. The supported pattern is:
+
+1. Run MNEMOS with `MNEMOS_MCP_AUTH_ENABLED=true` and `MNEMOS_OAUTH_ISSUER` set.
+2. Place a tunnel or reverse proxy in front (ngrok, Cloudflare Tunnel, Tailscale Funnel, or a generic HTTPS-terminating proxy).
+3. Point connectors at the public URL; MNEMOS serves the OAuth endpoints behind it.
+
+No separate gateway service is required or provided.

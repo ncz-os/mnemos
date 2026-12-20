@@ -1,0 +1,12 @@
+{
+  "id": "v8-e08-version-repository-per-operation-coverage-on",
+  "title": "Version repository per-operation coverage on every engine",
+  "kind": "port",
+  "status": "open",
+  "area": "engine-parity",
+  "refs": [
+    "V8-E08",
+    "engine-parity"
+  ],
+  "note": "V8 punch list item V8-E08 (engine-parity; engines: sqlite, postgres, mysql, mariadb, oracle, db2)."
+}

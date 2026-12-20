@@ -183,18 +183,40 @@ ALLOWED = [
 # or a location prefix (``openrouter-free``). These are the same family and
 # the same ban; the containment cases above prove the anchor is at the head.
 RESELLER_ID_SPELLINGS = [
-    "together", "together-ai", "groq", "groq-eu", "openrouter",
-    "openrouter-free", "deepinfra", "deepinfra-prod", "fireworks",
-    "fireworks-ai", "aws", "aws-bedrock", "aws-bedrock-xyz", "bedrock",
-    "bedrock-prod", "azure", "azure-openai-2", "vertex-ai", "sagemaker-prod",
+    "together",
+    "together-ai",
+    "groq",
+    "groq-eu",
+    "openrouter",
+    "openrouter-free",
+    "deepinfra",
+    "deepinfra-prod",
+    "fireworks",
+    "fireworks-ai",
+    "aws",
+    "aws-bedrock",
+    "aws-bedrock-xyz",
+    "bedrock",
+    "bedrock-prod",
+    "azure",
+    "azure-openai-2",
+    "vertex-ai",
+    "sagemaker-prod",
     "AWS_BEDROCK_EU_WEST_1",
 ]
 
 
 @pytest.mark.parametrize("provider", RESELLER_ID_SPELLINGS)
 def test_every_spelling_of_a_reseller_id_is_banned_for_frontier_models(provider):
-    for model_id in ("gpt-5.5", "gpt-6-sol", "GPT-6-ASTRA", "claude-opus-4-7",
-                     "gemini-3-pro", "grok-4", "gpt-5.5:free"):
+    for model_id in (
+        "gpt-5.5",
+        "gpt-6-sol",
+        "GPT-6-ASTRA",
+        "claude-opus-4-7",
+        "gemini-3-pro",
+        "grok-4",
+        "gpt-5.5:free",
+    ):
         reason = check_route(provider, model_id)
         assert reason is not None, f"{provider}/{model_id} was not refused"
         assert CLOSED_FRONTIER in reason
@@ -300,9 +322,7 @@ def _gateway(monkeypatch, *, provider: str, route_calls: list, response_text: st
         ("together", "gpt-5", CLOSED_FRONTIER),
     ],
 )
-def test_rejected_at_dispatch_choke_point_without_any_http_call(
-    monkeypatch, transport_spy, provider, model_id, rule
-):
+def test_rejected_at_dispatch_choke_point_without_any_http_call(monkeypatch, transport_spy, provider, model_id, rule):
     from fastapi import HTTPException
 
     route_calls: list = []
@@ -486,8 +506,12 @@ def test_list_models_hides_banned_pairs(monkeypatch):
 
     rows = [
         {"provider": OPEN_WEIGHT_HUB, "model_id": "gpt-5.5", "display_name": "GPT-5.5", "graeae_weight": 0.99},
-        {"provider": OPEN_WEIGHT_HUB, "model_id": "nemotron-3-ultra-550b-a55b",
-         "display_name": "Nemotron", "graeae_weight": 0.5},
+        {
+            "provider": OPEN_WEIGHT_HUB,
+            "model_id": "nemotron-3-ultra-550b-a55b",
+            "display_name": "Nemotron",
+            "graeae_weight": 0.5,
+        },
         {"provider": "together", "model_id": "deepseek-v3", "display_name": "DeepSeek V3", "graeae_weight": 0.4},
     ]
     install_fake_postgres_backend(monkeypatch, FakePostgresConnection(registry_rows=rows))
@@ -546,6 +570,63 @@ def test_engine_defaults_build_at_least_one_pair():
 def test_every_engine_default_pair_passes_check_route():
     _require_graeae()
     pairs = _default_pairs()
-    banned = [(provider, model, check_route(provider, model))
-              for provider, model in pairs if check_route(provider, model) is not None]
+    banned = [
+        (provider, model, check_route(provider, model))
+        for provider, model in pairs
+        if check_route(provider, model) is not None
+    ]
     assert banned == [], f"engine defaults contain banned pairs: {banned}"
+
+
+# ─── normalizers and degenerate inputs ──────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("nvidia_nim", "nvidia-nim"),
+        ("NVIDIA-NIM", "nvidia-nim"),
+        ("nvidia.nim", "nvidia-nim"),
+        ("  groq  ", "groq"),
+        ("AWS_BEDROCK_EU_WEST_1", "aws-bedrock-eu-west-1"),
+        ("", ""),
+        ("---", ""),
+    ],
+)
+def test_normalize_provider_folds_variants_to_one_key(raw, expected):
+    assert route_policy.normalize_provider(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("GPT-5.5", "gpt-5-5"),
+        ("nvidia/gpt-5.5", "gpt-5-5"),
+        ("gpt-5.5:free", "gpt-5-5"),
+        ("gpt-5.5-latest", "gpt-5-5"),
+        ("Qwen/Qwen3-235B-A22B", "qwen3-235b-a22b"),
+        ("meta/llama-3.3-70b-instruct", "llama-3-3-70b"),
+        ("", ""),
+    ],
+)
+def test_normalize_model_id_strips_namespace_and_suffix(raw, expected):
+    assert route_policy.normalize_model_id(raw) == expected
+
+
+@pytest.mark.parametrize("provider,model_id", [("", ""), ("", "   "), ("nvidia", ""), ("", "gpt-5.5")])
+def test_empty_provider_or_model_is_allowed(provider, model_id):
+    """An unknown pair keeps current behaviour — nothing to refuse."""
+    assert check_route(provider, model_id) is None
+    assert is_route_allowed(provider, model_id) is True
+
+
+def test_exception_carries_the_rule_reason(tmp_path):
+    """The refusal reason is stable and self-describing: it names the rule,
+    the model and the provider, so a persisted 400 log stays debuggable."""
+    reason = check_route("together", "gpt-5")
+    assert reason is not None
+    assert CLOSED_FRONTIER in reason
+
+    log = tmp_path / "refusal.log"
+    log.write_text(reason, encoding="utf-8")
+    assert CLOSED_FRONTIER in log.read_text(encoding="utf-8")

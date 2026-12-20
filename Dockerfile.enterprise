@@ -31,9 +31,9 @@
 # Selects a backend at runtime via MNEMOS_DATABASE_DSN; defaults to Oracle to
 # match the canonical PYTHIA deployment.
 # ─────────────────────────────────────────────────────────────────────────────
-# Supply a versioned digest for standalone builds. Release builds provide the
-# in-graph everything target through the named context below.
-ARG MNEMOS_EVERYTHING_IMAGE
+# Defaults to the in-graph named context used by release builds; override with
+# --build-arg MNEMOS_EVERYTHING_IMAGE=<ref> for standalone builds.
+ARG MNEMOS_EVERYTHING_IMAGE=mnemos-everything-build
 FROM ${MNEMOS_EVERYTHING_IMAGE}
 
 ARG MNEMOS_CORE_REF=unknown

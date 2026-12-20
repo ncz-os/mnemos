@@ -429,8 +429,7 @@ class _FakeWebhookConn:
 
         if (
             compact.startswith(
-                "UPDATE webhook_deliveries SET status='abandoned', "
-                "superseded=TRUE, status_updated_at=clock_timestamp()"
+                "UPDATE webhook_deliveries SET status='abandoned', superseded=TRUE, status_updated_at=clock_timestamp()"
             )
             and "lease_token=$2::uuid" in compact
         ):
@@ -558,7 +557,7 @@ class _FakeWebhookConn:
                     updated += 1
             return f"UPDATE {updated}"
         if compact.startswith(
-            "UPDATE webhook_deliveries SET status='abandoned', superseded=TRUE, " "status_updated_at=clock_timestamp()"
+            "UPDATE webhook_deliveries SET status='abandoned', superseded=TRUE, status_updated_at=clock_timestamp()"
         ):
             self.store.successor_cleanup_updates += 1
             row = self._row(args[0])
@@ -3082,7 +3081,7 @@ def test_failure_finalize_source_shape_requires_live_owned_attempt():
 def test_lifecycle_shutdown_tracks_workers_and_delivery_attempts_separately():
     repo_root = Path(__file__).resolve().parents[1]
     lifecycle_source = (repo_root / "mnemos" / "core" / "lifecycle.py").read_text()
-    dispatcher_source = _webhook_module_source("dispatcher", "outbox", "workers")
+    dispatcher_source = _webhook_module_source("dispatcher", "workers")
     workers_source = _webhook_module_source("workers")
     recover_source = workers_source[
         workers_source.index("async def _recover_due_deliveries") : workers_source.index(
@@ -3394,7 +3393,7 @@ def test_webhook_succeeded_unique_migration_deduplicates_existing_succeeded_rows
     assert "ORDER BY attempt_num ASC, created ASC, id ASC" in compact
     assert "SET status = 'abandoned', superseded = TRUE" in compact
     assert "CREATE UNIQUE INDEX IF NOT EXISTS uq_webhook_deliveries_succeeded_chain" in compact
-    assert ("ON webhook_deliveries(subscription_id, event_type, payload_hash) " "WHERE status = 'succeeded'") in compact
+    assert ("ON webhook_deliveries(subscription_id, event_type, payload_hash) WHERE status = 'succeeded'") in compact
 
     db = sqlite3.connect(":memory:")
     db.executescript(
@@ -3572,7 +3571,7 @@ def test_webhook_succeeded_terminal_trigger_migration_list_sync():
     migration_name = "migrations_v3_5_webhook_succeeded_terminal_trigger.sql"
 
     for relative in (
-        "mnemos/installer/db.py",
+        "mnemos/db_migrations/postgres_manifest.txt",
         "docker-compose.yml",
         "docker-compose.staging.yml",
     ):
@@ -3635,3 +3634,86 @@ def test_dispatcher_legacy_patch_is_undone_on_the_owning_module():
     assert webhook_types.REPAIR_BURST_INTERVAL == original_interval
     assert webhook_dispatcher._recover_due_deliveries is original_recover
     assert webhook_workers._recover_due_deliveries is original_recover
+
+
+def test_recovery_backend_claim(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mnemos.core import lifecycle
+    from mnemos.persistence.base import WebhookDeliveryClaim, WebhookDeliveryRecord
+
+    async def run():
+        row = _attempt()
+        dispatcher, conn, http = await _install(monkeypatch, [row], [204])
+        sub = conn.store.subscription
+
+        async def claim_due(tx, *, lease_token, lease_seconds, **kwargs):
+            now = datetime.now(timezone.utc)
+            expires = now + timedelta(seconds=lease_seconds)
+            row.update(status="retrying", lease_token=lease_token, lease_expires_at=expires)
+            return [
+                WebhookDeliveryClaim(
+                    delivery=WebhookDeliveryRecord(**row, created=now),
+                    lease_token=lease_token,
+                    lease_expires_at=expires,
+                    claim_db_now=now,
+                    url=sub["url"],
+                    secret=sub["secret"],
+                    subscription_revoked=False,
+                    owner_id="alice",
+                    namespace="default",
+                )
+            ]
+
+        repo = AsyncMock()
+        repo.claim_due_deliveries.side_effect = claim_due
+        repo.guard_delivery_claim.return_value = True
+        repo.finalize_delivery.return_value = SimpleNamespace(applied=True)
+        backend = SimpleNamespace(supports_webhooks=True, transactional=nullcontext, webhooks=repo)
+        monkeypatch.setattr(lifecycle, "_persistence_backend", backend)
+        monkeypatch.setattr(lifecycle, "_delivery_attempt_tasks", set())
+        assert await dispatcher._recover_due_deliveries(limit=1) == 1
+        tasks = list(lifecycle._delivery_attempt_tasks)
+        assert len(tasks) == 1
+        assert await asyncio.wait_for(tasks[0], 1)
+        assert http.delivery_ids == [row["id"]]
+        repo.finalize_delivery.assert_awaited_once()
+        args = repo.finalize_delivery.await_args.kwargs
+        assert args["delivery_id"] == row["id"]
+        assert args["lease_token"] == row["lease_token"]
+        assert args["outcome"].succeeded and args["outcome"].response_status == 204
+
+    asyncio.run(run())
+
+
+def test_cancel_before_headers(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import pytest
+
+    from mnemos.webhooks import sender
+
+    async def run():
+        row = _attempt()
+        _, conn, http = await _install(monkeypatch, [row], [204])
+        entered = asyncio.Event()
+
+        async def wait_for_headers(self):
+            entered.set()
+            await asyncio.Event().wait()
+
+        exit_client = AsyncMock(return_value=False)
+        monkeypatch.setattr(_FakeHTTPStream, "__aenter__", wait_for_headers)
+        monkeypatch.setattr(_FakeHTTPClient, "__aexit__", exit_client)
+        delivery = {**conn.store.subscription, **row}
+        send = asyncio.create_task(sender._send_claimed_delivery_within_deadline(delivery, send_window_seconds=10))
+        await asyncio.wait_for(entered.wait(), 1)
+        send.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await send
+        exit_client.assert_awaited_once()
+        assert http.exited == 1
+
+    asyncio.run(run())

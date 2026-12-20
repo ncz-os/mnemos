@@ -100,6 +100,8 @@ def _audit_entry_from_row(row):
         writer_id=row["writer_id"],
         writer_pubkey=row["writer_pubkey"],
         signed_at=row["signed_at"].isoformat() if hasattr(row["signed_at"], "isoformat") else str(row["signed_at"]),
+        payload_version=3,
+        actor=row.get("actor") or "",
     )
 
 
@@ -122,7 +124,7 @@ async def _open_source_backend(path):
 async def _insert_source_memory(source_backend, *, memory_id: str, content: str, updated: str) -> None:
     from mnemos.audit import write_audit_entry
 
-    metadata = {"origin": "source"}
+    metadata = {"origin": {"kind": "manual", "ref": "audit-chain-fixture"}}
     async with source_backend.transactional() as tx:
         await source_backend.memories.insert_memory(
             tx,
@@ -162,7 +164,7 @@ async def _insert_source_memory(source_backend, *, memory_id: str, content: str,
 async def _update_source_memory(source_backend, *, memory_id: str, content: str, updated: str) -> None:
     from mnemos.audit import write_audit_entry
 
-    metadata = {"origin": "source"}
+    metadata = {"origin": {"kind": "manual", "ref": "audit-chain-fixture"}}
     async with source_backend.transactional() as tx:
         await _sqlite_execute(
             tx.conn,
@@ -242,6 +244,8 @@ async def test_bulk_create_writes_verifiable_audit_chain_entries(sqlite_backend)
                 signed_at=row["signed_at"].isoformat()
                 if hasattr(row["signed_at"], "isoformat")
                 else str(row["signed_at"]),
+                payload_version=3,
+                actor=row.get("actor") or "",
             )
             assert verify_entry(entry, row["signature"])
 
@@ -308,6 +312,8 @@ async def test_federation_real_feed_source_head_seeds_and_extends_replica_chain(
             signed_at=first["signed_at"].isoformat()
             if hasattr(first["signed_at"], "isoformat")
             else str(first["signed_at"]),
+            payload_version=3,
+            actor=first.get("actor") or "",
         )
         assert first["op"] == "replicate"
         assert first["prev_entry_id"] is None
@@ -354,6 +360,8 @@ async def test_federation_real_feed_source_head_seeds_and_extends_replica_chain(
             signed_at=second["signed_at"].isoformat()
             if hasattr(second["signed_at"], "isoformat")
             else str(second["signed_at"]),
+            payload_version=3,
+            actor=second.get("actor") or "",
         )
         assert verify_entry(second_entry, second["signature"])
 
@@ -434,6 +442,10 @@ async def test_document_import_writes_create_audit_entry(sqlite_backend):
         subcategory="audit",
         metadata=persisted_metadata,
         embedding=None,
+        payload_version=3,
+        owner_id=memory["owner_id"],
+        namespace=memory["namespace"],
+        permission_mode=memory["permission_mode"],
     )
     assert verify_entry(_audit_entry_from_row(row), row["signature"])
 
@@ -506,6 +518,10 @@ async def test_mpf_import_writes_create_audit_entry(sqlite_backend, monkeypatch)
         subcategory=None,
         metadata=persisted_metadata,
         embedding=None,
+        payload_version=3,
+        owner_id=memory["owner_id"],
+        namespace=memory["namespace"],
+        permission_mode=memory["permission_mode"],
     )
     assert verify_entry(_audit_entry_from_row(row), row["signature"])
 
@@ -599,6 +615,10 @@ async def test_audit_payload_hash_uses_persisted_vault_metadata_on_create_and_up
         subcategory=None,
         metadata=create_metadata,
         embedding=None,
+        payload_version=3,
+        owner_id=row["owner_id"],
+        namespace=row["namespace"],
+        permission_mode=row["permission_mode"],
     )
 
     ordinary = await create_memory(
@@ -630,4 +650,8 @@ async def test_audit_payload_hash_uses_persisted_vault_metadata_on_create_and_up
         subcategory=None,
         metadata=update_metadata,
         embedding=None,
+        payload_version=3,
+        owner_id=patched_row["owner_id"],
+        namespace=patched_row["namespace"],
+        permission_mode=patched_row["permission_mode"],
     )

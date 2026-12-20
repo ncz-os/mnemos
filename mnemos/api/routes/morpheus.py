@@ -25,7 +25,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from mnemos.api.dependencies import UserContext, require_root
-from mnemos.api.routes._postgres_only import _require_postgres_backend
+from mnemos.api.routes._postgres_only import (
+    _backend_or_503,
+    _require_morpheus_backend,
+    _require_postgres_backend,
+)
 from mnemos.core.extras import is_extra_installed, missing_extra_detail
 
 logger = logging.getLogger(__name__)
@@ -112,17 +116,49 @@ def _require_morpheus_installed() -> None:
         )
 
 
+def _has_advisory_queue(backend) -> bool:
+    """Whether ``backend`` is the PostgreSQL pool backend with the advisory-lock queue."""
+    return getattr(backend, "_pool", None) is not None
+
+
+def _execution_active_errors(backend) -> tuple[type[BaseException], ...]:
+    """Exception types a blocked rollback raises for this backend.
+
+    ``rollback_run`` raises the queue-module
+    :class:`~mnemos.persistence.morpheus_queue.MorpheusExecutionActive` when
+    the backend advertises the lease queue contract or lease-rollback support
+    (every shipped engine, PostgreSQL included), and the advisory-lock
+    :class:`~mnemos.persistence.morpheus_jobs.MorpheusExecutionActive` for
+    engines with neither. Both are independent ``RuntimeError`` subclasses, so
+    the route collects BOTH rather than probing a private engine predicate:
+    whichever class ``rollback_run`` happens to raise still maps to 409.
+    """
+    from mnemos.persistence.morpheus_jobs import MorpheusExecutionActive as AdvisoryExecutionActive
+    from mnemos.persistence.morpheus_queue import MorpheusExecutionActive as QueueExecutionActive
+
+    return (QueueExecutionActive, AdvisoryExecutionActive)
+
+
+def _iso(value) -> str | None:
+    """Render a timestamp column that may be a ``datetime`` or a stored string."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    return value.isoformat()
+
+
 def _row_to_run(r) -> MorpheusRun:
     keys = r.keys()
     return MorpheusRun(
         id=str(r["id"]),
-        started_at=r["started_at"].isoformat() if r["started_at"] else "",
-        finished_at=r["finished_at"].isoformat() if r["finished_at"] else None,
+        started_at=_iso(r["started_at"]) or "",
+        finished_at=_iso(r["finished_at"]),
         status=r["status"],
         phase=r["phase"],
         triggered_by=r["triggered_by"],
-        window_started_at=(r["window_started_at"].isoformat() if r["window_started_at"] else None),
-        window_ended_at=(r["window_ended_at"].isoformat() if r["window_ended_at"] else None),
+        window_started_at=_iso(r["window_started_at"]),
+        window_ended_at=_iso(r["window_ended_at"]),
         window_hours=r["window_hours"],
         cluster_min_size=r["cluster_min_size"],
         memories_scanned=r["memories_scanned"],
@@ -178,7 +214,14 @@ async def list_runs(
 @router.get("/v1/morpheus/runs/{run_id}", response_model=MorpheusRun)
 async def get_run(run_id: str, _: UserContext = Depends(require_root)):
     """Return one MORPHEUS run. Operator-only telemetry."""
+    from mnemos.persistence.morpheus_queue import queue_served_by
+
     _require_morpheus_installed()
+    candidate = _backend_or_503()
+    if queue_served_by(candidate):
+        # Lease-queue engines read the run through the repository so the 202
+        # returned by the trigger route can be polled.
+        return await _load_run(candidate, run_id)
     pg_backend = _require_postgres_backend()
     pool_handle = pg_backend._pool
     async with pool_handle.acquire() as conn:
@@ -283,11 +326,59 @@ async def trigger_run(
     Persist the run and return immediately. Poll its URL for phase/status.
     Admission permits one outstanding run per namespace (an all-namespace
     run conflicts with every namespace), at most 16 queued/active runs.
+    The queue is served through the lease contract on engines that advertise
+    it (SQLite now); PostgreSQL keeps its session-advisory-lock queue path.
     """
     from mnemos.api.persistence_helpers import require_write_allowed
+    from mnemos.persistence.morpheus_queue import (
+        MorpheusQueue,
+        MorpheusQueueConflict,
+        MorpheusQueueFull,
+        MorpheusQueueUnavailable,
+        queue_served_by,
+    )
 
     require_write_allowed()
     _require_morpheus_installed()
+    candidate = _backend_or_503()
+    if not queue_served_by(candidate) and _has_advisory_queue(candidate):
+        return await _trigger_run_advisory(request)
+    backend = _require_morpheus_backend()
+
+    run_config = dict(request.config)
+    if request.consolidate:
+        run_config["consolidate"] = True
+    else:
+        run_config.setdefault("consolidate", False)
+    if request.extract:
+        run_config["extract"] = True
+    else:
+        run_config.setdefault("extract", False)
+    if request.extract_verify:
+        run_config["extract_verify"] = True
+    else:
+        run_config.setdefault("extract_verify", False)
+    try:
+        admission = await MorpheusQueue(backend).admit_run(
+            window_hours=request.window_hours,
+            cluster_min_size=request.cluster_min_size,
+            config=run_config,
+            namespace=request.namespace,
+        )
+    except MorpheusQueueUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (MorpheusQueueConflict, MorpheusQueueFull) as exc:
+        # Both refusals mean "wait for the job that is in the way", so both
+        # carry the same retry hint; only the message differs.
+        raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "30"}) from exc
+    if admission.run_id is None:
+        # Defensive: an admitted outcome must name the run it created.
+        raise HTTPException(status_code=500, detail="MORPHEUS admission returned no run id")
+    return await _load_run(backend, admission.run_id)
+
+
+async def _trigger_run_advisory(request: MorpheusTriggerRequest) -> MorpheusRun:
+    """PostgreSQL admission through the session-advisory-lock queue."""
     pg_backend = _require_postgres_backend()
     from mnemos.persistence.morpheus_jobs import MorpheusQueueFull, MorpheusQueueUnavailable, PostgresMorpheusJobs
 
@@ -330,6 +421,21 @@ async def trigger_run(
     return _row_to_run(row)
 
 
+async def _load_run(backend, run_id: str) -> MorpheusRun:
+    """Read one run row through the repository and shape it for the response."""
+    from mnemos.persistence.morpheus_queue import MorpheusQueueUnavailable
+
+    repository = getattr(backend, "morpheus", None)
+    loader = getattr(repository, "fetch_run", None)
+    if loader is None:
+        raise MorpheusQueueUnavailable(f"{type(backend).__name__} cannot read MORPHEUS run rows")
+    async with backend.transactional() as tx:
+        row = await loader(tx, run_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"morpheus run {run_id} not found")
+    return _row_to_run(row)
+
+
 @router.delete("/admin/morpheus/runs/{run_id}", response_model=MorpheusRollbackResponse)
 async def rollback(
     run_id: str,
@@ -347,33 +453,37 @@ async def rollback(
 
     require_write_allowed()
     _require_morpheus_installed()
-    pg_backend = _require_postgres_backend()
-    pool_handle = pg_backend._pool
-    async with pool_handle.acquire() as conn:
-        existing = await conn.fetchval(
-            "SELECT id FROM morpheus_runs WHERE id=$1::uuid",
-            run_id,
-        )
-    if existing is None:
-        raise HTTPException(status_code=404, detail=f"morpheus run {run_id} not found")
-    from mnemos.persistence.morpheus_jobs import MorpheusExecutionActive
+    from mnemos.persistence.morpheus_queue import queue_served_by
+
+    candidate = _backend_or_503()
+    if queue_served_by(candidate) or not _has_advisory_queue(candidate):
+        # Lease-queue engines: the live-lease guard reads the lease table the
+        # queue wrote, so rollback answers 409 while a worker holds the lease.
+        backend = _require_morpheus_backend()
+        # ``_load_run`` raises 404 when the run does not exist.
+        await _load_run(backend, run_id)
+        active_errors = _execution_active_errors(backend)
+    else:
+        # Pre-lease PostgreSQL fallback: neither the repository lease queue nor
+        # ``supports_morpheus_lease_rollback`` applies, so only the
+        # session-advisory-lock path is left to fence the rollback.
+        backend = _require_postgres_backend()
+        pool_handle = backend._pool
+        async with pool_handle.acquire() as conn:
+            existing = await conn.fetchval("SELECT id FROM morpheus_runs WHERE id=$1::uuid", run_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"morpheus run {run_id} not found")
+        active_errors = _execution_active_errors(backend)
 
     try:
         from mnemos.domain.morpheus.runner import rollback_run
 
-        # Item 11a: rollback_run now takes the persistence backend
-        # (not a raw asyncpg.Pool) and routes through
-        # ``backend.morpheus.rollback_run``. The same callable works
-        # on Postgres / SQLite / MySQL / MariaDB / Oracle / Db2; the
-        # ``pg_backend`` retrieved above is the Postgres persistence
-        # backend — its ``.morpheus`` property is the
-        # ``PostgresMorpheusRepository`` we just wired into the ABC.
         n_deleted, _n_run = await rollback_run(
-            pg_backend,
+            backend,
             run_id,
             requested_by=user.user_id,
         )
-    except MorpheusExecutionActive as exc:
+    except active_errors as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

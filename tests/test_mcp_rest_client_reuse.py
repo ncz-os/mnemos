@@ -38,8 +38,9 @@ async def test_mcp_rest_helpers_reuse_single_async_client(monkeypatch):
             self.gets.append((url, params, headers))
             return _Response({"method": "get"})
 
-        async def post(self, url, json=None, headers=None):
-            self.posts.append((url, json, headers))
+        async def post(self, url, json=None, content=None, headers=None):
+            # The helper sends the exact bytes it signed (content=), not json=.
+            self.posts.append((url, json if content is None else content, headers))
             return _Response({"method": "post"})
 
         async def aclose(self):
@@ -51,6 +52,7 @@ async def test_mcp_rest_helpers_reuse_single_async_client(monkeypatch):
     assert await _runtime._rest_post("/v1/memories/search", {"query": "x"}) == {"method": "post"}
 
     assert len(created) == 1
+    assert created[0].posts[0][1] == b'{"query": "x"}'
     assert created[0].kwargs["limits"].max_connections == 100
     assert created[0].kwargs["limits"].max_keepalive_connections == 50
 

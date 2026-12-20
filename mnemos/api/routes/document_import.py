@@ -56,7 +56,7 @@ from mnemos.api.persistence_helpers import backend_or_503, require_write_allowed
 from mnemos.api.read_policy import _redacted_for_webhook, _validate_permission_mode
 from mnemos.core.config import get_settings, runtime_env_value
 from mnemos.core.ids import new_memory_id
-from mnemos.core.pool import is_infrastructure_error
+from mnemos.persistence.pool import is_infrastructure_error
 from mnemos.domain.document_repo import (
     DocumentChunkSoftDeletedConflictError,
     DocumentRepository,

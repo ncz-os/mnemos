@@ -1,0 +1,12 @@
+{
+  "id": "v8-p11-source-intake-connectors-pull-external-docs",
+  "title": "Source-intake connectors (pull external docs into raw)",
+  "kind": "feature",
+  "status": "done",
+  "area": "pinakes",
+  "refs": [
+    "V8-P11",
+    "pinakes"
+  ],
+  "note": "V8-P11 closeout: source intake persistence, local-directory and URL connectors, pipeline, REST/MCP/CLI surfaces, audit and retention are delivered on sqlite, postgres, mysql, mariadb, oracle and db2. Git-path and feed connectors remain specified follow-up work (SOURCE_INTAKE.md §15.3)."
+}

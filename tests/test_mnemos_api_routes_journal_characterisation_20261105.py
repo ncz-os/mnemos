@@ -61,6 +61,11 @@ from mnemos.core.auth_context import UserContext
 PINNED_UUID = uuid.UUID("11111111-2222-3333-4444-555555555555")
 
 
+async def _no_active_fence(tx, *, target_user_id, target_namespace):
+    """Deletion-fence probe answering "no active request" (the baseline)."""
+    return None
+
+
 # ── fakes and fixtures ───────────────────────────────────────────────────
 
 
@@ -78,6 +83,11 @@ class FakeBackend:
         self.tx_count = 0
         self.results: dict[str, object] = {}
         self.errors: dict[str, BaseException] = {}
+        # CROSS-T33: the journal write route probes the deletion fence
+        # inside its transaction, so this fake wires the repository shape
+        # every shipped facade exposes. No active request is the
+        # characterised baseline for these tests.
+        self.deletion_fence = SimpleNamespace(active_for_scope=_no_active_fence)
 
     def _resolve(self, method: str, default):
         if method in self.errors:

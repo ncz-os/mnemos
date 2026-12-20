@@ -17,6 +17,7 @@ lifecycle and restore route.
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -75,6 +76,20 @@ class _TxCtx:
         return None
 
 
+class _PgTx(SimpleNamespace):
+    """Transaction double whose class name resolves the ``postgres`` dialect.
+
+    The routes now call ``backend.admin_lifecycle``, whose adapter asks
+    ``transaction_dialect`` which engine it is on. Naming this class
+    ``...PostgresTx`` makes that resolution pick postgres, matching the
+    asyncpg-shaped ``mock_conn`` (``fetchrow``/``fetch``/``execute``) these
+    tests drive.
+    """
+
+
+_PgTx.__name__ = "PostgresTx"
+
+
 def _wire_pool(monkeypatch, mock_conn):
     """Make the backend transaction yield ``mock_conn``.
 
@@ -87,7 +102,7 @@ def _wire_pool(monkeypatch, mock_conn):
 
     backend = install_fake_backend(monkeypatch)
     backend.transactional = MagicMock(
-        return_value=_AsyncContext(SimpleNamespace(conn=mock_conn))
+        return_value=_AsyncContext(_PgTx(_fake=True, conn=mock_conn))
     )
 
     # Legacy pool wiring remains for any helper path this test file
@@ -143,15 +158,15 @@ def _row(
 def _create_fetchrow_chain(*, overlap=None, inserted=None):
     """Build a fetchrow side-effect for the round-78 CREATE flow.
 
-    Order of fetchrow calls inside the transaction:
+    Order of statements inside the transaction (the adapter inserts
+    with ``execute`` and reads the row back with a ``fetchrow``):
 
-      1. Overlap SELECT — returns ``overlap`` (None for "no
-         existing active request covers this scope", or a row
-         dict to simulate a 409).
-      2. INSERT ... RETURNING * — returns ``inserted``.
-
-    ``execute`` (the pg_advisory_xact_lock call) is a no-op via
-    AsyncMock's default behavior.
+      1. ``SELECT pg_advisory_xact_lock(...)`` — via ``execute``.
+      2. Overlap SELECT (no id predicate) — returns ``overlap``
+         (None for "no existing active request covers this scope",
+         or a row dict to simulate a 409).
+      3. ``INSERT INTO deletion_requests ...`` — via ``execute``.
+      4. Read-back ``SELECT ... WHERE id = ?`` — returns ``inserted``.
     """
     calls = []
     if overlap is None and inserted is None:
@@ -161,6 +176,10 @@ def _create_fetchrow_chain(*, overlap=None, inserted=None):
         calls.append(sql)
         sql_upper = sql.lstrip().upper()
         if sql_upper.startswith("SELECT") and "FROM DELETION_REQUESTS" in sql_upper:
+            # The overlap probe has no single-id predicate; the read-back
+            # selects exactly the id it just inserted.
+            if "WHERE ID" in sql_upper:
+                return inserted
             return overlap
         if sql_upper.startswith("INSERT") and "INTO DELETION_REQUESTS" in sql_upper:
             return inserted
@@ -230,14 +249,21 @@ async def test_create_deletion_request_normalizes_blank_namespace_to_null(monkey
     async def _capture(sql, *args):
         sql_upper = sql.lstrip().upper()
         if sql_upper.startswith("INSERT") and "INTO DELETION_REQUESTS" in sql_upper:
-            captured["target_user_id"] = args[0]
-            captured["target_namespace"] = args[1]
+            # id, target_user_id, target_namespace, requested_by, notes
+            captured["target_user_id"] = args[1]
+            captured["target_namespace"] = args[2]
+        return "INSERT 0 1"
+
+    async def _fetchrow(sql, *args):
+        sql_upper = sql.lstrip().upper()
+        if sql_upper.startswith("SELECT") and "WHERE ID" in sql_upper:
             return _row()
         # Overlap SELECT returns no row.
         return None
 
     mock_conn = AsyncMock()
-    mock_conn.fetchrow = AsyncMock(side_effect=_capture)
+    mock_conn.execute = AsyncMock(side_effect=_capture)
+    mock_conn.fetchrow = AsyncMock(side_effect=_fetchrow)
     _wire_pool(monkeypatch, mock_conn)
 
     body = DeletionRequestCreate(
@@ -307,19 +333,21 @@ async def test_create_deletion_request_409_on_unique_index_race(monkeypatch):
     concurrent INSERT (race between two CREATE calls past the
     advisory lock), the partial unique index catches the
     exact-pair duplicate. Surface as 409, not 500."""
-    async def _side_effect(sql, *args):
-        sql_upper = sql.lstrip().upper()
-        if sql_upper.startswith("SELECT") and "FROM DELETION_REQUESTS" in sql_upper:
-            return None  # overlap check passes
-        if sql_upper.startswith("INSERT"):
+    async def _execute(sql, *args):
+        if sql.lstrip().upper().startswith("INSERT"):
             raise asyncpg.UniqueViolationError(
                 "duplicate key value violates unique constraint "
                 "\"deletion_requests_active_unique_idx\""
             )
+        return "SELECT 1"
+
+    async def _fetchrow(sql, *args):
+        # Overlap check passes (no active row for this scope).
         return None
 
     mock_conn = AsyncMock()
-    mock_conn.fetchrow = AsyncMock(side_effect=_side_effect)
+    mock_conn.execute = AsyncMock(side_effect=_execute)
+    mock_conn.fetchrow = AsyncMock(side_effect=_fetchrow)
     _wire_pool(monkeypatch, mock_conn)
 
     body = DeletionRequestCreate(target_user_id="alice")
@@ -376,22 +404,28 @@ async def test_create_deletion_request_409_on_legacy_blank_namespace_overlap(mon
     # status so operators can find / progress / cancel it.
     assert "11111111-1111-1111-1111-111111111111" in exc.value.detail
 
-    # Sanity: the SELECT must use the ``mnemos_is_blank
-    # _namespace`` helper function so future schema/code
-    # changes that drop the Unicode-whitespace normalization
-    # are caught here. Round-81 replaced the round-79 BTRIM
-    # form (codex review-3: trims ASCII whitespace only) and
-    # the round-80 POSIX ``[[:space:]]`` form (codex
-    # review-4: doesn't match Python's Unicode-whitespace
-    # ``.strip()`` semantics) with a SQL helper function
-    # that enumerates the full Python ``str.isspace()`` set.
+    # One statement shape serves every engine, but the blank-namespace match
+    # is chosen per dialect: Postgres uses the Unicode-aware
+    # ``mnemos_is_blank_namespace()`` function so legacy values made of any
+    # whitespace count as the whole-user scope; the other engines compare the
+    # trimmed value with the empty string.
     assert captured_select_sqls, "no SELECT query observed"
     select_sql = captured_select_sqls[0]
-    assert "mnemos_is_blank_namespace" in select_sql, (
-        f"overlap SELECT must use mnemos_is_blank_namespace() "
-        f"helper for Unicode-aware whitespace normalization "
-        f"(matches Python str.strip() Unicode semantics); "
+    assert "target_namespace IS NULL" in select_sql, (
+        f"overlap SELECT must treat NULL namespace as whole-user scope; "
         f"got SQL:\n{select_sql}"
+    )
+    assert "mnemos_is_blank_namespace(target_namespace)" in select_sql, (
+        f"overlap SELECT must use mnemos_is_blank_namespace() on Postgres; "
+        f"got SQL:\n{select_sql}"
+    )
+    # The requested namespace is a bound value in the ``?::text IS NULL`` arm.
+    # The exact positional marker depends on how many status values the
+    # ``status IN (...)`` guard binds ahead of it, so assert the arm generically
+    # rather than pinning ``$2``.
+    assert "::text IS NULL" in select_sql, (
+        f"overlap SELECT must bind the requested namespace so a whole-user "
+        f"request overlaps any specific one; got SQL:\n{select_sql}"
     )
 
 
@@ -514,6 +548,10 @@ async def test_get_deletion_request_returns_404(monkeypatch):
 async def test_confirm_deletion_request_transitions_status(monkeypatch):
     confirmed_at = datetime(2026, 5, 1, 23, 0, 0, tzinfo=timezone.utc)
     mock_conn = AsyncMock()
+    # The adapter runs the guarded UPDATE via ``execute`` and reads the row
+    # back via ``fetchrow``; a real asyncpg execute returns a command tag
+    # whose trailing integer the adapter uses for the row count.
+    mock_conn.execute = AsyncMock(return_value="UPDATE 1")
     mock_conn.fetchrow = AsyncMock(
         return_value=_row(status="confirmed", confirmed_at=confirmed_at),
     )
@@ -527,7 +565,10 @@ async def test_confirm_deletion_request_transitions_status(monkeypatch):
 @pytest.mark.asyncio
 async def test_confirm_deletion_request_404_when_missing(monkeypatch):
     mock_conn = AsyncMock()
-    mock_conn.fetchrow = AsyncMock(return_value=None)  # UPDATE returns nothing
+    # The guarded UPDATE matches no row; the status pre-check then finds no
+    # request either, so the route reports 404.
+    mock_conn.execute = AsyncMock(return_value="UPDATE 0")
+    mock_conn.fetchrow = AsyncMock(return_value=None)
     _wire_pool(monkeypatch, mock_conn)
     with pytest.raises(HTTPException) as exc:
         await confirm_deletion_request("missing-uuid", _=_root_user())
@@ -540,14 +581,10 @@ async def test_confirm_deletion_request_409_on_terminal_state(monkeypatch):
     already past confirmation). The handler returns 409 with
     the actual current state."""
     mock_conn = AsyncMock()
-    # First call (UPDATE) returns None — no rows match the
-    # status='requested|confirmed' filter. Second call (the
-    # status SELECT for the error message) returns the actual
-    # current state.
-    mock_conn.fetchrow = AsyncMock(side_effect=[
-        None,
-        {"status": "soft_deleted"},
-    ])
+    # The guarded UPDATE matches no row (status is past confirmation); the
+    # status pre-check then reads the actual current state for the 409 body.
+    mock_conn.execute = AsyncMock(return_value="UPDATE 0")
+    mock_conn.fetchrow = AsyncMock(return_value={"status": "soft_deleted"})
     _wire_pool(monkeypatch, mock_conn)
     with pytest.raises(HTTPException) as exc:
         await confirm_deletion_request("r-1", _=_root_user())
@@ -561,6 +598,7 @@ async def test_confirm_deletion_request_409_on_terminal_state(monkeypatch):
 @pytest.mark.asyncio
 async def test_cancel_deletion_request_transitions_status(monkeypatch):
     mock_conn = AsyncMock()
+    mock_conn.execute = AsyncMock(return_value="UPDATE 1")
     mock_conn.fetchrow = AsyncMock(return_value=_row(status="cancelled"))
     _wire_pool(monkeypatch, mock_conn)
     result = await cancel_deletion_request("r-1", _=_root_user())
@@ -573,10 +611,8 @@ async def test_cancel_deletion_request_409_on_soft_deleted(monkeypatch):
     been (potentially) destroyed. Operators reverse those via
     a separate restore endpoint (round-78+), not cancel."""
     mock_conn = AsyncMock()
-    mock_conn.fetchrow = AsyncMock(side_effect=[
-        None,
-        {"status": "soft_deleted"},
-    ])
+    mock_conn.execute = AsyncMock(return_value="UPDATE 0")
+    mock_conn.fetchrow = AsyncMock(return_value={"status": "soft_deleted"})
     _wire_pool(monkeypatch, mock_conn)
     with pytest.raises(HTTPException) as exc:
         await cancel_deletion_request("r-1", _=_root_user())
@@ -625,12 +661,52 @@ async def test_restore_deletion_request_restores_soft_deleted_rows(monkeypatch):
 
     assert result.status == "restored"
     assert result.restored_at == restored_at.isoformat()
-    restore_sqls = [call.args[0] for call in mock_conn.execute.await_args_list]
-    assert restore_sqls
-    assert all("SET deleted_at = NULL" in sql for sql in restore_sqls)
-    assert all(call.args[1] == "alice" for call in mock_conn.execute.await_args_list)
-    assert all(call.args[2] == "tenant-a" for call in mock_conn.execute.await_args_list)
-    assert all(call.args[3] == soft_deleted_at for call in mock_conn.execute.await_args_list)
+    # The status transition and the scope restore both run through the
+    # adapter; the scope edits re-live exactly the rows the matching sweep
+    # tombstoned, scoped to alice/tenant-a at the recorded soft-delete time.
+    executes = mock_conn.execute.await_args_list
+    restore_updates = [
+        c for c in executes if "SET deleted_at = NULL" in str(c.args[0])
+    ]
+    assert restore_updates, "scope restore must issue UPDATE ... SET deleted_at = NULL"
+    for call in restore_updates:
+        params = call.args[1:]
+        assert "alice" in params
+        assert "tenant-a" in params
+        assert soft_deleted_at in params
+
+
+@pytest.mark.asyncio
+async def test_restore_deletion_request_409_when_transition_not_claimed(monkeypatch):
+    """If the guarded UPDATE claims no row (a concurrent restore/purge won the
+    transition), the scope must not be restored and the route reports 409."""
+    soft_deleted_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    restore_by = datetime.now(timezone.utc) + timedelta(days=30)
+    mock_conn = AsyncMock()
+    mock_conn.fetchrow = AsyncMock(
+        return_value=_row(
+            id="00000000-0000-0000-0000-000000000099",
+            target_user_id="alice",
+            target_namespace="tenant-a",
+            status="soft_deleted",
+            soft_deleted_at=soft_deleted_at,
+            restore_by=restore_by,
+        )
+    )
+    # The guarded status transition matches no row.
+    mock_conn.execute = AsyncMock(return_value="UPDATE 0")
+    _wire_pool(monkeypatch, mock_conn)
+
+    with pytest.raises(HTTPException) as exc:
+        await restore_deletion_request(
+            "00000000-0000-0000-0000-000000000099",
+            _=_root_user(),
+        )
+
+    assert exc.value.status_code == 409
+    # No scope restore statement ran: only the unclaimed status UPDATE.
+    executed_sql = [str(c.args[0]) for c in mock_conn.execute.await_args_list]
+    assert not any("SET deleted_at = NULL" in sql for sql in executed_sql)
 
 
 @pytest.mark.asyncio
@@ -703,14 +779,24 @@ async def test_force_purge_deletion_request_hard_deletes_before_restore_by(monke
     assert result.id == "00000000-0000-0000-0000-000000000001"
     assert result.status == "hard_deleted"
     assert result.hard_deleted_at == hard_deleted_at.isoformat()
-    executed_sql = [call.args[0] for call in mock_conn.execute.await_args_list]
+    executed_sql = [str(call.args[0]) for call in mock_conn.execute.await_args_list]
+    # The portable hard-delete path suppresses the version snapshot, erases
+    # the target's memories, and writes the audit log row — all through the
+    # adapter's connection.
     assert any(sql.startswith("SET LOCAL mnemos.suppress_version_snapshot") for sql in executed_sql)
     assert any("DELETE FROM memories" in sql for sql in executed_sql)
-    assert all(call.args[1] == "alice" for call in mock_conn.execute.await_args_list[1:])
-    assert all(call.args[2] == "tenant-a" for call in mock_conn.execute.await_args_list[1:])
-    update_sql = mock_conn.fetchrow.await_args_list[1].args[0]
-    assert "SET status = 'hard_deleted'" in update_sql
-    assert "hard_deleted_at = NOW()" in update_sql
+    # The status transition to hard_deleted is one of the guarded updates.
+    assert any("status = 'hard_deleted'" in sql for sql in executed_sql)
+    # Every rendered statement binds exactly the parameters it declares:
+    # the highest ``$N`` marker equals the number of bound values.
+    for call in mock_conn.execute.await_args_list:
+        sql = str(call.args[0])
+        markers = [int(m[1:]) for m in re.findall(r"\$\d+", sql)]
+        if markers:
+            assert max(markers) == len(call.args) - 1, f"param/marker mismatch: {sql}"
+    # The read-back returns the row in its terminal state.
+    read_back_sql = mock_conn.fetchrow.await_args_list[-1].args[0]
+    assert "FROM deletion_requests WHERE id" in read_back_sql
 
 
 @pytest.mark.asyncio

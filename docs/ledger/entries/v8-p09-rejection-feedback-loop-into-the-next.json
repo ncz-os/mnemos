@@ -1,0 +1,12 @@
+{
+  "id": "v8-p09-rejection-feedback-loop-into-the-next",
+  "title": "Rejection feedback loop into the next compile",
+  "kind": "feature",
+  "status": "open",
+  "area": "pinakes",
+  "refs": [
+    "V8-P09",
+    "pinakes"
+  ],
+  "note": "V8 punch list item V8-P09 (pinakes; engines: sqlite, postgres, mysql, mariadb, oracle, db2). See PINAKES 5.4."
+}

@@ -1,0 +1,12 @@
+{
+  "id": "v8-e05-recall-series-repositories-on-postgresql-mysql",
+  "title": "Recall-series repositories on PostgreSQL, MySQL, MariaDB, Oracle, and Db2",
+  "kind": "port",
+  "status": "open",
+  "area": "engine-parity",
+  "refs": [
+    "V8-E05",
+    "engine-parity"
+  ],
+  "note": "V8 punch list item V8-E05 (engine-parity; engines: postgres, mysql, mariadb, oracle, db2). See CROSS-T35."
+}

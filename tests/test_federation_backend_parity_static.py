@@ -405,6 +405,25 @@ def _assert_withdrawal_federation_gates(sql: str, vault_token: str) -> None:
     assert vault_token in sql, "vault credential boundary must always hold"
 
 
+def _import_with_fake_drivers(monkeypatch: pytest.MonkeyPatch, module_name: str, repo_name: str) -> Any:
+    """Import a backend module with stand-in DB drivers, leaving no trace.
+
+    Fake driver modules and the freshly imported backend module are removed
+    from ``sys.modules`` at teardown so later tests never see a module bound
+    to the fakes.
+    """
+    import sys
+
+    for name, fake in (("oracledb", _FakeModule()), ("asyncpg", _FakeAsyncpgModule())):
+        if name not in sys.modules:
+            monkeypatch.setitem(sys.modules, name, fake)
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    monkeypatch.setitem(sys.modules, module_name, None)
+    del sys.modules[module_name]
+    return __import__(module_name, fromlist=[repo_name])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend,module_name,repo_name,tx_factory,dialect_tokens", FEDERATION_GATE_CASES)
 async def test_every_backend_feed_and_by_id_apply_canonical_federation_gates(
@@ -420,11 +439,7 @@ async def test_every_backend_feed_and_by_id_apply_canonical_federation_gates(
     # MNEMOS_FEDERATION_FEED_INCLUDE_PRIVATE=0. Declare it rather than relying
     # on the default, which is now the trusted-LAN full-corpus scope.
     monkeypatch.setenv("MNEMOS_FEDERATION_FEED_INCLUDE_PRIVATE", "0")
-    import sys
-
-    sys.modules.setdefault("oracledb", _FakeModule())
-    sys.modules.setdefault("asyncpg", _FakeAsyncpgModule())
-    module = __import__(module_name, fromlist=[repo_name])
+    module = _import_with_fake_drivers(monkeypatch, module_name, repo_name)
     repo = getattr(module, repo_name)()
     calls: list[dict[str, Any]] = []
     tx = tx_factory(calls)
@@ -470,12 +485,8 @@ async def test_trusted_feed_scope_drops_world_read_but_keeps_vault_and_loopguard
     """MNEMOS_FEDERATION_FEED_INCLUDE_PRIVATE=1: the world-read gate must drop
     from BOTH the batch feed and the by-id path (all backends), while the
     federation_source loop-guard and the vault exclusion ALWAYS remain."""
-    import sys
-
     monkeypatch.setenv("MNEMOS_FEDERATION_FEED_INCLUDE_PRIVATE", "1")
-    sys.modules.setdefault("oracledb", _FakeModule())
-    sys.modules.setdefault("asyncpg", _FakeAsyncpgModule())
-    module = __import__(module_name, fromlist=[repo_name])
+    module = _import_with_fake_drivers(monkeypatch, module_name, repo_name)
     repo = getattr(module, repo_name)()
     calls: list[dict[str, Any]] = []
     tx = tx_factory(calls)

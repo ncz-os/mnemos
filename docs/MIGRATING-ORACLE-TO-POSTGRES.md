@@ -55,6 +55,23 @@ python3 scripts/oracle_to_postgres_copy.py --oracle ... --pg ... --target mnemos
     --drop-constraints hive_jobs.ck_hive_jobs_status,hive_agents.ck_hive_agents_status
 ```
 
+Staged rehearsal and cutover (recommended for the real run):
+
+```bash
+# 1. copy into <table>__stg, validate counts + FKs there; live tables untouched
+python3 scripts/oracle_to_postgres_copy.py --oracle ... --pg ... --target mnemos \
+    --staging-suffix __stg
+# 2. when the run reports validation passed, swap staging into live atomically
+python3 scripts/oracle_to_postgres_copy.py --oracle ... --pg ... --target mnemos \
+    --staging-suffix __stg --cutover
+```
+
+`--dry-run` changes no data and refuses `--staging-suffix`/`--cutover` (creating
+staging tables or swapping them in would be a write). A staged run that finds
+any problem exits nonzero, prints `no_cutover`, and leaves both the live tables
+and the staging tables in place for inspection; re-running the same command
+rebuilds staging from scratch. A `--cutover` run always re-copies every selected table from Oracle; after a failed cutover the staging tables are left in place and a retry starts over from the copy step. Staging tables carry a table comment, and the script refuses to drop an existing table of the same name that lacks it.
+
 Stop every writer (the MNEMOS API and anything else holding Oracle sessions; check `v$session`) before the final
 copy. The copier:
 
@@ -64,9 +81,16 @@ copy. The copier:
   `TIMESTAMP WITH TIME ZONE` via `SYS_EXTRACT_UTC` (the Python driver otherwise drops the offset), epoch numbers into
   timestamp columns, `NUMBER(1)` -> boolean;
 * skips `vector` columns: regenerate embeddings afterwards (step 4) rather than converting Oracle `VECTOR` values;
-* empties the whole selection with **one** `TRUNCATE` and no `CASCADE` before loading, loads with
-  `session_replication_role = replica`, moves serial sequences past `max(id)`, and recounts **every** table after the
-  whole run. Exit status 1 on any error, count mismatch, or table that changed after its own copy.
+* empties the whole selection with **one** `TRUNCATE` and no `CASCADE` before loading (or, with
+  `--staging-suffix`, empties only staging tables and leaves the live tables alone), loads with
+  `session_replication_role = replica`, moves serial sequences past `max(id)`, recounts **every** table after the
+  whole run, then checks **every foreign key** on the copied tables for orphan rows: equal row counts never prove
+  FK validity, and a run with an orphan child or a composite-FK violation exits nonzero with `FK_VIOLATION` and no
+  cutover. Exit status 1 on any error, count mismatch, FK violation, or table that changed after its own copy.
+* failure is recoverable: a mid-run error reports the table and keeps going, so completed tables stay queryable;
+  without staging the original tables were already truncated (keep the Oracle instance stopped-not-deleted as the
+  rollback until validation passes); with staging the live tables are never touched until `--cutover` swaps them
+  in one transaction after clean validation.
 
 `--tables` / `--exclude` limit the run; `--target hive` copies the Hive Mind bus tables into a database initialised by
 the bus's own postgres backend (`HIVE_*` Oracle names map to the bus's names).
@@ -112,7 +136,8 @@ MNEMOS_DATABASE_DSN=postgresql://mnemos_user:<password>@127.0.0.1:5432/mnemos
 
 Restart, then check `/health` (`persistence_backend: PostgresBackend`, `database_connected: true`), `/stats`, a
 lexical and a semantic search, and a write. Keep the Oracle instance stopped, not deleted, until the new deployment
-has run cleanly; it is the rollback.
+has run cleanly; it is the rollback. Only switch reads and writes after a staged run reports validation passed and
+the cutover completed; the `no_cutover` report means the live tables were never touched.
 
 ## 6. Replication
 

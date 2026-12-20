@@ -42,9 +42,7 @@ def test_postgres_ops_use_asyncpg_paramstyle_and_variadic_calls():
         conn = _AsyncpgOnlyConnection()
         ops = worker_lifecycle._Ops(SimpleNamespace(conn=conn), "postgres")
 
-        assert ops.sql("a = ? AND (? IS NULL OR b = ?)") == (
-            "a = $1 AND ($2::text IS NULL OR b = $3)"
-        )
+        assert ops.sql("a = ? AND (? IS NULL OR b = ?)") == ("a = $1 AND ($2::text IS NULL OR b = $3)")
         assert await ops.execute("UPDATE t SET a = ? WHERE b = ?", 1, 2) == 2
         assert await ops.fetchone("SELECT * FROM t WHERE a = ?", 1) is None
         assert await ops.fetchall("SELECT * FROM t WHERE a = ?", 1) == [{"id": "m1"}]
@@ -104,6 +102,8 @@ class _HardDeleteAsyncpgConnection(_AsyncpgOnlyConnection):
     async def fetchrow(self, sql: str, *args: object):
         normalized = " ".join(sql.split())
         self.calls.append(("fetchrow", normalized, args))
+        if "pg_try_advisory_xact_lock" in normalized:
+            return {"pg_try_advisory_xact_lock": True}
         if normalized.startswith("SELECT * FROM deletion_requests") and not self.claimed:
             self.claimed = True
             yesterday = datetime.now(timezone.utc) - timedelta(days=1)
@@ -145,26 +145,16 @@ def test_postgres_hard_delete_preserves_native_trigger_and_array_conventions():
         assert result is not None
         assert result["status"] == "hard_deleted"
         statements = [call[1] for call in backend.conn.calls]
-        suppress_at = statements.index(
-            "SET LOCAL mnemos.suppress_version_snapshot = '1'"
-        )
+        suppress_at = statements.index("SET LOCAL mnemos.suppress_version_snapshot = '1'")
         memory_delete_at = next(
-            index
-            for index, statement in enumerate(statements)
-            if statement.startswith("DELETE FROM memories")
+            index for index, statement in enumerate(statements) if statement.startswith("DELETE FROM memories")
         )
         assert suppress_at < memory_delete_at
-        log_call = next(
-            call
-            for call in backend.conn.calls
-            if call[1].startswith("INSERT INTO deletion_log")
-        )
+        log_call = next(call for call in backend.conn.calls if call[1].startswith("INSERT INTO deletion_log"))
         assert isinstance(log_call[2][0], uuid.UUID)
         assert log_call[2][-1] == ["deletion_request_worker", "request-1"]
         assert "$2::text IS NULL" in next(
-            statement
-            for statement in statements
-            if statement.startswith("SELECT id, content, owner_id, namespace")
+            statement for statement in statements if statement.startswith("SELECT id, content, owner_id, namespace")
         )
 
     asyncio.run(_go())

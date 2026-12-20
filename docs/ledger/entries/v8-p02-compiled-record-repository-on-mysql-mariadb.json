@@ -1,0 +1,12 @@
+{
+  "id": "v8-p02-compiled-record-repository-on-mysql-mariadb",
+  "title": "Compiled-record repository on MySQL, MariaDB, Oracle, and Db2",
+  "kind": "port",
+  "status": "open",
+  "area": "pinakes",
+  "refs": [
+    "V8-P02",
+    "pinakes"
+  ],
+  "note": "V8 punch list item V8-P02 (pinakes; engines: mysql, mariadb, oracle, db2)."
+}

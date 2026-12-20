@@ -1,0 +1,12 @@
+{
+  "id": "v8-p04-tiered-token-budgeted-read-verb-rest",
+  "title": "Tiered, token-budgeted read verb (REST and MCP)",
+  "kind": "feature",
+  "status": "open",
+  "area": "pinakes",
+  "refs": [
+    "V8-P04",
+    "pinakes"
+  ],
+  "note": "V8 punch list item V8-P04 (pinakes; engines: sqlite, postgres, mysql, mariadb, oracle, db2)."
+}

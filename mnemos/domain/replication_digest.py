@@ -240,7 +240,8 @@ def _bucket_map(document: Any) -> dict[str, dict[str, Any]]:
 
 def complete_digest(document: Mapping[str, Any]) -> bool:
     """Validate that every declared member is present in the document."""
-    if document.get("truncated") or not isinstance(document.get("row_count"), int):
+    row_count = document.get("row_count")
+    if document.get("truncated") or not (isinstance(row_count, int) and not isinstance(row_count, bool)):
         return False
     buckets = document.get("buckets")
     if not isinstance(buckets, list):
@@ -254,7 +255,13 @@ def complete_digest(document: Mapping[str, Any]) -> bool:
         if not isinstance(label, str) or label in labels:
             return False
         labels.add(label)
-        if not isinstance(ids, list) or bucket.get("count") != len(ids) or not bucket.get("merkle_root"):
+        count = bucket.get("count")
+        if (
+            not isinstance(ids, list)
+            or not (isinstance(count, int) and not isinstance(count, bool))
+            or count != len(ids)
+            or not bucket.get("merkle_root")
+        ):
             return False
         for mid in ids:
             if not isinstance(mid, str) or not mid or mid in seen:

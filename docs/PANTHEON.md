@@ -194,7 +194,7 @@ entrypoints; the fetch/normalize implementation lives in the add-on
 |---|---|
 | `systemd/pantheon-catalog-sync.service` | oneshot refresh job |
 | `systemd/pantheon-catalog-sync.timer` | daily schedule, `Persistent=true`, randomized delay |
-| `scripts/refresh_pantheon_catalog.py` | script entrypoint invoked by the unit |
+| `refresh-pantheon-catalog` | script entrypoint invoked by the unit |
 | `mnemos/tools/refresh_pantheon_catalog.py` | console-script shim; exits 2 with an install hint when the add-on is absent |
 
 ```

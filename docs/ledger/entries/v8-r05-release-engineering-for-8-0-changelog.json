@@ -1,0 +1,12 @@
+{
+  "id": "v8-r05-release-engineering-for-8-0-changelog",
+  "title": "Release engineering for 8.0: changelog, roadmap, pins, and rehearsal",
+  "kind": "docs",
+  "status": "open",
+  "area": "platform",
+  "refs": [
+    "V8-R05",
+    "platform"
+  ],
+  "note": "V8 punch list item V8-R05 (platform; engines: sqlite, postgres, mysql, mariadb, oracle, db2)."
+}

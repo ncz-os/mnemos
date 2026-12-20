@@ -25,6 +25,24 @@ EXPECTED_USER_TOOLS = [
     "create_memory",
     "delete_memory",
     "list_memories",
+    "read_article",
+    # PINAKES wiki-verb set (roadmap P2): corpus listing/search, concept and
+    # lineage reads over the derived index, source listing, and cited answers.
+    "list_articles",
+    "search_articles",
+    "get_concept",
+    "trace_lineage",
+    "list_sources",
+    "answer_question",
+    # PINAKES compiled records (V8-P04): the tiered, token-budgeted read of
+    # the compiled-record layer.
+    "read_records",
+    "export_agent_pack",
+    "import_agent_pack",
+    # PINAKES source trust (roadmap P5): the tier and provenance recorded for
+    # a page's source, and the plan for attributing a reviewer tier.
+    "get_source_trust",
+    "attribute_source",
     "get_stats",
     "kg_create_triple",
     "kg_search",
@@ -38,8 +56,14 @@ EXPECTED_USER_TOOLS = [
     "checkout_memory",
     "list_memory_versions",
     "get_memory_version",
+    "verify_memory_lineage",
     "recommend_model",
     "list_deletions",
+    "intake_list_sources",
+    "intake_get_source",
+    "intake_pull_source",
+    "intake_register_source",
+    "intake_unregister_source",
     "kronos_anomalies",
     "kronos_forecast",
 ]
@@ -748,3 +772,70 @@ async def test_fetch_memory_log_query_is_identity_scoped_for_non_root():
         acl_principals("alice", []),
         "alice-ns",
     )
+
+
+# --- TOCTOU: the principal a call was authorized as is the one that runs ---
+
+
+class _PrincipalFrozenMidCall(Exception):
+    """Raised from the tool handler to prove what the call observed."""
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("role", "root"),
+        ("namespace", "vault"),
+        ("user_id", "mallory"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_execute_tool_late_principal_mutation_cannot_widen_the_call(
+    monkeypatch,
+    caplog,
+    field,
+    value,
+):
+    """A principal mutated after admission must not reach the tool.
+
+    ``UserContext`` is a mutable dataclass shared across a request. The
+    tool handler, the rate-limit bucket key, and the audit record all
+    currently read the caller's object, so a mutation landing between
+    admission and dispatch would run the tool as 'root' (or in another
+    tenant) while the recorded audit row still names the original caller.
+    The handler here mutates the object immediately before the dispatch
+    and records what it was handed; the tool must see the snapshot.
+    """
+    import mnemos.mcp.tools as mcp_tools
+
+    observed: dict[str, object] = {}
+
+    async def fake_handler(**kwargs):
+        user = kwargs["user"]
+        observed["before"] = (user.user_id, user.role, user.namespace)
+        setattr(caller, field, value)
+        observed["after"] = (user.user_id, user.role, user.namespace)
+        raise _PrincipalFrozenMidCall
+
+    monkeypatch.setitem(
+        mcp_tools.TOOL_REGISTRY["get_stats"],
+        "handler",
+        fake_handler,
+    )
+    caplog.set_level(logging.INFO, logger="mnemos.mcp.audit")
+
+    caller = _alice()
+    result = await mcp_tools.execute_tool("get_stats", {}, user=caller)
+
+    # The tool blew up on purpose; execute_tool turns that into a failure.
+    assert result["success"] is False
+    before = observed["before"]
+    after = observed["after"]
+    assert before == ("alice", "user", "alice-ns")
+    assert after == before, (
+        f"the handler observed {field} change to {value!r} mid-call: "
+        "the principal was not snapshotted at admission"
+    )
+    # The caller's own object was mutated by the handler; only the
+    # snapshot the tool received is pinned above.
+    assert getattr(caller, field) == value

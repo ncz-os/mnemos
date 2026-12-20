@@ -155,20 +155,18 @@ def _register_legacy_attrs(target: object, names: tuple[str, ...]) -> None:
 
 
 _register_legacy_attrs(webhook_chain, (
-    "_load_delivery_for_claim",
+    # The chain-status / chain-abandon helpers have a single
+    # implementation (mnemos.webhooks.chain). The legacy lease path
+    # imports those helpers from the same module, so resolving the
+    # legacy names here always yields the one implementation.
+    #
+    # The consolidated names are registered from the chain module's own
+    # tuple, so every one of them (including ``_record_value`` and
+    # ``_is_sqlite_connection``) is registered against the chain module.
+    *webhook_chain._CONSOLIDATED_CHAIN_HELPERS,
     "_insert_successor_delivery",
-    "_lock_delivery_chain",
-    "_delivery_chain_lock_key",
-    "_has_successor_attempt",
-    "_has_live_successor_attempt",
-    "_has_succeeded_chain_attempt",
-    "_abandon_owned_attempt_after_live_successor",
-    "_abandon_current_attempt_after_succeeded_chain_peer",
-    "_abandon_owned_attempt_after_succeeded_chain_peer",
     "_find_live_unleased_successor_attempts",
     "_abandon_live_successor_attempt",
-    "_record_value",
-    "_is_sqlite_connection",
 ))
 _register_legacy_attrs(webhook_types, (
     "BACKOFF_SCHEDULE",

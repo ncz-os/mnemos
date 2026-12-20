@@ -37,6 +37,16 @@ one; it never fails on a reduced count. Remove a reference, then re-run the
 script with `--regen` to record the lower count. Full rule text:
 [docs/FEATURES_TO_BE_DONE.md](docs/FEATURES_TO_BE_DONE.md) §0b (F-14).
 
+The same CI pattern enforces the outbound-policy split (CROSS-T23): every
+outbound `httpx.AsyncClient` in shipped code must be built by a policy
+factory in `mnemos/core/safe_http.py` (`make_untrusted_client` for untrusted
+peers, `make_provider_client` for operator-configured endpoints). `lint:outbound-policy`
+runs `python3 scripts/check_outbound_policy_guard.py` against the committed
+per-file baseline `tests/outbound_policy_baseline.json`. It fails when an
+in-baseline file's client-construction count goes **UP** or a **new** file
+gains one; a reduced count never fails — prune it with `--prune FILE` (or
+`--regen`) so the removal is recorded.
+
 ---
 
 ## Module registry

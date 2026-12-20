@@ -53,6 +53,7 @@ CREATE INDEX IF NOT EXISTS idx_entities_owner ON entities(owner_id);
 DO $$
 DECLARE
     _entity_type_attnum SMALLINT;
+    _namespace_attnum   SMALLINT;
     _name_attnum        SMALLINT;
     _owner_attnum       SMALLINT;
     _old_conname        TEXT;
@@ -63,6 +64,9 @@ BEGIN
      WHERE attrelid = 'entities'::regclass AND attname = 'name';
     SELECT attnum INTO _owner_attnum FROM pg_attribute
      WHERE attrelid = 'entities'::regclass AND attname = 'owner_id';
+
+    SELECT attnum INTO _namespace_attnum FROM pg_attribute
+     WHERE attrelid = 'entities'::regclass AND attname = 'namespace';
 
     -- Drop any UNIQUE constraint whose column set is exactly (entity_type, name).
     FOR _old_conname IN
@@ -80,7 +84,10 @@ BEGIN
         SELECT 1 FROM pg_constraint
          WHERE conrelid = 'entities'::regclass
            AND contype  = 'u'
-           AND conkey   = ARRAY[_owner_attnum, _entity_type_attnum, _name_attnum]::SMALLINT[]
+           AND conkey IN (
+               ARRAY[_owner_attnum, _entity_type_attnum, _name_attnum]::SMALLINT[],
+               ARRAY[_owner_attnum, _namespace_attnum, _entity_type_attnum, _name_attnum]::SMALLINT[]
+           )
     ) THEN
         ALTER TABLE entities ADD CONSTRAINT entities_owner_type_name_key
             UNIQUE (owner_id, entity_type, name);

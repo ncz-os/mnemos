@@ -24,21 +24,18 @@ from typing import Any, Dict, List, Optional, Tuple
 import pytest
 
 # ── mcp dependency gate ──────────────────────────────────────────────────────
-# mnemos.tools.knossos_mcp registers its tools with the low-level convenience
-# decorators `Server.list_tools()` and `Server.call_tool()`. Every mcp release up
-# to 1.30.0 provides them; mcp 2.x removed them in favour of
-# `add_request_handler()` / `add_notification_handler()`. With 2.x installed the
-# import below raises
+# mnemos.tools.knossos_mcp registers its tools through
+# mnemos.mcp._sdk_compat.build_tool_server, which wires the handlers against
+# whichever mcp generation is installed (mcp 1.x convenience decorators,
+# mcp 2.x constructor callbacks). The module therefore imports on both
+# generations and this file runs everywhere the module itself imports.
 #
-#     AttributeError: 'Server' object has no attribute 'list_tools'
-#
-# at module import, which pytest reports as a collection ERROR for the whole
-# file. The repo already pins `mcp>=1.0.0,<2`, so this is an out-of-range
-# environment, not a code defect: gate on the installed version and skip with
-# that reason. The gate skips on a version verdict only — any other import
-# failure still fails the run, so a real regression can never be hidden here.
-MCP_CEILING = (2, 0, 0)
-MCP_RANGE = "mcp>=1.0.0,<2"
+# The gate remains as a last-resort skip for an mcp too old to expose the
+# low-level Server at all. The gate skips on a version verdict only — any
+# other import failure still fails the run, so a real regression can never
+# be hidden here.
+MCP_FLOOR = (1, 0, 0)
+MCP_RANGE = "mcp>=1.0.0"
 
 
 def _parse_version(text: str) -> Optional[Tuple[int, ...]]:
@@ -62,10 +59,10 @@ def _mcp_skip_reason(installed: Optional[str] = None) -> Optional[str]:
     parsed = _parse_version(installed)
     if parsed is None:
         return None  # unknown version: let the import decide, never skip blind
-    if parsed >= MCP_CEILING:
+    if parsed < MCP_FLOOR:
         return (
-            f"mcp {installed} dropped Server.list_tools()/call_tool(), which "
-            f"mnemos.tools.knossos_mcp registers with (needs {MCP_RANGE})"
+            f"mcp {installed} predates the low-level Server API "
+            f"(the KNOSSOS shim needs {MCP_RANGE})"
         )
     return None
 
@@ -544,17 +541,28 @@ def test_wing_axis_must_be_known_value():
 
 
 def test_mcp_gate_accepts_every_supported_1x():
-    """1.x ships the decorators the shim uses, including the oldest 1.x."""
+    """1.x ships the low-level Server API the shim uses."""
     for v in ("1.0.0", "1.2.0", "1.9.4", "1.30.0"):
         assert _mcp_skip_reason(v) is None
 
 
-def test_mcp_gate_rejects_mcp_2x_naming_the_version_and_api():
+def test_mcp_gate_accepts_mcp_2x():
+    """mcp 2.x is supported: the shim no longer needs the 1.x decorators.
+
+    build_tool_server wires the handlers against whichever generation is
+    installed, so 2.x is a supported environment rather than a skip.
+    """
     for v in ("2.0.0", "2.1.1", "2.3.0"):
+        assert _mcp_skip_reason(v) is None
+
+
+def test_mcp_gate_rejects_mcp_below_the_floor_naming_the_version_and_api():
+    """Only an mcp too old to expose the low-level Server is skipped."""
+    for v in ("0.9.0", "0.11.2"):
         reason = _mcp_skip_reason(v)
         assert reason is not None
         assert v in reason
-        assert "list_tools" in reason
+        assert "Server" in reason
 
 
 def test_mcp_gate_does_not_skip_on_unknown_version():

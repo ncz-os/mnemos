@@ -36,12 +36,7 @@ CREATE TABLE IF NOT EXISTS nats_dispatch_log (
     subject       VARCHAR(256)   NOT NULL,
     dispatched_at DATETIME(6)    NOT NULL DEFAULT NOW(6),
 
-    PRIMARY KEY (event_id, subject)
+    PRIMARY KEY (event_id, subject),
+    KEY idx_nats_dispatch_log_dispatched_at (dispatched_at)
 ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 ;
-
--- CREATE TABLE IF NOT EXISTS already makes the inline index idempotent;
--- real MySQL 8 (as opposed to MariaDB) does not support IF NOT EXISTS
--- on CREATE INDEX, so the index must be inside CREATE TABLE for the
--- MySQL arm. See 0040_webhook_repository.sql for the same rationale.
-KEY idx_nats_dispatch_log_dispatched_at (dispatched_at);

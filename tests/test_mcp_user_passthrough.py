@@ -95,16 +95,18 @@ class _FakeTransaction:
 
 class _FakeMemoryRepository:
     def __init__(self):
-        self._fetch_memory_log = AsyncMock(return_value=[
-            {
-                "commit_hash": "abc123",
-                "version_num": 1,
-                "change_type": "create",
-                "category": "note",
-                "snapshot_at": datetime(2026, 5, 2, tzinfo=timezone.utc),
-                "snapshot_by": "alice",
-            },
-        ])
+        self._fetch_memory_log = AsyncMock(
+            return_value=[
+                {
+                    "commit_hash": "abc123",
+                    "version_num": 1,
+                    "change_type": "create",
+                    "category": "note",
+                    "snapshot_at": datetime(2026, 5, 2, tzinfo=timezone.utc),
+                    "snapshot_by": "alice",
+                },
+            ]
+        )
         self._assert_memory_readable = AsyncMock()
 
     # The tool resolves ``memories.fetch_memory_log`` /
@@ -168,33 +170,44 @@ async def test_dag_log_memory_uses_persistence_abc_path_when_backend_exists(monk
 
 
 @pytest.mark.asyncio
-async def test_kronos_anomalies_uses_direct_db_path_when_user_and_pool_exist(monkeypatch):
-    """A Postgres deployment with a live pool takes the direct pool path
-    (unchanged behaviour). The KRONOS domain functions are classified
-    (c) Postgres-only, so the tools gate on the *backend* — an
-    ``isinstance`` check — and only then read ``_lc._pool``; this test
-    sets both globals so that gate passes."""
+async def test_kronos_anomalies_reads_the_backend_series_when_user_is_present(monkeypatch):
+    """With an authenticated user the tool reads the namespace's recall series
+    directly through the backend ABC, not the REST route.
+
+    KRONOS used to gate on a Postgres ``isinstance`` and then read
+    ``_lc._pool``; it now reads ``backend.recall_series`` on any backend that
+    advertises the capability. A SQLite backend with no rows is the honest
+    empty answer, so the result is the zero-anomaly shape rather than a
+    503 or an unsupported-backend error.
+    """
     import mnemos.core.lifecycle as lc
-    from mnemos.core.config import _reset_settings_for_tests
+    from mnemos.core.config import _reset_settings_for_tests, get_settings
     from mnemos.mcp.tools import kronos as mcp_kronos
-    from mnemos.persistence.postgres import PostgresBackend
+    from mnemos.persistence.sqlite import SqliteBackend
 
     monkeypatch.setenv("MNEMOS_KRONOS_ENABLED", "true")
     _reset_settings_for_tests()
-    monkeypatch.setattr(lc, "_pool", object())
-    # Subclass with no __init__: classification only needs the type.
-    monkeypatch.setattr(lc, "_persistence_backend", type("PG", (PostgresBackend,), {"__init__": lambda self: None})(), raising=False)
+    monkeypatch.setattr(lc, "_pool", None, raising=False)
+    backend = SqliteBackend(":memory:", get_settings())
+    await backend.open()
+    monkeypatch.setattr(lc, "_persistence_backend", backend, raising=False)
     monkeypatch.setattr(mcp_kronos, "_rest_get", AsyncMock())
-    monkeypatch.setattr(mcp_kronos, "detect_recall_anomalies", AsyncMock(return_value=[]))
     try:
-        result = await mcp_kronos.tool_kronos_anomalies(
-            "alice-ns",
-            user=_alice(),
-        )
+        result = await mcp_kronos.tool_kronos_anomalies("alice-ns", user=_alice())
     finally:
+        await backend.close()
         monkeypatch.delenv("MNEMOS_KRONOS_ENABLED", raising=False)
         _reset_settings_for_tests()
 
     mcp_kronos._rest_get.assert_not_awaited()
-    mcp_kronos.detect_recall_anomalies.assert_awaited_once()
-    assert result == {"success": True, "namespace": "alice-ns", "count": 0, "anomalies": []}
+    # ``source`` names the series the answer came from. The repository path
+    # reads the recall-event log first and, when it holds nothing for the
+    # namespace, reports the counters fallback it used instead.
+    assert result == {
+        "success": True,
+        "namespace": "alice-ns",
+        "count": 0,
+        "anomalies": [],
+        "truncated": False,
+        "source": "counters",
+    }

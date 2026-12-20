@@ -1,0 +1,12 @@
+{
+  "id": "api-body-size-disconnect-and-capability-hint",
+  "title": "Bound API request body size and publish capability hints",
+  "kind": "hardening",
+  "status": "open",
+  "area": "api",
+  "refs": [
+    "forward-port",
+    "v8"
+  ],
+  "note": "Queued for forward-port: request body size is bounded on disconnect and the capability response advertises the bound."
+}

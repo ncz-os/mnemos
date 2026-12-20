@@ -246,35 +246,40 @@ when `memory_acl` is present (migration 0073 applied), matching the
 version-read contract; or document the intentional split in the
 security model.
 
-## Memory audit chain is not implemented for MySQL/MariaDB
+## Memory audit chain: MySQL/MariaDB live-engine validation pending
 
-**Where:** `mnemos/persistence/mysql.py::MysqlBackend.audit_chain` (and the
-inherited `MariadbBackend` of the same file) returns `None`. No
-`memory_audit_chain` or `memory_audit_roots` migration exists under
-`mnemos/db_migrations/migrations_mysql/` or `migrations_mariadb/`.
+**Where:** `mnemos/persistence/mysql.py::MysqlAuditChainRepository` (served by
+both `MysqlBackend` and the inheriting `MariadbBackend`), with chain tables
+provisioned by `migrations_mysql/0075_memory_audit_chain.sql` and the
+DDL-identical `migrations_mariadb/0075_memory_audit_chain.sql` (also created
+by `MysqlBackend.open()`).
 
-**Symptom:** MySQL/MariaDB have no signed per-memory audit repository.
-`MNEMOS_AUDIT_CHAIN=on` remains best effort; covered mutation paths log an
-append failure and preserve the data operation. `MNEMOS_AUDIT_CHAIN=required`
-makes covered writes fail and roll back their transaction when the repository,
-signing key, or append is unavailable. Federation replication itself does not
-require audit when auditing is disabled. Audit proof/health endpoints that
-require this capability remain unavailable on these backends.
+**Status:** the backend now serves a real `AuditChainRepository`. Signed
+entries are written in the caller's transaction (so a required-audit append
+failure rolls the memory row back with it), the sealer claims unsealed
+entries with `FOR UPDATE SKIP LOCKED` so concurrent sealers never take the
+same rows, seals them under one Merkle root, and the proof/health reads are
+available. Behaviour against a live server has **not** been validated in CI:
+the SQL shape, transaction plumbing, rollback and sealing are covered by
+`tests/test_mysql_audit_chain.py` against a recording connection, and the
+concurrent-sealer and live-rollback cases there run only when
+`MNEMOS_TEST_MYSQL` / `MNEMOS_TEST_MARIADB` names a reachable server.
 
-**Coverage:** required mode covers the ordinary memory CRUD/bulk/import paths,
-document import, deduplication, federation replication, and the archive/restore
-and deletion-worker paths described in [AUDIT_CHAIN.md](docs/AUDIT_CHAIN.md).
-It is not a universal database-write interceptor: MORPHEUS, arbitrary SQL, and
-portability restoration do not all have signed-entry enforcement. The existing
-signed payload also does not attest every ACL or lifecycle field.
+**Coverage of required mode:** `MNEMOS_AUDIT_CHAIN=required` covers the
+ordinary memory CRUD/bulk/import paths, document import, deduplication,
+federation replication, and the archive/restore and deletion-worker paths
+described in [AUDIT_CHAIN.md](docs/AUDIT_CHAIN.md). It is not a universal
+database-write interceptor: MORPHEUS, arbitrary SQL, and portability
+restoration do not all have signed-entry enforcement. The existing signed
+payload also does not attest every ACL or lifecycle field. PostgreSQL and
+SQLite mutation rollback behavior has live integration coverage;
+Oracle/Db2 definitions require their own live engine validation.
 
-**Recovery:** use a backend with an audit repository when those covered writes
-must be signed. PostgreSQL and SQLite mutation rollback behavior has live
-integration coverage; Oracle/Db2 definitions require their own live engine
-validation. Completing MySQL/MariaDB parity requires audit entry/root tables,
-an AuditChainRepository implementation, and sealer/proof integration. The
-current required policy refuses unsupported covered writes rather than
-claiming that this missing implementation exists.
+**Recovery / rollback:** disabling `MNEMOS_AUDIT_CHAIN` stops new writes and
+seals on every backend while leaving the chain tables and their history in
+place; the audited mutation paths then proceed without an audit append. A
+deployment that must keep signing audits should stay on PostgreSQL, Oracle,
+Db2 or SQLite until MySQL/MariaDB have live-engine coverage.
 
 ---
 

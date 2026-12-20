@@ -1,6 +1,6 @@
 # MNEMOS Deployment & Configuration Guide
 
-**Status**: v7.3.4 current.
+**Status**: v8.0.0 current.
 
 ---
 
@@ -53,7 +53,7 @@ The API will be available at `http://localhost:5002`.
 For the no-host-Python path, run the container image:
 
 ```bash
-docker run -p 5002:5002 -v mnemos-data:/data ghcr.io/ncz-os/mnemos-enterprise:7.3.4
+docker run -p 5002:5002 -v mnemos-data:/data ghcr.io/ncz-os/mnemos-enterprise:8.0.0
 ```
 
 ---

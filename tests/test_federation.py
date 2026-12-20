@@ -134,6 +134,8 @@ async def test_sync_peer_records_feed_failure_then_raises(monkeypatch):
         def __init__(self):
             self.finished = None
             self.recorded_error = None
+            self.recorded_failures = None
+            self.unreachable_reason = None
 
         async def get_sync_peer(self, tx, peer_id):
             return {
@@ -164,6 +166,10 @@ async def test_sync_peer_records_feed_failure_then_raises(monkeypatch):
             # M12 item 1: a failed pass bumps the peer's failure counter.
             self.recorded_failures = value
 
+        async def record_unreachable_peer(self, tx, peer_id, *, reason):
+            # Sleeping-peer runtime: an unreachable pass lands here instead.
+            self.unreachable_reason = reason
+
     class Backend:
         def __init__(self):
             self.federation = Repo()
@@ -181,7 +187,10 @@ async def test_sync_peer_records_feed_failure_then_raises(monkeypatch):
         }
 
     async def pull_fails(*args, **kwargs):
-        raise TimeoutError("feed timed out")
+        # A peer that ANSWERED and then broke protocol: a real fault, not an
+        # unreachable peer. The sleeping-peer path is covered by
+        # test_sync_peer_unreachable_peer_is_not_a_fault.
+        raise RuntimeError("feed returned a malformed page")
 
     class _FeedClient:
         async def __aenter__(self):
@@ -199,11 +208,199 @@ async def test_sync_peer_records_feed_failure_then_raises(monkeypatch):
     monkeypatch.setattr(federation, "make_safe_client", safe_client)
     monkeypatch.setattr(federation, "_pull_batch", pull_fails)
 
-    with pytest.raises(federation.FederationSyncError, match="feed timed out"):
+    with pytest.raises(federation.FederationSyncError, match="malformed page"):
         await federation.sync_peer(backend, "peer-1")
 
-    assert backend.federation.finished["error"] == "TimeoutError: feed timed out"
-    assert backend.federation.recorded_error == "TimeoutError: feed timed out"
+    assert backend.federation.finished["error"] == "RuntimeError: feed returned a malformed page"
+    assert backend.federation.recorded_error == "RuntimeError: feed returned a malformed page"
+    # A real fault still bumps the streak and never touches the reachability
+    # sample — the two paths are kept apart on purpose.
+    assert backend.federation.recorded_failures == 1
+    assert backend.federation.unreachable_reason is None
+
+
+@pytest.mark.asyncio
+async def test_sync_peer_unreachable_peer_is_not_a_fault(monkeypatch):
+    """A peer that never answered is recorded as unreachable, not as a fault.
+
+    Sleeping-peer runtime (docs/federation-sleeping-peers.md): no failure
+    streak, no ``last_error``, no raise, and no wake packet. The manual
+    trigger route asks for the raise; the background worker does not.
+    """
+    from mnemos._version import __version__
+    from mnemos.domain import federation
+
+    signature = ".".join(__version__.split(".")[:2])
+
+    class Repo:
+        def __init__(self):
+            self.finished = None
+            self.recorded_error = None
+            self.recorded_failures = None
+            self.unreachable_reason = None
+
+        async def get_sync_peer(self, tx, peer_id):
+            return {
+                "name": "sleepy",
+                "enabled": True,
+                "last_sync_cursor": None,
+                "base_url": "https://peer.example",
+                "auth_token": "token",
+                "namespace_filter": None,
+                "category_filter": None,
+                "compat_mode": "strict",
+                "copy_embeddings": False,
+                "power_managed": True,
+            }
+
+        async def update_peer_schema_check(self, tx, peer_id, peer_version, embed_model=None, embed_dim=None):
+            return None
+
+        async def create_sync_log(self, tx, peer_id, cursor_before):
+            return "log-1"
+
+        async def finish_sync_log(self, tx, **kwargs):
+            self.finished = kwargs
+
+        async def record_sync_error(self, tx, peer_id, error):
+            self.recorded_error = error
+
+        async def record_consecutive_failures(self, tx, peer_id, value):
+            self.recorded_failures = value
+
+        async def record_unreachable_peer(self, tx, peer_id, *, reason):
+            self.unreachable_reason = reason
+
+        async def list_peers(self, tx):
+            return []
+
+    class Backend:
+        def __init__(self):
+            self.federation = Repo()
+
+        @asynccontextmanager
+        async def transactional(self):
+            yield object()
+
+    async def schema_ok(*args, **kwargs):
+        return {
+            "ok": True,
+            "mnemos_version": __version__,
+            "schema_signature": signature,
+            "migrations_fingerprint": None,
+        }
+
+    async def pull_fails(*args, **kwargs):
+        raise ConnectionRefusedError("feed connect refused")
+
+    class _FeedClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    async def safe_client(*args, **kwargs):
+        return _FeedClient(), object()
+
+    backend = Backend()
+    monkeypatch.setattr(federation, "_local_migrations_fingerprint", lambda: "")
+    monkeypatch.setattr(federation, "_check_peer_schema", schema_ok)
+    monkeypatch.setattr(federation, "make_safe_client", safe_client)
+    monkeypatch.setattr(federation, "_pull_batch", pull_fails)
+
+    # The background worker's setting: the pass returns, it does not raise.
+    assert await federation.sync_peer(backend, "peer-1") == (0, 0, 0)
+
+    repo = backend.federation
+    # The pass is still auditable — the sync-log row carries the reason...
+    assert repo.finished["error"] == "unreachable: ConnectionRefusedError: feed connect refused"
+    # ...but the peer's fault surface is untouched.
+    assert repo.unreachable_reason == "ConnectionRefusedError: feed connect refused"
+    assert repo.recorded_error is None
+    assert repo.recorded_failures is None
+
+
+@pytest.mark.asyncio
+async def test_sync_peer_unreachable_raises_when_asked(monkeypatch):
+    """The manual trigger route still hears about a peer that did not answer."""
+    from mnemos._version import __version__
+    from mnemos.domain import federation
+
+    signature = ".".join(__version__.split(".")[:2])
+
+    class Repo:
+        async def get_sync_peer(self, tx, peer_id):
+            return {
+                "name": "sleepy",
+                "enabled": True,
+                "last_sync_cursor": None,
+                "base_url": "https://peer.example",
+                "auth_token": "token",
+                "namespace_filter": None,
+                "category_filter": None,
+                "compat_mode": "strict",
+                "copy_embeddings": False,
+            }
+
+        async def update_peer_schema_check(self, tx, peer_id, peer_version, embed_model=None, embed_dim=None):
+            return None
+
+        async def create_sync_log(self, tx, peer_id, cursor_before):
+            return "log-1"
+
+        async def finish_sync_log(self, tx, **kwargs):
+            return None
+
+        async def record_sync_error(self, tx, peer_id, error):
+            return None
+
+        async def record_consecutive_failures(self, tx, peer_id, value):
+            return None
+
+        async def record_unreachable_peer(self, tx, peer_id, *, reason):
+            return None
+
+        async def list_peers(self, tx):
+            return []
+
+    class Backend:
+        def __init__(self):
+            self.federation = Repo()
+
+        @asynccontextmanager
+        async def transactional(self):
+            yield object()
+
+    async def schema_ok(*args, **kwargs):
+        return {
+            "ok": True,
+            "mnemos_version": __version__,
+            "schema_signature": signature,
+            "migrations_fingerprint": None,
+        }
+
+    async def pull_fails(*args, **kwargs):
+        raise ConnectionRefusedError("feed connect refused")
+
+    class _FeedClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    async def safe_client(*args, **kwargs):
+        return _FeedClient(), object()
+
+    backend = Backend()
+    monkeypatch.setattr(federation, "_local_migrations_fingerprint", lambda: "")
+    monkeypatch.setattr(federation, "_check_peer_schema", schema_ok)
+    monkeypatch.setattr(federation, "make_safe_client", safe_client)
+    monkeypatch.setattr(federation, "_pull_batch", pull_fails)
+
+    with pytest.raises(federation.FederationPeerUnreachable, match="feed connect refused"):
+        await federation.sync_peer(backend, "peer-1", raise_on_unreachable=True)
 
 
 class _FeedBackend:
@@ -702,7 +899,6 @@ class TestStoreMemoriesConcurrency:
 
     @pytest.mark.asyncio
     async def test_primary_key_conflict_on_insert_falls_through_cleanly(self):
-
         from mnemos.domain.federation import _store_memories
         from mnemos.persistence.postgres import PostgresFederationRepository, PostgresTransaction
 
@@ -846,9 +1042,9 @@ class TestStoreMemoriesConcurrency:
         # invariant.
         assert len(execute_calls) == 1
         update_sql = execute_calls[0][0]
-        assert "federation_remote_updated < $9::timestamptz" in update_sql, (
-            "the UPDATE must carry a freshness WHERE-clause guard"
-        )
+        assert (
+            "federation_remote_updated < $9::timestamptz" in update_sql
+        ), "the UPDATE must carry a freshness WHERE-clause guard"
 
 
 class TestFederationFeedPreferCompressed:
@@ -905,12 +1101,12 @@ class TestFederationFeedPreferCompressed:
         # less than content + verbatim. The double accounts for
         # the variant being emitted twice (content + compressed_
         # content); the COALESCE handles NULL/empty verbatim rows.
-        assert "2 * octet_length(to_json(v.compressed_content)::text)" in seen, (
-            f"prefer_compressed gate must double the variant byte count to reflect dual emission; got SQL: {seen[:400]}"
-        )
-        assert "COALESCE(octet_length(to_json(m.verbatim_content)::text), 0)" in seen, (
-            f"gate must COALESCE-with-0 verbatim length so NULL/empty rows don't slip through; got SQL: {seen[:400]}"
-        )
+        assert (
+            "2 * octet_length(to_json(v.compressed_content)::text)" in seen
+        ), f"prefer_compressed gate must double the variant byte count to reflect dual emission; got SQL: {seen[:400]}"
+        assert (
+            "COALESCE(octet_length(to_json(m.verbatim_content)::text), 0)" in seen
+        ), f"gate must COALESCE-with-0 verbatim length so NULL/empty rows don't slip through; got SQL: {seen[:400]}"
 
         # Wire shape verification: the MemoryItem should carry the
         # compressed payload as its content + compressed_content
@@ -1042,9 +1238,9 @@ class TestFederationFeedPreferCompressed:
         )
 
         seen = pool.conn.queries[-1]
-        assert "LEFT JOIN memory_compressed_variants" not in seen, (
-            "default branch must NOT join memory_compressed_variants"
-        )
+        assert (
+            "LEFT JOIN memory_compressed_variants" not in seen
+        ), "default branch must NOT join memory_compressed_variants"
         assert "COALESCE(v.compressed_content" not in seen
         m = resp.memories[0]
         assert m.compressed_content is None

@@ -128,6 +128,52 @@ def capability_exception_to_503(exc: BackendCapabilityMissing) -> HTTPException:
     return exc
 
 
+async def assert_scope_not_deleting(
+    backend: object,
+    *,
+    owner_id: str,
+    namespace: str | None,
+    tx: object | None = None,
+    user_role: str | None = None,
+    skip_root_scope: bool = False,
+) -> None:
+    """Refuse (409) a non-memory write onto a scope mid-deletion (CROSS-T33).
+
+    The KG / journal / state / entities / sessions write paths insert straight
+    through a scope whose deletion request is inside its grace window: the row
+    lands with ``deleted_at IS NULL``, the next sweep cannot see it, and the
+    hard-delete phase — which only removes rows already carrying
+    ``deleted_at IS NOT NULL`` — skips it forever, while the deletion request
+    and the audit log record the scope as erased.
+
+    The probe is the same storage capability the memory paths use
+    (``backend.deletion_fence``), scoped to the deletion request's own
+    ``(principal, namespace)`` unit, so it can never disagree with the sweep
+    that erases the rows. Pass ``tx`` — the transaction the write runs in —
+    and the probe joins it: fence read and write are one unit of work, so a
+    confirmation cannot land between them. Every route call site in this
+    branch passes ``tx``; a caller that omits it gets the probe's own
+    transaction, which is the shape the pre-transaction import paths use.
+    On a caller ``tx`` an unwired facade fails CLOSED (``NotImplementedError``
+    -> 503 with ``Retry-After``), never a silently-accepted write.
+
+    The root tombstone-injection bypass is the CALLER's decision, made by
+    passing ``skip_root_scope=True`` only when the scope being probed is the
+    root caller's own. A root write into ANOTHER tenant's mid-deletion scope is
+    a repopulation the fence must still stop, exactly as the bulk memory path
+    does; ``user_role`` is checked so the bypass cannot be triggered by a
+    non-root principal that merely claims the flag. Object-level routes
+    (KG triple PATCH, entity PATCH/link) therefore probe the TARGET row's
+    resolved ``(owner, namespace)`` — never the caller's — so root editing
+    another tenant's row is fenced by that tenant's deletion state.
+    """
+    from mnemos.domain.deletion_fence import assert_no_active_deletion
+
+    if skip_root_scope and user_role == "root":
+        return
+    await assert_no_active_deletion(backend, owner_id=owner_id, namespace=namespace, tx=tx)
+
+
 def require_postgres_pool_or_503(*, route_label: str = "this endpoint"):
     """Return the raw database pool or raise a 503 with profile-aware
     detail.
@@ -245,6 +291,7 @@ def require_webhooks_backend():
 
 
 __all__ = [
+    "assert_scope_not_deleting",
     "backend_or_503",
     "capability_exception_to_503",
     "maybe_set_pg_rls",

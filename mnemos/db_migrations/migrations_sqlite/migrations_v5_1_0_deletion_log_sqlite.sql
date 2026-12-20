@@ -1,14 +1,13 @@
 -- SQLite mirror for db/migrations_v5_1_0_deletion_log.sql.
 -- Differences from Postgres:
 --   * gen_random_uuid()  -> id is TEXT NOT NULL with API-side UUID;
---                           IF NULL SQLite trigger fills lower(hex(randomblob(16)))
 --   * TIMESTAMPTZ        -> TEXT (ISO-8601 UTC)
 --   * TEXT[]             -> TEXT (JSON-encoded array; API serializes)
 --   * CHECK enum kept verbatim (sqlite supports CHECK)
 --   * DEFAULT now()      -> DEFAULT (datetime('now'))
 
 CREATE TABLE IF NOT EXISTS deletion_log (
-    id           TEXT PRIMARY KEY,
+    id           TEXT PRIMARY KEY NOT NULL,
     memory_id    TEXT NOT NULL,
     content_hash TEXT NOT NULL,
     owner_id     TEXT,
@@ -31,3 +30,18 @@ CREATE INDEX IF NOT EXISTS deletion_log_memory_id_idx
 
 CREATE INDEX IF NOT EXISTS deletion_log_owner_namespace_idx
     ON deletion_log (owner_id, namespace);
+
+-- Reconcile earlier versions of the table on open.
+UPDATE deletion_log SET id = lower(hex(randomblob(16))) WHERE id IS NULL;
+
+CREATE TRIGGER IF NOT EXISTS deletion_log_require_id_insert
+BEFORE INSERT ON deletion_log WHEN NEW.id IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'deletion_log.id is required');
+END;
+
+CREATE TRIGGER IF NOT EXISTS deletion_log_require_id_update
+BEFORE UPDATE OF id ON deletion_log WHEN NEW.id IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'deletion_log.id is required');
+END;

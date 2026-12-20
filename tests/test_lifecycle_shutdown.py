@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -25,16 +26,32 @@ async def test_audit_sealer_lifecycle(monkeypatch, enabled, chain_enabled):
     instances = []
 
     class FakeSealer:
-        def __init__(self, actual_backend):
+        # The hook now starts the loop through the sealer's owned start
+        # entry point (``run``) and drains it through ``aclose``, so the
+        # fake exposes that surface instead of a bare ``run_forever``.
+        def __init__(self, actual_backend, **_options):
             assert actual_backend is backend
             self.stopped = False
+            self.closed = False
+            self.task = None
             instances.append(self)
 
         async def run_forever(self):
             await asyncio.Event().wait()
 
+        def run(self):
+            self.task = asyncio.create_task(self.run_forever())
+            return self.task
+
         def stop(self):
             self.stopped = True
+
+        async def aclose(self, *, timeout=10.0):
+            self.closed = True
+            if self.task is not None and not self.task.done():
+                self.task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self.task
 
     monkeypatch.setattr(audit_sealer, "AuditSealer", FakeSealer)
     coro = lifecycle_hooks._audit_sealer_worker(None)
@@ -50,6 +67,7 @@ async def test_audit_sealer_lifecycle(monkeypatch, enabled, chain_enabled):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert instances[0].stopped
+    assert instances[0].closed
     assert lifecycle._worker_status["audit_sealer_worker"] == "idle"
 
 
@@ -66,7 +84,7 @@ def test_audit_sealer_missing_key(monkeypatch, caplog, required):
     monkeypatch.setattr(lifecycle, "get_persistence_backend", lambda: SimpleNamespace(audit_chain=object()))
     monkeypatch.setattr(lifecycle, "_worker_status", {})
 
-    def missing_key(_backend):
+    def missing_key(_backend, **_options):
         raise ValueError("missing root key")
 
     monkeypatch.setattr(audit_sealer, "AuditSealer", missing_key)
@@ -107,16 +125,32 @@ def test_lifespan_shutdown_without_managed_inference_resource(monkeypatch, tmp_p
         sealers = []
 
         class FakeSealer:
-            def __init__(self, backend):
+            # The hook starts and drains the loop through the sealer's owned
+            # surface (``run`` / ``aclose``); the fake mirrors it so this
+            # lifespan test keeps exercising the real hook path.
+            def __init__(self, backend, **_options):
                 self.backend = backend
                 self.stopped = False
+                self.closed = False
+                self.task = None
                 sealers.append(self)
 
             async def run_forever(self):
                 await asyncio.Event().wait()
 
+            def run(self):
+                self.task = asyncio.create_task(self.run_forever())
+                return self.task
+
             def stop(self):
                 self.stopped = True
+
+            async def aclose(self, *, timeout=10.0):
+                self.closed = True
+                if self.task is not None and not self.task.done():
+                    self.task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await self.task
 
         monkeypatch.setattr(audit_sealer, "AuditSealer", FakeSealer)
         monkeypatch.setattr(audit_sealer, "audit_chain_enabled", lambda: True)
@@ -189,6 +223,7 @@ def test_lifespan_shutdown_without_managed_inference_resource(monkeypatch, tmp_p
         assert lifecycle._cache is None
         if audit_enabled:
             assert sealers[0].stopped
+            assert sealers[0].closed
             assert lifecycle._worker_status["audit_sealer_worker"] == "idle"
         if engine is not None:
             assert engine.closed is True

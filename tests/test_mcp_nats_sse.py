@@ -1336,4 +1336,54 @@ async def test_sse_operator_is_exempt_from_the_row_gate(monkeypatch):
     assert [call[0] for call in js.subscribe_calls] == ["mnemos.memory.>"]
 
 
+async def test_sse_resumes_after_overflow(monkeypatch):
+    http = _fresh_http(monkeypatch)
+    monkeypatch.setattr(http, "NATS_SSE_QUEUE_MAXSIZE", 1)
+    messages = asyncio.Queue()
 
+    class Subscription(_FakeSubscription):
+        async def next_msg(self, timeout=1):
+            return await messages.get()
+
+    for i in range(3):
+        messages.put_nowait(_FakeMsg("test", i))
+    stream = http._nats_sse_event_source([Subscription()])
+    try:
+        notice = await asyncio.wait_for(anext(stream), 1)
+        assert b"event: dropped" in notice
+        assert json.loads(notice.split(b"data: ")[1]) == {"count": 2}
+        assert b"event: test" in await asyncio.wait_for(anext(stream), 1)
+        messages.put_nowait(_FakeMsg("later", 3))
+        assert b"event: later" in await asyncio.wait_for(anext(stream), 1)
+    finally:
+        await stream.aclose()
+
+
+async def test_sse_terminal_error_during_burst(monkeypatch):
+    http = _fresh_http(monkeypatch)
+    monkeypatch.setattr(http, "NATS_SSE_QUEUE_MAXSIZE", 1)
+    failed = _BurstSubscription([RuntimeError("offline")])
+    busy = _BurstSubscription([_FakeMsg("test", i) for i in range(3)])
+    stream = http._nats_sse_event_source([failed, busy])
+    try:
+        assert b"nats_connection_lost" in await asyncio.wait_for(anext(stream), 1)
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(stream), 1)
+    finally:
+        await stream.aclose()
+    assert failed.unsubscribed and busy.unsubscribed
+
+
+async def test_sse_cancel_partial_setup(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    http = _fresh_http(monkeypatch)
+    http._principal_context_cache["root-principal"] = http.MCPUserContext(user_id="root", role="root", namespace="ops")
+    monkeypatch.setattr("mnemos.nats.client._jetstream", _FakeJetStream())
+    sub = _FakeSubscription()
+    monkeypatch.setattr(http, "_subscribe_nats_sse_subject", AsyncMock(side_effect=[sub, asyncio.CancelledError()]))
+    with pytest.raises(asyncio.CancelledError):
+        await http.handle_nats_event_stream(
+            _request("mnemos.memory.>,mnemos.consultation.completed.>", principal_id="root-principal")
+        )
+    assert sub.unsubscribed

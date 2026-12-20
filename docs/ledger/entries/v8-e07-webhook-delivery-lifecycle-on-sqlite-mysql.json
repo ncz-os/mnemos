@@ -1,0 +1,12 @@
+{
+  "id": "v8-e07-webhook-delivery-lifecycle-on-sqlite-mysql",
+  "title": "Webhook delivery lifecycle on SQLite, MySQL, MariaDB, Oracle, and Db2",
+  "kind": "port",
+  "status": "open",
+  "area": "engine-parity",
+  "refs": [
+    "V8-E07",
+    "engine-parity"
+  ],
+  "note": "V8 punch list item V8-E07 (engine-parity; engines: sqlite, mysql, mariadb, oracle, db2). See CROSS-T16."
+}

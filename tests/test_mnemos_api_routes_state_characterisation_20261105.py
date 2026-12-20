@@ -139,6 +139,10 @@ class _FakeBackendWithState:
     def __init__(self) -> None:
         self.state_kv = _FakeStateRepo()
         self.transactions = 0
+        # CROSS-T33: set_state probes the deletion fence inside its write
+        # transaction, so this fake wires the repository shape every shipped
+        # facade exposes. No active request is the characterised baseline.
+        self.deletion_fence = SimpleNamespace(active_for_scope=_no_active_fence)
 
     def transactional(self, **_kwargs):
         backend = self
@@ -176,6 +180,11 @@ def _alice(namespace: str = "alice-ns") -> UserContext:
         namespace=namespace,
         authenticated=True,
     )
+
+
+async def _no_active_fence(tx, *, target_user_id, target_namespace):
+    """Deletion-fence probe answering "no active request" (the baseline)."""
+    return None
 
 
 def _root(namespace: str = "default") -> UserContext:

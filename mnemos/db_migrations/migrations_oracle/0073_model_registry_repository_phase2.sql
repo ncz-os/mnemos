@@ -14,7 +14,7 @@
 --   * The correlated-subquery form inside the MERGE USING block below (a
 --     WHERE-clause anti-join against the target table). This is legal in
 --     Oracle 23ai/26ai, but it is not exercised against a live DB here.
---   * ALTER COLUMN ... DROP DEFAULT requires the column to currently have a
+--   * MODIFY ... DEFAULT NULL replaces any residual default (Oracle has no DROP DEFAULT form); the column may carry a
 --     default. On this provisioning path the price columns carry no default
 --     (they were added NULL-able below, and 0044-style live shapes were
 --     reconciled by the DROP), so the guard swallows ORA-01430-style failures
@@ -85,24 +85,24 @@ END;
 
 -- Migration 0044 supplied zero defaults on live clusters. Only timestamped
 -- legacy prices represent an observation, including explicit zero prices; the
--- DROP below removes any residual zero-defaults so NULL means "unpriced".
+-- MODIFY ... DEFAULT NULL below replaces any residual zero-defaults so NULL means "unpriced".
 -- The guard keeps replay benign on shapes that carry no default.
 BEGIN
-    EXECUTE IMMEDIATE 'ALTER TABLE model_registry MODIFY (price_in DROP DEFAULT)';
+    EXECUTE IMMEDIATE 'ALTER TABLE model_registry MODIFY (price_in DEFAULT NULL)';
 EXCEPTION WHEN OTHERS THEN
     IF SQLCODE IN (-1430, -1424, -00904, -01437) THEN NULL; ELSE RAISE; END IF;
 END;
 /
 
 BEGIN
-    EXECUTE IMMEDIATE 'ALTER TABLE model_registry MODIFY (price_out DROP DEFAULT)';
+    EXECUTE IMMEDIATE 'ALTER TABLE model_registry MODIFY (price_out DEFAULT NULL)';
 EXCEPTION WHEN OTHERS THEN
     IF SQLCODE IN (-1430, -1424, -00904, -01437) THEN NULL; ELSE RAISE; END IF;
 END;
 /
 
 BEGIN
-    EXECUTE IMMEDIATE 'ALTER TABLE model_registry MODIFY (price_cached DROP DEFAULT)';
+    EXECUTE IMMEDIATE 'ALTER TABLE model_registry MODIFY (price_cached DEFAULT NULL)';
 EXCEPTION WHEN OTHERS THEN
     IF SQLCODE IN (-1430, -1424, -00904, -01437) THEN NULL; ELSE RAISE; END IF;
 END;
@@ -133,14 +133,14 @@ BEGIN
       CREATE TABLE model_prices (
         provider      VARCHAR2(50)  NOT NULL,
         model_id      VARCHAR2(400) NOT NULL,
-        pricing_model VARCHAR2(50)  NOT NULL DEFAULT 'unknown'
+        pricing_model VARCHAR2(50)  DEFAULT 'unknown' NOT NULL
                       CHECK (pricing_model IN ('payg', 'subscription', 'free_tier', 'local', 'unknown')),
-        band          VARCHAR2(50)  NOT NULL DEFAULT 'standard'
+        band          VARCHAR2(50)  DEFAULT 'standard' NOT NULL
                       CHECK (band IN ('standard', 'peak', 'off_peak')),
         price_in      NUMBER(12,6),
         price_out     NUMBER(12,6),
         price_cached  NUMBER(12,6),
-        observed_at   TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT SYSTIMESTAMP,
+        observed_at   TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
         CONSTRAINT pk_model_prices PRIMARY KEY (provider, model_id, pricing_model, band)
       )]';
   END IF;
@@ -265,13 +265,14 @@ DECLARE
 BEGIN
   SELECT COUNT(*) INTO v_count FROM user_tables WHERE table_name = 'CURATED_ROUTING';
   IF v_count = 0 THEN
-    EXECUTE IMMEDIATE q'[
+    -- Alternate q-quote delimiter: the DEFAULT empty-array literal below contains a bracket-quote sequence.
+    EXECUTE IMMEDIATE q'~
       CREATE TABLE curated_routing (
         version     NUMBER(19) NOT NULL PRIMARY KEY,
-        rules       CLOB       NOT NULL DEFAULT '[]' CHECK (rules IS JSON),
+        rules       CLOB       DEFAULT '[]' NOT NULL CHECK (rules IS JSON),
         note        VARCHAR2(4000),
-        created_at  TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT SYSTIMESTAMP
-      )]';
+        created_at  TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL
+      )~';
   END IF;
 END;
 /
@@ -286,12 +287,12 @@ BEGIN
     EXECUTE IMMEDIATE q'[
       CREATE TABLE model_registry_health (
         backend         VARCHAR2(50) PRIMARY KEY,
-        model_count     NUMBER(12)  NOT NULL DEFAULT 0,
-        priced_count    NUMBER(12)  NOT NULL DEFAULT 0,
-        unpriced_count  NUMBER(12)  NOT NULL DEFAULT 0,
-        curated_version NUMBER(19)  NOT NULL DEFAULT 0,
+        model_count     NUMBER(12)  DEFAULT 0 NOT NULL,
+        priced_count    NUMBER(12)  DEFAULT 0 NOT NULL,
+        unpriced_count  NUMBER(12)  DEFAULT 0 NOT NULL,
+        curated_version NUMBER(19)  DEFAULT 0 NOT NULL,
         last_sync_at    TIMESTAMP WITH TIME ZONE,
-        recorded_at     TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT SYSTIMESTAMP
+        recorded_at     TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL
       )]';
   END IF;
 END;

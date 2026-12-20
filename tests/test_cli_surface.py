@@ -47,6 +47,7 @@ def test_top_level_help_lists_all_subcommands() -> None:
         ["worker", "distillation", "--help"],
         ["worker", "deletion-requests", "--help"],
         ["worker", "persephone", "--help"],
+        ["worker", "audit-sealer", "--help"],
         ["db", "--help"],
         ["db", "ensure-schema", "--help"],
         ["install", "--help"],
@@ -112,6 +113,74 @@ def test_deletion_request_worker_dispatches_hard_delete_phase(monkeypatch: pytes
 
     assert result.exit_code == 0
     assert calls == ["hard_delete"]
+
+
+def test_audit_sealer_worker_dispatches_to_standalone_main(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mnemos.workers import audit_sealer
+
+    calls = []
+
+    async def fake_main(**kwargs) -> None:
+        calls.append(kwargs)
+
+    monkeypatch.setattr(audit_sealer, "main", fake_main)
+
+    result = runner.invoke(
+        cli_main.app,
+        [
+            "worker",
+            "audit-sealer",
+            "--window-seconds",
+            "5",
+            "--batch-size",
+            "50",
+            "--poll-interval",
+            "2",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert calls == [{"window_seconds": 5, "batch_size": 50, "poll_interval": 2}]
+
+
+def test_audit_sealer_worker_without_flags_leaves_environment_settings_in_charge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mnemos.workers import audit_sealer
+
+    calls = []
+
+    async def fake_main(**kwargs) -> None:
+        calls.append(kwargs)
+
+    monkeypatch.setattr(audit_sealer, "main", fake_main)
+
+    result = runner.invoke(cli_main.app, ["worker", "audit-sealer", "--batch-size", "50"])
+
+    assert result.exit_code == 0
+    # Omitted flags are passed as None so main() keeps the MNEMOS_AUDIT_SEALER_*
+    # settings; only the flag that was given overrides.
+    assert calls == [{"window_seconds": None, "batch_size": 50, "poll_interval": None}]
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [("--window-seconds", "0"), ("--batch-size", "0"), ("--poll-interval", "-1")],
+)
+def test_audit_sealer_worker_rejects_non_positive_options(
+    monkeypatch: pytest.MonkeyPatch, flag: str, value: str
+) -> None:
+    from mnemos.workers import audit_sealer
+
+    async def fake_main(**_kwargs) -> None:  # pragma: no cover - must not run
+        raise AssertionError("sealer must not start with invalid bounds")
+
+    monkeypatch.setattr(audit_sealer, "main", fake_main)
+
+    result = runner.invoke(cli_main.app, ["worker", "audit-sealer", flag, value])
+
+    assert result.exit_code == 2
+    assert "must be positive" in result.output
 
 
 def test_validate_mpf_dispatches_to_validator(monkeypatch: pytest.MonkeyPatch) -> None:

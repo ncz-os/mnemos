@@ -246,7 +246,9 @@ def test_webhook_claim_helper_survives_the_pool_arg_shape() -> None:
         "delivery_id",
         "lease_token",
         "lease_seconds",
+        "backend",
     ]
+    assert lease_sig.parameters["backend"].kind is inspect.Parameter.KEYWORD_ONLY
     recover_sig = inspect.signature(webhook_workers._recover_due_deliveries)
     assert list(recover_sig.parameters)[0] == "_pool_or_backend"
 

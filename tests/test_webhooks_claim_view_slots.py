@@ -108,6 +108,17 @@ def test_the_base_record_view_keeps_its_slots() -> None:
     assert set(webhook_lease._ClaimedRecordView.__slots__) == {
         "lease_expires_at",
         "claim_db_now",
+        "_claim",
     }
-    claimed_view = webhook_lease._ClaimedRecordView(SimpleNamespace(id="x"))
+    claim = SimpleNamespace(
+        delivery=SimpleNamespace(id="x"),
+        url="https://example.test/hook",
+        secret=uuid.uuid4().hex,
+        subscription_revoked=False,
+        owner_id="owner",
+        namespace="default",
+    )
+    claimed_view = webhook_lease._ClaimedRecordView(claim)
     assert not hasattr(claimed_view, "__dict__")
+    assert claimed_view["revoked"] is False
+    assert claimed_view["url"] == claim.url

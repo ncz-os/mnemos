@@ -78,6 +78,7 @@ from mnemos.core.config import (
 # primary uses); a missing/dead endpoint returns [] => lexical degrade
 # with the embedding_degraded flag, never a per-host local model.
 from mnemos.core.replica_mode import is_replica
+from mnemos.core.safe_http import PROVIDER_POLICY, read_bounded_json
 
 logger = logging.getLogger(__name__)
 
@@ -406,6 +407,34 @@ class _CixNpuBackend:
         return self._embed_dim
 
 
+def _provider_body_limit():
+    """:data:`PROVIDER_POLICY`'s body bound for one provider answer.
+
+    The provider client streams, and the bound is applied as the body is
+    decoded, so a provider that answers with a compressed body cannot
+    expand past the cap and a multi-GB answer never lands in memory.
+    """
+    return PROVIDER_POLICY.body_limit(decoded=True)
+
+
+def _endpoint_origin(url: str) -> str:
+    from urllib.parse import urlsplit
+
+    if not url:
+        return ""
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        if not host or parsed.scheme not in ("http", "https"):
+            return "(invalid endpoint)"
+        if ":" in host:
+            host = f"[{host}]"
+        port = f":{parsed.port}" if parsed.port is not None else ""
+        return f"{parsed.scheme}://{host}{port}"
+    except ValueError:
+        return "(invalid endpoint)"
+
+
 class _HttpBackend:
     """OpenAI-compatible /v1/embeddings HTTP backend.
 
@@ -495,12 +524,16 @@ class _HttpBackend:
         # with an empty base URL.
         if not self.url:
             return
-        import httpx
+        from mnemos.core.safe_http import make_provider_client
 
-        self._client = httpx.AsyncClient(timeout=self.timeout)
+        # ``self.url`` is operator configuration (MNEMOS_EMBED_HTTP_URL),
+        # not request data, so the provider policy applies rather than
+        # the peer fence: no URL validation or DNS pin, and the response
+        # body is read under PROVIDER_POLICY's byte bound.
+        self._client = make_provider_client(timeout=self.timeout)
         logger.info(
             "[EMBED][http] backend ready: url=%s model=%s timeout=%.1fs",
-            self.url,
+            _endpoint_origin(self.url),
             self.model,
             self.timeout,
         )
@@ -567,7 +600,7 @@ class _HttpBackend:
                 # Claim the half-open slot before returning so other callers
                 # continue to see the breaker as open until this probe completes.
                 self._breaker_probe_in_flight = True
-                logger.info("[EMBED][http] circuit breaker half-open; probing %s", self.url)
+                logger.info("[EMBED][http] circuit breaker half-open; probing %s", _endpoint_origin(self.url))
                 return False
             return True
 
@@ -577,7 +610,7 @@ class _HttpBackend:
             self._breaker_opened_at = None
             self._breaker_probe_in_flight = False
 
-    def _record_failure(self) -> None:
+    def _record_failure(self, *, probe_only: bool = False) -> None:
         import time as _t
 
         with self._breaker_lock:
@@ -588,8 +621,10 @@ class _HttpBackend:
                 logger.warning(
                     "[EMBED][http] circuit breaker OPEN after probe failure; cooling down %.1fs (url=%s)",
                     self._cb_cooldown,
-                    self.url,
+                    _endpoint_origin(self.url),
                 )
+                return
+            if probe_only:
                 return
             self._consecutive_failures += 1
             if self._consecutive_failures >= self._cb_threshold and self._breaker_opened_at is None:
@@ -598,7 +633,7 @@ class _HttpBackend:
                     "[EMBED][http] circuit breaker OPEN after %d consecutive failures; cooling down %.1fs (url=%s)",
                     self._consecutive_failures,
                     self._cb_cooldown,
-                    self.url,
+                    _endpoint_origin(self.url),
                 )
 
     async def embed_async(self, text: str) -> list[float]:
@@ -642,21 +677,22 @@ class _HttpBackend:
 
         t0 = _t.monotonic()
         try:
-            r = await self._client.post(
+            async with self._client.stream(
+                "POST",
                 self.url,
                 json={"model": self.model, "input": truncated},
-            )
-            dt_ms = (_t.monotonic() - t0) * 1000.0
-            if r.status_code != 200:
-                logger.warning(
-                    "[EMBED][http] status=%d latency_ms=%.1f url=%s",
-                    r.status_code,
-                    dt_ms,
-                    self.url,
-                )
-                self._record_failure()
-                return []
-            data = r.json()
+            ) as response:
+                dt_ms = (_t.monotonic() - t0) * 1000.0
+                if response.status_code != 200:
+                    logger.warning(
+                        "[EMBED][http] status=%d latency_ms=%.1f url=%s",
+                        response.status_code,
+                        dt_ms,
+                        _endpoint_origin(self.url),
+                    )
+                    self._record_failure()
+                    return []
+                data = await read_bounded_json(response, _provider_body_limit())
             vec = data["data"][0]["embedding"]
             if self._embed_dim is None:
                 self._embed_dim = len(vec)
@@ -664,13 +700,16 @@ class _HttpBackend:
             self._record_success()
             logger.debug("[EMBED][http] ok latency_ms=%.1f dim=%d", dt_ms, len(vec))
             return list(vec)
+        except asyncio.CancelledError:
+            self._record_failure(probe_only=True)
+            raise
         except Exception as exc:
             dt_ms = (_t.monotonic() - t0) * 1000.0
             logger.warning(
                 "[EMBED][http] exception=%s latency_ms=%.1f url=%s",
                 type(exc).__name__,
                 dt_ms,
-                self.url,
+                _endpoint_origin(self.url),
             )
             self._record_failure()
             return []
@@ -718,22 +757,36 @@ class _HttpBackend:
 
         t0 = _t.monotonic()
         try:
-            r = await self._client.post(
+            async with self._client.stream(
+                "POST",
                 self.url,
                 json={"model": self.model, "input": cleaned},
-            )
-            dt_ms = (_t.monotonic() - t0) * 1000.0
-            if r.status_code != 200:
-                logger.warning(
-                    "[EMBED][http] batch status=%d count=%d latency_ms=%.1f",
-                    r.status_code,
-                    len(cleaned),
-                    dt_ms,
-                )
-                self._record_failure()
-                return [[] for _ in texts]
-            data = r.json()
-            vecs = [list(d["embedding"]) for d in data["data"]]
+            ) as response:
+                dt_ms = (_t.monotonic() - t0) * 1000.0
+                if response.status_code != 200:
+                    logger.warning(
+                        "[EMBED][http] batch status=%d count=%d latency_ms=%.1f",
+                        response.status_code,
+                        len(cleaned),
+                        dt_ms,
+                    )
+                    self._record_failure()
+                    return [[] for _ in texts]
+                data = await read_bounded_json(response, _provider_body_limit())
+            rows = data["data"]
+            if not isinstance(rows, list) or len(rows) != len(texts):
+                raise ValueError("Invalid embedding count")
+            indexed = any("index" in row for row in rows)
+            vecs: list[list[float]] = [[] for _ in texts]
+            seen: set[int] = set()
+            for position, row in enumerate(rows):
+                index = row["index"] if indexed else position
+                if type(index) is not int or not 0 <= index < len(texts) or index in seen:
+                    raise ValueError("Invalid embedding index")
+                seen.add(index)
+                if not isinstance(row["embedding"], list):
+                    raise ValueError("Invalid embedding vector")
+                vecs[index] = row["embedding"]
             if self._embed_dim is None and vecs:
                 self._embed_dim = len(vecs[0])
                 logger.info("[EMBED][http] embed_dim=%d (discovered, batch)", self._embed_dim)
@@ -745,6 +798,9 @@ class _HttpBackend:
                 len(vecs) / max(0.001, dt_ms / 1000.0),
             )
             return vecs
+        except asyncio.CancelledError:
+            self._record_failure(probe_only=True)
+            raise
         except Exception as exc:
             dt_ms = (_t.monotonic() - t0) * 1000.0
             logger.warning(
@@ -996,7 +1052,7 @@ class InProcessEmbedder:
                 )
                 logger.info(
                     "[EMBED] http remote-fallback prepared: %s",
-                    self.http_url_fallback,
+                    _endpoint_origin(self.http_url_fallback),
                 )
             try:
                 if Path(self.model_path).exists():
@@ -1013,7 +1069,7 @@ class InProcessEmbedder:
                         "[EMBED] http backend has NO local fallback (%s missing); "
                         "remote-fallback %s will be tried, then [] embeddings",
                         self.model_path,
-                        self.http_url_fallback or "(none configured)",
+                        _endpoint_origin(self.http_url_fallback) or "(none configured)",
                     )
             except Exception:
                 logger.exception("[EMBED] http backend local-fallback prep failed")
@@ -1208,7 +1264,7 @@ class InProcessEmbedder:
                 if self._http_fallback_remote is not None:
                     logger.warning(
                         "[EMBED][http] primary failed -> remote-fallback %s",
-                        self._http_fallback_remote.url,
+                        _endpoint_origin(self._http_fallback_remote.url),
                     )
                     async with self._http_semaphore:
                         vec = await self._http_fallback_remote.embed_async(truncated)
@@ -1309,7 +1365,7 @@ class InProcessEmbedder:
                             "[EMBED][http] batch primary missed %d/%d; remote-fallback %s",
                             len(miss_idx),
                             len(vecs),
-                            self._http_fallback_remote.url,
+                            _endpoint_origin(self._http_fallback_remote.url),
                         )
                         async with self._http_semaphore:
                             remote_vecs = await self._http_fallback_remote.embed_batch_async(miss_texts)

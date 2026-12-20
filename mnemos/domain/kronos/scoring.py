@@ -49,3 +49,37 @@ def _as_utc(value: datetime) -> datetime:
 
 def _floor_hour(value: datetime) -> datetime:
     return value.replace(minute=0, second=0, microsecond=0)
+
+
+def bucket_observations_hourly(
+    observations: list[tuple[datetime, int]],
+    window_hours: int,
+    *,
+    now: datetime | None = None,
+) -> np.ndarray:
+    """Count weighted observations into UTC hour buckets, oldest first.
+
+    Unlike :func:`hourly_buckets` (one unit per timestamp, windowed from the
+    latest sample), this form is anchored by the caller: the window is the
+    ``window_hours`` hours ending at ``now``'s hour. Each observation is
+    ``(recalled_at, recall_count)`` and contributes its count to its own UTC
+    hour. Observations outside the window are dropped.
+
+    ``now`` is required for determinism in analysis code: a wall-clock
+    default would move the window between runs. When omitted it defaults to
+    the current UTC hour, which is only appropriate for an ad-hoc read.
+    """
+    if window_hours <= 0:
+        raise ValueError("window_hours must be positive")
+    buckets = np.zeros(window_hours, dtype=float)
+    if not observations:
+        return buckets
+    anchor = datetime.now(timezone.utc) if now is None else _as_utc(now)
+    now_hour = _floor_hour(anchor)
+    start_hour = now_hour - timedelta(hours=window_hours - 1)
+    for recalled_at, count in observations:
+        bucket_hour = _floor_hour(_as_utc(recalled_at))
+        idx = int((bucket_hour - start_hour).total_seconds() // 3600)
+        if 0 <= idx < window_hours:
+            buckets[idx] += float(count)
+    return buckets

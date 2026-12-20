@@ -5,8 +5,10 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated
 
+import anyio
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
+
 from mnemos.api.dependencies import UserContext, get_current_user
 from mnemos.api.persistence_helpers import backend_or_503, require_write_allowed
 
@@ -30,6 +32,25 @@ from mnemos.domain.portability.schemas import (
     MPFRecord,
 )
 from mnemos.domain.portability.version_topology import _topo_sort_versions
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    """A streaming response that always closes its body generator.
+
+    The export generators hold a repeatable-read transaction across yields.
+    When a send fails or the client disconnects, the response would otherwise
+    leave the generator (and its transaction) open until garbage collection.
+    """
+
+    async def stream_response(self, send) -> None:  # type: ignore[no-untyped-def]
+        try:
+            await super().stream_response(send)
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if aclose is not None:
+                with anyio.CancelScope(shield=True):
+                    await aclose()
+
 
 router = APIRouter(prefix="/v1", tags=["portability"])
 
@@ -258,7 +279,7 @@ async def export_memories(
         # to a no-op return. mpf_version is a query string; treat
         # None or "0.1" as v0.1.
         target = (mpf_version or "0.1").strip()
-        if not (target.startswith("0.2") or target == "0.2"):
+        if not (target.startswith(("0.2", "0.3")) or target == "0.2"):
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -311,7 +332,7 @@ async def export_memories(
             effective_ns=effective_ns,
         )
         emit_stream = stream_export_records if stream_records else stream_export
-        return StreamingResponse(
+        return _ClosingStreamingResponse(
             emit_stream(
                 backend,
                 user=user,
@@ -354,6 +375,144 @@ async def export_memories(
             deletion_log_to=(deletion_log_to.isoformat() if deletion_log_to else None),
             deletion_log_cursor=deletion_log_cursor,
         )
+
+
+@router.get(
+    "/export/snapshots/{snapshot_id}/records",
+)
+async def export_snapshot_page(
+    snapshot_id: str,
+    cursor: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=_EXPORT_HARD_LIMIT)] = 1000,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    user: UserContext = Depends(get_current_user),
+):
+    """Serve one page of a v0.3 export snapshot as an independent request.
+
+    Membership is frozen at snapshot-open time, so pages are consistent
+    with each other no matter what is committed between requests. Page 0
+    also carries the frozen sidecars; later pages carry records only.
+    Unknown ids 404; expired snapshots 410 with a re-open hint; a cursor
+    minted for a different snapshot or scope 400.
+
+    ``limit``/``offset`` describe this request's page window, not the
+    snapshot's membership: the page-0 cursor binds the opening offset and
+    each following cursor carries the absolute start of its slice, so
+    changing ``limit`` (or omitting it) between requests still emits every
+    record exactly once. A snapshot opened with ``include_secrets`` is
+    root-only to read, even with a valid snapshot id.
+    """
+    from mnemos.domain.portability.snapshots import fetch_snapshot_page
+
+    backend = backend_or_503()
+    return await fetch_snapshot_page(backend, snapshot_id, cursor, user=user, limit=limit, offset=offset)
+
+
+@router.post("/export/snapshots", status_code=201)
+async def open_export_snapshot_route(
+    category: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=_EXPORT_HARD_LIMIT)] = 1000,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    owner_id: Annotated[str | None, Query(min_length=1)] = None,
+    namespace: Annotated[str | None, Query(min_length=1)] = None,
+    include_sidecars: Annotated[bool, Query()] = False,
+    include_unattached_kg: Annotated[bool, Query()] = False,
+    include_secrets: Annotated[bool, Query()] = False,
+    mpf_version: Annotated[str | None, Query()] = None,
+    deletion_log_from: Annotated[
+        datetime | None,
+        Query(
+            description=(
+                "Optional ISO-8601 lower bound on deletion_log.executed_at "
+                "(inclusive). Must be timezone-aware (e.g. ...Z or ...+00:00). "
+                "Used to chunk audit trails larger than the per-envelope cap "
+                "when the snapshot's tombstone count exceeds "
+                "MNEMOS_EXPORT_SNAPSHOT_MAX_IDS."
+            ),
+        ),
+    ] = None,
+    deletion_log_to: Annotated[
+        datetime | None,
+        Query(
+            description=(
+                "Optional ISO-8601 upper bound on deletion_log.executed_at (inclusive). Must be timezone-aware."
+            ),
+        ),
+    ] = None,
+    user: UserContext = Depends(get_current_user),
+):
+    """Freeze one export as a v0.3 snapshot; requires mpf_version=0.3.
+
+    Opens ONE ``repeatable_read`` readonly transaction, walks the export
+    keyset to freeze membership (ordered memory ids + deletion-log ids) and
+    the per-page sidecars, stores the document, and returns the snapshot id
+    plus the page-0 cursor. Later pages are served from the stored
+    membership as independent requests. ``offset`` is bound into the
+    page-0 cursor so the first page read resumes from the right row even
+    if ``limit`` changes between requests.
+    """
+    from mnemos.domain.portability.snapshots import open_export_snapshot
+
+    require_write_allowed()
+    backend = backend_or_503()
+    if include_secrets and user.role != "root":
+        raise HTTPException(status_code=403, detail="include_secrets requires root")
+
+    # Reject naive datetimes — timestamptz comparison would otherwise
+    # be interpreted in DB session tz and silently shift the audit window.
+    # Same enforcement for inverted ranges as the live export route.
+    for name, value in (
+        ("deletion_log_from", deletion_log_from),
+        ("deletion_log_to", deletion_log_to),
+    ):
+        if value is not None and value.tzinfo is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{name} must be timezone-aware (e.g. ...Z or "
+                    f"...+00:00). Naive datetimes would be interpreted "
+                    f"in the DB session timezone and silently shift "
+                    f"the audit window."
+                ),
+            )
+    if deletion_log_from is not None and deletion_log_to is not None and deletion_log_from > deletion_log_to:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"deletion_log_from ({deletion_log_from.isoformat()}) "
+                f"must be <= deletion_log_to ({deletion_log_to.isoformat()})."
+            ),
+        )
+
+    return await open_export_snapshot(
+        backend,
+        user=user,
+        category=category,
+        limit=limit,
+        offset=offset,
+        owner_id=owner_id,
+        namespace=namespace,
+        include_sidecars=include_sidecars,
+        include_unattached_kg=include_unattached_kg,
+        include_secrets=include_secrets,
+        mpf_version=mpf_version,
+        deletion_log_from=deletion_log_from.isoformat() if deletion_log_from else None,
+        deletion_log_to=deletion_log_to.isoformat() if deletion_log_to else None,
+    )
+
+
+@router.delete("/export/snapshots/{snapshot_id}")
+async def close_export_snapshot_route(
+    snapshot_id: str,
+    user: UserContext = Depends(get_current_user),
+):
+    """Delete a v0.3 export snapshot early (scope-authorized)."""
+    from mnemos.domain.portability.snapshots import close_export_snapshot
+
+    require_write_allowed()
+    backend = backend_or_503()
+    deleted = await close_export_snapshot(backend, snapshot_id, user=user)
+    return {"snapshot_id": snapshot_id, "deleted": deleted}
 
 
 @router.post("/import", response_model=ImportStats, status_code=200)

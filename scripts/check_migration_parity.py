@@ -28,6 +28,12 @@ Modes:
 
 Defaults to --mode staged (env override: MIGRATION_PARITY_MODE).
 
+Backend-specific migration numbering is not globally synchronized. The
+EXEMPTIONS registry below records the few missing basenames whose schema
+change is deliberately engine-specific or is already delivered by an
+equivalent migration under that backend's own basename. Each entry names the
+missing backend and explains the equivalent migration or engine behavior.
+
 Rationale: the audit-persistence gap that surfaced 2026-05-23
 (GRAEAE consultations existed in PG, missing from Oracle, broke
 /v1/consultations with 503 audit-trail-required) is what this gate
@@ -54,6 +60,69 @@ BACKENDS = {
     "pg": REPO / "mnemos" / "db_migrations" / "migrations",
     "oracle": REPO / "mnemos" / "db_migrations" / "migrations_oracle",
     "db2": REPO / "mnemos" / "db_migrations" / "migrations_db2",
+}
+
+# basename -> missing backend -> documented reason for the backend-specific
+# basename/behavior. Keep this narrow: exemptions suppress only the exact
+# backend gap named here; all other missing files still fail the gate.
+EXEMPTIONS: dict[str, dict[str, str]] = {
+    "0078_model_registry_oracle_phase2.sql": {
+        "pg": "Oracle-only repair: PG phase-2 constraints are in 0073/0074.",
+        "db2": "Oracle-only repair: Db2 phase-2 schema is provided by 0073/0074.",
+    },
+    "0079_morpheus_run_leases.sql": {
+        "pg": "PostgreSQL equivalent is 0083_morpheus_run_leases.sql; its sequence advanced independently.",
+    },
+    "0082_pinakes_compiled_records.sql": {
+        "db2": "Db2 equivalent is 0086_pinakes_compiled_records.sql; its sequence advanced independently.",
+    },
+    "0083_morpheus_run_leases.sql": {
+        "oracle": "Oracle equivalent is 0079_morpheus_run_leases.sql.",
+        "db2": "Db2 equivalent is 0079_morpheus_run_leases.sql.",
+    },
+    "0083_webhook_repository.sql": {
+        "pg": "PostgreSQL webhook lifecycle shape is in 0066_webhook_repository_parity.sql.",
+        "oracle": "Oracle webhook lifecycle shape is in 0066_webhook_repository_parity.sql.",
+    },
+    "0084_agent_identities.sql": {
+        "oracle": "Oracle equivalent is 0085_agent_identities.sql.",
+        "db2": "Db2 equivalent is 0088_agent_identities.sql.",
+    },
+    "0084_sessions_session_id_exclude_null.sql": {
+        "pg": "Db2-only unique-index repair: PostgreSQL unique indexes allow multiple NULL session_id values.",
+        "oracle": "Db2-only unique-index repair: Oracle unique indexes allow multiple NULL session_id values.",
+    },
+    "0085_agent_identities.sql": {
+        "pg": "PostgreSQL equivalent is 0084_agent_identities.sql.",
+        "db2": "Db2 equivalent is 0088_agent_identities.sql.",
+    },
+    "0085_consultation_memory_refs_null_memory.sql": {
+        "pg": "Db2-only unique-index repair: PostgreSQL unique indexes allow repeated keys containing NULL.",
+        "oracle": "Db2-only unique-index repair: Oracle unique indexes allow repeated keys containing NULL.",
+    },
+    "0085_memory_audit_actor.sql": {
+        "oracle": "Oracle equivalent is 0086_memory_audit_actor.sql.",
+        "db2": "Db2 equivalent is 0089_memory_audit_actor.sql.",
+    },
+    "0086_memory_audit_actor.sql": {
+        "pg": "PostgreSQL equivalent is 0085_memory_audit_actor.sql.",
+        "db2": "Db2 equivalent is 0089_memory_audit_actor.sql.",
+    },
+    "0086_pinakes_compiled_records.sql": {
+        "pg": "PostgreSQL equivalent is 0082_pinakes_compiled_records.sql.",
+        "oracle": "Oracle equivalent is 0082_pinakes_compiled_records.sql.",
+    },
+    "0088_agent_identities.sql": {
+        "pg": "PostgreSQL equivalent is 0084_agent_identities.sql.",
+        "oracle": "Oracle equivalent is 0085_agent_identities.sql.",
+    },
+    "0089_memory_audit_actor.sql": {
+        "pg": "PostgreSQL equivalent is 0085_memory_audit_actor.sql.",
+        "oracle": "Oracle equivalent is 0086_memory_audit_actor.sql.",
+    },
+    "0092_retrieval_weight.sql": {
+        "db2": "Retrieval-weight storage is not yet wired for Db2 (it opts out via _supports_retrieval_weight_persistence = False).",
+    },
 }
 
 
@@ -118,6 +187,9 @@ def check(basenames: set[str]) -> list[str]:
         missing = []
         for be_name, be_dir in BACKENDS.items():
             if not (be_dir / base).exists():
+                reason = EXEMPTIONS.get(base, {}).get(be_name)
+                if reason:
+                    continue
                 missing.append(f"{be_dir.relative_to(REPO)}/{base}")
         if missing:
             failures.append(f"{base} missing in: {', '.join(missing)}")
@@ -130,8 +202,7 @@ def main() -> int:
         "--mode",
         choices=("staged", "diff", "full"),
         default=os.environ.get("MIGRATION_PARITY_MODE", "staged"),
-        help="staged = pre-commit hook (git index); diff = CI MR/PR diff; "
-        "full = inventory all 3 dirs (informational).",
+        help="staged = pre-commit hook (git index); diff = CI MR/PR diff; full = inventory all 3 dirs (informational).",
     )
     args = parser.parse_args()
 
@@ -166,6 +237,11 @@ def main() -> int:
         print("Add the missing files (translated for the target backend) or", file=sys.stderr)
         print("rename the additions so all 3 carry the same basename.", file=sys.stderr)
         return 1
+
+    for base in sorted(bases):
+        for be_name, reason in sorted(EXEMPTIONS.get(base, {}).items()):
+            if not (BACKENDS[be_name] / base).exists():
+                print(f"[parity] documented {be_name} exception for {base}: {reason}")
 
     print(f"[parity] OK — {len(bases)} migration(s) have parity across pg/oracle/db2")
     return 0

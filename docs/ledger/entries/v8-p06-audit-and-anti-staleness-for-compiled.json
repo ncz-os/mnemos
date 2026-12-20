@@ -1,0 +1,12 @@
+{
+  "id": "v8-p06-audit-and-anti-staleness-for-compiled",
+  "title": "Audit and anti-staleness for compiled records",
+  "kind": "feature",
+  "status": "open",
+  "area": "pinakes",
+  "refs": [
+    "V8-P06",
+    "pinakes"
+  ],
+  "note": "V8 punch list item V8-P06 (pinakes; engines: sqlite, postgres, mysql, mariadb, oracle, db2). See CROSS-T38."
+}

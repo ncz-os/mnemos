@@ -1,4 +1,4 @@
-"""Tests for `mnemos.core.pool.PoolManager` — the asyncpg pool wrapper.
+"""Tests for `mnemos.persistence.pool.PoolManager` — the asyncpg pool wrapper.
 
 Scope clarifier: this file exercises the PoolManager that wraps the
 `asyncpg`-backed PostgreSQL connection pool used by `PostgresBackend`.
@@ -22,7 +22,7 @@ import asyncpg
 import pytest
 
 from mnemos.core import lifecycle
-from mnemos.core.pool import DEFAULT_ACQUIRE_TIMEOUT, PoolManager, get_pool_manager
+from mnemos.persistence.pool import DEFAULT_ACQUIRE_TIMEOUT, PoolManager, get_pool_manager
 
 pytestmark = pytest.mark.asyncio
 
@@ -136,7 +136,7 @@ async def test_query_retries_once_on_connection_error_then_succeeds(monkeypatch)
         ]
     )
     sleep = AsyncMock()
-    monkeypatch.setattr("mnemos.core.pool.asyncio.sleep", sleep)
+    monkeypatch.setattr("mnemos.persistence.pool.asyncio.sleep", sleep)
     manager = PoolManager(_FakePool(conn))
 
     rows = await manager.query("SELECT id FROM example")
@@ -149,7 +149,7 @@ async def test_query_does_not_retry_on_unique_violation(monkeypatch):
     conn = _FakeConnection()
     conn.fetch_effects.append(asyncpg.UniqueViolationError("duplicate"))
     sleep = AsyncMock()
-    monkeypatch.setattr("mnemos.core.pool.asyncio.sleep", sleep)
+    monkeypatch.setattr("mnemos.persistence.pool.asyncio.sleep", sleep)
     manager = PoolManager(_FakePool(conn))
 
     with pytest.raises(asyncpg.UniqueViolationError):

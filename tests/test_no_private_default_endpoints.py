@@ -64,8 +64,6 @@ _HISTORICAL_MD_NAMES = frozenset(
     {
         "CHANGELOG.md",
         "EVOLUTION.md",
-        "FIX_REPORT_2026-09-09.md",
-        "FIX_REPORT_ROUND2_2026-09-09.md",
         "KNOWN_LIMITATIONS.md",
     }
 )
@@ -98,6 +96,7 @@ _CODE_COMMENT_FILES = frozenset(
 )
 
 
+# Baseline allowance: tests/test_source_intake_gaps.py feeds private addresses to a refusal test, not to endpoints.
 _BASELINE_PATH = REPO / "tests" / "private_literal_baseline.json"
 
 
@@ -115,7 +114,8 @@ def _private_literals_in(text: str) -> list[tuple[int, str]]:
 
 
 def _is_historical_doc(path: Path) -> bool:
-    if "docs" in path.parts and "history" in path.parts:
+    parts = path.relative_to(REPO).parts
+    if "docs" in parts and "history" in parts:
         return True
     return path.suffix == ".md" and path.name in _HISTORICAL_MD_NAMES
 
@@ -143,9 +143,9 @@ def _iter_live_files() -> list[Path]:
             continue
         if path.resolve() in (self_path, _BASELINE_PATH.resolve()):
             continue
-        if any(p in _SKIP_DIRS for p in path.parts):
+        if any(p in _SKIP_DIRS for p in path.relative_to(REPO).parts):
             continue
-        if "egg-info" in path.parts:
+        if "egg-info" in path.relative_to(REPO).parts:
             continue
         if path.suffix in _SKIP_SUFFIXES:
             continue

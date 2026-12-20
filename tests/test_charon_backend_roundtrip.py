@@ -33,6 +33,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -391,12 +392,8 @@ _VAULT_SECRET = "AKIAIOSFODNN7EXAMPLE-charon-test-not-a-real-key"
 
 async def _seed_vault_pair(backend):
     """One vault memory carrying a fake credential + one ordinary memory."""
-    vault_id = await _seed_memory(
-        backend, content=_VAULT_SECRET, namespace=VAULT_NAMESPACE
-    )
-    plain_id = await _seed_memory(
-        backend, content="ordinary note", namespace="default"
-    )
+    vault_id = await _seed_memory(backend, content=_VAULT_SECRET, namespace=VAULT_NAMESPACE)
+    plain_id = await _seed_memory(backend, content="ordinary note", namespace="default")
     return vault_id, plain_id
 
 
@@ -413,17 +410,13 @@ def _bundle_text(out_dir):
 
 
 @pytest.mark.asyncio
-async def test_export_bundle_from_backend_include_vault_false_matches_history(
-    sqlite_backend, tmp_path
-):
+async def test_export_bundle_from_backend_include_vault_false_matches_history(sqlite_backend, tmp_path):
     """Default and redact_vault=False both still exclude the vault entirely."""
     await _seed_vault_pair(sqlite_backend)
 
     for name, kwargs in (("default", {}), ("redact_false", {"redact_vault": False})):
         out_dir = tmp_path / name
-        manifest = await charon.export_bundle_from_backend(
-            sqlite_backend, out_dir, include_sidecars=True, **kwargs
-        )
+        manifest = await charon.export_bundle_from_backend(sqlite_backend, out_dir, include_sidecars=True, **kwargs)
         blob = _bundle_text(out_dir)
         assert manifest["count"] == 1, f"{name}: vault row must stay excluded"
         assert _VAULT_SECRET not in blob, f"{name}: secret leaked"
@@ -434,16 +427,17 @@ async def test_export_bundle_from_backend_include_vault_false_matches_history(
 
 
 @pytest.mark.asyncio
-async def test_export_bundle_from_backend_include_vault_complete_backup(
-    sqlite_backend, tmp_path
-):
+async def test_export_bundle_from_backend_include_vault_complete_backup(sqlite_backend, tmp_path):
     """include_vault=True + redact_vault=False is a COMPLETE backup."""
     await _seed_vault_pair(sqlite_backend)
 
     out_dir = tmp_path / "complete"
     manifest = await charon.export_bundle_from_backend(
-        sqlite_backend, out_dir, include_sidecars=True,
-        include_vault=True, redact_vault=False,
+        sqlite_backend,
+        out_dir,
+        include_sidecars=True,
+        include_vault=True,
+        redact_vault=False,
     )
 
     assert manifest["count"] == 2, "both memories must be present"
@@ -455,9 +449,7 @@ async def test_export_bundle_from_backend_include_vault_complete_backup(
 
 
 @pytest.mark.asyncio
-async def test_export_bundle_from_backend_include_vault_redacted_carries_no_secret(
-    sqlite_backend, tmp_path
-):
+async def test_export_bundle_from_backend_include_vault_redacted_carries_no_secret(sqlite_backend, tmp_path):
     """include_vault=True + redact_vault=True records existence, not secrets.
 
     The sidecar assertion is the load-bearing one: ``verbatim_content`` is an
@@ -468,8 +460,11 @@ async def test_export_bundle_from_backend_include_vault_redacted_carries_no_secr
 
     out_dir = tmp_path / "redacted"
     manifest = await charon.export_bundle_from_backend(
-        sqlite_backend, out_dir, include_sidecars=True,
-        include_vault=True, redact_vault=True,
+        sqlite_backend,
+        out_dir,
+        include_sidecars=True,
+        include_vault=True,
+        redact_vault=True,
     )
 
     assert manifest["count"] == 2, "the vault row is present..."
@@ -482,9 +477,7 @@ async def test_export_bundle_from_backend_include_vault_redacted_carries_no_secr
 
     # Every vault row in the memories sidecar must be blanked, field by field.
     rows = [
-        json.loads(line)
-        for line in (out_dir / "_sidecars" / "memories.jsonl").read_text().splitlines()
-        if line.strip()
+        json.loads(line) for line in (out_dir / "_sidecars" / "memories.jsonl").read_text().splitlines() if line.strip()
     ]
     vault_rows = [r for r in rows if r.get("namespace") == VAULT_NAMESPACE]
     assert len(vault_rows) == 1
@@ -495,9 +488,7 @@ async def test_export_bundle_from_backend_include_vault_redacted_carries_no_secr
 
 
 @pytest.mark.asyncio
-async def test_export_bundle_from_backend_include_vault_round_trips(
-    sqlite_backend, tmp_path
-):
+async def test_export_bundle_from_backend_include_vault_round_trips(sqlite_backend, tmp_path):
     """A complete backup re-imports with the vault memory's secret intact."""
     from mnemos.persistence.sqlite import SqliteBackend
 
@@ -505,8 +496,11 @@ async def test_export_bundle_from_backend_include_vault_round_trips(
 
     out_dir = tmp_path / "rt"
     await charon.export_bundle_from_backend(
-        sqlite_backend, out_dir, include_sidecars=True,
-        include_vault=True, redact_vault=False,
+        sqlite_backend,
+        out_dir,
+        include_sidecars=True,
+        include_vault=True,
+        redact_vault=False,
     )
 
     dst = SqliteBackend(tmp_path / "dst.sqlite3", SimpleNamespace())
@@ -515,8 +509,13 @@ async def test_export_bundle_from_backend_include_vault_round_trips(
         await charon.import_bundle_to_backend(dst, out_dir, redact_vault=False)
         async with dst.transactional() as tx:
             rows = await dst.memories.fetch_memory_export(
-                tx, effective_owner=None, effective_ns=None, category=None,
-                limit=100, offset=0, include_secrets=True,
+                tx,
+                effective_owner=None,
+                effective_ns=None,
+                category=None,
+                limit=100,
+                offset=0,
+                include_secrets=True,
             )
         restored = {r["id"]: r["content"] for r in rows}
         assert vault_id in restored, "the vault memory must survive the round-trip"
@@ -535,9 +534,7 @@ async def test_export_bundle_from_backend_paginates(sqlite_backend, tmp_path):
 
     # Force a small page so the pagination loop iterates.
     out_dir = tmp_path / "bundle"
-    manifest = await charon.export_bundle_from_backend(
-        sqlite_backend, out_dir, include_sidecars=False, page_size=2
-    )
+    manifest = await charon.export_bundle_from_backend(sqlite_backend, out_dir, include_sidecars=False, page_size=2)
     assert manifest["count"] == 7
     md = sorted(p.name for p in out_dir.rglob("*.md"))
     assert len(md) == 7
@@ -570,9 +567,7 @@ async def test_export_bundle_from_backend_writes_kg_triples_sidecar(sqlite_backe
     )
 
     out_dir = tmp_path / "bundle"
-    manifest = await charon.export_bundle_from_backend(
-        sqlite_backend, out_dir, include_sidecars=True
-    )
+    manifest = await charon.export_bundle_from_backend(sqlite_backend, out_dir, include_sidecars=True)
 
     sidecar_dir = out_dir / charon.SIDECAR_DIR
     assert sidecar_dir.is_dir()
@@ -628,9 +623,7 @@ async def test_export_bundle_from_backend_drops_unattached_vault_kg_triples(sqli
 @pytest.mark.asyncio
 async def test_export_bundle_from_backend_writes_memory_versions_sidecar(sqlite_backend, tmp_path):
     mid = await _seed_memory(sqlite_backend, content="a memory", namespace="default")
-    v1 = await _seed_memory_version(
-        sqlite_backend, memory_id=mid, version_num=1, content="first", change_type="create"
-    )
+    v1 = await _seed_memory_version(sqlite_backend, memory_id=mid, version_num=1, content="first", change_type="create")
     v2 = await _seed_memory_version(
         sqlite_backend,
         memory_id=mid,
@@ -641,9 +634,7 @@ async def test_export_bundle_from_backend_writes_memory_versions_sidecar(sqlite_
     )
 
     out_dir = tmp_path / "bundle"
-    manifest = await charon.export_bundle_from_backend(
-        sqlite_backend, out_dir, include_sidecars=True
-    )
+    manifest = await charon.export_bundle_from_backend(sqlite_backend, out_dir, include_sidecars=True)
 
     sidecar = out_dir / charon.SIDECAR_DIR / charon.MEMORY_VERSIONS_SIDECAR
     assert sidecar.is_file()
@@ -669,9 +660,7 @@ async def test_export_bundle_from_backend_writes_compression_sidecar(sqlite_back
     )
 
     out_dir = tmp_path / "bundle"
-    manifest = await charon.export_bundle_from_backend(
-        sqlite_backend, out_dir, include_sidecars=True
-    )
+    manifest = await charon.export_bundle_from_backend(sqlite_backend, out_dir, include_sidecars=True)
 
     sidecar = out_dir / charon.SIDECAR_DIR / charon.COMPRESSION_SIDECAR
     assert sidecar.is_file()
@@ -736,9 +725,7 @@ async def test_import_bundle_to_backend_inserts_memories(sqlite_backend, tmp_pat
     """A bundle written by export_bundle_from_backend re-imports with the
     same ids and concept-level content."""
     a = await _seed_memory(sqlite_backend, content="MNEMOS adopts MIF.", namespace="default")
-    b = await _seed_memory(
-        sqlite_backend, content="Restart gateway.", category="rules", namespace="default"
-    )
+    b = await _seed_memory(sqlite_backend, content="Restart gateway.", category="rules", namespace="default")
 
     out_dir = tmp_path / "bundle"
     await charon.export_bundle_from_backend(sqlite_backend, out_dir, include_sidecars=True)
@@ -899,12 +886,8 @@ async def test_import_bundle_to_backend_concept_beats_memory_sidecar_for_visible
 async def test_import_bundle_to_backend_replays_kg_triples(sqlite_backend, tmp_path):
     mid = await _seed_memory(sqlite_backend, content="Athena", namespace="default")
     await _seed_memory(sqlite_backend, content="placeholder", namespace="default")
-    t1 = await _seed_kg_triple(
-        sqlite_backend, subject="Athena", predicate="guides", obj="Odysseus", memory_id=mid
-    )
-    t2 = await _seed_kg_triple(
-        sqlite_backend, subject="Hermes", predicate="visits", obj="Ithaca", memory_id=None
-    )
+    t1 = await _seed_kg_triple(sqlite_backend, subject="Athena", predicate="guides", obj="Odysseus", memory_id=mid)
+    t2 = await _seed_kg_triple(sqlite_backend, subject="Hermes", predicate="visits", obj="Ithaca", memory_id=None)
 
     out_dir = tmp_path / "bundle"
     await charon.export_bundle_from_backend(sqlite_backend, out_dir, include_sidecars=True)
@@ -1134,9 +1117,7 @@ async def test_import_bundle_to_backend_remaps_non_uuid_sidecar_ids_for_uuid_rep
 @pytest.mark.asyncio
 async def test_import_bundle_to_backend_replays_memory_versions(sqlite_backend, tmp_path):
     mid = await _seed_memory(sqlite_backend, content="a memory", namespace="default")
-    v1 = await _seed_memory_version(
-        sqlite_backend, memory_id=mid, version_num=1, content="first"
-    )
+    v1 = await _seed_memory_version(sqlite_backend, memory_id=mid, version_num=1, content="first")
     v2 = await _seed_memory_version(
         sqlite_backend,
         memory_id=mid,
@@ -1168,9 +1149,7 @@ async def test_import_bundle_to_backend_replays_memory_versions(sqlite_backend, 
 @pytest.mark.asyncio
 async def test_import_bundle_to_backend_rebuilds_branch_heads_for_replayed_versions(sqlite_backend, tmp_path):
     mid = await _seed_memory(sqlite_backend, content="a memory", namespace="default")
-    v1 = await _seed_memory_version(
-        sqlite_backend, memory_id=mid, version_num=1, content="first"
-    )
+    v1 = await _seed_memory_version(sqlite_backend, memory_id=mid, version_num=1, content="first")
     v2 = await _seed_memory_version(
         sqlite_backend,
         memory_id=mid,
@@ -1201,9 +1180,7 @@ async def test_import_bundle_to_backend_rebuilds_branch_heads_for_replayed_versi
 @pytest.mark.asyncio
 async def test_import_bundle_to_backend_does_not_move_existing_branch_head_backward(sqlite_backend, tmp_path):
     mid = await _seed_memory(sqlite_backend, content="a memory", namespace="default")
-    v1 = await _seed_memory_version(
-        sqlite_backend, memory_id=mid, version_num=1, content="first"
-    )
+    v1 = await _seed_memory_version(sqlite_backend, memory_id=mid, version_num=1, content="first")
     v2 = await _seed_memory_version(
         sqlite_backend,
         memory_id=mid,
@@ -1239,9 +1216,7 @@ async def test_import_bundle_to_backend_does_not_move_existing_branch_head_backw
     await dst.open()
     try:
         await _seed_memory(dst, memory_id=mid, content="a memory", namespace="default")
-        await _seed_memory_version(
-            dst, version_id=v1, memory_id=mid, version_num=1, content="first"
-        )
+        await _seed_memory_version(dst, version_id=v1, memory_id=mid, version_num=1, content="first")
         await _seed_memory_version(
             dst,
             version_id=v2,
@@ -1269,17 +1244,34 @@ async def test_import_bundle_to_backend_does_not_move_existing_branch_head_backw
         log = await _get_memory_log(dst, mid)
         assert [row["version_num"] for row in log] == [3, 2, 1]
 
+        # Track replay attempts separately from new versions.
+        replay = AsyncMock(wraps=dst.memory_versions.insert_memory_version)
+        dst.memory_versions.insert_memory_version = replay
         report = await charon.import_bundle_to_backend(dst, old_bundle)
+        assert report["memories_skipped"] == 1
+        assert report["memories_inserted"] == 0
+        assert replay.await_count == 2
         assert report["memory_versions_inserted"] == 0
         log = await _get_memory_log(dst, mid)
         assert [row["version_num"] for row in log] == [3, 2, 1]
 
+        # Only version 4 is new. Version 3 keeps its local content.
+        replay.reset_mock()
         report = await charon.import_bundle_to_backend(dst, new_bundle)
-        assert report["memory_versions_inserted"] == 0
+        assert report["memories_skipped"] == 1
+        assert report["memories_inserted"] == 0
+        assert replay.await_count == 4
+        assert report["memory_versions_inserted"] == 1
+        assert (await _get_memory_version(dst, v3))["content"] == "third already local"
         row_v4 = await _get_memory_version(dst, v4)
-        assert row_v4 is None
+        assert row_v4 is not None
+        assert row_v4["version_num"] == 4
+        assert row_v4["content"] == "fourth"
+        # The head may advance to v4 (it is genuinely newer and was not
+        # previously in dst), but it must never roll backward — the log
+        # starts at the new head and walks back through v3, v2, v1.
         log = await _get_memory_log(dst, mid)
-        assert [row["version_num"] for row in log] == [3, 2, 1]
+        assert [row["version_num"] for row in log] == [4, 3, 2, 1]
     finally:
         await dst.close()
 
@@ -1320,20 +1312,12 @@ async def test_full_round_trip_memories_kg_versions_compression(sqlite_backend, 
     """export → import reproduces the full set: memories + kg triples +
     memory versions + compression variants."""
     mid_a = await _seed_memory(sqlite_backend, content="MNEMOS adopts MIF.", namespace="default")
-    mid_b = await _seed_memory(
-        sqlite_backend, content="Restart gateway.", category="rules", namespace="default"
-    )
+    mid_b = await _seed_memory(sqlite_backend, content="Restart gateway.", category="rules", namespace="default")
 
-    t1 = await _seed_kg_triple(
-        sqlite_backend, subject="Athena", predicate="guides", obj="Odysseus", memory_id=mid_a
-    )
-    t2 = await _seed_kg_triple(
-        sqlite_backend, subject="Hermes", predicate="visits", obj="Ithaca", memory_id=None
-    )
+    t1 = await _seed_kg_triple(sqlite_backend, subject="Athena", predicate="guides", obj="Odysseus", memory_id=mid_a)
+    t2 = await _seed_kg_triple(sqlite_backend, subject="Hermes", predicate="visits", obj="Ithaca", memory_id=None)
 
-    v1 = await _seed_memory_version(
-        sqlite_backend, memory_id=mid_a, version_num=1, content="first"
-    )
+    v1 = await _seed_memory_version(sqlite_backend, memory_id=mid_a, version_num=1, content="first")
     v2 = await _seed_memory_version(
         sqlite_backend,
         memory_id=mid_a,
@@ -1342,12 +1326,8 @@ async def test_full_round_trip_memories_kg_versions_compression(sqlite_backend, 
         parent_version_id=v1,
     )
 
-    await _seed_compressed_variant(
-        sqlite_backend, memory_id=mid_a, compressed_content="compressed A"
-    )
-    await _seed_compressed_variant(
-        sqlite_backend, memory_id=mid_b, compressed_content="compressed B"
-    )
+    await _seed_compressed_variant(sqlite_backend, memory_id=mid_a, compressed_content="compressed A")
+    await _seed_compressed_variant(sqlite_backend, memory_id=mid_b, compressed_content="compressed B")
 
     out_dir = tmp_path / "bundle"
     manifest = await charon.export_bundle_from_backend(sqlite_backend, out_dir)
@@ -1420,14 +1400,10 @@ async def test_import_is_idempotent_when_bundle_reapplied(sqlite_backend, tmp_pa
 @pytest.mark.asyncio
 async def test_export_without_sidecars_drops_the_sidecar_block(sqlite_backend, tmp_path):
     mid = await _seed_memory(sqlite_backend, content="a memory", namespace="default")
-    await _seed_kg_triple(
-        sqlite_backend, subject="Athena", predicate="guides", obj="Odysseus", memory_id=mid
-    )
+    await _seed_kg_triple(sqlite_backend, subject="Athena", predicate="guides", obj="Odysseus", memory_id=mid)
 
     out_dir = tmp_path / "bundle"
-    manifest = await charon.export_bundle_from_backend(
-        sqlite_backend, out_dir, include_sidecars=False
-    )
+    manifest = await charon.export_bundle_from_backend(sqlite_backend, out_dir, include_sidecars=False)
 
     assert manifest["sidecars_included"] is False
     assert "sidecars" not in manifest
@@ -1535,6 +1511,7 @@ class _CaptureCompression:
 class _CaptureBackend:
     def __init__(self):
         self.memories = _CaptureMemories()
+        self.deletion_fence = SimpleNamespace(active_for_scope=AsyncMock(return_value=None))
         self.kg_triples = _CaptureKG()
         self.memory_versions = _CaptureVersions()
         self.memory_branches = _CaptureBranches(self.memory_versions)
@@ -1835,9 +1812,7 @@ async def test_import_bundle_to_backend_parses_timestamps_and_keeps_merge_parent
     assert isinstance(backend.kg_triples.inserted[0]["valid_from"], datetime)
     assert isinstance(backend.memory_versions.inserted[0]["snapshot_at"], datetime)
     assert isinstance(backend.compression.inserted[0]["selected_at"], datetime)
-    assert backend.memory_versions.inserted[0]["merge_parents"] == [
-        "33333333-3333-3333-3333-333333333333"
-    ]
+    assert backend.memory_versions.inserted[0]["merge_parents"] == ["33333333-3333-3333-3333-333333333333"]
 
 
 @pytest.mark.asyncio

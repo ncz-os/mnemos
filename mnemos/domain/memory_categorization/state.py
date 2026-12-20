@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from mnemos.core.auth_context import UserContext
+from mnemos.domain.deletion_fence import assert_no_active_deletion
 from mnemos.persistence.base import StatePersistence
 
 logger = logging.getLogger(__name__)
@@ -218,6 +219,8 @@ class StateManager:
             #    overwriting our about-to-land cache entry with the
             #    pre-write row it just fetched.
             async with self._backend.transactional() as tx:
+                if user.role != "root":
+                    await assert_no_active_deletion(self._backend, owner_id=owner_id, namespace=namespace, tx=tx)
                 await self._backend.state_kv.set(
                     tx,
                     key,

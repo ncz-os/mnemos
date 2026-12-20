@@ -33,7 +33,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, List, Tuple
+from typing import Any, List, Sequence, Tuple
 
 VAULT_NAMESPACE = "vault"
 
@@ -64,6 +64,18 @@ class SecretClass(str, Enum):
 # ── High-confidence provider/credential shapes ─────────────────────────
 # Each pattern matches an actual secret *value*, not a mention of one.
 # These are unambiguous enough to vault the whole memory.
+
+# A private-key block is matched COMPLETE: from the opening fence through
+# the matching closing fence (same key kind), covering any line wrapping
+# of the encoded body. When the closing fence is missing the span runs to
+# the end of the text — the fail-closed direction, so a truncated block
+# never leaves body bytes behind. Several blocks in one text each match
+# separately. Public blocks (CERTIFICATE, PUBLIC KEY) and prose about key
+# headers do not match: the kind must end in PRIVATE KEY.
+_PEM_PRIVATE_RE = re.compile(
+    r"-----BEGIN (?P<pem_kind>[A-Z ]*PRIVATE KEY)-----[\s\S]*?(?:-----END (?P=pem_kind)-----|\Z)"
+)
+
 _HIGH_CONFIDENCE: list[tuple[str, re.Pattern]] = [
     # GitHub tokens: ghp_, gho_, ghu_, ghs_, ghr_ + fine-grained github_pat_
     ("github_pat", re.compile(r"\bgithub_pat_[0-9A-Za-z_]{20,}")),
@@ -94,11 +106,8 @@ _HIGH_CONFIDENCE: list[tuple[str, re.Pattern]] = [
     ("google_api", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     # Slack tokens
     ("slack", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}")),
-    # PEM private key blocks
-    (
-        "pem_private",
-        re.compile(r"-----BEGIN (?P<pem_kind>[A-Z ]*PRIVATE KEY)-----[\s\S]*?(?:-----END (?P=pem_kind)-----|\Z)"),
-    ),
+    # PEM private key blocks (complete block — see _PEM_PRIVATE_RE)
+    ("pem_private", _PEM_PRIVATE_RE),
 ]
 
 # ── Split tokens (MN-07) ───────────────────────────────────────────────
@@ -283,7 +292,11 @@ def _fragment_is_token_grade_base(frag: str) -> bool:
 
 _SPLIT_ALLCAPS_RE = re.compile(r"\A[A-Z]{2,}[0-9]{0,4}\Z")
 # cixDrmPlatform2, HTTPServer, MyLongIdentifier: words run together, not a token.
-_SPLIT_IDENT_RE = re.compile(r"\A(?:[A-Z]?[a-z]{3,}|[A-Z]{2,})+[0-9]{0,4}\Z")
+# Same language as the nested-quantifier form "(?:[A-Z]?[a-z]{3,}|[A-Z]{2,})+[0-9]{0,4}": every
+# lower-case run is 3 or more letters, a capital run may lead a lower-case run, and a capital run
+# at the end needs 2 or more. The nested form backtracked exponentially on a long letter run that
+# ends in a character outside the pattern (a 40-letter word before "_" took about half a second).
+_SPLIT_IDENT_RE = re.compile(r"\A(?=[A-Za-z])(?:[A-Z]*[a-z]{3,}+)*(?:[A-Z]{2,})?[0-9]{0,4}\Z")
 # test_foo_bar_1, R1A-BB, rk3588-v2: segments that are each a word or a number.
 _SPLIT_SEGMENTED_RE = re.compile(r"\A[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)+\Z")
 
@@ -1339,7 +1352,7 @@ def classify(content: str | None) -> SecretFinding:
     return finding
 
 
-def redact(content: str | None, spans: List[Tuple[int, int]]) -> str:
+def redact(content: str | None, spans: Sequence[Tuple[int, int]] | None = None) -> str:
     """Mask the given spans in content with ``[REDACTED]``.
 
     Spans are clamped to ``[0, len(content)]``, dropped if empty/inverted,
@@ -1347,12 +1360,28 @@ def redact(content: str | None, spans: List[Tuple[int, int]]) -> str:
     overlapping detector matches (e.g. a fleet literal inside a larger
     assignment span) collapse to a single ``[REDACTED]`` with no duplicated
     or partially-unredacted text (ngc-review 2026-06-13).
+
+    Complete private-key blocks are ALWAYS supplemented (CROSS-01): the
+    fence-to-fence spans from :func:`private_key_spans` join the caller's
+    spans even when that list is empty or ``None``, so a caller with no
+    recorded spans still masks the whole block — header-only or absent
+    span metadata can never leave the encoded body in the output.
+
+    ``spans`` is a ``Sequence`` of ``(start, end)`` pairs or ``None``:
+    ``None`` (or an empty sequence) means "no caller-supplied spans"; the
+    function falls back to the private-key supplement alone. (Not
+    ``Optional[List[...]]``: ``None`` is not a list, and a tuple is valid
+    input too.) ``content`` being ``None`` or empty returns an empty
+    string (no ``TypeError`` from slicing).
     """
-    if not content or not spans:
-        return content or ""
+    if content is None:
+        return ""
+    if not content:
+        return ""
     n = len(content)
+    caller_spans = spans if spans is not None else []
     norm: list[tuple[int, int]] = []
-    for s, e in [*spans, *private_key_spans(content)]:
+    for s, e in [*(caller_spans), *private_key_spans(content)]:
         cs, ce = max(0, min(s, n)), max(0, min(e, n))
         if ce > cs:
             norm.append((cs, ce))
@@ -1409,21 +1438,27 @@ def _stored_spans(metadata: Any, field_name: str) -> list[tuple[int, int]]:
     if not isinstance(metadata, dict):
         return []
     fields = metadata.get("secret_redact_fields")
-    if isinstance(fields, dict):
-        spans = fields.get(field_name)
-        if isinstance(spans, list) and spans:
-            return [(int(s), int(e)) for s, e in spans if isinstance(s, int) and isinstance(e, int)]
-    if field_name == "content":
-        legacy = metadata.get("secret_redact_spans")
-        if isinstance(legacy, list) and legacy:
-            return [(int(s), int(e)) for s, e in legacy if isinstance(s, int) and isinstance(e, int)]
-    return []
+    spans = fields.get(field_name) if isinstance(fields, dict) else None
+    if field_name == "content" and not (isinstance(spans, list) and spans):
+        spans = metadata.get("secret_redact_spans")
+    if not isinstance(spans, list):
+        return []
+    return [
+        (entry[0], entry[1])
+        for entry in spans
+        if isinstance(entry, (list, tuple)) and len(entry) == 2 and type(entry[0]) is int and type(entry[1]) is int
+    ]
 
 
 def private_key_spans(content: str) -> list[tuple[int, int]]:
-    """Complete private-key spans supplement stored classification metadata."""
-    pattern = next(pattern for name, pattern in _HIGH_CONFIDENCE if name == "pem_private")
-    return [match.span() for match in pattern.finditer(content)]
+    """Complete private-key spans supplement stored classification metadata.
+
+    One span per block, from the opening fence through the matching closing
+    fence (or end of text when the terminator is missing). Stored ingest
+    spans can predate the complete-block detector and cover only the header
+    line; these spans bound the full block so no body byte survives.
+    """
+    return [match.span() for match in _PEM_PRIVATE_RE.finditer(content)]
 
 
 def redact_field_with_stored(content: str | None, metadata: Any, field_name: str) -> str:
@@ -1458,7 +1493,8 @@ def redact_field_with_stored(content: str | None, metadata: Any, field_name: str
         return content or ""
     spans = _stored_spans(metadata, field_name)
     if spans and _spans_mask_anything(content, spans):
-        spans = [*spans, *(match.span() for name, pattern in _HIGH_CONFIDENCE if name == "pem_private" for match in pattern.finditer(content))]
+        # redact() supplements complete private-key spans (CROSS-01), so a
+        # legacy header-only stored span still masks the whole block.
         return redact(content, spans)
     if is_clean_under_current_classifier(metadata, field_name):
         return content

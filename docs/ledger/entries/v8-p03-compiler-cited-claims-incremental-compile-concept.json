@@ -1,0 +1,12 @@
+{
+  "id": "v8-p03-compiler-cited-claims-incremental-compile-concept",
+  "title": "Compiler: cited claims, incremental compile, concept dedup and merge",
+  "kind": "feature",
+  "status": "open",
+  "area": "pinakes",
+  "refs": [
+    "V8-P03",
+    "pinakes"
+  ],
+  "note": "V8 punch list item V8-P03 (pinakes; engines: sqlite, postgres, mysql, mariadb, oracle, db2). See PINAKES P4."
+}

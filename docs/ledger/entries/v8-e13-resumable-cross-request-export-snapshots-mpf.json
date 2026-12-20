@@ -1,0 +1,12 @@
+{
+  "id": "v8-e13-resumable-cross-request-export-snapshots-mpf",
+  "title": "Resumable cross-request export snapshots (MPF v0.3)",
+  "kind": "feature",
+  "status": "open",
+  "area": "engine-parity",
+  "refs": [
+    "V8-E13",
+    "engine-parity"
+  ],
+  "note": "V8 punch list item V8-E13 (engine-parity; engines: sqlite, postgres, mysql, mariadb, oracle, db2). See CROSS-T29."
+}

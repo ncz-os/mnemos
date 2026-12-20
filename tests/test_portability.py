@@ -387,6 +387,61 @@ def test_export_strips_none_payload_fields(monkeypatch):
     assert "source_provider" not in payload
 
 
+def test_export_emits_integer_typed_fields_as_plain_int(monkeypatch):
+    """Oracle NUMBER / Db2 DECIMAL reach the row as Decimal; export emits int.
+
+    The export path normalizes integral Decimals to Python int so the
+    envelope carries a JSON integer, not the string form of a Decimal.
+    """
+    from decimal import Decimal
+
+    row = _memory_row()
+    row["quality_rating"] = Decimal("75")
+    row["permission_mode"] = Decimal("600")
+    conn = _Conn(rows=[row])
+    _install(monkeypatch, conn)
+
+    env = asyncio.run(
+        portability.export_memories(
+            category=None,
+            limit=1000,
+            offset=0,
+            owner_id=None,
+            namespace=None,
+            include_sidecars=False,
+            user=_alice(),
+        )
+    )
+    payload = env.records[0].payload
+    assert payload["quality_rating"] == 75
+    assert isinstance(payload["quality_rating"], int)
+    assert payload["permission_mode"] == 600
+    assert isinstance(payload["permission_mode"], int)
+
+
+def test_export_refuses_fractional_integer_field(monkeypatch):
+    """A fractional integer-typed value is refused, never rounded."""
+    from decimal import Decimal
+
+    row = _memory_row()
+    row["quality_rating"] = Decimal("75.5")
+    conn = _Conn(rows=[row])
+    _install(monkeypatch, conn)
+
+    with pytest.raises(ValueError, match="quality_rating"):
+        asyncio.run(
+            portability.export_memories(
+                category=None,
+                limit=1000,
+                offset=0,
+                owner_id=None,
+                namespace=None,
+                include_sidecars=False,
+                user=_alice(),
+            )
+        )
+
+
 # ─── /v1/export — sidecar emission (CHARON v0.2) ────────────────────────────
 
 
@@ -573,9 +628,9 @@ def test_export_runs_in_repeatable_read_readonly_transaction(monkeypatch):
     # route owns it, and export_memories no longer opens one of its own. The
     # INVARIANT under test is unchanged and still the important one: the
     # export must run at repeatable_read, readonly.
-    assert backend.last_isolation == "repeatable_read", (
-        f"export must use repeatable_read isolation, got {backend.last_isolation!r}"
-    )
+    assert (
+        backend.last_isolation == "repeatable_read"
+    ), f"export must use repeatable_read isolation, got {backend.last_isolation!r}"
     assert backend.last_readonly is True, f"export transaction must be readonly, got {backend.last_readonly!r}"
 
 
@@ -1087,6 +1142,8 @@ def test_import_preserves_zero_permission_mode_and_quality_rating(monkeypatch):
         ("permission_mode", True, "octal-style"),
         ("quality_rating", 101, "0 to 100"),
         ("quality_rating", False, "0 to 100"),
+        ("quality_rating", 50.5, "0 to 100"),
+        ("permission_mode", 600.5, "octal-style"),
     ],
 )
 def test_import_rejects_invalid_permission_and_quality_values(monkeypatch, field, value, message):
@@ -1317,6 +1374,185 @@ def test_import_idempotent_on_id_collision(monkeypatch):
     assert stats.skipped == 1
 
 
+def test_import_refuses_duplicate_record_id_within_envelope(monkeypatch):
+    """Two records sharing one id in a single envelope: the second is refused.
+
+    On the PostgreSQL 19 DO SELECT path a row this transaction inserted in
+    an earlier savepoint reads as fresh (its xmin is a subtransaction xid
+    of the current transaction), so without an envelope-level duplicate
+    check the second record would be silently dropped while the stats
+    claimed an import that never landed. The importer refuses the
+    duplicate loudly on every engine, before any insert is attempted.
+    """
+    conn = _Conn()
+    _install(monkeypatch, conn)
+
+    env = _envelope(
+        [
+            _memory_record(id="mem_dup"),
+            _memory_record(id="mem_dup", content="a different body"),
+        ]
+    )
+    stats = asyncio.run(
+        portability.import_memories(
+            envelope=env,
+            preserve_owner=False,
+            user=_alice(),
+        )
+    )
+    assert stats.imported == 1
+    assert stats.failed == 1
+    assert any("mem_dup" in err and "duplicate record id" in err for err in stats.errors)
+    # Exactly one memories INSERT was attempted: the refused duplicate
+    # never reached the insert path.
+    memory_inserts = [sql for sql, _ in conn.executes if "INSERT INTO memories" in sql]
+    assert len(memory_inserts) == 1
+
+
+def test_import_duplicate_record_id_keeps_first_record_sidecars(monkeypatch):
+    """The task's item-2 reproduction: a duplicate record id must not
+    disturb the FIRST record's allowlist entry or its sidecars.
+
+    Envelope ``[record D 'FIRST', record D 'SECOND']`` plus a kg_triple
+    whose ``memory_id`` is ``D``, imported as root with ``preserve_owner``
+    (the path where the allowlist is keyed by the persisted id, which
+    equals the record id). The second record is refused, but the FIRST
+    record imported cleanly, so its kg_triple MUST attach: the stored row
+    stays 'FIRST', the triple imports, exactly one failure is counted, and
+    no sidecar is refused as a cross-tenant attachment.
+
+    The defect this pins: the duplicate branch used to add ``record.id``
+    to ``rejected_persisted_ids``, which on this path equals the FIRST
+    record's persisted id, so the allowlist pop removed it and the first
+    record's kg_triples / memory_versions were then refused with
+    "record_id 'D' not in caller-owned memory id set; skipped (cross-tenant
+    attachment refused)".
+    """
+
+    class _SidecarConn(_Conn):
+        async def execute(self, sql, *args):
+            self.executes.append((sql, args))
+            if "INSERT INTO memories" in sql:
+                return "INSERT 0 1"  # the FIRST record inserts cleanly
+            return "INSERT 0 1"
+
+    conn = _SidecarConn(
+        routed_rows={
+            # The allowlist fetch must see D as a live, caller-owned row so
+            # the FIRST record's kg_triple is allowed to attach.
+            "FROM memories WHERE id = ANY": [
+                {"id": "D", "owner_id": "admin", "namespace": "default"},
+            ],
+            # The kg_triple INSERT is recorded; default INSERT 0 1 applies.
+        }
+    )
+    _install(monkeypatch, conn)
+
+    first = _memory_record(id="D", content="FIRST", owner_id="admin", namespace="default")
+    second = _memory_record(id="D", content="SECOND", owner_id="admin", namespace="default")
+    env = portability.MPFEnvelope(
+        mpf_version="0.1.0",
+        source_system="mnemos",
+        records=[first, second],
+        kg_triples=[
+            {
+                "id": "kg_d_1",
+                "memory_id": "D",
+                "subject_literal": "s",
+                "predicate": "p",
+                "object_literal": "o",
+            }
+        ],
+    )
+
+    stats = asyncio.run(
+        portability.import_memories(
+            envelope=env,
+            preserve_owner=True,
+            user=_root(),
+        )
+    )
+
+    # Exactly one record imported (the FIRST), exactly one failed (the
+    # duplicate SECOND), and the failure is the duplicate refusal.
+    assert stats.imported == 1, stats
+    assert stats.failed == 1, stats
+    assert any("D" in err and "duplicate record id" in err for err in stats.errors), stats.errors
+    # No sidecar was refused as cross-tenant: the FIRST record's allowlist
+    # entry survived, so its kg_triple attached.
+    assert not any("cross-tenant attachment refused" in err for err in stats.errors), stats.errors
+    # The FIRST record's content is what landed (the stored row stays
+    # 'FIRST'): the kg_triple INSERT carries the triple, and the memories
+    # INSERT bound 'FIRST', not 'SECOND'.
+    memory_inserts = [args for sql, args in conn.executes if "INSERT INTO memories" in sql]
+    assert len(memory_inserts) == 1
+    assert "FIRST" in memory_inserts[0]
+    assert "SECOND" not in memory_inserts[0]
+    # The kg_triple was attempted (attached to D), not refused.
+    kg_inserts = [sql for sql, _ in conn.executes if "kg_triples" in sql and "INSERT" in sql]
+    assert len(kg_inserts) >= 1, "the FIRST record's kg_triple must attach"
+
+
+def test_import_duplicate_record_id_in_middle_of_batch(monkeypatch):
+    """A duplicate in the MIDDLE of a batch: only the duplicate is refused.
+
+    ``[A, D, D, B]`` — the two D records collapse to one import of the
+    first D, the duplicate D is refused, and A and B import cleanly. The
+    duplicate refusal must not disturb the other records or their
+    sidecars.
+    """
+
+    class _SidecarConn(_Conn):
+        async def execute(self, sql, *args):
+            self.executes.append((sql, args))
+            return "INSERT 0 1"
+
+    conn = _SidecarConn(
+        routed_rows={
+            "FROM memories WHERE id = ANY": [
+                {"id": "A", "owner_id": "admin", "namespace": "default"},
+                {"id": "D", "owner_id": "admin", "namespace": "default"},
+                {"id": "B", "owner_id": "admin", "namespace": "default"},
+            ],
+        }
+    )
+    _install(monkeypatch, conn)
+
+    env = portability.MPFEnvelope(
+        mpf_version="0.1.0",
+        source_system="mnemos",
+        records=[
+            _memory_record(id="A", content="A body", owner_id="admin", namespace="default"),
+            _memory_record(id="D", content="D first", owner_id="admin", namespace="default"),
+            _memory_record(id="D", content="D duplicate", owner_id="admin", namespace="default"),
+            _memory_record(id="B", content="B body", owner_id="admin", namespace="default"),
+        ],
+        kg_triples=[
+            {
+                "id": "kg_d_mid",
+                "memory_id": "D",
+                "subject_literal": "s",
+                "predicate": "p",
+                "object_literal": "o",
+            }
+        ],
+    )
+
+    stats = asyncio.run(
+        portability.import_memories(
+            envelope=env,
+            preserve_owner=True,
+            user=_root(),
+        )
+    )
+
+    # A, D (first), B import; the duplicate D is refused.
+    assert stats.imported == 3, stats
+    assert stats.failed == 1, stats
+    assert any("duplicate record id" in err for err in stats.errors), stats.errors
+    assert not any("cross-tenant attachment refused" in err for err in stats.errors), stats.errors
+
+
 def test_import_idempotent_collision_ignores_server_only_metadata(monkeypatch):
     """Server-stamped metadata on the stored row is not an envelope mismatch.
 
@@ -1430,9 +1666,9 @@ def test_import_idempotent_collision_compares_distinct_verbatim_from_projection(
     # The distinct verbatim value still participates in the conflict
     # comparison -- it just comes from the row projection now. Assert the
     # extra round-trip is GONE rather than that it happened.
-    assert not any("SELECT verbatim_content FROM memories" in sql for sql, _ in conn.fetch_calls), (
-        "the Postgres-only verbatim backfill query should no longer be issued"
-    )
+    assert not any(
+        "SELECT verbatim_content FROM memories" in sql for sql, _ in conn.fetch_calls
+    ), "the Postgres-only verbatim backfill query should no longer be issued"
 
 
 def test_import_rejected_conflict_blocks_sidecar_attachment(monkeypatch):
@@ -1584,9 +1820,9 @@ def test_import_rejects_conflict_on_stale_permission_mode(monkeypatch):
     )
 
     assert stats.failed >= 1
-    assert any("permission_mode" in err for err in stats.errors), (
-        f"expected permission_mode mismatch error in {stats.errors!r}"
-    )
+    assert any(
+        "permission_mode" in err for err in stats.errors
+    ), f"expected permission_mode mismatch error in {stats.errors!r}"
     assert stats.sidecars_imported.get("kg_triples", 0) == 0
     assert all("INSERT INTO kg_triples" not in sql for sql, _ in conn.executes)
 
@@ -2375,9 +2611,9 @@ def test_import_kg_triple_referencing_foreign_memory_id_rejected(monkeypatch):
     )
     assert stats.sidecars_imported == {}
     assert stats.sidecars_failed == {"kg_triples": 1}
-    assert any("mem_bob_secret" in e and "not in caller-owned" in e for e in stats.errors), (
-        f"expected rejection error, got {stats.errors}"
-    )
+    assert any(
+        "mem_bob_secret" in e and "not in caller-owned" in e for e in stats.errors
+    ), f"expected rejection error, got {stats.errors}"
     assert not any("INSERT INTO kg_triples" in e[0] for e in conn.executes)
 
 
@@ -2403,9 +2639,9 @@ def test_import_memory_version_referencing_foreign_record_id_rejected(monkeypatc
         )
     )
     assert stats.sidecars_failed == {"memory_versions": 1}
-    assert any("mem_bob_secret" in e and "not in caller-owned" in e for e in stats.errors), (
-        f"expected rejection error, got {stats.errors}"
-    )
+    assert any(
+        "mem_bob_secret" in e and "not in caller-owned" in e for e in stats.errors
+    ), f"expected rejection error, got {stats.errors}"
     assert not any("INSERT INTO memory_versions" in e[0] for e in conn.executes)
 
 
@@ -2431,9 +2667,9 @@ def test_import_compression_manifest_referencing_foreign_record_id_rejected(monk
         )
     )
     assert stats.sidecars_failed == {"compression_manifest": 1}
-    assert any("mem_bob_secret" in e and "not in caller-owned" in e for e in stats.errors), (
-        f"expected rejection error, got {stats.errors}"
-    )
+    assert any(
+        "mem_bob_secret" in e and "not in caller-owned" in e for e in stats.errors
+    ), f"expected rejection error, got {stats.errors}"
     assert not any("INSERT INTO memory_compressed_variants" in e[0] for e in conn.executes)
 
 
@@ -2489,9 +2725,9 @@ def test_import_preserve_owner_rejects_owner_namespace_mismatch(monkeypatch):
         )
     )
     assert stats.sidecars_failed == {"kg_triples": 1}
-    assert any("mem_carol_real" in e and "carol" in e.lower() for e in stats.errors), (
-        f"expected owner-mismatch rejection, got {stats.errors}"
-    )
+    assert any(
+        "mem_carol_real" in e and "carol" in e.lower() for e in stats.errors
+    ), f"expected owner-mismatch rejection, got {stats.errors}"
 
 
 def test_import_compression_manifest_cross_namespace_same_owner_rejected(monkeypatch):
@@ -2657,9 +2893,9 @@ def test_import_memory_versions_restores_branch_head(monkeypatch):
     assert stats.sidecars_imported.get("memory_versions") == 1
     # memory_branches UPSERT must have been executed
     branch_inserts = [e for e in conn.executes if "INSERT INTO memory_branches" in e[0]]
-    assert len(branch_inserts) == 1, (
-        f"expected one memory_branches UPSERT, got {len(branch_inserts)}: {[e[0][:60] for e in conn.executes]}"
-    )
+    assert (
+        len(branch_inserts) == 1
+    ), f"expected one memory_branches UPSERT, got {len(branch_inserts)}: {[e[0][:60] for e in conn.executes]}"
     args = branch_inserts[0][1]
     assert "mem_alice1" in args
     assert "main" in args
@@ -2883,9 +3119,9 @@ def test_import_memory_versions_rejects_cross_tenant_parent(monkeypatch):
         )
     )
     assert stats.sidecars_failed == {"memory_versions": 1}
-    assert any("foreign-tenant" in e or "foreign-record" in e for e in stats.errors), (
-        f"expected cross-tenant parent rejection, got {stats.errors}"
-    )
+    assert any(
+        "foreign-tenant" in e or "foreign-record" in e for e in stats.errors
+    ), f"expected cross-tenant parent rejection, got {stats.errors}"
     assert not any("INSERT INTO memory_versions" in e[0] for e in conn.executes)
 
 
@@ -2994,9 +3230,9 @@ def test_import_memory_versions_rejects_shadowed_parent(monkeypatch):
     assert stats.sidecars_failed.get("memory_versions", 0) >= 1
     # No INSERT for the child (its parent validation rejected it).
     insert_args = [e[1] for e in conn.executes if "INSERT INTO memory_versions" in e[0] and child["id"] in e[1]]
-    assert insert_args == [], (
-        f"child must not insert when its parent shadows a foreign UUID; found {len(insert_args)} INSERTs"
-    )
+    assert (
+        insert_args == []
+    ), f"child must not insert when its parent shadows a foreign UUID; found {len(insert_args)} INSERTs"
 
 
 def test_import_rolls_back_when_inserted_memory_has_no_main_branch(monkeypatch):
@@ -3204,9 +3440,9 @@ def test_import_non_root_record_id_is_caller_scoped_not_envelope_verbatim(monkey
     args = insert[1]
     # The id stored MUST be the derived hash, NOT bob's id.
     assert args[0].startswith("mnemos_"), f"non-root insert must use derived id; got {args[0]!r}"
-    assert "mem_bob_secret" not in args, (
-        f"non-root insert must NOT use envelope id verbatim; args contained 'mem_bob_secret'"
-    )
+    assert (
+        "mem_bob_secret" not in args
+    ), f"non-root insert must NOT use envelope id verbatim; args contained 'mem_bob_secret'"
 
 
 def test_import_non_root_cannot_probe_foreign_memory_ids(monkeypatch):

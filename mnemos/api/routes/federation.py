@@ -44,44 +44,28 @@ router = APIRouter(prefix="/v1/federation", tags=["federation"])
 
 # ── Per-peer Prometheus gauges (decision M12 item 1) ────────────────────────
 #
+# The gauges themselves live in mnemos.core.observability: they are owned by
+# the shared telemetry layer, not by this route module, because the sync
+# engine publishes them right after a sync pass persists a peer's new
+# state. A scrape must not depend on somebody having called GET /status.
+#
 # Labelled by peer NAME, not id: the name is the operator-facing identity and
 # it is what appears in alerts and dashboards, while the UUID changes when a
-# peer is re-registered. Gauges (not counters) because these are "what is true
-# right now" — lag can shrink, a failure streak resets, and a scraper that
-# misses a scrape still sees the current value.
+# peer is re-registered. Gauges (not counters) because these are "what is
+# true right now" — lag can shrink, a failure streak resets, and a scraper
+# that misses a scrape still sees the current value.
 #
 # Soft-optional like core.observability: a deployment without
 # prometheus_client (the tests' bare venv is one) still serves /status, it just
 # has no gauges to publish.
-try:  # pragma: no cover - import-time branch, both sides covered across envs
-    from prometheus_client import Gauge as _Gauge
+from mnemos.core.observability import (  # noqa: F401 - re-exported for callers
+    FEDERATION_PEER_GAUGES,
+    federation_peer_metric_values,
+    publish_federation_peer_metrics,
+    remove_federation_peer_metrics,
+)
 
-    FEDERATION_PEER_GAUGES = {
-        "lag_seconds": _Gauge(
-            "mnemos_federation_peer_lag_seconds",
-            "Age of the newest remote event this replica has applied, in seconds.",
-            ["peer"],
-        ),
-        "consecutive_failures": _Gauge(
-            "mnemos_federation_peer_consecutive_failures_total",
-            "Consecutive failed sync passes for this peer (0 after a success).",
-            ["peer"],
-        ),
-        "rows_last_sync": _Gauge(
-            "mnemos_federation_peer_rows_last_sync",
-            "Rows moved by this peer's last successful sync pass.",
-            ["peer"],
-        ),
-        "embedding_status": _Gauge(
-            "mnemos_federation_peer_embedding_copy_enabled",
-            "1 when vectors may be copied from this peer, 0 when disabled.",
-            ["peer"],
-        ),
-    }
-    _PROMETHEUS_AVAILABLE = True
-except Exception:  # pragma: no cover
-    FEDERATION_PEER_GAUGES = {}
-    _PROMETHEUS_AVAILABLE = False
+_PROMETHEUS_AVAILABLE = bool(FEDERATION_PEER_GAUGES)
 
 
 def federation_status_values(peer: FederationPeer) -> dict:
@@ -91,39 +75,12 @@ def federation_status_values(peer: FederationPeer) -> dict:
     numbers without a pydantic model; keeping it in one place stops the gauge
     and the JSON from drifting apart.
     """
-    embedding_status = getattr(peer, "embedding_status", None)
-    return {
-        "last_cursor_ts": getattr(peer, "last_cursor_ts", None),
-        "lag_seconds": getattr(peer, "lag_seconds", None),
-        "last_error": getattr(peer, "last_error", None),
-        "consecutive_failures": int(getattr(peer, "consecutive_failures", 0) or 0),
-        "rows_last_sync": getattr(peer, "rows_last_sync", None),
-        "embedding_status": embedding_status,
-        # True only for a *healthy* status: no sample at all ("never checked",
-        # "cannot verify") is copied nowhere, and an explicit "disabled" reason
-        # is a refusal. Anything else means the fingerprints matched.
-        "embedding_copy_enabled": bool(
-            embedding_status and not embedding_status.startswith("copy_embeddings disabled")
-        ),
-    }
+    return federation_peer_metric_values(peer)
 
 
 def sync_federation_metrics(values_by_peer) -> None:
     """Publish the per-peer gauges from ``federation_status_values`` output."""
-    for peer_name, values in values_by_peer:
-        for key, gauge in FEDERATION_PEER_GAUGES.items():
-            value = values.get(key)
-            if key == "embedding_status":
-                if values.get("embedding_status") is None:
-                    continue
-                value = 1.0 if values.get("embedding_copy_enabled") else 0.0
-            elif value is None:
-                # No sample yet (peer never synced). Leave the series unset
-                # rather than reporting a healthy-looking zero.
-                continue
-            elif isinstance(value, bool):
-                value = 1.0 if value else 0.0
-            gauge.labels(peer=peer_name).set(float(value))
+    publish_federation_peer_metrics(values_by_peer)
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -178,7 +135,7 @@ def _to_peer(row, *, rows_without_embedding: int = 0) -> FederationPeer:
 
     last_schema = _opt("last_schema_check_at")
     peer_embed_dim = _opt("peer_embed_dim")
-    return FederationPeer(
+    peer = FederationPeer(
         id=str(_opt("id")),
         name=_opt("name", ""),
         base_url=_opt("base_url", ""),
@@ -204,9 +161,44 @@ def _to_peer(row, *, rows_without_embedding: int = 0) -> FederationPeer:
         peer_embed_model=_opt("peer_embed_model"),
         peer_embed_dim=(lambda value: None if value is None else int(value))(_num(peer_embed_dim)),
         embedding_status=_opt("embedding_status"),
+        # Sleeping-peer runtime (docs/federation-sleeping-peers.md). The flag
+        # and the reachability sample are read off the row; a peer that predates
+        # migration 0081, or a row from a double that never carried them, reads
+        # as "not power-managed", which is the previous behaviour.
+        power_managed=_peer_flag_value(_opt("power_managed")),
+        last_unreachable_at=_iso(_opt("last_unreachable_at")),
+        last_unreachable_reason=_opt("last_unreachable_reason"),
         created=_iso(_opt("created")) or "",
         updated=_iso(_opt("updated")) or "",
     )
+    # The status word is derived, not stored: it is the one place the
+    # sleeping-peer wording lands, and it must agree with ``sleeping_count``.
+    peer.status = peer_status_text(peer)
+    return peer
+
+
+def _peer_flag_value(value) -> bool:
+    """Read the peer's ``power_managed`` flag across every engine's type."""
+    from mnemos.persistence.base import peer_flag_is_true
+
+    return peer_flag_is_true(value)
+
+
+def peer_status_text(peer: FederationPeer) -> str:
+    """The one-word status the dashboard shows for one projected peer.
+
+    ``sleeping`` replaces ``degraded`` for a power-managed peer that is out of
+    reach: that is the accurate word for what is happening, and it keeps an
+    operator from treating a planned suspension as an incident. An
+    unreachable peer that is NOT power-managed stays ``degraded``-eligible
+    through its ordinary health fields, because calling an arbitrary outage
+    "asleep" would be a guess.
+    """
+    if peer.power_managed and peer.last_unreachable_at is not None:
+        return "sleeping"
+    if peer.last_error:
+        return "degraded"
+    return "healthy"
 
 
 def _iso_value(value) -> str | None:
@@ -508,13 +500,19 @@ async def register_peer(
                 enabled=request.enabled,
                 sync_interval_secs=request.sync_interval_secs,
                 compat_mode=request.compat_mode,
+                # Sleeping-peer runtime (docs/federation-sleeping-peers.md):
+                # the operator's per-peer flag, forwarded to the repository
+                # (which accepts the kwarg on all six engines). Wording/level
+                # only, never transport or timing; defaults to false.
+                power_managed=request.power_managed,
             )
     except NotImplementedError as e:
         raise HTTPException(status_code=503, detail=str(e))
     logger.info(
-        "federation: peer registered name=%s compat_mode=%s",
+        "federation: peer registered name=%s compat_mode=%s power_managed=%s",
         request.name,
         request.compat_mode,
+        request.power_managed,
     )
     return _to_peer(row)
 
@@ -578,6 +576,9 @@ async def update_peer(
         "enabled",
         "sync_interval_secs",
         "compat_mode",
+        # Sleeping-peer runtime (docs/federation-sleeping-peers.md): the
+        # per-peer power-managed flag (migration 0081). Wording/level only.
+        "power_managed",
     }
     bad = set(updates.keys()) - _ALLOWED_PEER_COLS
     if bad:
@@ -592,15 +593,24 @@ async def update_peer(
 
 @router.delete("/peers/{peer_id}", status_code=204)
 async def delete_peer(peer_id: str, _: UserContext = Depends(require_root)):
+    """Remove a peer and the durable sync state that belongs to it.
+
+    The repository does the whole removal in the transaction below: the
+    peer row, the journal cursor, the sync-log rows and the receive fence
+    (which is keyed by peer NAME) go together, so a peer registered again
+    under the same name starts with no fence and receives its first event.
+    """
     from mnemos.api.persistence_helpers import require_write_allowed
 
     require_write_allowed()
     peer_id = parse_uuid_or_404(peer_id, "peer")
     backend = require_federation_backend()
-    async with backend.transactional() as tx:
-        deleted = await backend.federation.delete_peer(tx, peer_id)
+    # The domain helper deletes the row and drops the peer's labelled metric
+    # series in the same step, so a deleted peer stops being reported.
+    deleted = await _fed.delete_peer(backend, peer_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="peer not found")
+    logger.info("federation: peer removed id=%s", peer_id)
 
 
 @router.post("/peers/{peer_id}/sync", response_model=FederationSyncTriggerResponse)
@@ -615,7 +625,14 @@ async def trigger_sync(
     peer_id = parse_uuid_or_404(peer_id, "peer")
     backend = require_federation_backend()
     try:
-        pulled, new, updated = await _fed.sync_peer(backend, peer_id)
+        # raise_on_unreachable: an operator who pressed the button expects to
+        # be told the peer did not answer. The background worker leaves it off
+        # and gets a backoff streak instead (docs/federation-sleeping-peers.md).
+        pulled, new, updated = await _fed.sync_peer(backend, peer_id, raise_on_unreachable=True)
+    except _fed.FederationPeerUnreachable as e:
+        # The peer never answered — refused, timed out, or no route. MNEMOS
+        # sends no wake packet; 504 names "the upstream did not answer".
+        raise HTTPException(status_code=504, detail=str(e))
     except _fed.FederationSchemaIncompatible as e:
         # Confirmed mismatch (signature or fingerprint differs, or
         # peer durably 4xx-rejects /schema). Operator config issue —
@@ -765,13 +782,29 @@ async def federation_status(_: UserContext = Depends(require_root_or_monitor)):
             without_embedding = {}
     peers = [_to_peer(r, rows_without_embedding=without_embedding.get(r["name"], 0)) for r in rows]
     # M12 item 1 — keep the labelled gauges in step with the payload so a
-    # scraper sees the same numbers whether or not a sync just ran.
+    # scraper sees the same numbers whether or not a sync just ran. Pruning
+    # here drops the series of a peer that is no longer configured.
     if _PROMETHEUS_AVAILABLE:
-        sync_federation_metrics([(p.name, federation_status_values(p)) for p in peers])
+        publish_federation_peer_metrics(
+            [(p.name, federation_status_values(p)) for p in peers],
+            prune_missing=True,
+        )
+    # Sleeping peers (docs/federation-sleeping-peers.md): ``error_count``
+    # counts peers with a recorded FAULT. A peer that is merely unreachable is
+    # not in that population — ``record_unreachable_peer`` never writes
+    # ``last_error`` — so a host that sleeps every night stops inflating the
+    # number an operator alert rule fires on. The separate ``sleeping_count``
+    # says how many peers are power-managed and out of reach, which is the
+    # accurate word for it.
     return FederationStatusResponse(
         count=len(peers),
         enabled_count=sum(1 for p in peers if p.enabled),
+        # A sleeping peer is not an error: it carries no recorded fault and is
+        # reported as 'sleeping' when power-managed. The count keeps meaning
+        # "peers with a recorded error", so alerting rules on it do not fire
+        # for a host that is simply suspended.
         error_count=sum(1 for p in peers if p.last_error),
+        sleeping_count=sum(1 for p in peers if peer_status_text(p) == "sleeping"),
         peers=peers,
     )
 
@@ -956,6 +989,7 @@ async def federation_feed(
                 from mnemos.workers.audit_sealer import audit_chain_enabled as _ace
                 from mnemos.audit import entry_hash as _eh, memory_id_to_audit_bytes
                 from mnemos.audit.crypto import AuditEntry as _AE
+                from mnemos.audit.route_helper import verified_audit_entry_from_row as _verified_entry
 
                 if _ace() and getattr(backend, "audit_chain", None) is not None:
                     # Build memory_id list (skip consolidation + withdrawal
@@ -981,7 +1015,12 @@ async def federation_feed(
                             prev_row = latest_by_mid.get(mid_bytes)
                             if prev_row is None:
                                 continue
-                            ent = _AE(
+                            # The verified rebuild recovers the payload
+                            # version the entry was signed under, so the
+                            # published head hash is the one the next local
+                            # entry will chain to. A row that verifies under
+                            # no version keeps the historical rebuild.
+                            ent = _verified_entry(prev_row) or _AE(
                                 entry_id=prev_row["entry_id"],
                                 memory_id=prev_row["memory_id"],
                                 prev_entry_id=prev_row.get("prev_entry_id"),

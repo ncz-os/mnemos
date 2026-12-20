@@ -354,6 +354,11 @@ consumer loops construct it identically
 | Webhook outbox dispatch | `mnemos/workers/webhooks_dispatch_nats_consumer.py:consumer_loop` | `MNEMOS_WEBHOOKS_OUTBOX` | `mnemos_webhooks_outbox_dispatch` |
 | Federation memory upsert (per peer) | `mnemos/workers/federation_memory_nats_consumer.py:consumer_loop` | `MNEMOS_FEDERATION` | `mnemos_federation_memory_upsert` |
 
+Run the outbox consumer as a separate PostgreSQL worker with the NATS extra
+installed. Use the API's PostgreSQL connection settings, set
+`MNEMOS_NATS_WEBHOOKS_ENABLED=true` and `MNEMOS_NATS_URL`, then run
+`python -m mnemos.workers.webhooks_dispatch_nats_consumer`.
+
 The PANTHEON routing audit consumer
 (`mnemos.workers.pantheon_routing_audit_consumer`, `MNEMOS_PANTHEON`) is a
 fifth loop, but it lives in the `mnemos-pantheon` add-on rather than in

@@ -6,6 +6,7 @@ Requires SQLite 3.35.0 or newer for UPDATE ... RETURNING support.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 
 from mnemos.core import audit_chain
@@ -16,6 +17,7 @@ import math
 import re
 import sqlite3
 import struct
+import threading
 import uuid
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -34,9 +36,64 @@ from mnemos.core.config import embed_http_model_override, hot_rs_enabled
 from mnemos.core.native_accel import load_hot_rs
 from mnemos.core.oauth import _mint_user_id
 from mnemos.core.secret_detection import VAULT_NAMESPACE
+from mnemos.persistence.agent_identity_sql import (
+    IDENTITY_COLUMNS,
+    IDENTITY_TABLE,
+    AgentIdentityRepository,
+    AgentIdentitySqlRepository,
+    SqliteAgentIdentityOps,
+)
+from mnemos.persistence.source_intake_sql import (
+    SOURCE_COLUMNS,
+    SourceIntakeSqlRepository,
+    SqliteSourceIntakeOps,
+)
+from mnemos.persistence.retrieval_weight_sql import (
+    SqliteRetrievalWeightRepository,
+    retrieval_weight_default_from,
+)
+from mnemos.persistence.base import AgentIdentityConflict
+from mnemos.persistence.admin_lifecycle import AdminLifecycleRepository
+from mnemos.persistence.pinakes_lock import (
+    SharedLockRepository,
+    ensure_sqlite_lock_schema,
+)
+from mnemos.persistence.morpheus_queue import (
+    CLAIMED_PHASE,
+    DURABLE_QUEUE_KEY,
+    QUEUED_PHASE,
+    OutstandingRun,
+    parse_durable_queue_flag,
+    parsed_run_config,
+)
+from mnemos.persistence.kronos_repository import (
+    DEFAULT_RECALL_SERIES_LIMIT,
+    KronosRepository,
+    RecallSeries,
+    observations_from_rows,
+    require_recall_series_limit,
+    require_recall_series_window,
+    source_from_event_rows,
+)
+from mnemos.persistence.export_snapshot import ExportSnapshotAdapter
+from mnemos.persistence.pinakes_review import PinakesReviewAdapter
+from mnemos.persistence.base import CompiledRecordRepository, ExportSnapshotRepository, PinakesReviewRepository
+from mnemos.persistence.pinakes_records import CompiledRecordAdapter
+from mnemos.persistence.base import (
+    DeletionFenceRepository,
+    RetrievalWeightRepository,
+    SourceIntakeError,
+    SourceIntakeRepository,
+)
+from mnemos.persistence.deletion_fence import DeletionFenceAdapter
 from mnemos.persistence.mcp_oauth import MCPOAuthRepositoryMixin, oauth_utc
+from mnemos.persistence.sqlite_retention import SqliteRetentionRepository
+from mnemos.db_migrations import read_manifest
+
+_CLAIM_MAX_PASSES = 64
 from mnemos.persistence.base import (
     AuditChainRepository,
+    audit_key_bytes,
     build_api_key_row,
     BranchRepository,
     ClusterCandidateRow,
@@ -56,6 +113,7 @@ from mnemos.persistence.base import (
     ModelRecord,
     ModelRegistryHealth,
     ModelRegistryRepository,
+    memory_id_audit_key,
     canonical_registry_number,
     FieldObservation,
     CuratedRouting,
@@ -73,7 +131,10 @@ from mnemos.persistence.base import (
     MorpheusSynthesisMember,
     NatsDispatchLogRepository,
     OAuthRepository,
+    SessionNotFound,
     SessionsRepository,
+    ReplicaConsistencyRepository,
+    UnsupportedReplicaConsistencyRepository,
     StateRepository,
     Transaction,
     UsageLedgerRecord,
@@ -85,7 +146,9 @@ from mnemos.persistence.base import (
     WebhookDeliveryRecord,
     WebhookFinalizationResult,
     WebhookRepository,
+    WebhookSubscriptionCursor,
     WebhookSubscriptionRecord,
+    peer_flag_is_true as _peer_flag,
 )
 from mnemos.persistence.types import (
     MEMORY_COLS as _MEMORY_COLS,
@@ -98,101 +161,21 @@ from mnemos.core.visibility import ACL_READ_BIT, acl_principals
 from mnemos.persistence.visibility import VisibilityFilter, VisibilityScope
 from mnemos.core import eligibility as _eligibility
 from mnemos.core import webhook_constants
-from mnemos.persistence.schema import warn_embedding_dimension_mismatch
+from mnemos.persistence.schema import (
+    EmbeddingDimMismatch,
+    embedding_dim_mismatch_error,
+    warn_embedding_dimension_mismatch,
+)
 
 logger = logging.getLogger(__name__)
 
 MIN_SQLITE_VERSION = (3, 35, 0)
+
 _RECENCY_E_FOLD_SECONDS = 7 * 24 * 60 * 60
 
 
-SQLITE_MIGRATION_FILES = [
-    "migrations.sql",
-    "migrations_v1_multiuser.sql",
-    "migrations_v2_versioning.sql",
-    "migrations_v2_sessions.sql",
-    "migrations_model_registry.sql",
-    "migrations_v3_dag.sql",
-    "migrations_v3_graeae_unified.sql",
-    "migrations_v3_webhooks.sql",
-    "migrations_v3_oauth.sql",
-    "migrations_v3_federation.sql",
-    "migrations_v3_ownership.sql",
-    "migrations_v3_1_compression.sql",
-    "migrations_v3_1_versioning_fix.sql",
-    "migrations_v3_1_2_kg_tenancy.sql",
-    "migrations_v3_1_2_audit_log_columns.sql",
-    "migrations_v3_2_user_namespace.sql",
-    "migrations_v3_2_entities_namespace.sql",
-    "migrations_v3_2_2_version_snapshot_new_values.sql",
-    "migrations_v3_3_morpheus.sql",
-    "migrations_v3_3_morpheus_namespace.sql",
-    "migrations_v3_3_recall_tracking.sql",
-    "migrations_charon_trigger_guard.sql",
-    "migrations_v3_4_federation_compat.sql",
-    "migrations_v3_5_trigger_same_memory_parent.sql",
-    "migrations_v3_5_rls_group_select_unix_bits.sql",
-    "migrations_v3_5_webhook_retry_terminal_state.sql",
-    "migrations_v3_5_webhook_attempt_lease.sql",
-    "migrations_v3_5_webhook_writer_revision.sql",
-    "migrations_v3_5_webhook_status_updated_at.sql",
-    "migrations_v3_5_webhook_superseded_marker.sql",
-    "migrations_v3_5_webhook_attempt_unique.sql",
-    "migrations_v3_5_webhook_succeeded_unique.sql",
-    "migrations_v3_5_webhook_succeeded_terminal_trigger.sql",
-    "migrations_v3_5_entities_namespace_unique.sql",
-    "migrations_v3_5_state_journal_namespace.sql",
-    "migrations_v3_5_session_compression_ratio_drop.sql",
-    "migrations_v3_5_session_compression_legacy_drop.sql",
-    "migrations_v3_5_sessions_consultations_namespace.sql",
-    "migrations_v4_2_deletion_requests.sql",
-    "migrations_v4_2_compression_candidates_reject_reason.sql",
-    "migrations_v4_2_morpheus_consolidate_sqlite.sql",
-    "migrations_v4_2_morpheus_extract_sqlite.sql",
-    "migrations_v4_2_persephone.sql",
-    "migrations_v4_2_pantheon_routing_audit_sqlite.sql",
-    "migrations_v5_0_consolidated_at_sqlite.sql",
-    "migrations_v5_0_morpheus_extract_run_memories_sqlite.sql",
-    "migrations_v5_0_2_artemis_dedup_sqlite.sql",
-    "migrations_v5_0_3_timestamp_tz_upgrade_sqlite.sql",
-    "migrations_v5_1_0_deletion_log_sqlite.sql",
-    "migrations_v5_2_0_nats_outbox_idempotency_sqlite.sql",
-    "migrations_v5_3_4_mcp_audit_log_sqlite.sql",
-    "migrations_v5_4_1_morpheus_extract_failures_sqlite.sql",
-    "migrations_v6_2_audit_chain_sqlite.sql",
-    "migrations_v6_2_category_decay_sqlite.sql",
-    "migrations_v6_3_api_keys_last_used_sqlite.sql",
-    "migrations_v6_3_mcp_oauth_sqlite.sql",
-    "migrations_v6_3_morpheus_runs_parity_sqlite.sql",  # item 11/11a: morpheus_runs canonical shape
-    "migrations_v6_3_morpheus_phase_parity_sqlite.sql",  # item 11c: source_memories parity
-    "0038_oauth_sessions_consultations.sql",
-    "0039_subscription_plan_current_limits.sql",
-    "0043_memory_acl.sql",
-    "0048_memory_versions_visibility.sql",
-    "0054_memory_tags.sql",
-    "0062_federation_journal.sql",
-    "0064_federation_journal_dialects.sql",
-    "0067_federation_sync_counters.sql",
-    "migrations_v7_0_api_keys_key_prefix_sqlite.sql",
-    "migrations_v7_0_default_user_seed_sqlite.sql",
-    # phase 1.5: ModelRegistryRepository tables (model_prices, field obs,
-    # benchmarks, curated_routing, health) + nullable price columns.
-    "migrations_v7_1_model_registry_repository_sqlite.sql",
-    # F-4: narrow the federation journal update trigger to the columns the
-    # feed actually exports (drops the bookkeeping-only and no-op fires).
-    "migrations_v7_2_federation_journal_narrow_trigger_sqlite.sql",
-    # F-2: count the inbound events a locally soft-deleted replica skipped.
-    "0069_federation_sync_skipped_deleted.sql",
-    # FB103: expression index behind GET /v1/memories?meta=job_id:X.
-    "migrations_v7_3_memory_metadata_eq_index_sqlite.sql",
-    # M12 items 1/2: federation_peers lag/health columns + peer fingerprint
-    # (SQLite mirror of 0071_federation_replica_health).
-    "migrations_v7_4_federation_replica_health_sqlite.sql",
-    # Recall bookkeeping (recall_count/last_recalled_at) stops appending
-    # journal events: it cannot change federated content (SQLite mirror of
-    # 0072_federation_journal_metadata_only).
-    "migrations_v7_5_federation_journal_metadata_only_sqlite.sql",
-]
+_SQLITE_MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "db_migrations" / "migrations_sqlite"
+SQLITE_MIGRATION_FILES = read_manifest(_SQLITE_MIGRATIONS_DIR / "manifest.txt")
 
 
 def _dict_factory(cursor: sqlite3.Cursor, row: tuple[Any, ...]) -> dict[str, Any]:
@@ -211,6 +194,13 @@ def _sqlite_value(value: Any) -> Any:
     if isinstance(value, datetime):
         return value.isoformat()
     return value
+
+
+def _deletion_timestamp(value: Any) -> str:
+    parsed = value if isinstance(value, datetime) else datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
 def _isoformat_for_compare(value: Any) -> str:
@@ -525,6 +515,34 @@ def _version_visibility_clause(
     return clause
 
 
+def _version_exclude_namespaces_clause(
+    visibility: VisibilityFilter,
+) -> tuple[str, list[Any]]:
+    """``namespace NOT IN (...)`` subtraction for version-history reads.
+
+    The SQLite mirror of the ``exclude_namespaces`` arm of the MySQL /
+    Oracle / Db2 ``_version_visibility_clause`` builders. Applies to every
+    scope, including ``ROOT_BYPASS`` with ``namespace=None``: that is how
+    the secret vault stays out of a cross-tenant history read. A NULL
+    namespace is never a secret (vault rows always carry the literal
+    ``vault``), so it is preserved rather than dropped by the ``NOT IN``.
+
+    Returns ``("", [])`` when nothing is excluded and the fragment plus
+    its positional binds (qmark order) otherwise. The fragment is ONE
+    parenthesized group holding its own ``OR`` alternatives, so joining it
+    with ``AND`` keeps ``AND`` (not ``OR``) as the binding operator at the
+    top level: a bare ``namespace IS NULL OR namespace NOT IN (...)` would
+    let the ``OR`` swallow every preceding conjunct.
+    """
+    excluded = tuple(visibility.exclude_namespaces or ())
+    # An explicit pin to an otherwise-excluded namespace (the root-only
+    # vault opt-in) is the one way it becomes visible; subtracting it too
+    # would render an empty read.
+    if not excluded or visibility.namespace in excluded:
+        return "", []
+    return f"(namespace IS NULL OR namespace NOT IN ({_placeholders(excluded)}))", list(excluded)
+
+
 def _snapshot_vault_hidden(row: Row, user: UserContext) -> bool:
     """Vault subtraction for SQLite history reads (NG2-MN-020).
 
@@ -749,6 +767,17 @@ def _cosine_similarity(left: Any, right: Any) -> float:
 def _content_hash_for_sqlite(content: Any) -> str:
     normalized = str(content or "").replace("\r\n", "\n").replace("\r", "\n")
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _audit_key_for_sqlite(memory_id: Any) -> str:
+    """The audit key of a memory id as lower-case hex, for SQLite.
+
+    SQLite's core build has no SHA-256 function, so the first 16 bytes of
+    ``sha256(memory_id)`` are computed here and stored on the row; the audit
+    route then binds the key against one indexed column instead of hashing
+    ids in the application. Mirrors :func:`mnemos.persistence.base.memory_id_audit_key`.
+    """
+    return memory_id_audit_key(str(memory_id)).hex()
 
 
 def _versioned_value_changed(old: Any, new: Any, column: str) -> bool:
@@ -1100,8 +1129,7 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
         # Clause renders the namespace pin internally — no second bind.
         vis_clause = _version_visibility_clause(user, params_a)
         sql = (
-            "SELECT content, version_num FROM memory_versions "
-            f"WHERE memory_id = ? AND commit_hash = ? AND {vis_clause}"
+            f"SELECT content, version_num FROM memory_versions WHERE memory_id = ? AND commit_hash = ? AND {vis_clause}"
         )
         params_b: list[Any] = [memory_id, commit_b]
         vis_clause_b = _version_visibility_clause(user, params_b)
@@ -1200,8 +1228,7 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
         if _is_root(user):
             return await _fetch_one(
                 conn,
-                select + "WHERE memory_id = ? AND version_num = ? AND branch = ? "
-                "AND deleted_at IS NULL",
+                select + "WHERE memory_id = ? AND version_num = ? AND branch = ? AND deleted_at IS NULL",
                 (memory_id, version_num, branch),
             )
         params: list[Any] = [memory_id, version_num, branch]
@@ -1209,8 +1236,7 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
         vis_clause = _version_visibility_clause(user, params)
         row = await _fetch_one(
             conn,
-            select + "WHERE memory_id = ? AND version_num = ? AND branch = ? "
-            f"AND deleted_at IS NULL AND {vis_clause}",
+            select + f"WHERE memory_id = ? AND version_num = ? AND branch = ? AND deleted_at IS NULL AND {vis_clause}",
             params,
         )
         if row is None or _snapshot_vault_hidden(row, user):
@@ -1327,24 +1353,20 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
         if effective_ns:
             conditions.append("namespace = ?")
             params.append(effective_ns)
-        # SQLite stores timestamps as ISO-8601 TEXT, which sorts and compares
-        # lexicographically in exactly calendar order -- provided every value
-        # is normalized to the same UTC shape. _sqlite_ts does that; comparing
-        # a raw datetime against TEXT would silently match nothing.
+        stamp = "mnemos_deletion_timestamp(executed_at)"
         if from_executed_at:
-            conditions.append("executed_at >= ?")
-            params.append(_isoformat_for_compare(from_executed_at))
+            conditions.append(f"{stamp} >= ?")
+            params.append(_deletion_timestamp(from_executed_at))
         if to_executed_at:
-            conditions.append("executed_at <= ?")
-            params.append(_isoformat_for_compare(to_executed_at))
+            conditions.append(f"{stamp} <= ?")
+            params.append(_deletion_timestamp(to_executed_at))
         if cursor_executed_at and cursor_id:
-            conditions.append("(executed_at > ? OR (executed_at = ? AND id > ?))")
-            params.extend(
-                [_isoformat_for_compare(cursor_executed_at), _isoformat_for_compare(cursor_executed_at), cursor_id]
-            )
+            conditions.append(f"({stamp} > ? OR ({stamp} = ? AND id > ?))")
+            cursor_time = _deletion_timestamp(cursor_executed_at)
+            params.extend([cursor_time, cursor_time, cursor_id])
         if export_as_of:
-            conditions.append("executed_at <= ?")
-            params.append(_isoformat_for_compare(export_as_of))
+            conditions.append(f"{stamp} <= ?")
+            params.append(_deletion_timestamp(export_as_of))
         where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
         params.append(int(hard_limit) + 1)
         return await _fetch_all(
@@ -1352,7 +1374,7 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
             "SELECT id, memory_id, content_hash, owner_id, namespace, "
             "requested_by, requested_at, executed_at, request_kind, reason, source "
             f"FROM deletion_log {where} "
-            "ORDER BY executed_at ASC, id ASC LIMIT ?",
+            f"ORDER BY {stamp} ASC, id ASC LIMIT ?",
             params,
         )
 
@@ -1416,13 +1438,13 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
                 id, content, category, subcategory, metadata,
                 content_hash, quality_rating, verbatim_content, owner_id, namespace, permission_mode,
                 source_model, source_provider, source_session, source_agent,
-                embedding, created, updated
+                embedding, created, updated, audit_key
             )
             VALUES (
                 ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?,
-                ?, COALESCE(?, CURRENT_TIMESTAMP), COALESCE(?, CURRENT_TIMESTAMP)
+                ?, COALESCE(?, CURRENT_TIMESTAMP), COALESCE(?, CURRENT_TIMESTAMP), ?
             )
             ON CONFLICT(id) DO NOTHING
             RETURNING id
@@ -1446,6 +1468,7 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
                 embedding_json,
                 created,
                 updated,
+                _audit_key_for_sqlite(memory_id),
             ),
         )
         if inserted is None:
@@ -1540,8 +1563,7 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
             # stays linked like the Postgres trigger's HEAD lookup.
             parent_id = await _fetch_val(
                 conn,
-                "SELECT id FROM memory_versions WHERE memory_id = ? AND branch = ? "
-                "ORDER BY version_num DESC LIMIT 1",
+                "SELECT id FROM memory_versions WHERE memory_id = ? AND branch = ? ORDER BY version_num DESC LIMIT 1",
                 (memory_id, branch),
             )
         version_id = f"mv_{uuid.uuid4().hex}"
@@ -1671,9 +1693,14 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
             # this was the only backend that would hand back a soft-deleted
             # row, so an importer comparing against it would "find" a
             # tombstoned memory and reject a legitimate insert.
+            # `group_id` joins the projection on every engine (mysql/oracle/db2
+            # already carried it): the PINAKES compiler assembles a source's
+            # permission document from the real permission columns, and a
+            # projection that omits group_id would leave that document
+            # undeterminable on this engine.
             "SELECT content, category, subcategory, metadata, quality_rating, "
             "verbatim_content, owner_id, "
-            "namespace, permission_mode, source_model, source_provider, source_session, "
+            "namespace, permission_mode, group_id, source_model, source_provider, source_session, "
             "source_agent, created, updated FROM memories "
             "WHERE id = ? AND deleted_at IS NULL",
             (memory_id,),
@@ -1754,15 +1781,88 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
         self._require_dim(embedding, "upsert_memory_embedding")
         embedding_json = json.dumps([float(value) for value in embedding])
         conn = self._conn(tx)
+        # The mirror UPDATE is the existence guard: only when a memories
+        # row actually matched do the side tables get synced, so an upsert
+        # for an absent memory id cannot leave a dangling memory_embeddings
+        # row (or vec0 entry) behind. Both writes run on the caller's single
+        # transaction connection, so a rollback undoes them together.
+        matched = await _execute_count(
+            conn, "UPDATE memories SET embedding = ? WHERE id = ?", (embedding_json, memory_id)
+        )
+        if not matched:
+            return
+        await self._sync_embedding_side_tables(conn, memory_id, embedding_json, embedding)
+
+    async def _sync_embedding_side_tables(
+        self,
+        conn: Any,
+        memory_id: str,
+        embedding_json: str | None,
+        embedding: Sequence[float] | None,
+    ) -> None:
+        """Sync the ``memory_embeddings`` join row and the vec0 KNN index.
+
+        ``embedding_json`` / ``embedding`` are ``None`` for a clear: the
+        join row (NOT NULL column) and the vec0 entry are then dropped
+        rather than rewritten. The join-row DELETE is HARD (an
+        ``sqlite3.OperationalError`` propagates): the join table is the
+        canonical vector source ``semantic_search`` reads, and a failed
+        delete would leave a join row for a memory whose mirror embedding
+        is now NULL — the row would then count as embedded for
+        ``count_federated_rows_without_embedding_per_peer`` and be skipped
+        by ``list_federated_missing_embeddings`` (both require
+        ``me.embedding IS NULL`` on the join side), so it would never be
+        re-embedded and the stale vector would keep being served. The
+        vec0 DELETE below stays best-effort: a missing vec0 module only
+        degrades the candidate path (the UDF scan still serves results)
+        and flips ``_vec_index_complete`` so boot-time backfill recovers.
+
+        Shared by the unconditional upsert, the revision-fenced set, and
+        the unconditional clear so the vector side tables stay atomic
+        with the ``memories.embedding`` mirror write (both run inside
+        the caller's single write transaction). Callers invoke this only AFTER their mirror UPDATE
+        matched a live memories row, so no side-table row can be created
+        for an absent memory. On conflict, bump updated_at too — without
+        it, an embedding refresh (federation re-pull, re-embed worker,
+        manual backfill) leaves updated_at stale + the only signal that
+        the row was touched is the embedding column itself, which is hard
+        to diff. Surfaced 2026-05-24 during F-1 e2e verification.
+        """
+        if embedding is None or embedding_json is None:
+            # Clear: the join column is NOT NULL, so drop the join row;
+            # drop the vec0 KNN entry in the best-effort block below so
+            # the candidate path stops returning the stale vector.
+            #
+            # The join-row DELETE is hard: a failed delete leaves a join
+            # row for a memory whose mirror embedding is now NULL, and
+            # that row is then treated as embedded by
+            # ``count_federated_rows_without_embedding_per_peer`` and
+            # skipped by ``list_federated_missing_embeddings`` (which
+            # requires ``me.embedding IS NULL`` on the join side), so the
+            # row would never be re-embedded and the stale vector would
+            # keep being served — the opposite of the clear's promise.
+            await _execute(
+                conn,
+                "DELETE FROM memory_embeddings WHERE memory_id = ?",
+                (memory_id,),
+            )
+            try:
+                await _execute(
+                    conn,
+                    "DELETE FROM memory_embedding_vec WHERE memory_id = ?",
+                    (memory_id,),
+                )
+            except sqlite3.OperationalError as exc:
+                self._vec_index_complete = False
+                logger.debug(
+                    "sqlite-vec clear skipped on embedding side-table sync memory_id=%s: %s",
+                    memory_id,
+                    exc,
+                )
+            return
         index_was_complete = bool(
             await _fetch_val(conn, "SELECT complete FROM memory_embedding_index_state WHERE id=1")
         )
-        await _execute(conn, "UPDATE memories SET embedding = ? WHERE id = ?", (embedding_json, memory_id))
-        # On conflict, bump updated_at too — without it, an embedding
-        # refresh (federation re-pull, re-embed worker, manual backfill)
-        # leaves updated_at stale + the only signal that the row was
-        # touched is the embedding column itself, which is hard to
-        # diff. Surfaced 2026-05-24 during F-1 e2e verification.
         await _execute(
             conn,
             "INSERT INTO memory_embeddings(memory_id, embedding) VALUES (?, ?) "
@@ -1798,46 +1898,108 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
         except sqlite3.OperationalError as exc:
             self._vec_index_complete = False
             logger.debug(
-                "sqlite-vec sync skipped on upsert_memory_embedding memory_id=%s: %s",
+                "sqlite-vec sync skipped on embedding write memory_id=%s: %s",
                 memory_id,
                 exc,
             )
+
+    async def fetch_memory_content_revision(self, tx: Transaction, memory_id: str) -> str | None:
+        """Read the committed content revision (stored ``content_hash``). See the ABC.
+
+        Reads the persisted hash directly so the fence guards the exact
+        committed value — no hashing is recomputed from content here.
+        """
+        conn = self._conn(tx)
+        value = await _fetch_val(
+            conn,
+            "SELECT content_hash FROM memories WHERE id = ? AND deleted_at IS NULL",
+            (memory_id,),
+        )
+        return None if value is None else str(value)
+
+    async def set_memory_embedding_if_revision(
+        self,
+        tx: Transaction,
+        memory_id: str,
+        embedding: Sequence[float],
+        *,
+        expected_revision: str,
+    ) -> bool:
+        """Revision-fenced vector write (CROSS-T02). See the ABC contract.
+
+        The fenced ``memories.embedding`` mirror UPDATE is the atomic
+        guard: only when it matches the committed content revision do the
+        join table and vec0 index get synced, all in this one write
+        transaction. A non-matching revision leaves every side table
+        untouched.
+        """
+        if not embedding:
+            return False
+        self._require_dim(embedding, "set_memory_embedding_if_revision")
+        embedding_json = json.dumps([float(value) for value in embedding])
+        conn = self._conn(tx)
+        matched = await _execute_count(
+            conn,
+            "UPDATE memories SET embedding = ? WHERE id = ? AND content_hash = ? AND deleted_at IS NULL",
+            (embedding_json, memory_id, expected_revision),
+        )
+        if not matched:
+            return False
+        await self._sync_embedding_side_tables(conn, memory_id, embedding_json, embedding)
+        return True
+
+    async def clear_memory_embedding_if_revision(
+        self,
+        tx: Transaction,
+        memory_id: str,
+        *,
+        expected_revision: str,
+    ) -> bool:
+        """Revision-fenced vector clear (CROSS-T02). See the ABC contract.
+
+        Fences the mirror NULL write on the committed content revision;
+        only a matching row has its join row NULLed and its vec0 entry
+        dropped, so an older failure cannot clear a newer revision's
+        vector.
+        """
+        conn = self._conn(tx)
+        # Two bind parameters (id, content_hash) for the two ``?`` markers;
+        # ``deleted_at IS NULL`` is a literal predicate, not a placeholder.
+        # The mirror UPDATE is the fenced source of truth and runs on the
+        # caller's transaction connection, so a rollback undoes it together
+        # with the side-table writes below.
+        matched = await _execute_count(
+            conn,
+            "UPDATE memories SET embedding = NULL WHERE id = ? AND content_hash = ? AND deleted_at IS NULL",
+            (memory_id, expected_revision),
+        )
+        if not matched:
+            return False
+        # Side-table cleanup on the same transaction connection — the same
+        # shared clear path the unconditional :meth:`clear_memory_embedding`
+        # uses, so both clears drop the join row and the vec0 entry
+        # together (hard for the join row, best-effort for vec0).
+        await self._sync_embedding_side_tables(conn, memory_id, None, None)
+        return True
 
     async def clear_memory_embedding(self, tx: Transaction, memory_id: str) -> None:
         """Clear the stored vector for ``memory_id`` (NG-MN-13).
 
-        NULLs both the inline ``memories.embedding`` mirror and the
+        NULLs the inline ``memories.embedding`` mirror, removes the
         ``memory_embeddings`` join row (the table semantic_search reads
-        first), and drops the vec0 KNN entry so the candidate path
-        stops returning the stale vector. The backfill (which selects
-        ``embedding IS NULL`` rows) picks the row up on its next pass.
+        first), and drops the vec0 KNN entry so the candidate path stops
+        returning the stale vector. The join column is NOT NULL, so the
+        clear deletes the join row; the backfill detects the absence via
+        ``LEFT JOIN memory_embeddings ... me.embedding IS NULL`` and
+        re-embeds the row on its next pass.
         """
         conn = self._conn(tx)
         await _execute(conn, "UPDATE memories SET embedding = NULL WHERE id = ?", (memory_id,))
-        try:
-            await _execute(
-                conn,
-                "UPDATE memory_embeddings SET embedding = NULL WHERE memory_id = ?",
-                (memory_id,),
-            )
-        except sqlite3.OperationalError as exc:
-            logger.debug(
-                "memory_embeddings clear skipped for memory_id=%s: %s",
-                memory_id,
-                exc,
-            )
-        try:
-            await _execute(
-                conn,
-                "DELETE FROM memory_embedding_vec WHERE memory_id = ?",
-                (memory_id,),
-            )
-        except sqlite3.OperationalError as exc:
-            logger.debug(
-                "sqlite-vec clear skipped on clear_memory_embedding memory_id=%s: %s",
-                memory_id,
-                exc,
-            )
+        # Route the side-table cleanup through the shared clear path so the
+        # join-row and vec0 removal stay atomic with the mirror NULL write
+        # on this same transaction connection — the fenced clear does the
+        # same, so the two paths can never drift (NG-MN-13).
+        await self._sync_embedding_side_tables(conn, memory_id, None, None)
 
     async def _sqlite_vec_candidate_ids(
         self,
@@ -2321,6 +2483,44 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
         sql = f"SELECT {_sqlite_memory_cols()} FROM memories WHERE id = ? AND deleted_at IS NULL{archived_clause} AND {vis_clause}"
         return await _fetch_one(conn, sql, params)
 
+    async def get_memory_by_audit_key(
+        self,
+        tx: Transaction,
+        audit_key: bytes,
+        *,
+        visibility: VisibilityFilter,
+        include_archived: bool = False,
+    ) -> Row | None:
+        """Bounded audit-key lookup.
+
+        SQLite's core build has no SHA-256 function, so the first
+        ``AUDIT_KEY_WIDTH`` bytes of ``sha256(id)`` are stored on the row as
+        ``audit_key`` (see ``0083_memory_audit_key.sql``): the predicate is
+        that column compared with the bound key, on an index, and the same
+        visibility predicate ``get_memory`` applies narrows the candidate set
+        in the same statement. Each candidate id is re-hashed in Python, and
+        only a confirmed match is read back through ``get_memory``.
+        """
+        key = audit_key_bytes(audit_key)
+        if not key:
+            return None
+        conn = self._conn(tx)
+        params: list[Any] = [key.hex()]
+        vis_clause = _render_sqlite_visibility(visibility, params)
+        sql = "SELECT id FROM memories WHERE deleted_at IS NULL AND audit_key = ?"
+        if not include_archived:
+            sql += " AND archived_at IS NULL"
+        if vis_clause:
+            sql += f" AND {vis_clause}"
+        for row in await _fetch_all(conn, sql, params):
+            memory_id = row["id"] if isinstance(row, dict) else row[0]
+            if memory_id_audit_key(memory_id) != key:
+                continue
+            found = await self.get_memory(tx, str(memory_id), visibility=visibility, include_archived=include_archived)
+            if found is not None:
+                return found
+        return None
+
     async def update_memory(
         self,
         tx: Transaction,
@@ -2433,10 +2633,7 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
             # The UPDATE was RETURNING-matched (visibility passed), so
             # the row still exists; if it vanished under us (pre is
             # None), fail toward writing history rather than dropping it.
-            if pre is None or any(
-                _versioned_value_changed(pre.get(c), row.get(c), c)
-                for c in touched
-            ):
+            if pre is None or any(_versioned_value_changed(pre.get(c), row.get(c), c) for c in touched):
                 await self._write_version_snapshot(
                     tx,
                     memory_id=memory_id,
@@ -2807,7 +3004,7 @@ class SqliteKGRepository(_SqliteRepository, KGRepository):
         owner_id: str,
         namespace: str | None,
     ) -> str:
-        await _execute(
+        affected = await _execute_count(
             self._conn(tx),
             """
             INSERT OR IGNORE INTO kg_triples (
@@ -2842,7 +3039,7 @@ class SqliteKGRepository(_SqliteRepository, KGRepository):
                 namespace,
             ),
         )
-        return "INSERT 0 1"
+        return "INSERT 0 1" if affected else "INSERT 0 0"
 
     async def fetch_kg_triple_by_id(self, tx: Transaction, triple_id: str) -> Row | None:
         return await _fetch_one(
@@ -2876,6 +3073,56 @@ class SqliteKGRepository(_SqliteRepository, KGRepository):
             f"SELECT * FROM kg_triples WHERE {' AND '.join(conditions)} ORDER BY valid_from ASC, created ASC, id ASC LIMIT ?",
             params,
         )
+
+    async def fetch_kg_triples_for_page(
+        self,
+        tx: Transaction,
+        *,
+        subject: str | None,
+        obj: str | None,
+        predicates: Sequence[str],
+        namespace: str | None,
+        owner_id: str | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[Row], int]:
+        conditions: list[str] = []
+        params: list[Any] = []
+        if subject is not None:
+            conditions.append("subject = ?")
+            params.append(subject)
+        if obj is not None:
+            conditions.append("object = ?")
+            params.append(obj)
+        if predicates:
+            conditions.append(_in_clause("predicate", list(predicates), params))
+        if namespace is not None:
+            conditions.append("namespace = ?")
+            params.append(namespace)
+        if owner_id is not None:
+            conditions.append("owner_id = ?")
+            params.append(owner_id)
+        where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        conn = self._conn(tx)
+        # SQLite's kg_triples carries no ``deleted_at`` column (the
+        # deletion-requests soft-delete migration targets the server
+        # engines only), so the live-row predicate the other backends
+        # apply is simply absent here.
+        total = await _fetch_val(
+            conn,
+            f"SELECT COUNT(*) FROM kg_triples {where}",
+            params,
+        )
+        page_params = list(params)
+        page_params.extend([limit, offset])
+        rows = await _fetch_all(
+            conn,
+            f"SELECT id, subject, predicate, object, subject_type, object_type, "
+            f"valid_from, valid_until, memory_id, confidence, created, owner_id, namespace "
+            f"FROM kg_triples {where} ORDER BY valid_from ASC, created ASC, id ASC LIMIT ? OFFSET ?",
+            page_params,
+        )
+        return rows, int(total or 0)
 
 
 async def _fetch_sidecar(
@@ -2984,7 +3231,7 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
         branch: str | None,
         merge_parents: Any,
     ) -> str:
-        await _execute(
+        affected = await _execute_count(
             self._conn(tx),
             """
             INSERT OR IGNORE INTO memory_versions (
@@ -3029,7 +3276,7 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
                 _json_text(merge_parents, default=[]),
             ),
         )
-        return "INSERT 0 1"
+        return "INSERT 0 1" if affected else "INSERT 0 0"
 
     async def fetch_memory_version_by_id(self, tx: Transaction, version_id: str) -> Row | None:
         return await _fetch_one(
@@ -3041,6 +3288,73 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
             "FROM memory_versions WHERE id = ?",
             (version_id,),
         )
+
+    async def _version_read_clause(
+        self,
+        visibility: VisibilityFilter,
+    ) -> tuple[str, list[Any], UserContext | bool | None]:
+        """Render the per-snapshot envelope for one history read.
+
+        Returns ``(clause, params, principal)``. ``clause`` is always a
+        string — ``""`` when no predicate applies — so callers never
+        interpolate the literal ``None`` into SQL.
+
+        * ``principal is None`` — no SQL may run: a ``READABLE`` filter
+          with ``namespace is None`` has no tenant to scope the read to,
+          so the caller must fail closed (``[]`` / ``None``).
+        * ``principal is False`` — root: the query runs, but the
+          in-Python vault backstop is skipped (root reads every snapshot
+          the SQL envelope still permits).
+        * ``principal`` a ``UserContext`` — the vault backstop
+          (:func:`_snapshot_vault_hidden`) runs over the returned rows.
+
+        * ``ROOT_BYPASS`` — skips the tenancy predicate, but an explicit
+          ``namespace`` pin and the ``exclude_namespaces`` subtraction
+          still apply. Version history never unlocks a vault snapshot
+          through the root bypass: the explicit credential fetch is
+          ``GET /v1/memories/{id}``, not the history routes, so a
+          vault-namespace snapshot stays out of the root history read
+          unless the caller pins the vault namespace. ``principal`` is
+          ``False`` (never run the in-Python vault backstop for root).
+        * ``READABLE`` with a namespace — ``clause`` is the per-snapshot
+          tenancy predicate (``_version_visibility_clause``) plus the
+          ``exclude_namespaces`` subtraction; ``principal`` is the
+          ``UserContext`` the vault backstop (:func:`_snapshot_vault_hidden`)
+          evaluates.
+        * ``READABLE`` with ``namespace is None`` — ``("", [], None)``:
+          the caller must fail closed. This is a distinct signal from the
+          empty clause a root read can produce, so the fail-closed branch
+          is keyed on ``principal is None``, never on the clause text.
+        """
+        excl_clause, excl_params = _version_exclude_namespaces_clause(visibility)
+        if visibility.scope == VisibilityScope.ROOT_BYPASS:
+            parts: list[str] = []
+            params: list[Any] = []
+            if visibility.namespace is not None:
+                parts.append("namespace = ?")
+                params.append(visibility.namespace)
+            if excl_clause:
+                parts.append(excl_clause)
+                params.extend(excl_params)
+            return " AND ".join(parts), params, False
+        if visibility.namespace is None:
+            return "", [], None
+        parts = []
+        params = []
+        user = UserContext(
+            user_id=visibility.user_id or "",
+            group_ids=list(visibility.group_ids),
+            role="user",
+            namespace=visibility.namespace,
+            authenticated=True,
+        )
+        # The clause builder appends its own binds — including the namespace
+        # pin — in placeholder order; the call site adds nothing after it.
+        parts.append(_version_visibility_clause(user, params))
+        if excl_clause:
+            parts.append(excl_clause)
+            params.extend(excl_params)
+        return " AND ".join(parts), params, user
 
     async def list_memory_versions(
         self,
@@ -3054,38 +3368,29 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
         Mirrors the Postgres route query: per-snapshot tenancy on the row
         itself — a memory that was private at v1 and public at v2 must not
         expose v1 to readers authorized only after the permission flip.
+
+        The read envelope is the one the MySQL / Oracle / Db2 repositories
+        already implement: root bypass reads every snapshot (minus
+        ``exclude_namespaces``), a namespace-None non-root caller fails
+        closed, and vault-namespace snapshots never reach a non-root caller.
         """
+        clause, params, principal = await self._version_read_clause(visibility)
+        if principal is None:
+            # namespace-None non-root caller: fail closed before any SQL.
+            return []
         conn = self._conn(tx)
         cols = "version_num, snapshot_at, snapshot_by, change_type, content, branch"
-        if visibility.scope == VisibilityScope.ROOT_BYPASS:
-            return await _fetch_all(
-                conn,
-                f"SELECT {cols} FROM memory_versions WHERE memory_id = ? AND branch = ? "
-                "AND deleted_at IS NULL ORDER BY version_num ASC",
-                (memory_id, branch),
-            )
-        if visibility.namespace is None:
-            return []
-        user = UserContext(
-            user_id=visibility.user_id or "",
-            group_ids=list(visibility.group_ids),
-            role="user",
-            namespace=visibility.namespace,
-            authenticated=True,
-        )
-        params: list[Any] = [memory_id, branch]
-        # The clause builder renders the tenancy predicate INCLUDING the
-        # namespace pin (``AND namespace = ?`` with its bind appended) —
-        # no second pin at the call site (see the builder docstring).
-        vis_clause = _version_visibility_clause(user, params)
-        return await _fetch_all(
+        where = "memory_id = ? AND branch = ? AND deleted_at IS NULL"
+        if clause:
+            where = f"{where} AND ({clause})"
+        rows = await _fetch_all(
             conn,
-            f"SELECT {cols} FROM memory_versions "
-            f"WHERE memory_id = ? AND branch = ? AND deleted_at IS NULL "
-            f"AND {vis_clause} "
-            "ORDER BY version_num ASC",
-            params,
+            f"SELECT {cols} FROM memory_versions WHERE {where} ORDER BY version_num ASC",
+            [memory_id, branch, *params],
         )
+        if principal is not False:
+            rows = [r for r in rows if not _snapshot_vault_hidden(r, principal)]
+        return rows
 
     async def get_memory_version(
         self,
@@ -3095,7 +3400,16 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
         branch: str,
         visibility: VisibilityFilter,
     ) -> Row | None:
-        """Fetch one version snapshot with per-snapshot tenancy applied."""
+        """Fetch one version snapshot with per-snapshot tenancy applied.
+
+        Same read envelope as :meth:`list_memory_versions`: root bypass,
+        namespace-None fail-closed, then the per-snapshot predicate and the
+        ``exclude_namespaces`` subtraction (a vault snapshot is ``None`` for
+        a non-root caller, never a row).
+        """
+        clause, params, principal = await self._version_read_clause(visibility)
+        if principal is None:
+            return None
         conn = self._conn(tx)
         cols = (
             "id, memory_id, version_num, content, category, subcategory, metadata, "
@@ -3103,33 +3417,17 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
             "source_model, source_provider, source_session, source_agent, "
             "snapshot_at, snapshot_by, change_type"
         )
-        if visibility.scope == VisibilityScope.ROOT_BYPASS:
-            return await _fetch_one(
-                conn,
-                f"SELECT {cols} FROM memory_versions "
-                "WHERE memory_id = ? AND version_num = ? AND branch = ? AND deleted_at IS NULL",
-                (memory_id, version_num, branch),
-            )
-        if visibility.namespace is None:
-            return None
-        user = UserContext(
-            user_id=visibility.user_id or "",
-            group_ids=list(visibility.group_ids),
-            role="user",
-            namespace=visibility.namespace,
-            authenticated=True,
-        )
-        params: list[Any] = [memory_id, version_num, branch]
-        # The clause builder renders the tenancy predicate INCLUDING the
-        # namespace pin — no second pin at the call site.
-        vis_clause = _version_visibility_clause(user, params)
-        return await _fetch_one(
+        where = "memory_id = ? AND version_num = ? AND branch = ? AND deleted_at IS NULL"
+        if clause:
+            where = f"{where} AND ({clause})"
+        row = await _fetch_one(
             conn,
-            f"SELECT {cols} FROM memory_versions "
-            f"WHERE memory_id = ? AND version_num = ? AND branch = ? "
-            f"AND deleted_at IS NULL AND {vis_clause}",
-            params,
+            f"SELECT {cols} FROM memory_versions WHERE {where}",
+            [memory_id, version_num, branch, *params],
         )
+        if row is not None and principal is not False and _snapshot_vault_hidden(row, principal):
+            return None
+        return row
 
     async def fetch_version_contents(
         self,
@@ -3144,50 +3442,37 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
         ABC-first delivery (was ``NotImplementedError`` -> route 503 on
         non-Postgres backends): same per-snapshot tenancy as
         :meth:`list_memory_versions` — root bypass, namespace-None
-        fail-closed, then the visibility clause plus the namespace pin.
+        fail-closed, then the visibility clause plus the namespace pin and
+        the ``exclude_namespaces`` subtraction. Snapshots the caller cannot
+        read are omitted, so the diff route 404s instead of diffing text the
+        caller must never see.
         """
-        conn = self._conn(tx)
         nums = list(version_nums)
         if not nums:
             return []
-        cols = "version_num, content"
-        if visibility.scope == VisibilityScope.ROOT_BYPASS:
-            ph = ", ".join(["?"] * len(nums))
-            return await _fetch_all(
-                conn,
-                f"SELECT {cols} FROM memory_versions "
-                f"WHERE memory_id = ? AND branch = ? "
-                f"AND version_num IN ({ph}) AND deleted_at IS NULL "
-                "ORDER BY version_num ASC",
-                [memory_id, branch, *nums],
-            )
-        if visibility.namespace is None:
+        clause, params, principal = await self._version_read_clause(visibility)
+        if principal is None:
             return []
-        user = UserContext(
-            user_id=visibility.user_id or "",
-            group_ids=list(visibility.group_ids),
-            role="user",
-            namespace=visibility.namespace,
-            authenticated=True,
-        )
-        ph = ", ".join(["?"] * len(nums))
-        # Parameter order must match placeholder order in the SQL exactly:
-        #   1. WHERE-base: (memory_id, branch, version_num IN (...))
-        #   2. vis_clause:  (owner, [groups...], [acl principals...], namespace)
-        # ``_version_visibility_clause`` appends clause params — INCLUDING
-        # the namespace pin — in order to the shared list, so the call
-        # site adds nothing after building the clause.
-        params: list[Any] = [memory_id, branch, *nums]
-        vis_clause = _version_visibility_clause(user, params)
-        return await _fetch_all(
+        conn = self._conn(tx)
+        cols = "version_num, content"
+        # ``_placeholders`` emits only ``?`` tokens (one per element, no
+        # values), so ``ph`` carries no user data into the SQL text; every
+        # value below travels through the positional bind list. The clause
+        # is likewise static SQL from ``_version_visibility_clause`` (its
+        # values are binds). Parameter order matches placeholder order
+        # exactly: base (memory_id, branch, nums...), then the clause binds.
+        ph = _placeholders(nums)
+        where = f"memory_id = ? AND branch = ? AND version_num IN ({ph}) AND deleted_at IS NULL"
+        if clause:
+            where = f"{where} AND ({clause})"
+        rows = await _fetch_all(
             conn,
-            f"SELECT {cols} FROM memory_versions "
-            f"WHERE memory_id = ? AND branch = ? "
-            f"AND version_num IN ({ph}) "
-            f"AND deleted_at IS NULL AND ({vis_clause}) "
-            "ORDER BY version_num ASC",
-            params,
+            f"SELECT {cols} FROM memory_versions WHERE {where} ORDER BY version_num ASC",
+            [memory_id, branch, *nums, *params],
         )
+        if principal is not False:
+            rows = [r for r in rows if not _snapshot_vault_hidden(r, principal)]
+        return rows
 
 
 class SqliteBranchRepository(_SqliteRepository, BranchRepository):
@@ -3266,8 +3551,7 @@ class SqliteBranchRepository(_SqliteRepository, BranchRepository):
         vis_clause = _version_visibility_clause(user, params)
         return await _fetch_one(
             conn,
-            "SELECT id, commit_hash FROM memory_versions "
-            f"WHERE memory_id = ? AND commit_hash = ? AND {vis_clause}",
+            f"SELECT id, commit_hash FROM memory_versions WHERE memory_id = ? AND commit_hash = ? AND {vis_clause}",
             params,
         )
 
@@ -3428,7 +3712,7 @@ class SqliteCompressionRepository(_SqliteRepository, CompressionRepository):
         judge_model: str | None,
         selected_at: Any,
     ) -> str:
-        await _execute(
+        affected = await _execute_count(
             self._conn(tx),
             """
             INSERT OR IGNORE INTO memory_compressed_variants (
@@ -3463,7 +3747,7 @@ class SqliteCompressionRepository(_SqliteRepository, CompressionRepository):
                 selected_at,
             ),
         )
-        return "INSERT 0 1"
+        return "INSERT 0 1" if affected else "INSERT 0 0"
 
     async def fetch_compressed_variant_by_memory_id(self, tx: Transaction, memory_id: str) -> Row | None:
         return await _fetch_one(
@@ -3577,6 +3861,217 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
             (phase, run_id),
         )
 
+    supports_queue = True
+
+    async def fetch_run(self, tx: Transaction, run_id: str) -> Row | None:
+        row = await _fetch_one(
+            self._conn(tx),
+            "SELECT "
+            "id, started_at, finished_at, status, phase, triggered_by, "
+            "window_started_at, window_ended_at, window_hours, cluster_min_size, "
+            "memories_scanned, clusters_found, summaries_created, "
+            "memories_consolidated, clusters_consolidated, triples_extracted, "
+            "memories_processed_for_extraction, error, config, namespace "
+            "FROM morpheus_runs WHERE id = ?",
+            (run_id,),
+        )
+        return dict(row) if row is not None else None
+
+    async def list_outstanding_runs(self, tx: Transaction) -> list[OutstandingRun]:
+        rows = await _fetch_all(
+            self._conn(tx),
+            "SELECT id, config, namespace FROM morpheus_runs WHERE status = 'running' AND phase IS NOT NULL",
+            (),
+        )
+        out: list[OutstandingRun] = []
+        for row in rows:
+            out.append(
+                OutstandingRun(
+                    run_id=str(row["id"]),
+                    namespace=row["namespace"],
+                    durable_queue=parse_durable_queue_flag(row["config"]),
+                )
+            )
+        return out
+
+    async def begin_queued_run(
+        self,
+        tx: Transaction,
+        *,
+        triggered_by: str,
+        window_hours: int,
+        cluster_min_size: int,
+        config: dict,
+        namespace: str | None,
+    ) -> str:
+        run_id = await self.begin_run(
+            tx,
+            triggered_by=triggered_by,
+            window_hours=window_hours,
+            cluster_min_size=cluster_min_size,
+            config=config,
+            namespace=namespace,
+        )
+        await self.set_phase(tx, run_id, QUEUED_PHASE)
+        return run_id
+
+    async def claim_next_run(
+        self,
+        tx: Transaction,
+        *,
+        owner: str,
+        lease_seconds: float,
+    ) -> tuple[str, dict, str] | None:
+        conn = self._conn(tx)
+        expiry = _lease_expiry(lease_seconds)
+        token = uuid.uuid4().hex
+        now = _utc_now()
+        # One execution at a time, across processes: a second worker may
+        # claim only when no other lease is still live. An expired lease
+        # does not free the slot -- its run stays ``claimed`` for operator
+        # inspection, and the operator releases it.
+        busy = await _fetch_val(
+            conn,
+            "SELECT 1 FROM morpheus_run_leases WHERE expires_at > ? LIMIT 1",
+            (now,),
+        )
+        if busy:
+            return None
+        # Every pass of the loop either claims a run, parks a non-queue run
+        # (a state change that removes it from the next select), or hits a
+        # write that the conditional UPDATE rejected. The counter bounds the
+        # work so a row that cannot be advanced can never spin this loop.
+        for _ in range(_CLAIM_MAX_PASSES):
+            row = await _fetch_one(
+                conn,
+                "SELECT id, config FROM morpheus_runs "
+                " WHERE status = 'running' AND phase = ? "
+                " ORDER BY started_at, id LIMIT 1",
+                (QUEUED_PHASE,),
+            )
+            if row is None:
+                return None
+            run_id = str(row["id"])
+            config = parsed_run_config(row["config"])
+            if not config.get(DURABLE_QUEUE_KEY):
+                # Only queued API jobs are claimable. A run parked in the
+                # queued phase without the marker would be selected again
+                # on the next pass, so it is promoted to ``claimed`` (which
+                # lifts it out of the queued set for operator inspection)
+                # rather than skipped. Parking is a one-way promotion, so a
+                # run of such rows is consumed a batch at a time and cannot
+                # spin the loop; the pass counter bounds the total work.
+                # This is a deliberate trade-off: filtering on the JSON
+                # marker in the SELECT would avoid touching these rows, but
+                # the marker lives in a JSON/text config column and portable
+                # filtering across all six engines would fragment this
+                # facade. If the transition did not apply the row is already
+                # being changed by someone else; the next pass re-reads it
+                # instead of looping on the same row.
+                await _execute_count(
+                    conn,
+                    "UPDATE morpheus_runs SET phase = ? WHERE id = ? AND phase = ?",
+                    (CLAIMED_PHASE, run_id, QUEUED_PHASE),
+                )
+                continue
+            # Ticket first: the lease row is the claim. ``ON CONFLICT DO
+            # NOTHING`` means a run that still has a lease row (a live one
+            # was ruled out above, but a stale row from an expired lease is
+            # possible) is not taken; the phase flip below is the second
+            # half and only the winner reaches it.
+            taken = await _execute_count(
+                conn,
+                "INSERT INTO morpheus_run_leases (run_id, owner, token, expires_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (run_id) DO NOTHING",
+                (run_id, owner, token, expiry),
+            )
+            if taken != 1:
+                # A lease row we did not expect owns this run; treat it as
+                # taken and let the next pass look further down the queue.
+                continue
+            claimed = await _execute_count(
+                conn,
+                "UPDATE morpheus_runs SET phase = ? WHERE id = ? AND phase = ?",
+                (CLAIMED_PHASE, run_id, QUEUED_PHASE),
+            )
+            if claimed != 1:
+                # Someone moved the run out of ``queued`` between the select
+                # and here; the lease we wrote describes no live claim, so
+                # drop it and try the next candidate.
+                await _execute(
+                    conn,
+                    "DELETE FROM morpheus_run_leases WHERE run_id = ? AND owner = ? AND token = ?",
+                    (run_id, owner, token),
+                )
+                continue
+            return run_id, config, token
+        return None
+
+    async def heartbeat_run(
+        self,
+        tx: Transaction,
+        run_id: str,
+        *,
+        owner: str,
+        token: str,
+        lease_seconds: float,
+    ) -> bool:
+        # ``expires_at > now`` is part of the WHERE clause, not a read that
+        # precedes the write: a lease that already expired cannot be revived
+        # by the worker that slept through its renewal window, so the fence
+        # closes at the deadline rather than whenever the worker notices.
+        now = _utc_now()
+        changed = await _execute_count(
+            self._conn(tx),
+            "UPDATE morpheus_run_leases SET expires_at = ? "
+            " WHERE run_id = ? AND owner = ? AND token = ? AND expires_at > ?",
+            (_lease_expiry(lease_seconds), run_id, owner, token, now),
+        )
+        return changed > 0
+
+    async def release_run(self, tx: Transaction, run_id: str, *, owner: str, token: str) -> bool:
+        # An expired lease is recovery evidence, not something its former
+        # owner may delete: only a live lease is released.
+        deleted = await _execute_count(
+            self._conn(tx),
+            "DELETE FROM morpheus_run_leases WHERE run_id = ? AND owner = ? AND token = ? AND expires_at > ?",
+            (run_id, owner, token, _utc_now()),
+        )
+        return deleted > 0
+
+    async def verify_execution_lease(self, tx: Transaction, run_id: str, *, owner: str, token: str) -> bool:
+        """Whether ``owner``/``token`` hold a live lease on ``run_id`` right now.
+
+        Liveness is read against the process clock at the check. The guarantee
+        is non-overlap with another owner (the caller's ``BEGIN IMMEDIATE``
+        transaction excludes every competing claim), not a wall-clock commit
+        deadline.
+        """
+        # The caller's transaction is ``BEGIN IMMEDIATE`` on SQLite's single
+        # serialized connection, so its reserved write lock already excludes
+        # a concurrent release or claim for the life of this transaction; the
+        # read only has to establish ownership and liveness. ``_utc_now`` is
+        # read here, at the check, after any lock wait, and at microsecond
+        # precision, so a transaction that queued past the deadline sees the
+        # expiry rather than the instant it began.
+        row = await _fetch_one(
+            self._conn(tx),
+            "SELECT owner, token FROM morpheus_run_leases WHERE run_id = ? AND expires_at > ?",
+            (run_id, _utc_now()),
+        )
+        if row is None:
+            return False
+        return str(row["owner"]) == str(owner) and str(row["token"]) == str(token)
+
+    async def rollback_blocked_by_lease(self, tx: Transaction, run_id: str) -> bool:
+        row = await _fetch_one(
+            self._conn(tx),
+            "SELECT 1 AS live FROM morpheus_run_leases WHERE run_id = ? AND expires_at > ?",
+            (run_id, _utc_now()),
+        )
+        return row is not None
+
     async def update_counters(
         self,
         tx: Transaction,
@@ -3654,6 +4149,10 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
         *,
         threshold_hours: float,
     ) -> list[Row]:
+        # Durable-queue runs are never swept (same as PostgreSQL): a queued run
+        # may legitimately wait longer than the threshold, a leased run is
+        # executing, and an expired-lease run surfaces for operator rollback
+        # rather than being failed automatically.
         # SQLite stores datetimes as text; ``datetime(started_at, '-N hours')``
         # does the cutoff comparison natively. SQLite's single-writer
         # ``BEGIN IMMEDIATE`` (taken by ``SqliteBackend.transactional()``)
@@ -3669,6 +4168,7 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
                    finished_at = CURRENT_TIMESTAMP
              WHERE status = 'running'
                AND datetime(started_at) < datetime('now', ?)
+               AND COALESCE(json_extract(config, '$.durable_queue'), 0) NOT IN (1, 'true')
             RETURNING id, started_at
             """,
             (
@@ -3797,10 +4297,10 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
                     conn,
                     """
                     INSERT INTO deletion_log (
-                        memory_id, content_hash, owner_id, namespace,
+                        id, memory_id, content_hash, owner_id, namespace,
                         requested_by, requested_at, request_kind, reason, source
                     )
-                    SELECT id,
+                    SELECT ?, id,
                            mnemos_content_sha256(COALESCE(content, '')),
                            owner_id, namespace,
                            ?, CURRENT_TIMESTAMP, 'admin_purge', ?,
@@ -3811,6 +4311,7 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
                        AND deleted_at IS NULL
                     """,
                     (
+                        str(uuid.uuid4()),
                         str(requested_by),
                         f"MORPHEUS rollback {run_id}",
                         f"morpheus.rollback,{run_id}",
@@ -4031,6 +4532,9 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
         audit_path = '$."pre_consolidate_permission_mode"'
         memories_consolidated = 0
         clusters_consolidated = 0
+        from mnemos.persistence.base import MorpheusConsolidationMemory
+
+        changed_memories: list[MorpheusConsolidationMemory] = []
         for cluster in clusters:
             member_ids = [str(mid) for mid in cluster.get("member_memory_ids", []) if mid]
             if len(member_ids) < min_size:
@@ -4077,11 +4581,12 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
             )
             if len(rows) + cluster_count < min_size:
                 continue
+            changed_ids_in_cluster: list[str] = []
             for row in rows:
                 member_id = str(row["id"])
                 if member_id == canonical_id:
                     continue
-                cluster_count += await _execute_count(
+                updated = await _execute_count(
                     conn,
                     f"""
                     UPDATE memories
@@ -4108,16 +4613,40 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
                         namespace,
                     ),
                 )
+                if updated:
+                    changed_ids_in_cluster.append(member_id)
+                cluster_count += updated
             if cluster_count:
                 memories_consolidated += cluster_count
                 clusters_consolidated += 1
+                if changed_ids_in_cluster:
+                    placeholders = ",".join("?" for _ in changed_ids_in_cluster)
+                    changed_rows = await _fetch_all(
+                        conn,
+                        f"SELECT id, content, category, subcategory, metadata FROM memories WHERE id IN ({placeholders})",
+                        tuple(changed_ids_in_cluster),
+                    )
+                    for r in changed_rows:
+                        changed_memories.append(
+                            MorpheusConsolidationMemory(
+                                id=str(r["id"]),
+                                content=str(r["content"] or ""),
+                                category=r["category"],
+                                subcategory=r["subcategory"],
+                                metadata=json.loads(r["metadata"]) if r["metadata"] else None,
+                            )
+                        )
         await self.update_counters(
             tx,
             run_id,
             memories_consolidated=memories_consolidated,
             clusters_consolidated=clusters_consolidated,
         )
-        return MorpheusConsolidationResult(memories_consolidated, clusters_consolidated)
+        return MorpheusConsolidationResult(
+            memories_consolidated=memories_consolidated,
+            clusters_consolidated=clusters_consolidated,
+            changed_memories=tuple(changed_memories),
+        )
 
     async def phase_synthesise_load(
         self,
@@ -4374,6 +4903,32 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
             memories_processed=1,
         )
         return True
+
+
+def _utc_now() -> str:
+    """Current UTC instant at microsecond precision.
+
+    Naive UTC in ``YYYY-MM-DD HH:MM:SS.ffffff`` order, which sorts the same
+    way the clock does, so a lexicographic comparison against
+    ``expires_at`` is a time comparison. The fraction is kept: truncating to
+    whole seconds made a sub-second lease expire the instant it was written,
+    and made a heartbeat that ran moments after the claim look late. Stored
+    strings from an older build without a fraction still compare correctly —
+    ``'...:00' < '...:00.000001'`` and ``'...:00.5' < '...:01'`` both hold
+    lexicographically — so no migration is needed.
+    """
+    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat(sep=" ")
+
+
+def _lease_expiry(lease_seconds: float) -> str:
+    """Lease deadline in the same shape as :func:`_utc_now` (microseconds kept).
+
+    Both ends of every lease comparison are produced here (and in
+    :func:`_utc_now`), so comparisons never mix precisions within one lease.
+    """
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    deadline = now + timedelta(seconds=float(lease_seconds))
+    return deadline.isoformat(sep=" ")
 
 
 class SqliteCompressionQueueRepository(_SqliteRepository, CompressionQueueRepository):
@@ -4658,6 +5213,197 @@ class SqliteCompressionQueueRepository(_SqliteRepository, CompressionQueueReposi
         return await self._count_compressed_variants(self._conn(tx))
 
 
+def _recall_window_text(value: datetime) -> str:
+    """Render a window bound in the exact textual form SQLite stores.
+
+    SQLite writes ``CURRENT_TIMESTAMP`` and ``isoformat(sep=' ')`` output as
+    ``YYYY-MM-DD HH:MM:SS`` (space-separated, UTC, no offset). Formatting the
+    bound the same way keeps the range comparison against the raw column —
+    no ``strftime`` wrapping — so it stays SARGable and can use an index on
+    the timestamp column.
+
+    The bound keeps full microsecond precision, because TEXT comparison is
+    lexicographic and a truncated bound would silently move the window edge:
+    flooring the lower bound to a whole second admits rows stamped
+    microseconds *before* the intended start (``'…:01'`` sorts before
+    ``'…:01.123'``), and flooring the upper bound excludes rows stamped
+    microseconds *before* the intended end that the half-open window
+    ``[start, end)`` must include. A fraction-bearing bound compares against
+    every stored precision correctly — a second-precision row at the bound's
+    own second sorts before a ``'.500000'`` fraction and after a bare
+    ``'…:00'`` — so one format serves whole-second and fractional writers
+    alike.
+
+    A zero fraction is dropped, not written as ``'.000000'``: TEXT ordering
+    puts ``'…:00'`` *before* ``'…:00.000000'``, so a lower bound rendered
+    with a zero fraction would exclude a row stamped exactly at that whole
+    second — the very row a ``>=`` bound must admit. Omitting the fraction
+    makes a whole-second bound compare equal to the bare stored text, which
+    is exactly the instant it names. Exact-window membership is additionally
+    re-checked in Python by ``observations_from_rows``.
+    """
+    utc = value.astimezone(timezone.utc)
+    if utc.microsecond:
+        return utc.strftime("%Y-%m-%d %H:%M:%S.%f")
+    return utc.strftime("%Y-%m-%d %H:%M:%S")
+
+
+class SqliteKronosRepository(_SqliteRepository, KronosRepository):
+    """Bounded recall-series read for KRONOS over SQLite.
+
+    Two stages, one shape: the read prefers the per-recall event log
+    (``memory_recall_log``) — one observation per recall, newest first, so
+    recalls on different days are never collapsed into one bucket — and
+    falls back to the per-memory counters on ``memories`` only when that
+    table is absent or empty for the window. The result reports which stage
+    served it (``source``).
+
+    Both statements are bounded three ways: namespace, the mandatory
+    half-open window, and ``limit + 1`` rows so a hit cap is detectable.
+    The window compares the stored timestamp columns directly against
+    parameters in SQLite's own storage form — space-separated
+    ``YYYY-MM-DD HH:MM:SS`` text at full microsecond precision (a zero
+    fraction is omitted, so a whole-second bound compares equal to the bare
+    stored text). No function wraps the columns, so the comparison stays
+    SARGable and an index on ``recalled_at`` / ``last_recalled_at`` can
+    satisfy the range. A fraction-bearing bound brackets fractional-second
+    rows correctly (``'…:01.5'`` sorts after ``'…:01'`` and before
+    ``'…:02'``), and ``observations_from_rows`` re-checks the exact window
+    in Python. Ordering normalises the comparison text so a same-instant
+    tie is a true tie: a whole-second stored value (``CURRENT_TIMESTAMP``)
+    and a fraction-bearing one (``isoformat``) are the same instant, but raw
+    TEXT would order ``'…:01'`` *before* ``'…:01.5'`` — and ``'…:01.10'``
+    before ``'…:01.2'`` — which is not the instant ordering the contract
+    requires. The sort expression normalises to a fixed-width UTC instant
+    text and breaks remaining ties by row id, so a capped read always keeps
+    the newest instants and never drops a later-fraction row for an earlier
+    one. Non-positive counts are filtered in SQL *before* the cap, so an
+    all-zero tail never pushes a real observation past the limit.
+
+    The counter fallback reads ``COALESCE(last_recalled_at, created)``:
+    recall bookkeeping is optional on SQLite, so a row without a recall
+    instant is attributed to the day it was created, matching the pool-based
+    anomaly path's event-day bucketing. That ``COALESCE`` — like the event
+    log's ``recalled_at`` — is compared as raw text against a window bound in
+    SQLite's storage form; the *range predicate* wraps no column in
+    ``strftime``, so a ``last_recalled_at`` range predicate on a
+    recall-bearing row is eligible for ``idx_memories_last_recalled_at``.
+    (The ``ORDER BY`` does normalise the comparison text — an ordering-only
+    expression, never part of the predicate — for the mixed-precision
+    instant ordering described above. Rows whose only timestamp is
+    ``created`` are evaluated through the ``COALESCE`` branch, which SQLite
+    folds into the same scan — an unavoidable cost of the fallback
+    semantics, not an index-blocking ``strftime`` call.)
+    """
+
+    async def recall_series(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        since: datetime,
+        until: datetime,
+        limit: int = DEFAULT_RECALL_SERIES_LIMIT,
+    ) -> RecallSeries:
+        start, end = require_recall_series_window(since=since, until=until)
+        cap = require_recall_series_limit(limit)
+        event_rows = await self._read_event_rows(tx, namespace=namespace, start=start, end=end, cap=cap)
+        if event_rows is not None:
+            truncated = len(event_rows) > cap
+            return RecallSeries(
+                namespace=namespace,
+                since=start,
+                until=end,
+                limit=cap,
+                truncated=truncated,
+                rows=observations_from_rows(event_rows[:cap], since=start, until=end),
+                source=source_from_event_rows(event_rows),
+            )
+        rows = await self._read_counter_rows(tx, namespace=namespace, start=start, end=end, cap=cap)
+        truncated = len(rows) > cap
+        return RecallSeries(
+            namespace=namespace,
+            since=start,
+            until=end,
+            limit=cap,
+            truncated=truncated,
+            rows=observations_from_rows(rows[:cap], since=start, until=end),
+            source="counters",
+        )
+
+    async def _read_event_rows(
+        self, tx: Transaction, *, namespace: str, start: datetime, end: datetime, cap: int
+    ) -> list[Row] | None:
+        """Read the event log, or ``None`` when it is absent or empty there."""
+        conn = self._conn(tx)
+        try:
+            table = await _fetch_val(
+                conn,
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_recall_log'",
+            )
+        except Exception:
+            table = None
+        if not table:
+            return None
+        # Compare the stored timestamp text directly against bounds rendered
+        # in SQLite's own storage form at full precision. No function wraps
+        # the column, so the range predicate stays SARGable and an index on
+        # ``recalled_at`` can satisfy it; the exact window is re-checked in
+        # Python by ``observations_from_rows``.
+        #
+        # The ORDER BY, by contrast, normalises the comparison text: raw TEXT
+        # orders a whole-second stored instant ('…:01') before any
+        # fraction-bearing one ('…:01.5'), and '…:01.10' before '…:01.2', so
+        # a capped read could drop the newest row. Rendering both sides at a
+        # fixed width makes a same-instant tie a true tie, broken by row id.
+        # The expression applies only to the sort, never to the predicate.
+        rows = await _fetch_all(
+            conn,
+            "SELECT memory_id, recalled_at, 1 AS recall_count "
+            "FROM memory_recall_log "
+            "WHERE namespace = ? "
+            "AND recalled_at >= ? "
+            "AND recalled_at < ? "
+            "ORDER BY strftime('%Y-%m-%d %H:%M:%f', recalled_at, "
+            "CASE WHEN substr(recalled_at, 20, 1) IN ('-', '+') "
+            "OR substr(recalled_at, 19, 1) IN ('Z', 'z') THEN 'utc' ELSE '+00:00' END) DESC, "
+            "id DESC "
+            "LIMIT ?",
+            (namespace, _recall_window_text(start), _recall_window_text(end), cap + 1),
+        )
+        return rows or None
+
+    async def _read_counter_rows(
+        self, tx: Transaction, *, namespace: str, start: datetime, end: datetime, cap: int
+    ) -> list[Row]:
+        """The per-memory counter fallback, bounded identically."""
+        # Same window comparison as the event read — raw column text against
+        # full-precision bounds, predicate SARGable — and the same
+        # normalised sort expression so a same-instant tie is a true tie
+        # broken by row id rather than a mixed-precision TEXT artefact.
+        instant = "COALESCE(last_recalled_at, created)"
+        return await _fetch_all(
+            self._conn(tx),
+            "SELECT id AS memory_id, "
+            "COALESCE(last_recalled_at, created) AS recalled_at, "
+            "COALESCE(recall_count, 0) AS recall_count "
+            "FROM memories "
+            "WHERE namespace = ? "
+            "AND deleted_at IS NULL "
+            "AND COALESCE(recall_count, 0) > 0 "
+            "AND COALESCE(last_recalled_at, created) IS NOT NULL "
+            f"AND {instant} >= ? "
+            f"AND {instant} < ? "
+            "ORDER BY strftime('%Y-%m-%d %H:%M:%f', "
+            f"{instant}, "
+            "CASE WHEN substr(" + instant + ", 20, 1) IN ('-', '+') "
+            "OR substr(" + instant + ", 19, 1) IN ('Z', 'z') THEN 'utc' ELSE '+00:00' END) DESC, "
+            "id DESC "
+            "LIMIT ?",
+            (namespace, _recall_window_text(start), _recall_window_text(end), cap + 1),
+        )
+
+
 class SqliteWebhookRepository(_SqliteRepository, WebhookRepository):
     async def create_subscription(
         self,
@@ -4714,6 +5460,75 @@ class SqliteWebhookRepository(_SqliteRepository, WebhookRepository):
             "created_at AS created, revoked, revoked_at "
             "FROM webhook_subscriptions"
             f"{where} ORDER BY julianday(created_at) DESC, created_at DESC, id ASC LIMIT ?",
+            params,
+        )
+        return [_sqlite_webhook_subscription(row) for row in rows]
+
+    async def list_subscriptions_page(
+        self,
+        tx: Transaction,
+        *,
+        owner_id: str | None,
+        namespace: str | None,
+        include_revoked: bool,
+        limit: int,
+        after: WebhookSubscriptionCursor | None = None,
+    ) -> list[WebhookSubscriptionRecord]:
+        """Bounded keyset page of newest subscriptions.
+
+        SQLite stores ``created_at`` as TEXT, and the column has been
+        populated by more than one writer over time: the schema default
+        writes ``CURRENT_TIMESTAMP`` (``YYYY-MM-DD HH:MM:SS``, UTC, no
+        offset) while the repository writes ISO-8601 with an explicit
+        ``+00:00`` offset. A plain text comparison would order those two
+        spellings inconsistently, so the ordering and the keyset both go
+        through ``julianday(created_at)`` — the same normalization the
+        unbounded listing already uses, which makes the page boundary
+        agree with the list order.
+
+        ``julianday()`` truncates to millisecond resolution, so rows
+        sharing a millisecond are ordered by the ``id`` tiebreaker. The
+        keyset comparison therefore tests ``(created, id)`` as a pair
+        and never compares the raw text.
+
+        The listing order is ``created DESC, id ASC``: newest first, and
+        *ascending* ``id`` within one instant. "Strictly after the
+        cursor" therefore means an older ``created``, or the same
+        ``created`` with a *greater* ``id``.
+
+        The cursor bound goes through ``julianday(?)`` inside the SQL
+        rather than being pre-converted in Python. SQLite applies the
+        column's affinity to a bound parameter differently in ``<`` and
+        ``=`` comparisons, so a TEXT-bound cursor made the ``=`` branch
+        compare as text while the ``<`` branch compared as a number —
+        the two branches then disagreed about the same instant. Letting
+        SQLite derive both sides keeps one comparison domain.
+        """
+        _validate_webhook_scope(owner_id, namespace, "list_subscriptions_page")
+        conditions: list[str] = []
+        params: list[Any] = []
+        if not include_revoked:
+            conditions.append("revoked = 0")
+        if owner_id is not None:
+            conditions.extend(("owner_id = ?", "namespace = ?"))
+            params.extend((owner_id, namespace))
+        if after is not None:
+            # Expanded lexicographic form of "strictly after the cursor"
+            # in the listing order ``(created DESC, id ASC)``: an older
+            # ``created``, or the same ``created`` with a greater ``id``.
+            cursor_ts = _sqlite_webhook_cursor_text(after.created)
+            conditions.append(
+                "(julianday(created_at) < julianday(?) OR (julianday(created_at) = julianday(?) AND id > ?))"
+            )
+            params.extend((cursor_ts, cursor_ts, after.id))
+        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        params.append(int(limit))
+        rows = await _fetch_all(
+            self._conn(tx),
+            "SELECT id, url, events, description, owner_id, namespace, "
+            "created_at AS created, revoked, revoked_at "
+            "FROM webhook_subscriptions"
+            f"{where} ORDER BY julianday(created_at) DESC, id ASC LIMIT ?",
             params,
         )
         return [_sqlite_webhook_subscription(row) for row in rows]
@@ -5401,6 +6216,27 @@ def _sqlite_webhook_datetime(value: Any) -> datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def _sqlite_webhook_cursor_text(value: Any) -> str:
+    """Render a webhook listing cursor position as a SQLite-comparable text.
+
+    The cursor position arrives either as a ``datetime`` (the value the
+    row mapper returns) or as the raw column text (a row that was read
+    straight from the table). Both must compare equal to the stored
+    ``created_at`` under ``julianday()``, so the position is normalized
+    to a canonical UTC ISO-8601 string first — ``julianday()`` parses
+    that spelling and the ``+00:00`` offset keeps it on the same instant
+    as the ``CURRENT_TIMESTAMP`` spelling the schema default writes.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = str(value).strip().replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
 
 
 def _sqlite_webhook_subscription(row: Any) -> WebhookSubscriptionRecord:
@@ -6328,6 +7164,30 @@ class SqliteOAuthRepository(_SqliteRepository, MCPOAuthRepositoryMixin, OAuthRep
         merged["group_ids"] = [gr["group_id"] for gr in group_rows]
         return merged
 
+    async def lookup_principal(self, tx: Transaction, user_id: str) -> Row | None:
+        """The principal row a signed agent request acts for (V8-O08 J6).
+
+        Same shape as :meth:`lookup_api_key`'s row minus the key fields: the
+        agent branch resolves the enrolled principal's role, namespace and
+        group memberships through this one read. A missing user is ``None``.
+        """
+        conn = self._conn(tx)
+        row = await _fetch_one(
+            conn,
+            "SELECT id AS user_id, role, namespace FROM users WHERE id = ?",
+            (user_id,),
+        )
+        if row is None:
+            return None
+        group_rows = await _fetch_all(
+            conn,
+            "SELECT group_id FROM user_groups WHERE user_id = ?",
+            (user_id,),
+        )
+        merged = dict(row)
+        merged["group_ids"] = [gr["group_id"] for gr in group_rows]
+        return merged
+
     async def touch_api_key(self, tx: Transaction, key_id: Any) -> None:
         await _execute_count(
             self._conn(tx),
@@ -6559,27 +7419,106 @@ class SqliteSessionsRepository(_SqliteRepository, SessionsRepository):
             (session_id, session_id, session_id),
         )
 
-    async def add_memory_injections(
-        self, tx: Transaction, *, session_id: str, message_id: Any, memory_ids: Sequence[str]
+    @staticmethod
+    def _session_scope_fence(user_id: str | None, namespace: str | None) -> tuple[str, list]:
+        sql = "id=? AND deleted_at IS NULL"
+        params: list = []
+        if user_id is not None:
+            sql += " AND user_id=?"
+            params.append(user_id)
+        if namespace is not None:
+            sql += " AND namespace=?"
+            params.append(namespace)
+        return sql, params
+
+    @staticmethod
+    async def _close_cursor(cursor: Any) -> None:
+        close = getattr(cursor, "close", None)
+        if close is not None:
+            await _maybe_await(close())
+
+    async def _scoped_session_present(
+        self, conn: Any, session_id: str, user_id: str | None, namespace: str | None
+    ) -> bool:
+        fence, scope = self._session_scope_fence(user_id, namespace)
+        cursor = await _execute(conn, f"SELECT 1 FROM sessions WHERE {fence}", (session_id, *scope))
+        try:
+            return await _maybe_await(cursor.fetchone()) is not None
+        finally:
+            await self._close_cursor(cursor)
+
+    async def _raise_unless_affected(
+        self, conn: Any, cursor: Any, session_id: str, user_id: str | None, namespace: str | None
     ) -> None:
+        # sqlite3 populates cursor.rowcount synchronously after execute(); for
+        # INSERT/UPDATE it is the exact affected-row count (>= 0). Zero is a
+        # definitive global/scoped miss; a negative (unreported) count falls
+        # back to an explicit scoped existence check so a miss is never lost.
+        # The DML cursor is closed BEFORE any verification SELECT so a new
+        # statement never runs on the connection while it is still open.
+        affected = int(getattr(cursor, "rowcount", -1))
+        await self._close_cursor(cursor)
+        if affected > 0:
+            return
+        if affected == 0 or not await self._scoped_session_present(conn, session_id, user_id, namespace):
+            raise SessionNotFound(f"session {session_id!r} is not a live session for this owner/namespace")
+
+    async def add_memory_injections(
+        self,
+        tx: Transaction,
+        *,
+        session_id: str,
+        message_id: Any,
+        memory_ids: Sequence[str],
+        user_id: str | None = None,
+        namespace: str | None = None,
+    ) -> None:
+        if not memory_ids:
+            return
         conn = self._conn(tx)
+        fence, scope = self._session_scope_fence(user_id, namespace)
+        # The batch is all-or-nothing: each row is a fenced INSERT ... SELECT
+        # reading the live (scoped) session in the same statement, and a
+        # SessionNotFound raised below propagates out of the caller's
+        # transactional() block, which rolls back every insert in the batch.
+        saw_zero = False
+        reported = True
         for i, memory_id in enumerate(memory_ids):
-            await _execute(
+            cursor = await _execute(
                 conn,
                 "INSERT INTO session_memory_injections (session_id, message_id, memory_id, relevance_score) "
-                "VALUES (?, ?, ?, ?)",
-                (session_id, message_id, memory_id, 0.9 - (i * 0.1)),
+                f"SELECT ?, ?, ?, ? FROM sessions WHERE {fence}",
+                (session_id, message_id, memory_id, 0.9 - (i * 0.1), session_id, *scope),
             )
+            rowcount = int(getattr(cursor, "rowcount", -1))
+            await self._close_cursor(cursor)
+            if rowcount < 0:
+                reported = False
+            elif rowcount == 0:
+                saw_zero = True
+        # One check for the whole batch — no per-row SELECT, and every DML
+        # cursor is already closed. A fenced insert affects zero rows iff the
+        # live scoped session is absent, so any reported zero is a definitive
+        # global/scoped miss; this does not assume a successful insert reports
+        # exactly one row. An unreported rowcount falls back to a single scoped
+        # existence check.
+        if reported:
+            if saw_zero:
+                raise SessionNotFound(f"session {session_id!r} is not a live session for this owner/namespace")
+        elif not await self._scoped_session_present(conn, session_id, user_id, namespace):
+            raise SessionNotFound(f"session {session_id!r} is not a live session for this owner/namespace")
 
     async def update_metrics(
         self, tx: Transaction, *, session_id: str, user_id: str, namespace: str, tokens_used: int
     ) -> None:
-        await _execute(
-            self._conn(tx),
+        conn = self._conn(tx)
+        cursor = await _execute(
+            conn,
             "UPDATE sessions SET message_count=message_count+2, total_tokens=total_tokens+?, "
             "last_activity=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND namespace=? AND deleted_at IS NULL",
             (tokens_used, session_id, user_id, namespace),
         )
+        await self._raise_unless_affected(conn, cursor, session_id, user_id, namespace)
 
     async def fetch_history(self, tx: Transaction, session_id: str, limit: int, offset: int) -> tuple[list[Row], int]:
         conn = self._conn(tx)
@@ -6842,6 +7781,26 @@ class SqliteConsultationsRepository(_SqliteRepository, ConsultationsRepository):
 
 
 class SqliteFederationRepository(_SqliteRepository, FederationRepository):
+    def __init__(self, backend: Any | None = None) -> None:
+        # The backend handle lets ``compact_journal_all`` open one bounded
+        # transaction per batch. Repository methods that take a ``tx`` never
+        # touch it, so a repository built without one (test doubles, direct
+        # construction) still serves every per-transaction call.
+        self._backend = backend
+
+    def transactional(self, *, isolation: Any | None = None, readonly: bool = False) -> Any:
+        """Open a transaction on the backend this repository belongs to.
+
+        ``compact_journal_all`` is the one operation that spans transactions:
+        it commits each bounded batch before asking for the next. Every
+        per-transaction method takes the caller's ``tx`` and never reaches
+        for this, so a repository constructed without a backend still serves
+        them; only the draining form needs it.
+        """
+        if self._backend is None:
+            raise RuntimeError("this federation repository has no backend to open transactions on")
+        return self._backend.transactional(isolation=isolation, readonly=readonly)
+
     _ALLOWED_PEER_COLS = {
         "name",
         "base_url",
@@ -6851,6 +7810,7 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
         "enabled",
         "sync_interval_secs",
         "compat_mode",
+        "power_managed",
     }
 
     @staticmethod
@@ -6859,6 +7819,10 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
             return None
         out = dict(row)
         out["enabled"] = bool(out.get("enabled"))
+        # Sleeping-peer state (docs/federation-sleeping-peers.md): a peer the
+        # operator marked power-managed. Defaults False for a row that predates
+        # migration 0081 or a double that never carried the column.
+        out["power_managed"] = _peer_flag(out.get("power_managed"))
         out["namespace_filter"] = _json_list(out.get("namespace_filter")) or None
         out["category_filter"] = _json_list(out.get("category_filter")) or None
         out["created"] = out.get("created") or out.get("created_at")
@@ -6907,6 +7871,7 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
         enabled: bool,
         sync_interval_secs: int,
         compat_mode: str,
+        power_managed: bool = False,
     ) -> Row:
         peer_id = str(uuid.uuid4())
         await _execute(
@@ -6915,8 +7880,8 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
             INSERT INTO federation_peers
               (id, name, base_url, auth_token, api_key, namespace_filter,
                category_filter, enabled, sync_interval_secs, compat_mode,
-               created, updated)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+               power_managed, created, updated)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
             """,
             (
                 peer_id,
@@ -6929,6 +7894,7 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
                 int(enabled),
                 sync_interval_secs,
                 compat_mode,
+                int(bool(power_managed)),
             ),
         )
         row = await self.get_peer(tx, peer_id)
@@ -6960,7 +7926,7 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
             assignments.append(f"{col} = ?")
             if col in {"namespace_filter", "category_filter"}:
                 params.append(_json_array_text(value))
-            elif col == "enabled":
+            elif col in {"enabled", "power_managed"}:
                 params.append(int(bool(value)))
             else:
                 params.append(value)
@@ -6990,10 +7956,74 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
             (peer_id, base_url, name, int(enabled)),
         )
 
+    async def lock_peer_for_sync(self, tx: Transaction, peer_id: str) -> bool:
+        """Fence a sync against a concurrent deletion of the same peer.
+
+        SQLite serialises writers (``BEGIN IMMEDIATE``), so the write
+        transaction that calls this already holds the database write lock
+        for its whole duration. Reading the peer row inside that
+        transaction is therefore enough: a deletion that committed before
+        it is visible here, and a deletion that starts later waits for
+        this transaction and then purges whatever it wrote.
+        """
+        row = await _fetch_one(
+            self._conn(tx),
+            "SELECT id FROM federation_peers WHERE id = ?",
+            (peer_id,),
+        )
+        return row is not None
+
+    async def purge_peer_state(
+        self,
+        tx: Transaction,
+        *,
+        peer_id: str,
+        peer_name: str,
+    ) -> dict[str, int]:
+        """Remove every durable sync-state row scoped to one peer.
+
+        See :meth:`mnemos.persistence.base.FederationRepository.purge_peer_state`
+        for the retention policy: no peer-scoped row is retained.
+
+        SQLite records consolidation in-place on the row
+        (``memories.consolidated_into``), so it has no
+        ``federation_consolidation_tombstones`` table and nothing to delete
+        there. The key is still reported -- ``0`` -- so every backend returns
+        the same set of state kinds and the engines stay parity-equivalent.
+        """
+        conn = self._conn(tx)
+        removed: dict[str, int] = {}
+        removed["sync_log"] = await _execute_count(
+            conn,
+            "DELETE FROM federation_sync_log WHERE peer_id = ?",
+            (peer_id,),
+        )
+        removed["peer_cursors"] = await _execute_count(
+            conn,
+            "DELETE FROM federation_peer_cursors WHERE peer_id = ?",
+            (peer_id,),
+        )
+        removed["receive_state"] = await _execute_count(
+            conn,
+            "DELETE FROM federation_receive_state WHERE peer_name = ?",
+            (peer_name,),
+        )
+        removed["consolidation_tombstones"] = 0
+        return removed
+
     async def delete_peer(self, tx: Transaction, peer_id: str) -> bool:
+        conn = self._conn(tx)
+        peer = await _fetch_one(
+            conn,
+            "SELECT id, name FROM federation_peers WHERE id = ?",
+            (peer_id,),
+        )
+        if peer is None:
+            return False
+        await self.purge_peer_state(tx, peer_id=peer_id, peer_name=peer["name"])
         return (
             await _execute_count(
-                self._conn(tx),
+                conn,
                 "DELETE FROM federation_peers WHERE id = ?",
                 (peer_id,),
             )
@@ -7204,10 +8234,17 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
 
         return await get_feed_memory(self, tx, memory_id, namespaces=namespaces, categories=categories)
 
-    async def compact_journal(self, tx, *, older_than_days: int = 30) -> int:
+    async def compact_journal(self, tx, *, older_than_days: int = 30, batch: int | None = None) -> int:
         from mnemos.persistence.federation_journal import compact
 
-        return await compact(tx, older_than_days=older_than_days)
+        return await compact(tx, older_than_days=older_than_days, batch=batch)
+
+    async def compact_journal_all(
+        self, *, older_than_days: int = 30, batch: int | None = None, max_batches: int | None = None
+    ) -> int:
+        from mnemos.persistence.federation_journal import compact_all
+
+        return await compact_all(self, older_than_days=older_than_days, batch=batch, max_batches=max_batches)
 
     async def _legacy_get_feed_memory(
         self,
@@ -7249,7 +8286,9 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
             SELECT id, name, base_url, auth_token, namespace_filter,
                    category_filter, enabled, last_sync_cursor,
                    compat_mode,
-                   COALESCE(copy_embeddings, 0) AS copy_embeddings
+                   COALESCE(copy_embeddings, 0) AS copy_embeddings,
+                   COALESCE(power_managed, 0) AS power_managed,
+                   last_sync_at, last_unreachable_at, last_unreachable_reason
             FROM federation_peers WHERE id = ?
             """,
                 (peer_id,),
@@ -7313,6 +8352,35 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
             "UPDATE federation_peers SET consecutive_failures = ? WHERE id = ?",
             (int(value), peer_id),
         )
+
+    # ── Sleeping-peer state (docs/federation-sleeping-peers.md) ───────────
+
+    async def record_unreachable_peer(self, tx: Transaction, peer_id: str, *, reason: str) -> None:
+        """Record a pass that never reached the peer. See the ABC docstring."""
+        await _execute(
+            self._conn(tx),
+            """
+            UPDATE federation_peers
+               SET last_unreachable_at = CURRENT_TIMESTAMP,
+                   last_unreachable_reason = ?
+             WHERE id = ?
+            """,
+            (reason, peer_id),
+        )
+
+    async def list_peer_reachability(self, tx: Transaction) -> list[Row]:
+        rows = await _fetch_all(
+            self._conn(tx),
+            """
+            SELECT id, name, sync_interval_secs, last_sync_at,
+                   last_unreachable_at, last_unreachable_reason,
+                   COALESCE(power_managed, 0) AS power_managed
+              FROM federation_peers
+             WHERE enabled = 1
+             ORDER BY name
+            """,
+        )
+        return [{**dict(row), "power_managed": _peer_flag(row["power_managed"])} for row in rows]
 
     async def list_federated_memory_hashes(
         self,
@@ -7596,6 +8664,8 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
                 cursor_updated = ?,
                 last_error = NULL,
                 last_error_at = NULL,
+                last_unreachable_at = NULL,
+                last_unreachable_reason = NULL,
                 total_pulled = total_pulled + ?
             WHERE id = ?
             """,
@@ -8215,7 +9285,7 @@ class SqliteAuditChainRepository(_SqliteRepository, AuditChainRepository):
             """
             SELECT entry_id, memory_id, prev_entry_id, prev_entry_hash,
                    op, payload_hash, writer_id, writer_pubkey,
-                   signature, signed_at, global_root, global_seq
+                   signature, signed_at, global_root, global_seq, actor
             FROM memory_audit_chain
             WHERE memory_id = ?
             ORDER BY signed_at DESC
@@ -8238,6 +9308,7 @@ class SqliteAuditChainRepository(_SqliteRepository, AuditChainRepository):
         writer_pubkey: bytes,
         signature: bytes,
         signed_at: Any,
+        actor: str = "",
     ) -> None:
         await _execute(
             self._conn(tx),
@@ -8245,9 +9316,9 @@ class SqliteAuditChainRepository(_SqliteRepository, AuditChainRepository):
             INSERT INTO memory_audit_chain (
                 entry_id, memory_id, prev_entry_id, prev_entry_hash,
                 op, payload_hash, writer_id, writer_pubkey,
-                signature, signed_at
+                signature, signed_at, actor
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 entry_id,
@@ -8260,6 +9331,7 @@ class SqliteAuditChainRepository(_SqliteRepository, AuditChainRepository):
                 writer_pubkey,
                 signature,
                 signed_at,
+                actor,
             ),
         )
 
@@ -8349,6 +9421,22 @@ class SqliteAuditChainRepository(_SqliteRepository, AuditChainRepository):
             ),
         )
 
+    async def get_audit_root(
+        self,
+        tx: Transaction,
+        global_root: bytes,
+    ) -> Row | None:
+        row = await _fetch_one(
+            self._conn(tx),
+            """
+            SELECT global_root, entry_count, root_signature, signer_pubkey, sealed_at
+            FROM memory_audit_roots
+            WHERE global_root = ?
+            """,
+            (global_root,),
+        )
+        return dict(row) if row is not None else None
+
     async def list_window_entries(
         self,
         tx: Transaction,
@@ -8376,7 +9464,7 @@ class SqliteAuditChainRepository(_SqliteRepository, AuditChainRepository):
             """
             SELECT entry_id, memory_id, prev_entry_id, prev_entry_hash,
                    op, payload_hash, writer_id, writer_pubkey,
-                   signature, signed_at, global_root, global_seq
+                   signature, signed_at, global_root, global_seq, actor
             FROM memory_audit_chain
             WHERE entry_id = ?
             """,
@@ -8434,7 +9522,7 @@ class SqliteAuditChainRepository(_SqliteRepository, AuditChainRepository):
             WITH ranked AS (
               SELECT entry_id, memory_id, prev_entry_id, prev_entry_hash,
                      op, payload_hash, writer_id, writer_pubkey,
-                     signature, signed_at, global_root, global_seq,
+                     signature, signed_at, global_root, global_seq, actor,
                      ROW_NUMBER() OVER (
                        PARTITION BY memory_id
                        ORDER BY datetime(signed_at) DESC, entry_id DESC
@@ -8444,7 +9532,7 @@ class SqliteAuditChainRepository(_SqliteRepository, AuditChainRepository):
             )
             SELECT entry_id, memory_id, prev_entry_id, prev_entry_hash,
                    op, payload_hash, writer_id, writer_pubkey,
-                   signature, signed_at, global_root, global_seq
+                   signature, signed_at, global_root, global_seq, actor
             FROM ranked
             WHERE rn = 1
             """,
@@ -8484,8 +9572,430 @@ class SqliteNatsDispatchLogRepository(_SqliteRepository, NatsDispatchLogReposito
                 await _maybe_await(close())
 
 
+class SqliteAgentIdentityRepository(AgentIdentitySqlRepository):
+    """SQLite rendering of the agent-identity and replay-nonce contract.
+
+    The semantics live in :mod:`mnemos.persistence.agent_identity_sql`; this
+    class supplies the dialect: SQLite binds ``?`` markers, aiosqlite reports a
+    statement's affected rows as ``rowcount``, and every instant is stored as
+    TEXT in the one canonical form the contract pins. The tables come from
+    ``migrations_sqlite/0084_agent_identities.sql``.
+
+    The connection is the backend's own, so every statement runs inside the
+    transaction the caller opened through
+    :meth:`SqliteBackend.transactional` — there is no pool and no second
+    connection, which is what keeps the cap check and the insert in one
+    serialized write transaction.
+    """
+
+    def __init__(self, backend_or_db_path: Any, **bounds: int) -> None:
+        super().__init__(**bounds)
+        # Accept either a backend (the production path) or a db_path (the
+        # test-arm path). The arm constructs with a db_path directly; the
+        # backend constructs with self. Detect which by checking for the
+        # backend's attributes.
+        if hasattr(backend_or_db_path, "_lock") and hasattr(backend_or_db_path, "_conn"):
+            self._backend = backend_or_db_path
+            self._db_path = None
+        else:
+            # Test-arm path: a db_path. The scope below serializes its own
+            # critical section across loops and threads, so no backend shim
+            # is needed.
+            self._db_path = backend_or_db_path
+            self._backend = None
+        # The one writer lock for handle-less calls on the test-arm path. It
+        # is a THREADING lock, not an asyncio lock: the race cases drive the
+        # repository from several event loops in several threads at once, and
+        # an asyncio lock would be bound to whichever loop first held it.
+        # Holding it across a whole ``BEGIN IMMEDIATE`` ... COMMIT makes one
+        # writer at a time per database file, which is the serialization
+        # SQLite's own write lock gives the production path for free.
+        self._writer_gate = threading.Lock()
+        self._closed = False
+
+    def _ops(self, tx: Transaction) -> Any:
+        conn = getattr(tx, "conn", None)
+        if conn is None:
+            if self._backend is not None:
+                # Production path: use the backend's open connection.
+                conn = self._backend._conn
+            else:
+                # Test-arm path: open a connection to the db_path.
+                import sqlite3
+
+                conn = sqlite3.connect(str(self._db_path))
+        return SqliteAgentIdentityOps(conn)
+
+    async def close(self) -> None:
+        """Refuse later work and mark the repository closed.
+
+        The test-arm path holds no persistent connection — every scope opens
+        and closes its own — so there is nothing to tear down here. The flag
+        makes a late call after teardown fail loudly instead of writing to a
+        database the suite has already removed.
+        """
+        self._closed = True
+
+    @contextlib.asynccontextmanager
+    async def _call_scope(self) -> Any:
+        """Open one serialized write transaction and yield its ops.
+
+        The contract suite passes ``None`` for a handle-less call. This scope
+        opens ``BEGIN IMMEDIATE`` on a connection, yields the ops, and commits
+        (or rolls back) when the call returns.
+
+        Production path: the backend's serialized connection, guarded by the
+        backend's own asyncio lock, so the call shares the backend's single
+        writer. Test-arm path: a dedicated aiosqlite connection guarded by
+        the repository's threading lock, so calls arriving from several event
+        loops in several threads still serialize one writer at a time.
+        """
+        import aiosqlite
+
+        from mnemos.persistence.sqlite import _dict_factory, _execute, SqliteTransaction
+
+        if self._closed:
+            raise AgentIdentityConflict("the repository is closed")
+        if self._backend is not None:
+            # Production path: use the backend's serialized connection.
+            async with self._backend._lock:
+                await self._backend.open()
+                assert self._backend._conn is not None
+                await _execute(self._backend._conn, "BEGIN IMMEDIATE")
+                tx = SqliteTransaction(self._backend._conn)
+                try:
+                    yield SqliteAgentIdentityOps(tx.conn)
+                except BaseException:
+                    if not tx.closed:
+                        await tx.rollback()
+                    raise
+                else:
+                    if not tx.closed:
+                        await tx.commit()
+        else:
+            # Test-arm path: one dedicated connection per scope, serialized
+            # across loops and threads by the repository's writer gate. The
+            # gate is held for the whole scope — connect through commit — so
+            # no second writer can interleave between this call's statements.
+            self._writer_gate.acquire()
+            conn = None
+            try:
+                conn = await aiosqlite.connect(str(self._db_path))
+                conn.row_factory = _dict_factory
+                await _execute(conn, "BEGIN IMMEDIATE")
+                tx = SqliteTransaction(conn)
+                try:
+                    yield SqliteAgentIdentityOps(tx.conn)
+                except BaseException:
+                    if not tx.closed:
+                        await tx.rollback()
+                    raise
+                else:
+                    if not tx.closed:
+                        await tx.commit()
+            finally:
+                try:
+                    if conn is not None:
+                        await conn.close()
+                finally:
+                    self._writer_gate.release()
+
+    async def _insert_first(self, ops: Any, params: dict[str, Any]) -> bool:
+        """First-creation write; the unique index decides the conflict.
+
+        ``ON CONFLICT (agent_id) DO NOTHING`` makes a duplicate a zero-row
+        statement, so the rowcount IS the decision — a single atomic statement
+        rather than a check followed by a write. Naming the target scopes the
+        no-op to the row-key race this insert exists to resolve, so a
+        different uniqueness defect still surfaces.
+        """
+        placeholders = ", ".join("?" for _ in IDENTITY_COLUMNS)
+        rowcount = await ops.execute(
+            f"INSERT INTO {IDENTITY_TABLE} ({', '.join(IDENTITY_COLUMNS)})"
+            f" VALUES ({placeholders}) ON CONFLICT (agent_id) DO NOTHING",
+            *(params[column] for column in IDENTITY_COLUMNS),
+        )
+        return rowcount > 0
+
+
+class _WriterGateAcquire:
+    """Acquire a ``threading.Lock`` without blocking the event loop.
+
+    Bridges the synchronous cross-thread writer gate into a coroutine
+    deterministically. The gate is a ``threading.Lock`` and may be held
+    by a caller on another event loop (another thread), so a plain
+    ``acquire()`` would park this loop's thread; the blocking acquire
+    therefore runs in an executor.
+
+    Ownership is tracked by an explicit state machine guarded by a
+    private ``threading.Lock`` (not by the writer gate itself), so the
+    normal path and the cancellation callback cannot race each other:
+
+    * ``I`` idle — nothing acquired;
+    * ``P`` pending — a worker thread is blocked in ``acquire``;
+    * ``H`` held — this object owns the writer gate and ``release()``
+      will return it exactly once;
+    * ``R`` released — the gate was returned (terminal).
+
+    ``acquire()`` moves ``I -> P``; the worker's result (delivered by
+    the await or the late-callback, never both) moves ``P -> H``. A
+    cancellation while ``P`` marks the acquisition abandoned but leaves
+    the worker's result to move ``P -> H`` and immediately release to
+    ``H -> R``, so the gate can neither leak nor be double-released.
+    """
+
+    _IDLE = "idle"
+    _PENDING = "pending"
+    _HELD = "held"
+    _RELEASED = "released"
+
+    def __init__(self, gate: Any) -> None:
+        import threading
+
+        self._gate = gate
+        self._lock = threading.Lock()
+        self._state = self._IDLE
+        self._abandoned = False
+
+    def _take(self, took: bool) -> None:
+        """Record an acquisition result; release at once if abandoned."""
+        if not took:
+            return
+        with self._lock:
+            self._state = self._HELD
+            abandoned = self._abandoned
+        if abandoned:
+            self.release()
+
+    async def acquire(self) -> None:
+        import asyncio
+        import concurrent.futures
+        import threading
+
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            self._state = self._PENDING
+        # A plain concurrent future (not the asyncio wrapper that
+        # ``run_in_executor`` returns) so the late callback can still read
+        # the worker's result after the awaiting task is cancelled.
+        raw: concurrent.futures.Future = concurrent.futures.Future()
+
+        def _work() -> None:
+            # If the waiter was cancelled before the worker started, the
+            # future is already cancelled: do not take the gate at all.
+            if not raw.set_running_or_notify_cancel():
+                return
+            try:
+                raw.set_result(self._gate.acquire())
+            except BaseException as exc:  # noqa: BLE001 - relayed to the waiter
+                raw.set_exception(exc)
+
+        threading.Thread(target=_work, name="writer-gate-acquire", daemon=True).start()
+        future = asyncio.wrap_future(raw, loop=loop)
+        try:
+            took = await future
+        except BaseException:
+            # Cancelled (or otherwise interrupted) while the worker is
+            # still blocked. Mark the acquisition abandoned and let the
+            # worker's eventual result release the gate through
+            # ``_take``. The callback is attached to the underlying
+            # concurrent future, which keeps its result after the asyncio
+            # wrapper is cancelled, so an abandoned waiter still releases.
+            with self._lock:
+                self._abandoned = True
+            raw.add_done_callback(self._on_late_acquire)
+            raise
+        self._take(bool(took))
+        with self._lock:
+            held = self._state == self._HELD
+        if not took:
+            raise RuntimeError("writer gate acquire returned False")
+        if not held:
+            raise RuntimeError("writer gate acquisition was superseded")
+
+    def _on_late_acquire(self, future: Any) -> None:
+        try:
+            took = future.result()
+        except BaseException:  # noqa: BLE001 - cancelled/failed: gate not taken
+            return
+        self._take(bool(took))
+
+    def release(self) -> None:
+        with self._lock:
+            if self._state != self._HELD:
+                return
+            self._state = self._RELEASED
+        try:
+            self._gate.release()
+        except RuntimeError:
+            pass
+
+
+class SqliteSourceIntakeRepository(SourceIntakeSqlRepository):
+    """SQLite rendering of the source-intake contract.
+
+    The semantics live in :mod:`mnemos.persistence.source_intake_sql`;
+    this class supplies the dialect: SQLite binds ``?`` markers, the
+    rowcount of an ``ON CONFLICT DO NOTHING`` insert decides a lost
+    race, a seen hash moves only ``last_seen_at`` forward under a
+    strictly-newer guard, and every instant is stored as TEXT in the
+    one canonical form the contract pins. The tables come from
+    ``migrations_sqlite/0086_source_intake.sql``.
+
+    The connection is the backend's own, so every statement runs
+    inside the transaction the caller opened through
+    :meth:`SqliteBackend.transactional` — there is no pool and no
+    second connection, which is what keeps the ceiling count and the
+    insert in one serialized write transaction.
+    """
+
+    def __init__(self, backend_or_db_path: Any, **bounds: int) -> None:
+        super().__init__(**bounds)
+        # Accept either a backend (the production path) or a db_path
+        # (the test-arm path). The arm constructs with a db_path
+        # directly; the backend constructs with self. Detect which by
+        # checking for the backend's attributes.
+        if hasattr(backend_or_db_path, "_lock") and hasattr(backend_or_db_path, "_conn"):
+            self._backend = backend_or_db_path
+            self._db_path = None
+        else:
+            self._db_path = backend_or_db_path
+            self._backend = None
+        # The one writer lock for handle-less calls on the test-arm
+        # path. It is a THREADING lock, deliberately loop-independent:
+        # the race cases drive the repository from several event loops
+        # in several threads at once, and an asyncio lock would bind
+        # itself to whichever loop first held it. Holding it across a
+        # whole ``BEGIN IMMEDIATE`` ... COMMIT makes one writer at a
+        # time per database file, which is the serialization SQLite's
+        # own write lock gives the production path for free. Two tasks
+        # on ONE loop must still never block the loop thread inside
+        # ``threading.Lock.acquire`` while a same-loop holder waits on
+        # the loop to release it — so each loop keeps its own async
+        # gate (keyed by the running loop) and only its holder may
+        # enter the threading gate.
+        self._writer_gate = threading.Lock()
+        self._loop_gates: dict[Any, asyncio.Lock] = {}
+        self._closed = False
+
+    def _ops(self, tx: Transaction) -> Any:
+        conn = getattr(tx, "conn", None)
+        if conn is None:
+            if self._backend is not None:
+                conn = self._backend._conn
+            if conn is None:
+                raise SourceIntakeError("the source intake repository needs an open transaction")
+        return SqliteSourceIntakeOps(conn)
+
+    async def close(self) -> None:
+        """Refuse later work and mark the repository closed."""
+        self._closed = True
+
+    @contextlib.asynccontextmanager
+    async def _call_scope(self) -> Any:
+        """Open one serialized write transaction and yield its ops."""
+        import aiosqlite
+
+        from mnemos.persistence.sqlite import _dict_factory, _execute, SqliteTransaction
+
+        if self._closed:
+            raise SourceIntakeError("the repository is closed")
+        if self._backend is not None:
+            async with self._backend._lock:
+                await self._backend.open()
+                assert self._backend._conn is not None
+                await _execute(self._backend._conn, "BEGIN IMMEDIATE")
+                tx = SqliteTransaction(self._backend._conn)
+                try:
+                    yield SqliteSourceIntakeOps(tx.conn)
+                except BaseException:
+                    if not tx.closed:
+                        await tx.rollback()
+                    raise
+                else:
+                    if not tx.closed:
+                        await tx.commit()
+        else:
+            loop = asyncio.get_running_loop()
+            loop_gate = self._loop_gates.setdefault(loop, asyncio.Lock())
+            async with loop_gate:
+                # Acquire the cross-thread gate off the event loop: a
+                # plain acquire() here would park the loop thread while
+                # a holder on another loop finishes. The helper owns
+                # the cancellation handoff so a cancelled waiter can
+                # neither release a gate it does not own nor leak one
+                # its worker thread takes after cancellation.
+                gate = _WriterGateAcquire(self._writer_gate)
+                await gate.acquire()
+                conn = None
+                try:
+                    conn = await aiosqlite.connect(str(self._db_path))
+                    conn.row_factory = _dict_factory
+                    await _execute(conn, "BEGIN IMMEDIATE")
+                    tx = SqliteTransaction(conn)
+                    try:
+                        yield SqliteSourceIntakeOps(tx.conn)
+                    except BaseException:
+                        if not tx.closed:
+                            await tx.rollback()
+                        raise
+                    else:
+                        if not tx.closed:
+                            await tx.commit()
+                finally:
+                    try:
+                        if conn is not None:
+                            await conn.close()
+                    finally:
+                        gate.release()
+
+    async def _insert_first(self, ops: Any, params: dict[str, Any]) -> bool:
+        """First registration; the unique index decides the conflict."""
+        placeholders = ", ".join("?" for _ in SOURCE_COLUMNS)
+        rowcount = await ops.execute(
+            f"INSERT INTO intake_sources ({', '.join(SOURCE_COLUMNS)})"
+            f" VALUES ({placeholders}) ON CONFLICT (source_id) DO NOTHING",
+            *(params[column] for column in SOURCE_COLUMNS),
+        )
+        return rowcount > 0
+
+    async def _claim_hash(self, ops: Any, params: dict[str, Any]) -> bool:
+        """First sighting wins; a repeat refreshes only ``last_seen_at``.
+
+        The first write is a create-or-nothing whose rowcount is the
+        whole ``inserted`` decision: only the caller whose insert
+        landed reports True. A repeat then moves ``last_seen_at``
+        forward only when strictly newer. The two writes are one
+        ``BEGIN IMMEDIATE`` transaction on this engine, so the
+        create-or-nothing and the refresh can never interleave with
+        another writer's; the origin columns and ``recorded_at`` are
+        never rewritten.
+        """
+        created = await ops.execute(
+            "INSERT INTO intake_hashes (content_hash, memory_id, source_id, recorded_at, last_seen_at)"
+            " VALUES (?, ?, ?, ?, ?)"
+            " ON CONFLICT (content_hash) DO NOTHING",
+            params["content_hash"],
+            params["memory_id"],
+            params["source_id"],
+            params["recorded_at"],
+            params["last_seen_at"],
+        )
+        if created:
+            return True
+        await ops.execute(
+            "UPDATE intake_hashes SET last_seen_at = ? WHERE content_hash = ? AND ? > last_seen_at",
+            params["last_seen_at"],
+            params["content_hash"],
+            params["last_seen_at"],
+        )
+        return False
+
+
 class SqliteBackend:
     """SQLite persistence facade backed by one serialized connection."""
+
+    lock_dialect = "sqlite"
 
     _supports_core_persistence = True
     _supports_oauth_persistence = True
@@ -8494,14 +10004,20 @@ class SqliteBackend:
     _supports_federation_persistence = True
     _supports_audit_persistence = True
     _supports_state_persistence = True
+    _supports_pinakes_review_persistence = True
+    _supports_export_snapshot_persistence = True
+    _supports_pinakes_records_persistence = True
+    _supports_agent_identities_persistence = True
+    _supports_source_intake_persistence = True
+    _supports_retrieval_weight_persistence = True
 
     supports_listen_notify = False
     supports_advisory_locks = False
     supports_row_level_security = False
     supports_pgvector = False
-    # The current delivery worker is asyncpg/Postgres-specific.  SQLite can
-    # append outbox rows, but advertising delivery support strands those rows.
-    supports_webhooks = False
+    # The webhook repository implements the complete claim/send/finalize
+    # lifecycle, including lease fencing and retry-chain repair.
+    supports_webhooks = True
     supports_nats_dispatch_log = True  # backed by SqliteNatsDispatchLogRepository, see .nats_dispatch_log
     # F-3: the local-embed queue (the durable backfill for pulled rows that
     # arrived without a vector).  SQLite implements the queue predicate
@@ -8534,13 +10050,25 @@ class SqliteBackend:
         self._webhooks = SqliteWebhookRepository()
         self._nats_dispatch_log = SqliteNatsDispatchLogRepository()
         self._consultations_audit = SqliteConsultationAuditRepository()
+        self._admin_lifecycle = AdminLifecycleRepository()
+        self._deletion_fence = DeletionFenceAdapter()
+        self._shared_lock = SharedLockRepository(self)
+        self._pinakes_review = PinakesReviewAdapter()
+        self._export_snapshots = ExportSnapshotAdapter()
+        self._pinakes_records = CompiledRecordAdapter()
+        self._agent_identities = SqliteAgentIdentityRepository(self)
+        self._source_intake = SqliteSourceIntakeRepository(self)
+        self._retrieval_weights = SqliteRetrievalWeightRepository(retrieval_weight_default_from(settings))
         self._model_registry = SqliteModelRegistryRepository()
         self._oauth = SqliteOAuthRepository()
         self._sessions = SqliteSessionsRepository()
         self._consultations = SqliteConsultationsRepository()
-        self._federation = SqliteFederationRepository()
+        self._federation = SqliteFederationRepository(self)
         self._state_kv = SqliteStateRepository()
+        self._replica_consistency = UnsupportedReplicaConsistencyRepository()
         self._audit_chain = SqliteAuditChainRepository()
+        self._retention = SqliteRetentionRepository(self)
+        self._kronos = SqliteKronosRepository()
 
     @property
     def settings(self) -> Any:
@@ -8552,11 +10080,37 @@ class SqliteBackend:
 
     @property
     def capabilities(self) -> set[str]:
-        return {"core", "oauth", "sessions", "consultations", "federation", "audit", "state"}
+        return {
+            "core",
+            "oauth",
+            "sessions",
+            "consultations",
+            "federation",
+            "audit",
+            "state",
+            "pinakes_review",
+            "export_snapshot",
+            "pinakes_records",
+            "agent_identities",
+            "source_intake",
+            "retrieval_weight",
+        }
 
     @property
     def capability_details(self) -> set[str]:
         return set(FULL_STORAGE_CAPABILITY_DETAILS)
+
+    @property
+    def kronos_series(self) -> KronosRepository:
+        """KRONOS bounded recall-series repository."""
+        return self._kronos
+
+    async def recall_series(
+        self, *, namespace: str, since: datetime, until: datetime, limit: int = DEFAULT_RECALL_SERIES_LIMIT
+    ) -> RecallSeries:
+        """Facade exposure of the KRONOS recall-series ABC (own read tx)."""
+        async with self.transactional(readonly=True) as tx:
+            return await self._kronos.recall_series(tx, namespace=namespace, since=since, until=until, limit=limit)
 
     async def fetch_category_decay_rows(self, tx: Transaction) -> list[Row]:
         return await _fetch_all(
@@ -9088,14 +10642,23 @@ class SqliteBackend:
             conn = await aiosqlite.connect(str(self._db_path))
         else:
             conn = sqlite3.connect(str(self._db_path))
+        try:
+            await self._initialize_connection(conn)
+        except BaseException:
+            self._vec_loaded = False
+            await _call(conn.close)
+            raise
+        self._conn = conn
+
+    async def _initialize_connection(self, conn: Any) -> None:
         conn.row_factory = _dict_factory
         await self._check_sqlite_version(conn)
-        self._conn = conn
         await _execute(conn, "PRAGMA journal_mode=WAL")
         await _execute(conn, "PRAGMA foreign_keys=ON")
         await self._register_functions(conn)
         await self._load_sqlite_vec(conn)
         await self._apply_migrations(conn)
+        await ensure_sqlite_lock_schema(conn)
         await self._ensure_repository_columns(conn)
         await self._create_vec_virtual_table(conn)
         # Wire the configured dim into the memory repository so the runtime
@@ -9120,13 +10683,14 @@ class SqliteBackend:
         raw_version = await _fetch_val(conn, "SELECT sqlite_version()")
         version = tuple(int(part) for part in str(raw_version).split(".")[:3])
         if version < MIN_SQLITE_VERSION:
-            await _call(conn.close)
             required = ".".join(str(part) for part in MIN_SQLITE_VERSION)
             raise RuntimeError(f"SQLite {required}+ is required for UPDATE ... RETURNING support; found {raw_version}")
 
     async def _register_functions(self, conn: Any) -> None:
         await _call(conn.create_function, "mnemos_cosine_similarity", 2, _cosine_similarity)
         await _call(conn.create_function, "mnemos_content_sha256", 1, _content_hash_for_sqlite)
+        await _call(conn.create_function, "mnemos_deletion_timestamp", 1, _deletion_timestamp)
+        await _call(conn.create_function, "mnemos_audit_key", 1, _audit_key_for_sqlite)
 
     async def _load_sqlite_vec(self, conn: Any) -> None:
         try:
@@ -9161,7 +10725,7 @@ class SqliteBackend:
 
     @staticmethod
     def _validate_migration_manifest() -> Path:
-        migrations_dir = Path(__file__).resolve().parents[2] / "mnemos" / "db_migrations" / "migrations_sqlite"
+        migrations_dir = _SQLITE_MIGRATIONS_DIR
         missing = [name for name in SQLITE_MIGRATION_FILES if not (migrations_dir / name).is_file()]
         if missing:
             raise RuntimeError("Missing SQLite migration artifacts: " + ", ".join(missing))
@@ -9218,6 +10782,14 @@ class SqliteBackend:
                 raise
 
     async def _ensure_repository_columns(self, conn: Any) -> None:
+        # PINAKES source trust: the review adapter's column list names
+        # ``source_metadata``, so a database whose review table predates the
+        # column fails every read until it is added. The migration manifest
+        # adds it on an upgraded database, but a database created after the
+        # table existed (or opened with a manifest that ran a swallowed
+        # duplicate-column migration) must not depend on that alone; the probe
+        # is idempotent and cheap.
+        await self._ensure_columns(conn, "pinakes_review", {"source_metadata": "source_metadata TEXT"})
         for table in (
             "memory_versions",
             "kg_triples",
@@ -9347,6 +10919,13 @@ class SqliteBackend:
                 "total_pulled": "total_pulled INTEGER NOT NULL DEFAULT 0",
                 "compat_mode": "compat_mode TEXT NOT NULL DEFAULT 'strict'",
                 "peer_mnemos_version": "peer_mnemos_version TEXT",
+                # Sleeping-peer state (docs/federation-sleeping-peers.md):
+                # the operator's per-peer flag and the reachability sample the
+                # backoff gate reads. Probe-gated so a database that already
+                # carries them is untouched.
+                "power_managed": "power_managed INTEGER NOT NULL DEFAULT 0",
+                "last_unreachable_at": "last_unreachable_at TEXT",
+                "last_unreachable_reason": "last_unreachable_reason TEXT",
                 "last_schema_check_at": "last_schema_check_at TEXT",
                 "created": "created TEXT",
                 "updated": "updated TEXT",
@@ -9658,11 +11237,25 @@ class SqliteBackend:
         except (TypeError, ValueError):
             return
         if warn_embedding_dimension_mismatch(configured, width):
-            raise RuntimeError(
+            # M8: a structured mismatch on EVERY engine, not a plain
+            # RuntimeError here. The shared constructor carries
+            # configured_dim, column_dim, engine and code; the message never
+            # carries a DSN, password or host.
+            error = embedding_dim_mismatch_error(configured, width, engine="sqlite")
+            if error is not None:
+                raise error
+            # Unreachable: width is an int (from len(json.loads(raw))), so
+            # embedding_dim_mismatch_error will return non-None. The fallback
+            # is removed to satisfy the requirement that ALL engines raise
+            # EmbeddingDimMismatch.
+            raise EmbeddingDimMismatch(  # pragma: no cover - defensive
                 f"SQLite embedding dimension mismatch: memories.embedding stores "
                 f"{width}-dimensional vectors but MNEMOS_EMBEDDING_DIM resolves to "
                 f"{configured}. Refusing to start; re-embed the rows at the "
-                f"configured dimension or set MNEMOS_EMBEDDING_DIM to {width}."
+                f"configured dimension or set MNEMOS_EMBEDDING_DIM to {width}.",
+                configured_dim=configured,
+                column_dim=width,
+                engine="sqlite",
             )
 
     def _resolve_embedding_dim(self) -> int:
@@ -9780,42 +11373,40 @@ class SqliteBackend:
         async with self._lock:
             await self.open()
             assert self._conn is not None
-            if snapshot_read:
-                await _execute(self._conn, "BEGIN DEFERRED")
-                # Pin the WAL read snapshot NOW -- see docstring.
-                await _fetch_val(self._conn, "SELECT 1 FROM sqlite_schema LIMIT 1")
-            else:
-                await _execute(self._conn, "BEGIN IMMEDIATE")
-            # F-01 enforcement (see docstring). Bound before the read so a
-            # failure between the check and the capture cannot reach the
-            # restore with an unbound name; the connection starts with
-            # query_only=0 at open and nothing else ever sets it, so 0 is
-            # also the correct value when the PRAGMA read yields nothing.
-            prior_query_only = 0
-            if readonly:
-                captured = await _fetch_val(self._conn, "PRAGMA query_only")
-                prior_query_only = int(captured) if captured is not None else 0
-                await _execute(self._conn, "PRAGMA query_only=1")
-            tx = SqliteTransaction(self._conn)
+            conn = self._conn
+            tx = SqliteTransaction(conn)
+            prior_query_only = None
             try:
+                await _execute(conn, "BEGIN DEFERRED" if snapshot_read else "BEGIN IMMEDIATE")
+                if snapshot_read:
+                    # Pin the WAL read snapshot now.
+                    await _fetch_val(conn, "SELECT 1 FROM sqlite_schema LIMIT 1")
+                if readonly:
+                    prior_query_only = int(await _fetch_val(conn, "PRAGMA query_only") or 0)
+                    await _execute(conn, "PRAGMA query_only=1")
                 yield tx
-            except BaseException:
-                if not tx.closed:
-                    await tx.rollback()
-                raise
-            else:
                 if not tx.closed:
                     await tx.commit()
+            except BaseException:
+                if not tx.closed:
+                    try:
+                        await tx.rollback()
+                    except BaseException:
+                        await self._discard_connection(conn)
+                        raise
+                raise
             finally:
-                if readonly:
-                    # Unconditional on every exit path: query_only must never
-                    # survive past the transaction on this shared connection.
-                    # prior_query_only is a plain int (0/1), so this cannot
-                    # inject anything other than that literal.
-                    await _execute(
-                        self._conn,
-                        "PRAGMA query_only={}".format(prior_query_only),
-                    )
+                if prior_query_only is not None and self._conn is conn:
+                    try:
+                        await _execute(conn, f"PRAGMA query_only={prior_query_only}")
+                    except BaseException:
+                        await self._discard_connection(conn)
+                        raise
+
+    async def _discard_connection(self, conn: Any) -> None:
+        self._conn = None
+        self._vec_loaded = False
+        await _call(conn.close)
 
     async def fetch_server_now(self, tx: Transaction) -> datetime:
         """SQLite's clock is the same process clock this code runs on.
@@ -9902,6 +11493,50 @@ class SqliteBackend:
         return self._nats_dispatch_log
 
     @property
+    def admin_lifecycle(self) -> AdminLifecycleRepository:
+        """Operator archive/restore + deletion lifecycle storage contract."""
+        return self._admin_lifecycle
+
+    @property
+    def shared_lock(self) -> SharedLockRepository:
+        """Engine-native PINAKES lifecycle shared lock."""
+        return self._shared_lock
+
+    @property
+    def deletion_fence(self) -> DeletionFenceRepository:
+        """Non-memory deletion write fence (KG / journal / state / entities / sessions)."""
+        return self._deletion_fence
+
+    @property
+    def pinakes_review(self) -> PinakesReviewRepository:
+        """PINAKES letter review lifecycle storage contract."""
+        return self._pinakes_review
+
+    @property
+    def export_snapshots(self) -> ExportSnapshotRepository:
+        """Resumable MPF v0.3 export snapshots (CROSS-T29)."""
+        return self._export_snapshots
+
+    @property
+    def agent_identities(self) -> AgentIdentityRepository:
+        """Signed agent identity and replay-nonce persistence (V8-O08 J2b)."""
+        return self._agent_identities
+
+    @property
+    def source_intake(self) -> SourceIntakeRepository:
+        """Source registration, pull state and content-hash index (V8-P11 J2)."""
+        return self._source_intake
+
+    @property
+    def retrieval_weights(self) -> RetrievalWeightRepository:
+        return self._retrieval_weights
+
+    @property
+    def pinakes_records(self) -> CompiledRecordRepository:
+        """PINAKES compiled-record storage contract (ID_EGO_ARCHITECTURE section 3)."""
+        return self._pinakes_records
+
+    @property
     def consultations_audit(self) -> ConsultationAuditRepository:
         return self._consultations_audit
 
@@ -9928,6 +11563,10 @@ class SqliteBackend:
     @property
     def state_kv(self) -> StateRepository:
         return self._state_kv
+
+    @property
+    def replica_consistency(self) -> ReplicaConsistencyRepository:
+        return self._replica_consistency
 
     @property
     def audit_chain(self) -> AuditChainRepository:

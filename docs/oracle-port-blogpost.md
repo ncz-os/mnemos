@@ -505,14 +505,14 @@ And on `memories`:
 
 ## Section 7 — The evidence artifact
 
-`scripts/oracle_proof_run.py` is the runnable proof. It connects to
+`scripts/archive/oracle_proof_run.py` is the runnable proof. It connects to
 the live Oracle instance, exercises every repository surface, and
 emits an neutral artifact (archived).
 
 **Running it (reproducible):**
 
 ```bash
-.venv/bin/python scripts/oracle_proof_run.py \
+.venv/bin/python scripts/archive/oracle_proof_run.py \
     --dsn oracle://mnemos:<password>@<host>:1521/FREEPDB1
 ```
 
@@ -599,7 +599,7 @@ Oracle Database 23ai database.**
 
 ## Section 8.5 — Performance comparison vs Postgres + pgvector
 
-**Bench harness:** `scripts/oracle_vs_postgres_bench.py` runs the same
+**Bench harness:** `scripts/archive/oracle_vs_postgres_bench.py` runs the same
 6-operation workload against both backends and emits an HMAC-signed
 artifact under Companion artifacts (archived):. The artifact records dataset sizes,
 backend version banners, **hardware specs of both hosts**, and
@@ -967,7 +967,7 @@ no protocol translation, no schema adjustments at the call site.
 
 ## Section 8.10 — GPU embedding bench: gpu-host RTX 4500 ADA vs gpu-host-2 RTX 5060
 
-Per-host context for the MNEMOS embedding path. `scripts/embed_throughput_bench.py`
+Per-host context for the MNEMOS embedding path. `scripts/archive/embed_throughput_bench.py`
 hits `/api/embeddings` on both endpoints with `nomic-embed-text:latest`
 under Ollama and measures latency at four text sizes.
 
@@ -1046,7 +1046,7 @@ export ORACLE_PROOF_DSN="oracle://user:pass@host:1521/FREEPDB1"
 sqlplus -L user/pass@host:1521/FREEPDB1 @mnemos/db_migrations/migrations_oracle/0001_core_schema.sql
 
 # Emit a fresh signed proof artifact
-.venv/bin/python scripts/oracle_proof_run.py
+.venv/bin/python scripts/archive/oracle_proof_run.py
 # (archived bench artifacts not in public repo)
 ```
 
@@ -1098,12 +1098,12 @@ ruff-formatted and pre-commit-clean.
 
 | Script | Purpose |
 |---|---|
-| `scripts/oracle_proof_run.py` | Repository-surface proof harness, signed JSON artifact |
-| `scripts/oracle_vs_postgres_bench.py` | Side-by-side perf bench across both backends |
-| `scripts/oracle_embedding_sync.py` | One-shot pgvector→Oracle embedding copy + index DDL |
+| `scripts/archive/oracle_proof_run.py` | Repository-surface proof harness, signed JSON artifact |
+| `scripts/archive/oracle_vs_postgres_bench.py` | Side-by-side perf bench across both backends |
+| `scripts/archive/oracle_embedding_sync.py` | One-shot pgvector→Oracle embedding copy + index DDL |
 | `scripts/oracle_apply_migration.py` | sqlplus-script aware migration runner |
-| `scripts/oracle_federation_proof.py` | Read-only federation HA proof artifact emitter |
-| `scripts/embed_throughput_bench.py` | Multi-endpoint GPU embedding bench (Ollama) |
+| `scripts/archive/oracle_federation_proof.py` | Read-only federation HA proof artifact emitter |
+| `scripts/archive/embed_throughput_bench.py` | Multi-endpoint GPU embedding bench (Ollama) |
 | `scripts/proteus_mnemos_deploy.sh` | oracle-host Oracle-backed MNEMOS service bring-up |
 
 ## Appendix B — License + production posture

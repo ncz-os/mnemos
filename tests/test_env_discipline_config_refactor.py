@@ -225,6 +225,32 @@ def test_primary_url_wrapper_delegates_to_config(monkeypatch):
     assert replica_mode.primary_url() is None
 
 
+def test_worker_and_agent_environment_accessors_preserve_raw_values(monkeypatch, tmp_path):
+    monkeypatch.delenv("MNEMOS_SOURCE_INTAKE_ENABLED", raising=False)
+    assert config.source_intake_enabled_env() == "off"
+    monkeypatch.setenv("MNEMOS_SOURCE_INTAKE_ENABLED", "  YeS  ")
+    assert config.source_intake_enabled_env() == "  YeS  "
+
+    monkeypatch.delenv("MNEMOS_AGENT_KEY_FILE", raising=False)
+    assert config.agent_identity_env("MNEMOS_AGENT_KEY_FILE") == ""
+    key_path = tmp_path / "agent.key"
+    monkeypatch.setenv("MNEMOS_AGENT_KEY_FILE", f"  {key_path}  ")
+    assert config.agent_identity_env("MNEMOS_AGENT_KEY_FILE") == f"  {key_path}  "
+
+    from mnemos.agent_identity.keyfile import key_file_path
+
+    assert key_file_path() == key_path
+
+
+def test_intake_worker_uses_configured_switch(monkeypatch):
+    from mnemos.workers.intake import intake_enabled
+
+    monkeypatch.setenv("MNEMOS_SOURCE_INTAKE_ENABLED", " YES ")
+    assert intake_enabled() is True
+    monkeypatch.setenv("MNEMOS_SOURCE_INTAKE_ENABLED", "enabled")
+    assert intake_enabled() is False
+
+
 # ────────────────────────────────────────────────────────────────────────────
 # Static pin: no direct ``os.environ`` / ``os.getenv`` in the refactored modules
 # ────────────────────────────────────────────────────────────────────────────
@@ -236,7 +262,12 @@ def test_no_direct_env_reads_in_refactored_modules():
     import pathlib
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
-    for rel in ("mnemos/mcp/http.py", "mnemos/core/replica_mode.py"):
+    for rel in (
+        "mnemos/mcp/http.py",
+        "mnemos/core/replica_mode.py",
+        "mnemos/workers/intake.py",
+        "mnemos/agent_identity/keyfile.py",
+    ):
         source = (repo_root / rel).read_text(encoding="utf-8")
         assert "os.getenv" not in source, f"{rel}: direct os.getenv read"
         assert "os.environ" not in source, f"{rel}: direct os.environ read"

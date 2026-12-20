@@ -1,0 +1,12 @@
+{
+  "id": "v8-d02-sqlite-benchmark-phase-2",
+  "title": "SQLite benchmark phase 2",
+  "kind": "docs",
+  "status": "open",
+  "area": "deferred",
+  "refs": [
+    "V8-D02",
+    "deferred"
+  ],
+  "note": "V8 punch list item V8-D02 (deferred; engines: sqlite)."
+}

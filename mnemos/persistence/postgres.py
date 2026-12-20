@@ -6,14 +6,17 @@ persistence interface.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
+import time
 
 from mnemos.core import audit_chain
 import inspect
 import json
 import logging
+import math
 import re
-import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -22,9 +25,41 @@ from typing import Any, Optional
 
 import asyncpg
 
+from mnemos.persistence import _epimone_path  # noqa: F401
+from mnemos.persistence.agent_identity_sql import (
+    IDENTITY_COLUMNS,
+    IDENTITY_TABLE,
+    AgentIdentityRepository,
+    AgentIdentitySqlRepository,
+    PostgresAgentIdentityOps,
+)
+from mnemos.persistence.source_intake_sql import (
+    SOURCE_COLUMNS,
+    PostgresSourceIntakeOps,
+    SourceIntakeSqlRepository,
+)
+from mnemos.persistence.retrieval_weight_sql import (
+    PostgresRetrievalWeightRepository,
+    retrieval_weight_default_from,
+)
+from mnemos.persistence.base import (
+    AgentIdentityConflict,
+    RetrievalWeightRepository,
+    SourceIntakeError,
+    SourceIntakeRepository,
+)
+from epimone.pgversion import (  # noqa: E402
+    PG19,
+    repack_sql,
+    server_version_num,
+    supports as pg_supports,
+    wait_for_lsn_sql,
+)
+from epimone.postgres_backend import borrow_connection  # noqa: E402
+
 from mnemos.core.auth_context import UserContext
 from mnemos.core.config import embed_http_model_override, hot_rs_enabled
-from mnemos.core.native_accel import load_hot_rs
+from mnemos.core.native_accel import load_hot_rs, log_hot_rs_fallback
 from mnemos.core.oauth import _mint_user_id
 from mnemos.core.provider_registry import GRAEAE_REGISTRY_MAP
 from mnemos.core.recommendation import choose_recommended_model
@@ -34,6 +69,17 @@ from mnemos.core.visibility import (
     version_visibility_predicate as _core_version_visibility_predicate,
 )
 from mnemos.core import eligibility as _eligibility
+from mnemos.persistence.admin_lifecycle import AdminLifecycleRepository
+from mnemos.persistence.pinakes_lock import (
+    SharedLockRepository,
+    ensure_postgres_lock_schema,
+)
+from mnemos.persistence.export_snapshot import ExportSnapshotAdapter
+from mnemos.persistence.pinakes_review import PinakesReviewAdapter
+from mnemos.persistence.base import CompiledRecordRepository, ExportSnapshotRepository, PinakesReviewRepository
+from mnemos.persistence.pinakes_records import CompiledRecordAdapter
+from mnemos.persistence.base import DeletionFenceRepository
+from mnemos.persistence.deletion_fence import DeletionFenceAdapter
 from mnemos.persistence.mcp_oauth import MCPOAuthRepositoryMixin
 from mnemos.persistence.vector_tuning import (
     PGVECTOR_ITERATIVE_SCAN_MIN_VERSION,
@@ -41,7 +87,10 @@ from mnemos.persistence.vector_tuning import (
     pgvector_version_at_least,
 )
 from mnemos.persistence.base import (
+    AUDIT_KEY_WIDTH,
     POSTGRES_CAPABILITY_DETAILS,
+    audit_key_bytes,
+    ReplicaConsistencyError,
     build_api_key_row,
     AclRepository,
     AuditChainRepository,
@@ -59,6 +108,7 @@ from mnemos.persistence.base import (
     KGRepository,
     MemoryRepository,
     MemoryStatsRow,
+    memory_id_audit_key,
     ModelFilter,
     ModelRecord,
     ModelRegistryHealth,
@@ -79,7 +129,9 @@ from mnemos.persistence.base import (
     MorpheusSynthesisMember,
     NatsDispatchLogRepository,
     OAuthRepository,
+    SessionNotFound,
     SessionsRepository,
+    ReplicaConsistencyRepository,
     StateRepository,
     Transaction,
     UsageLedgerRecord,
@@ -91,7 +143,19 @@ from mnemos.persistence.base import (
     WebhookDeliveryRecord,
     WebhookFinalizationResult,
     WebhookRepository,
+    WebhookSubscriptionCursor,
     WebhookSubscriptionRecord,
+    peer_flag_is_true as _peer_flag,
+)
+
+from mnemos.persistence.kronos_repository import (
+    DEFAULT_RECALL_SERIES_LIMIT,
+    KronosRepository,
+    RecallSeries,
+    observations_from_rows,
+    require_recall_series_limit,
+    require_recall_series_window,
+    source_from_event_rows,
 )
 
 from mnemos.persistence.types import (
@@ -103,6 +167,7 @@ from mnemos.persistence.types import (
 from mnemos.persistence.visibility import VisibilityFilter, VisibilityScope
 from mnemos.core import webhook_constants
 from mnemos.persistence import nats_events as persistence_nats_events
+from mnemos.persistence.postgres_retention import PostgresRetentionRepository
 from mnemos.persistence.schema import ensure_postgres_schema
 from mnemos.core.replica_mode import (
     detect_replica_mode,
@@ -367,7 +432,12 @@ def _rerank_composite(
             )
             return [(int(idx), float(score)) for idx, score in result]
         except Exception:
-            pass
+            log_hot_rs_fallback(
+                logger,
+                "Postgres semantic rerank",
+                "rerank_composite",
+                _HOT_RS,
+            )
     return _rerank_composite_python(
         query,
         candidates,
@@ -600,6 +670,34 @@ def _pg_result_count(result: str | None) -> int:
         return 0
 
 
+def _pg_vector_text(embedding: Sequence[float]) -> str:
+    """Serialize an embedding to the pgvector text literal bound as ``$n::vector``.
+
+    The result is a PARAMETER VALUE, never part of the SQL text: callers
+    bind it (``$1::vector``) so asyncpg sends it as data and the server
+    casts it to ``vector``. Without a registered asyncpg vector codec the
+    text-literal form is how every vector write in this backend passes the
+    value (insert / upsert / search); a Python sequence cannot be bound
+    directly. Each component is coerced with ``float`` and must be finite,
+    so only numeric data reaches the literal — no caller-supplied string is
+    interpolated into the statement structure.
+    """
+    if not embedding:
+        # ``set_memory_embedding_if_revision`` treats an empty vector as a
+        # no-op (returns False) BEFORE reaching here, so this is a defensive
+        # invariant for any other caller: an empty vector is never a valid
+        # pgvector literal. The error type matches the sibling backends'
+        # ``_validate_and_format_vector`` (ValueError) for the same input.
+        raise ValueError("embedding must not be empty")
+    parts: list[str] = []
+    for idx, value in enumerate(embedding):
+        num = float(value)
+        if not math.isfinite(num):
+            raise ValueError(f"embedding[{idx}] is non-finite ({num!r}); NaN and Inf are rejected.")
+        parts.append(str(num))
+    return "[" + ",".join(parts) + "]"
+
+
 def _pg_timestamptz(value: Any) -> datetime | None:
     """Coerce an ABC timestamp string to a ``datetime`` asyncpg can bind.
 
@@ -638,6 +736,31 @@ def _json_list(value: Any) -> list[Any]:
     return []
 
 
+def _json_object(value: Any) -> dict[str, Any] | None:
+    """Decode a JSONB column value into a dict, or ``None`` when absent.
+
+    asyncpg returns JSONB as a ``str`` (no codec is registered on the
+    pool), so a JSONB ``metadata`` column arrives as its JSON text. A
+    caller that coerces it with ``dict(...)`` would then iterate the
+    string's characters and raise ``ValueError``; this helper parses the
+    text instead. A malformed or non-object value is treated as absent,
+    matching the defensive ``json.loads`` guards elsewhere in the module.
+    """
+    if value in (None, ""):
+        return None
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("utf-8")
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
 async def _queue_federation_nats_upsert_from_db(tx: PostgresTransaction, memory_id: str) -> None:
     if not persistence_nats_events.federation_nats_enabled():
         return
@@ -674,6 +797,12 @@ class PostgresMemoryRepository(MemoryRepository):
     # same shape on both backends — surfaced 2026-05-08 by the
     # cross-code audit (#202).
     _expected_embedding_dim: int | None = None
+
+    # The server version read at open(), kept for the backend's feature
+    # reporting (``pg_supports``). insert_memory no longer branches on it:
+    # the historical ``ON CONFLICT (id) DO NOTHING`` statement classifies
+    # fresh-vs-conflict on every server version through its command tag.
+    _server_version_num: int | None = None
 
     async def embedding_column_dim(self, tx: Transaction) -> int | None:
         """The live width of Postgres' ``memories.embedding`` column.
@@ -1204,8 +1333,7 @@ class PostgresMemoryRepository(MemoryRepository):
         if embedding:
             self._require_dim(embedding, "insert_memory")
             vec_str = "[" + ",".join(str(float(v)) for v in embedding) + "]"
-        result = await conn.execute(
-            """
+        insert_sql = """
             INSERT INTO memories (
                 id, content, category, subcategory, metadata,
                 quality_rating, verbatim_content, owner_id, namespace, permission_mode,
@@ -1218,8 +1346,8 @@ class PostgresMemoryRepository(MemoryRepository):
                 $11, $12, $13, $14,
                 $15::vector, COALESCE($16, NOW()), COALESCE($17, NOW())
             )
-            ON CONFLICT (id) DO NOTHING
-            """,
+        """
+        params = (
             memory_id,
             content,
             category,
@@ -1238,9 +1366,40 @@ class PostgresMemoryRepository(MemoryRepository):
             created,
             updated,
         )
+        # ``ON CONFLICT (id) DO NOTHING`` + the command tag is the
+        # classification of fresh-vs-conflict on EVERY server version:
+        # PostgreSQL reports the insert count of the statement, so a
+        # fresh insert is ``INSERT 0 1`` and a conflict hit is
+        # ``INSERT 0 0`` — the strings this method returns and the format
+        # every other backend uses, which is what keeps the ABC contract
+        # uniform across server versions.
+        #
+        # An earlier shape took the PostgreSQL 19 ``ON CONFLICT (id) DO
+        # SELECT`` path and tried to recover the same answer from the
+        # tuple header instead (``xmin``/``xmax`` against
+        # ``txid_current()``). That heuristic cannot be correct: the
+        # range of transaction ids around the caller also contains
+        # CONCURRENT transactions, so a row a concurrent transaction
+        # committed with a later xid reads as "inserted by me" (a
+        # genuine conflict reported as a fresh insert — the importer
+        # then counts the record and skips the idempotency comparison,
+        # silently dropping different content), and xid wraparound
+        # breaks the comparison outright. It is also not needed: the DO
+        # NOTHING form classifies every case the live suite covers — a
+        # committed older row, a row a concurrent transaction committed
+        # with a later xid, a row this same transaction inserted in an
+        # earlier savepoint, the same after that savepoint rolled back,
+        # an insert after a delete, a barrier race between two
+        # connections, and a rolled-back competing insert. The version
+        # read at open() is kept for the backend's feature reporting.
+        result = await conn.execute(
+            insert_sql + " ON CONFLICT (id) DO NOTHING",
+            *params,
+        )
         if _pg_result_count(result) > 0:
             await _queue_federation_nats_upsert_from_db(pg_tx, memory_id)
-        return result
+            return "INSERT 0 1"
+        return "INSERT 0 0"
 
     async def replace_memory_tags(
         self,
@@ -1322,6 +1481,95 @@ class PostgresMemoryRepository(MemoryRepository):
             memory_id,
         )
 
+    async def fetch_memory_content_revision(self, tx: Transaction, memory_id: str) -> str | None:
+        """Read the committed content revision (stored ``content_hash``). See the ABC.
+
+        ``content_hash`` is a STORED generated column, so this returns the
+        exact value the conditional mutations fence against — no hashing
+        is recomputed here.
+        """
+        return await _postgres_tx(tx).conn.fetchval(
+            "SELECT content_hash FROM memories WHERE id = $1 AND deleted_at IS NULL",
+            memory_id,
+        )
+
+    async def set_memory_embedding_if_revision(
+        self,
+        tx: Transaction,
+        memory_id: str,
+        embedding: Sequence[float],
+        *,
+        expected_revision: str,
+    ) -> bool:
+        """Revision-fenced vector write (CROSS-T02). See the ABC contract.
+
+        ``content_hash`` is a STORED generated column on Postgres, so it
+        always reflects the committed content — the fence stays correct
+        even for direct SQL writers. The fence match is read with
+        ``SELECT ... FOR UPDATE`` — the exclusive row lock is held across
+        the vector write, so a concurrent content update cannot commit
+        between the match check and the update (no TOCTOU window).
+
+        The result comes from that probe, not from the ``UPDATE`` command
+        tag: re-applying an identical vector can report 0 affected rows,
+        which must still yield ``True`` when the fence matched. The
+        ``UPDATE`` carries the same fence predicate in its ``WHERE``
+        clause as defense-in-depth. The row lock is held only for this
+        short write transaction, never across the embedding round trip.
+        """
+        if not embedding:
+            return False
+        self._require_dim(embedding, "set_memory_embedding_if_revision")
+        # Bound as ``$1::vector`` — a parameter value, not SQL text (see
+        # ``_pg_vector_text``). The fence revision and id are bound too.
+        vec_str = _pg_vector_text(embedding)
+        conn = _postgres_tx(tx).conn
+        locked = await conn.fetchrow(
+            "SELECT id FROM memories WHERE id = $1 AND content_hash = $2 AND deleted_at IS NULL FOR UPDATE",
+            memory_id,
+            expected_revision,
+        )
+        if locked is None:
+            return False
+        await conn.execute(
+            "UPDATE memories SET embedding = $1::vector WHERE id = $2 AND content_hash = $3 AND deleted_at IS NULL",
+            vec_str,
+            memory_id,
+            expected_revision,
+        )
+        return True
+
+    async def clear_memory_embedding_if_revision(
+        self,
+        tx: Transaction,
+        memory_id: str,
+        *,
+        expected_revision: str,
+    ) -> bool:
+        """Revision-fenced vector clear (CROSS-T02). See the ABC contract.
+
+        The fence match is read with ``SELECT ... FOR UPDATE`` (the
+        exclusive row lock is held across the clear). The result comes
+        from the probe, not from the ``UPDATE`` rowcount: clearing an
+        already-NULL embedding affects 0 rows but is still a fence match
+        and must report ``True``. The ``UPDATE`` carries the same fence
+        predicate.
+        """
+        conn = _postgres_tx(tx).conn
+        locked = await conn.fetchrow(
+            "SELECT id FROM memories WHERE id = $1 AND content_hash = $2 AND deleted_at IS NULL FOR UPDATE",
+            memory_id,
+            expected_revision,
+        )
+        if locked is None:
+            return False
+        await conn.execute(
+            "UPDATE memories SET embedding = NULL WHERE id = $1 AND content_hash = $2 AND deleted_at IS NULL",
+            memory_id,
+            expected_revision,
+        )
+        return True
+
     async def fetch_memory_by_id(self, tx: Transaction, memory_id: str) -> Row | None:
         conn = _postgres_tx(tx).conn
         return await conn.fetchrow(
@@ -1330,9 +1578,14 @@ class PostgresMemoryRepository(MemoryRepository):
             # that compare a stored row against an inbound payload (the MPF
             # importer) need it, and without it they fall back to a second,
             # driver-specific query.
+            # group_id joins the projection on every engine (mysql/oracle/db2
+            # already carried it): the PINAKES compiler assembles a source's
+            # permission document from the real permission columns, and a
+            # projection that omits group_id would leave that document
+            # undeterminable on this engine.
             "SELECT content, category, subcategory, "
             "metadata, quality_rating, verbatim_content, owner_id, "
-            "namespace, permission_mode, "
+            "namespace, permission_mode, group_id, "
             "source_model, source_provider, "
             "source_session, source_agent, "
             "created, updated "
@@ -1506,6 +1759,53 @@ class PostgresMemoryRepository(MemoryRepository):
             f"SELECT {_MEMORY_COLS} FROM memories WHERE id=$1 AND deleted_at IS NULL{archived_clause} AND {vis_clause}"
         )
         return await conn.fetchrow(sql, memory_id, *vis_params)
+
+    async def get_memory_by_audit_key(
+        self,
+        tx: Transaction,
+        audit_key: bytes,
+        *,
+        visibility: VisibilityFilter,
+        include_archived: bool = False,
+    ) -> Row | None:
+        """Bounded audit-key lookup.
+
+        The predicate is the first ``AUDIT_KEY_WIDTH`` bytes of
+        ``sha256(convert_to(id::text, 'UTF8'))`` compared with the bound key
+        (``$1::bytea``); PostgreSQL's built-in ``sha256(bytea)`` returns 32
+        bytes and ``substring`` slices the leading 16. The same visibility
+        predicate ``get_memory`` applies narrows the candidate set, each
+        candidate id is re-hashed in Python, and only a confirmed match is
+        read back through ``get_memory``.
+        """
+        key = audit_key_bytes(audit_key)
+        if not key:
+            return None
+        conn = _postgres_tx(tx).conn
+        where_parts = [
+            "deleted_at IS NULL",
+            f"substring(sha256(convert_to(id::text, 'UTF8')), 1, {AUDIT_KEY_WIDTH}) = $1::bytea",
+        ]
+        params: list[Any] = [key]
+        if not include_archived:
+            where_parts.append("archived_at IS NULL")
+        vis_clause, vis_params, _ = _render_postgres_visibility(
+            visibility,
+            start_idx=len(params) + 1,
+        )
+        if vis_clause:
+            where_parts.append(vis_clause)
+            params.extend(vis_params)
+        sql = f"SELECT id FROM memories WHERE {' AND '.join(where_parts)}"
+        rows = await conn.fetch(sql, *params)
+        for row in rows:
+            memory_id = row["id"]
+            if memory_id_audit_key(memory_id) != key:
+                continue
+            found = await self.get_memory(tx, str(memory_id), visibility=visibility, include_archived=include_archived)
+            if found is not None:
+                return found
+        return None
 
     async def update_memory(
         self,
@@ -2265,6 +2565,57 @@ class PostgresKGRepository(KGRepository):
             "FROM kg_triples WHERE id = $1 AND deleted_at IS NULL",
             triple_id,
         )
+
+    async def fetch_kg_triples_for_page(
+        self,
+        tx: Transaction,
+        *,
+        subject: str | None,
+        obj: str | None,
+        predicates: Sequence[str],
+        namespace: str | None,
+        owner_id: str | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[Row], int]:
+        conn = _postgres_tx(tx).conn
+        conditions = ["deleted_at IS NULL"]
+        params: list[Any] = []
+        idx = 1
+        if subject is not None:
+            conditions.append(f"subject = ${idx}")
+            params.append(subject)
+            idx += 1
+        if obj is not None:
+            conditions.append(f"object = ${idx}")
+            params.append(obj)
+            idx += 1
+        if predicates:
+            placeholders = ", ".join(f"${idx + i}" for i in range(len(predicates)))
+            conditions.append(f"predicate IN ({placeholders})")
+            params.extend(predicates)
+            idx += len(predicates)
+        if namespace is not None:
+            conditions.append(f"namespace = ${idx}")
+            params.append(namespace)
+            idx += 1
+        if owner_id is not None:
+            conditions.append(f"owner_id = ${idx}")
+            params.append(owner_id)
+            idx += 1
+        where = " AND ".join(conditions)
+        total = await conn.fetchval(f"SELECT COUNT(*) FROM kg_triples WHERE {where}", *params)
+        rows = await conn.fetch(
+            f"SELECT id, subject, predicate, object, subject_type, object_type, "
+            f"valid_from, valid_until, memory_id, confidence, created, owner_id, namespace "
+            f"FROM kg_triples WHERE {where} "
+            f"ORDER BY valid_from ASC, created ASC, id ASC "
+            f"LIMIT ${idx} OFFSET ${idx + 1}",
+            *params,
+            limit,
+            offset,
+        )
+        return rows, int(total or 0)
 
 
 class PostgresVersionRepository(VersionRepository):
@@ -3430,6 +3781,66 @@ class PostgresWebhookRepository(WebhookRepository):
         )
         return [_row_to_subscription(row) for row in rows]
 
+    async def list_subscriptions_page(
+        self,
+        tx: Transaction,
+        *,
+        owner_id: str | None,
+        namespace: str | None,
+        include_revoked: bool,
+        limit: int,
+        after: WebhookSubscriptionCursor | None = None,
+    ) -> list[WebhookSubscriptionRecord]:
+        """Bounded keyset page of newest subscriptions.
+
+        ``created`` is a ``TIMESTAMPTZ`` column here, so the keyset
+        compares instants directly. The listing order is ``created DESC,
+        id ASC``; "strictly after the cursor" therefore means an older
+        ``created``, or the same ``created`` with a greater ``id``.
+
+        The cursor's ``created`` is bound as an aware UTC instant. A
+        naive value is read as UTC rather than as a local wall clock, so
+        the comparison stays in one domain.
+        """
+        if (owner_id is None) != (namespace is None):
+            raise ValueError(
+                "list_subscriptions_page requires both owner_id and namespace to be set, "
+                "or both to be None for a root/operator view"
+            )
+        conn = _postgres_tx(tx).conn
+        conditions: list[str] = []
+        args: list[Any] = []
+        if not include_revoked:
+            conditions.append("NOT revoked")
+        if owner_id is not None:
+            args.append(owner_id)
+            conditions.append(f"owner_id = ${len(args)}")
+            assert namespace is not None  # guarded above
+            args.append(namespace)
+            conditions.append(f"namespace = ${len(args)}")
+        if after is not None:
+            cursor_ts = _postgres_webhook_cursor_instant(after.created)
+            args.append(cursor_ts)
+            older = f"created < ${len(args)}"
+            args.append(cursor_ts)
+            args.append(after.id)
+            conditions.append(f"({older} OR (created = ${len(args) - 1} AND id > ${len(args)}))")
+        where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        args.append(int(limit))
+        limit_clause = f"LIMIT ${len(args)}"
+        rows = await conn.fetch(
+            f"""
+            SELECT id, url, events, description, owner_id, namespace,
+                   created, revoked, revoked_at
+            FROM webhook_subscriptions
+            {where}
+            ORDER BY created DESC, id ASC
+            {limit_clause}
+            """,
+            *args,
+        )
+        return [_row_to_subscription(row) for row in rows]
+
     async def get_subscription(
         self,
         tx: Transaction,
@@ -3549,6 +3960,10 @@ class PostgresWebhookRepository(WebhookRepository):
         writer_revision: int,
     ) -> WebhookDeliveryClaim | None:
         """Mirror of ``webhook_lease._claim_delivery`` (lease.py:18-101)."""
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        if max_attempts <= 0:
+            raise ValueError("max_attempts must be positive")
         conn = _postgres_tx(tx).conn
         claimed = await conn.fetchrow(
             """
@@ -3615,6 +4030,12 @@ class PostgresWebhookRepository(WebhookRepository):
         ordered by oldest scheduled_at first and updates the chosen rows in
         the same statement.
         """
+        if limit <= 0:
+            return []
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        if max_attempts <= 0:
+            raise ValueError("max_attempts must be positive")
         conn = _postgres_tx(tx).conn
         rows = await conn.fetch(
             """
@@ -4392,6 +4813,27 @@ def _ensure_aware_utc(value: datetime | None) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _postgres_webhook_cursor_instant(value: datetime | str) -> datetime:
+    """Normalize a webhook listing cursor position to a UTC instant.
+
+    The cursor position arrives either as the ``datetime`` the row
+    mapper returned or as the raw column text. Both must compare against
+    the ``TIMESTAMPTZ`` column on the same instant, so the value is
+    normalized to an aware UTC datetime: a naive value is read as UTC
+    (the domain this column stores), never as a local wall clock.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = str(value).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _delivery_chain_lock_key(delivery: Any) -> int:
     """Stable signed-int64 advisory-lock key for one webhook retry chain.
 
@@ -4413,6 +4855,16 @@ def _delivery_chain_lock_key(delivery: Any) -> int:
 async def _lock_delivery_chain(conn: asyncpg.Connection, delivery: Any) -> None:
     """Postgres-only transaction-scoped advisory lock per chain."""
     await conn.execute("SELECT pg_advisory_xact_lock($1)", _delivery_chain_lock_key(delivery))
+
+
+def _agent_identity_fence_lock_key(key: str) -> int:
+    """Stable signed-int64 advisory-lock key for one agent-identity fence key.
+
+    SHA-256 of the key text, first eight bytes interpreted directly as a
+    big-endian signed int64 — the exact range ``pg_advisory_xact_lock`` accepts.
+    """
+    digest = hashlib.sha256(f"agent-identity-fence:{key}".encode("utf-8")).digest()[:8]
+    return int.from_bytes(digest, "big", signed=True)
 
 
 class PostgresConsultationAuditRepository(ConsultationAuditRepository):
@@ -5038,7 +5490,17 @@ class PostgresModelRegistryRepository(ModelRegistryRepository):
         )
 
     async def curated_routing_get(self, tx: Transaction) -> CuratedRouting | None:
-        row = await _postgres_tx(tx).conn.fetchrow(
+        # The newest curated version. A replacement is one INSERT of one row,
+        # so a read-committed reader sees either the previous version or the
+        # new one, never a partial layer. The read still takes SHARE so it
+        # blocks while a replacement holds its EXCLUSIVE allocation lock and
+        # then observes the committed layer — SHARE conflicts with EXCLUSIVE
+        # but not with other readers. No upgrade deadlock: the refresh path
+        # only ever reads (base ABC contract), and the writer takes EXCLUSIVE
+        # directly without a prior SHARE.
+        conn = _postgres_tx(tx).conn
+        await conn.execute("LOCK TABLE curated_routing IN SHARE MODE")
+        row = await conn.fetchrow(
             "SELECT version, rules, note, created_at FROM curated_routing ORDER BY version DESC LIMIT 1"
         )
         if row is None:
@@ -5057,6 +5519,23 @@ class PostgresModelRegistryRepository(ModelRegistryRepository):
             note=row["note"],
         )
 
+    @staticmethod
+    def _curated_routing_payload(rules: Sequence[Mapping[str, Any]]) -> str:
+        """Canonical JSON text for one curated layer version.
+
+        ``rules`` is returned as a JSON **array** — not the ``dict`` that
+        ``json.dumps({...})`` would produce for a mapping — so the column always
+        holds ``[{"task_type": ...}, ...]`` and the reader replays it as a
+        tuple of rules. Numeric fields keep their JSON number type, so the
+        version round-trips exactly as it was curated.
+        """
+        payload: list[dict[str, Any]] = []
+        for rule in rules:
+            if not isinstance(rule, Mapping):
+                raise ValueError(f"curated routing rules must be mappings; got {type(rule).__name__}")
+            payload.append(dict(rule))
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
     async def curated_routing_replace(
         self,
         tx: Transaction,
@@ -5065,10 +5544,12 @@ class PostgresModelRegistryRepository(ModelRegistryRepository):
         note: str | None = None,
     ) -> CuratedRouting:
         conn = _postgres_tx(tx).conn
-        payload = json.dumps([dict(rule) for rule in rules], sort_keys=True, separators=(",", ":"))
-        # Serialize writers through commit so each read-committed INSERT
-        # sees the version allocated by the previous writer.
-        await conn.execute("LOCK TABLE curated_routing IN SHARE ROW EXCLUSIVE MODE")
+        # ``rules`` arrives as JSON text and is adapted to ``jsonb`` by
+        # Postgres itself; asyncpg cannot encode that argument as JSON.
+        payload = self._curated_routing_payload(rules)
+        # Serialize version allocation through commit so each read-committed
+        # INSERT sees the version the previous writer committed.
+        await conn.execute("LOCK TABLE curated_routing IN EXCLUSIVE MODE")
         row = await conn.fetchrow(
             "INSERT INTO curated_routing (version, rules, note, created_at) "
             "SELECT COALESCE(MAX(version), 0) + 1, $1::jsonb, $2, NOW() "
@@ -5415,6 +5896,25 @@ class PostgresOAuthRepository(MCPOAuthRepositoryMixin, OAuthRepository):
             key_hash,
         )
 
+    async def lookup_principal(self, tx: Transaction, user_id: str) -> Row | None:
+        """The principal row a signed agent request acts for (V8-O08 J6).
+
+        Same shape as :meth:`lookup_api_key`'s row minus the key fields. A
+        missing user is ``None``.
+        """
+        return await _postgres_tx(tx).conn.fetchrow(
+            "SELECT u.id AS user_id, u.role, u.namespace, "
+            "       ug.group_ids "
+            "FROM users u "
+            "LEFT JOIN LATERAL ("
+            "    SELECT array_agg(group_id) AS group_ids "
+            "    FROM user_groups "
+            "    WHERE user_id = u.id"
+            ") ug ON TRUE "
+            "WHERE u.id = $1",
+            user_id,
+        )
+
     async def touch_api_key(self, tx: Transaction, key_id: Any) -> None:
         await _postgres_tx(tx).conn.execute("UPDATE api_keys SET last_used=NOW() WHERE id=$1", key_id)
 
@@ -5711,17 +6211,47 @@ class PostgresSessionsRepository(SessionsRepository):
         session_id: str,
         message_id: Any,
         memory_ids: Sequence[str],
+        user_id: str | None = None,
+        namespace: str | None = None,
     ) -> None:
+        if not memory_ids:
+            return
+        # conn is the transaction's own connection (_postgres_tx resolves
+        # tx.conn), so every statement participates in tx. The batch is
+        # all-or-nothing: a SessionNotFound raised below propagates out of the
+        # caller's transactional() block, which rolls back the whole batch.
         conn = _postgres_tx(tx).conn
+        saw_empty = False
         for i, memory_id in enumerate(memory_ids):
-            await conn.execute(
+            args = [session_id, message_id, memory_id, 0.9 - (i * 0.1), session_id]
+            # The fence interpolates only positional placeholders ($N); every
+            # caller value is passed separately as a bound parameter, never
+            # interpolated into the SQL text.
+            fence = "id=$5 AND deleted_at IS NULL"
+            if user_id is not None:
+                args.append(user_id)
+                fence += f" AND user_id=${len(args)}"
+            if namespace is not None:
+                args.append(namespace)
+                fence += f" AND namespace=${len(args)}"
+            # Atomic fenced write: the INSERT reads the live (scoped) session
+            # row in the same statement, so a concurrent delete cannot orphan a
+            # row. RETURNING reports the rows actually written — a robust count
+            # that does not depend on parsing the driver's command tag.
+            rows = await conn.fetch(
                 "INSERT INTO session_memory_injections "
-                "(session_id, message_id, memory_id, relevance_score) VALUES ($1, $2, $3, $4)",
-                session_id,
-                message_id,
-                memory_id,
-                0.9 - (i * 0.1),
+                f"(session_id, message_id, memory_id, relevance_score) SELECT $1, $2, $3, $4 FROM sessions WHERE {fence} "
+                "RETURNING session_id",
+                *args,
             )
+            if not rows:
+                saw_empty = True
+        # One check for the whole batch — no per-row SELECT. A fenced insert
+        # returns no rows iff the live scoped session is absent, so any empty
+        # result is a definitive global/scoped miss, independent of how many
+        # rows a successful insert reports.
+        if saw_empty:
+            raise SessionNotFound(f"session {session_id!r} is not a live session for this owner/namespace")
 
     async def update_metrics(
         self,
@@ -5732,14 +6262,21 @@ class PostgresSessionsRepository(SessionsRepository):
         namespace: str,
         tokens_used: int,
     ) -> None:
-        await _postgres_tx(tx).conn.execute(
+        conn = _postgres_tx(tx).conn
+        # RETURNING reports the updated row directly; an empty result is a
+        # scoped miss (concurrent delete or out-of-scope caller), surfaced
+        # explicitly rather than relying on command-tag parsing.
+        rows = await conn.fetch(
             "UPDATE sessions SET message_count=message_count+2, total_tokens=total_tokens+$2, "
-            "last_activity=NOW() WHERE id=$1 AND user_id=$3 AND namespace=$4 AND deleted_at IS NULL",
+            "last_activity=NOW() WHERE id=$1 AND user_id=$3 AND namespace=$4 AND deleted_at IS NULL "
+            "RETURNING id",
             session_id,
             tokens_used,
             user_id,
             namespace,
         )
+        if not rows:
+            raise SessionNotFound(f"session {session_id!r} is not a live session for this owner/namespace")
 
     async def fetch_history(self, tx: Transaction, session_id: str, limit: int, offset: int) -> tuple[list[Row], int]:
         conn = _postgres_tx(tx).conn
@@ -6030,6 +6567,26 @@ class PostgresConsultationsRepository(ConsultationsRepository):
 
 
 class PostgresFederationRepository(FederationRepository):
+    def __init__(self, backend: Any | None = None) -> None:
+        # The backend handle lets ``compact_journal_all`` open one bounded
+        # transaction per batch. Repository methods that take a ``tx`` never
+        # touch it, so a repository built without one (test doubles, direct
+        # construction) still serves every per-transaction call.
+        self._backend = backend
+
+    def transactional(self, *, isolation: Any | None = None, readonly: bool = False) -> Any:
+        """Open a transaction on the backend this repository belongs to.
+
+        ``compact_journal_all`` is the one operation that spans transactions:
+        it commits each bounded batch before asking for the next. Every
+        per-transaction method takes the caller's ``tx`` and never reaches
+        for this, so a repository constructed without a backend still serves
+        them; only the draining form needs it.
+        """
+        if self._backend is None:
+            raise RuntimeError("this federation repository has no backend to open transactions on")
+        return self._backend.transactional(isolation=isolation, readonly=readonly)
+
     _ALLOWED_PEER_COLS = {
         "name",
         "base_url",
@@ -6039,7 +6596,25 @@ class PostgresFederationRepository(FederationRepository):
         "enabled",
         "sync_interval_secs",
         "compat_mode",
+        "power_managed",
     }
+
+    @staticmethod
+    def _peer_row(row: Row | None) -> Row | None:
+        """Normalise one ``federation_peers`` row for every caller.
+
+        asyncpg hands back real Python types, so ``enabled`` and
+        ``power_managed`` are already bools; the coercion is here so a row
+        from a repository whose SELECT omits the column (or a double) reads as
+        ``False`` rather than raising on the consumer side. Same shape as the
+        SQLite and MySQL-family repositories.
+        """
+        if row is None:
+            return None
+        out = dict(row)
+        out["enabled"] = bool(out.get("enabled"))
+        out["power_managed"] = _peer_flag(out.get("power_managed"))
+        return out
 
     async def fetch_memory_page(
         self,
@@ -6091,13 +6666,14 @@ class PostgresFederationRepository(FederationRepository):
         enabled: bool,
         sync_interval_secs: int,
         compat_mode: str,
+        power_managed: bool = False,
     ) -> Row:
         return await _postgres_tx(tx).conn.fetchrow(
             """
             INSERT INTO federation_peers
               (name, base_url, auth_token, namespace_filter, category_filter,
-               enabled, sync_interval_secs, compat_mode)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+               enabled, sync_interval_secs, compat_mode, power_managed)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             RETURNING *
             """,
             name,
@@ -6108,15 +6684,19 @@ class PostgresFederationRepository(FederationRepository):
             enabled,
             sync_interval_secs,
             compat_mode,
+            bool(power_managed),
         )
 
     async def list_peers(self, tx: Transaction) -> list[Row]:
-        return list(await _postgres_tx(tx).conn.fetch("SELECT * FROM federation_peers ORDER BY name"))
+        rows = await _postgres_tx(tx).conn.fetch("SELECT * FROM federation_peers ORDER BY name")
+        return [self._peer_row(row) for row in rows]  # type: ignore[list-item]
 
     async def get_peer(self, tx: Transaction, peer_id: str) -> Row | None:
-        return await _postgres_tx(tx).conn.fetchrow(
-            "SELECT * FROM federation_peers WHERE id = $1::uuid",
-            peer_id,
+        return self._peer_row(
+            await _postgres_tx(tx).conn.fetchrow(
+                "SELECT * FROM federation_peers WHERE id = $1::uuid",
+                peer_id,
+            )
         )
 
     async def update_peer(self, tx: Transaction, peer_id: str, updates: dict[str, Any]) -> Row | None:
@@ -6157,8 +6737,71 @@ class PostgresFederationRepository(FederationRepository):
             enabled,
         )
 
+    async def lock_peer_for_sync(self, tx: Transaction, peer_id: str) -> bool:
+        """Fence a sync against a concurrent deletion of the same peer.
+
+        ``FOR UPDATE`` takes the peer's row lock for the rest of the
+        transaction, so a deletion either committed before this call (the
+        peer is gone) or waits for this transaction and then purges what
+        it wrote.
+        """
+        row = await _postgres_tx(tx).conn.fetchrow(
+            "SELECT id FROM federation_peers WHERE id = $1::uuid FOR UPDATE",
+            peer_id,
+        )
+        return row is not None
+
+    async def purge_peer_state(
+        self,
+        tx: Transaction,
+        *,
+        peer_id: str,
+        peer_name: str,
+    ) -> dict[str, int]:
+        """Remove every durable sync-state row scoped to one peer.
+
+        See :meth:`mnemos.persistence.base.FederationRepository.purge_peer_state`
+        for the retention policy: no peer-scoped row is retained.
+
+        PostgreSQL records consolidation in-place on the row
+        (``memories.consolidated_into``), so it has no
+        ``federation_consolidation_tombstones`` table and nothing to delete
+        there. The key is still reported -- ``0`` -- so every backend returns
+        the same set of state kinds and the engines stay parity-equivalent.
+        """
+        conn = _postgres_tx(tx).conn
+        removed: dict[str, int] = {}
+        removed["sync_log"] = _pg_result_count(
+            await conn.execute(
+                "DELETE FROM federation_sync_log WHERE peer_id = $1::uuid",
+                peer_id,
+            )
+        )
+        removed["peer_cursors"] = _pg_result_count(
+            await conn.execute(
+                "DELETE FROM federation_peer_cursors WHERE peer_id = $1",
+                peer_id,
+            )
+        )
+        removed["receive_state"] = _pg_result_count(
+            await conn.execute(
+                "DELETE FROM federation_receive_state WHERE peer_name = $1",
+                peer_name,
+            )
+        )
+        removed["consolidation_tombstones"] = 0
+        return removed
+
     async def delete_peer(self, tx: Transaction, peer_id: str) -> bool:
-        result = await _postgres_tx(tx).conn.execute(
+        conn = _postgres_tx(tx).conn
+        peer = await conn.fetchrow(
+            "SELECT id, name FROM federation_peers WHERE id = $1::uuid FOR UPDATE",
+            peer_id,
+        )
+        if peer is None:
+            return False
+        await self.purge_peer_state(tx, peer_id=peer_id, peer_name=peer["name"])
+        result = await conn.execute(
             "DELETE FROM federation_peers WHERE id = $1::uuid",
             peer_id,
         )
@@ -6379,10 +7022,17 @@ class PostgresFederationRepository(FederationRepository):
 
         return await get_feed_memory(self, tx, memory_id, namespaces=namespaces, categories=categories)
 
-    async def compact_journal(self, tx, *, older_than_days: int = 30) -> int:
+    async def compact_journal(self, tx, *, older_than_days: int = 30, batch: int | None = None) -> int:
         from mnemos.persistence.federation_journal import compact
 
-        return await compact(tx, older_than_days=older_than_days)
+        return await compact(tx, older_than_days=older_than_days, batch=batch)
+
+    async def compact_journal_all(
+        self, *, older_than_days: int = 30, batch: int | None = None, max_batches: int | None = None
+    ) -> int:
+        from mnemos.persistence.federation_journal import compact_all
+
+        return await compact_all(self, older_than_days=older_than_days, batch=batch, max_batches=max_batches)
 
     async def _legacy_get_feed_memory(
         self,
@@ -6416,15 +7066,19 @@ class PostgresFederationRepository(FederationRepository):
     async def get_sync_peer(self, tx: Transaction, peer_id: str) -> Row | None:
         # v6.1 F-1: copy_embeddings (migration 0028) — COALESCE so rows
         # from pre-migration DB return 0 instead of NULL.
-        return await _postgres_tx(tx).conn.fetchrow(
-            """
-            SELECT id::text, name, base_url, auth_token, namespace_filter,
-                   category_filter, enabled, last_sync_cursor,
-                   compat_mode,
-                   COALESCE(copy_embeddings, 0) AS copy_embeddings
-            FROM federation_peers WHERE id = $1::uuid
-            """,
-            peer_id,
+        return self._peer_row(
+            await _postgres_tx(tx).conn.fetchrow(
+                """
+                SELECT id::text, name, base_url, auth_token, namespace_filter,
+                       category_filter, enabled, last_sync_cursor,
+                       compat_mode,
+                       COALESCE(copy_embeddings, 0) AS copy_embeddings,
+                       COALESCE(power_managed, FALSE) AS power_managed,
+                       last_sync_at, last_unreachable_at, last_unreachable_reason
+                FROM federation_peers WHERE id = $1::uuid
+                """,
+                peer_id,
+            )
         )
 
     async def update_peer_schema_check(
@@ -6483,6 +7137,34 @@ class PostgresFederationRepository(FederationRepository):
             peer_id,
             int(value),
         )
+
+    # ── Sleeping-peer state (docs/federation-sleeping-peers.md) ───────────
+
+    async def record_unreachable_peer(self, tx: Transaction, peer_id: str, *, reason: str) -> None:
+        """Record a pass that never reached the peer. See the ABC docstring."""
+        await _postgres_tx(tx).conn.execute(
+            """
+            UPDATE federation_peers
+               SET last_unreachable_at = NOW(),
+                   last_unreachable_reason = $2
+             WHERE id = $1::uuid
+            """,
+            peer_id,
+            reason,
+        )
+
+    async def list_peer_reachability(self, tx: Transaction) -> list[Row]:
+        rows = await _postgres_tx(tx).conn.fetch(
+            """
+            SELECT id::text, name, sync_interval_secs, last_sync_at,
+                   last_unreachable_at, last_unreachable_reason,
+                   COALESCE(power_managed, FALSE) AS power_managed
+              FROM federation_peers
+             WHERE enabled
+             ORDER BY name
+            """
+        )
+        return [{**dict(row), "power_managed": _peer_flag(row["power_managed"])} for row in rows]
 
     async def list_federated_memory_hashes(
         self,
@@ -6650,6 +7332,8 @@ class PostgresFederationRepository(FederationRepository):
                 last_sync_cursor = $2,
                 last_error = NULL,
                 last_error_at = NULL,
+                last_unreachable_at = NULL,
+                last_unreachable_reason = NULL,
                 total_pulled = total_pulled + $3
             WHERE id = $1::uuid
             """,
@@ -7280,6 +7964,143 @@ class PostgresFederationRepository(FederationRepository):
         return await redispatch_memory_ids(tx, memory_ids)
 
 
+@asynccontextmanager
+async def _barrier_savepoint(conn: Any) -> AsyncIterator[Any]:
+    """Savepoint around replica-barrier probe SQL.
+
+    Barrier probes can raise server-side errors (``pg_current_wal_lsn()``
+    on a standby, a rejected ``WAIT FOR LSN``), and any error inside an
+    open PostgreSQL transaction aborts the caller's whole transaction.
+    The savepoint rolls back only the probe, leaving ``tx`` usable.
+    Connections without ``transaction()`` (test stubs) get a no-op scope.
+    """
+    begin = getattr(conn, "transaction", None)
+    if begin is None:
+        yield conn
+        return
+    async with begin():
+        yield conn
+
+
+class PostgresReplicaConsistencyRepository(ReplicaConsistencyRepository):
+    """Read-your-writes barrier for Postgres hot-standby replicas.
+
+    Off unless requested: ``wait_for_commit(None)`` returns True at once.
+    On PostgreSQL 19+ the barrier is one ``WAIT FOR LSN`` statement built
+    by ``epimone.pgversion.wait_for_lsn_sql`` (bounded timeout, NO_THROW).
+    NO_THROW never raises on timeout or on a primary (``not in recovery``):
+    it returns normally with a status, so the barrier confirms the replay
+    position with ``pg_wal_lsn_diff`` afterwards and only answers True when
+    the LSN is actually replayed. Before 19 the same LSN is covered by a
+    bounded poll of ``pg_last_wal_replay_lsn()`` compared against the target
+    with ``pg_wal_lsn_diff``. A primary (``pg_is_in_recovery()`` false) is
+    already at or beyond its own current WAL position and reads True at once,
+    with or without a bound; a standby with no readable replay position waits
+    until its bound expires. Every probe runs inside a savepoint so a
+    server-side error cannot abort the caller's transaction.
+    """
+
+    _POLL_INTERVAL_S = 0.05
+
+    _LSN_RE = re.compile(r"^[0-9A-Fa-f]+/[0-9A-Fa-f]+$")
+
+    async def commit_lsn(self, tx: Transaction) -> str | None:
+        conn = _postgres_tx(tx).conn
+        try:
+            async with _barrier_savepoint(conn):
+                return await conn.fetchval("SELECT pg_current_wal_lsn()::text")
+        except Exception:
+            return None
+
+    async def wait_for_commit(
+        self,
+        tx: Transaction,
+        lsn: str | None,
+        *,
+        timeout_ms: int | None = None,
+    ) -> bool:
+        if not lsn:
+            return True
+        if not self._LSN_RE.match(lsn):
+            raise ReplicaConsistencyError(f"invalid Postgres LSN: {lsn!r}")
+        if timeout_ms is not None and int(timeout_ms) < 0:
+            raise ReplicaConsistencyError(f"timeout_ms must be non-negative: {timeout_ms!r}")
+        conn = _postgres_tx(tx).conn
+        version: int | None = None
+        try:
+            async with _barrier_savepoint(conn):
+                version = int(await conn.fetchval("SHOW server_version_num"))
+        except Exception:
+            version = None
+        statement = None
+        if version is not None:
+            try:
+                statement = wait_for_lsn_sql(lsn, version, timeout_ms=timeout_ms)
+            except ValueError:
+                statement = None
+        if statement is not None:
+            try:
+                async with _barrier_savepoint(conn):
+                    await conn.execute(statement)
+            except Exception:
+                return False
+            # NO_THROW returns normally on timeout/primary ("not in
+            # recovery"), discarding its status would read as replayed.
+            # Confirm the replay position before answering True.
+            return await self._poll_replay_lsn(conn, lsn, timeout_ms=0)
+        return await self._poll_replay_lsn(conn, lsn, timeout_ms)
+
+    async def _replay_diff(self, conn: Any, lsn: str) -> int | None:
+        """Signed ``target - replayed`` via ``pg_wal_lsn_diff``.
+
+        Returns ``0`` when the connection is a primary (``pg_is_in_recovery()``
+        is false), because the primary's current WAL position already includes
+        the requested LSN. Otherwise, return the signed target-minus-replay LSN
+        when available, or ``None`` while a standby has not reached a readable
+        replay position or the value cannot be parsed.
+        """
+        try:
+            async with _barrier_savepoint(conn):
+                in_recovery = await conn.fetchval("SELECT pg_is_in_recovery()")
+        except Exception:
+            return None
+        if in_recovery is False:
+            return 0
+        try:
+            async with _barrier_savepoint(conn):
+                diff = await conn.fetchval("SELECT pg_wal_lsn_diff($1, pg_last_wal_replay_lsn())", lsn)
+        except Exception:
+            return None
+        if diff is None:
+            return None
+        try:
+            return int(diff)
+        except (TypeError, ValueError):
+            return None
+
+    async def _poll_replay_lsn(self, conn: Any, lsn: str, timeout_ms: int | None = None) -> bool:
+        """Poll ``pg_last_wal_replay_lsn`` for servers before 19.
+
+        ``timeout_ms=None`` waits without a bound; a numeric timeout bounds
+        the poll and reads as False on expiry (NO_THROW). A primary reads as
+        satisfied at once whether the wait is bounded or unbounded.
+        """
+        # A single confirm read (``timeout_ms=0``): no wait loop.
+        if timeout_ms is not None and int(timeout_ms) <= 0:
+            diff = await self._replay_diff(conn, lsn)
+            return diff is not None and diff <= 0
+        deadline: float | None = None
+        if timeout_ms is not None:
+            deadline = time.monotonic() + max(0, int(timeout_ms)) / 1000.0
+        while True:
+            diff = await self._replay_diff(conn, lsn)
+            if diff is not None and diff <= 0:
+                return True
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(self._POLL_INTERVAL_S)
+
+
 class PostgresStateRepository(StateRepository):
     """state.value is now TEXT on PG (migrations_v4_2_state_value_text.sql).
 
@@ -7415,7 +8236,7 @@ class PostgresAuditChainRepository(AuditChainRepository):
             """
             SELECT entry_id, memory_id, prev_entry_id, prev_entry_hash,
                    op, payload_hash, writer_id, writer_pubkey,
-                   signature, signed_at, global_root, global_seq
+                   signature, signed_at, global_root, global_seq, actor
             FROM memory_audit_chain
             WHERE memory_id = $1
             ORDER BY signed_at DESC
@@ -7439,6 +8260,7 @@ class PostgresAuditChainRepository(AuditChainRepository):
         writer_pubkey: bytes,
         signature: bytes,
         signed_at: Any,
+        actor: str = "",
     ) -> None:
         if isinstance(signed_at, str):
             signed_at = datetime.fromisoformat(signed_at.replace("Z", "+00:00"))
@@ -7447,9 +8269,9 @@ class PostgresAuditChainRepository(AuditChainRepository):
             INSERT INTO memory_audit_chain (
                 entry_id, memory_id, prev_entry_id, prev_entry_hash,
                 op, payload_hash, writer_id, writer_pubkey,
-                signature, signed_at
+                signature, signed_at, actor
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
             """,
             entry_id,
             memory_id,
@@ -7461,6 +8283,7 @@ class PostgresAuditChainRepository(AuditChainRepository):
             writer_pubkey,
             signature,
             signed_at,
+            actor,
         )
 
     async def claim_unsealed_window(
@@ -7548,6 +8371,21 @@ class PostgresAuditChainRepository(AuditChainRepository):
             sealed_at,
         )
 
+    async def get_audit_root(
+        self,
+        tx: Transaction,
+        global_root: bytes,
+    ) -> Row | None:
+        row = await _postgres_tx(tx).conn.fetchrow(
+            """
+            SELECT global_root, entry_count, root_signature, signer_pubkey, sealed_at
+            FROM memory_audit_roots
+            WHERE global_root = $1
+            """,
+            global_root,
+        )
+        return dict(row) if row is not None else None
+
     async def list_window_entries(
         self,
         tx: Transaction,
@@ -7574,7 +8412,7 @@ class PostgresAuditChainRepository(AuditChainRepository):
             """
             SELECT entry_id, memory_id, prev_entry_id, prev_entry_hash,
                    op, payload_hash, writer_id, writer_pubkey,
-                   signature, signed_at, global_root, global_seq
+                   signature, signed_at, global_root, global_seq, actor
             FROM memory_audit_chain
             WHERE entry_id = $1
             """,
@@ -7625,7 +8463,7 @@ class PostgresAuditChainRepository(AuditChainRepository):
             SELECT DISTINCT ON (memory_id)
                    entry_id, memory_id, prev_entry_id, prev_entry_hash,
                    op, payload_hash, writer_id, writer_pubkey,
-                   signature, signed_at, global_root, global_seq
+                   signature, signed_at, global_root, global_seq, actor
             FROM memory_audit_chain
             WHERE memory_id = ANY($1::bytea[])
             ORDER BY memory_id, signed_at DESC
@@ -7675,6 +8513,191 @@ class PostgresMorpheusRepository(MorpheusRepository):
     """
 
     _ORPHAN_TIMEOUT_ERROR = "orphan_timeout_sweep"
+
+    async def rollback_blocked_by_live_lease(self, tx: Transaction, run_id: str) -> bool:
+        """Return whether a live lease row blocks rollback of this run.
+
+        ``clock_timestamp()`` is evaluated after any lock wait, rather than
+        using PostgreSQL's transaction-start timestamp. The row lock keeps a
+        lease from being released or replaced before the rollback transaction
+        finishes.
+        """
+        conn = _postgres_tx(tx).conn
+        row = await conn.fetchrow(
+            "SELECT run_id FROM morpheus_run_leases "
+            "WHERE run_id = $1::uuid AND expires_at > clock_timestamp() FOR UPDATE",
+            run_id,
+        )
+        return row is not None
+
+    # PostgreSQL uses the same lease contract as the other persistence
+    # engines. Row locks serialize claimers, while the lease row fences work
+    # across transactions and process restarts.
+    supports_queue = True
+
+    async def fetch_run(self, tx: Transaction, run_id: str) -> Row | None:
+        return await _postgres_tx(tx).conn.fetchrow(
+            "SELECT id, started_at, finished_at, status, phase, triggered_by, "
+            "window_started_at, window_ended_at, window_hours, cluster_min_size, "
+            "memories_scanned, clusters_found, summaries_created, memories_consolidated, "
+            "clusters_consolidated, triples_extracted, memories_processed_for_extraction, "
+            "error, config, namespace FROM morpheus_runs WHERE id = $1::uuid",
+            run_id,
+        )
+
+    async def list_outstanding_runs(self, tx: Transaction) -> list[Any]:
+        from mnemos.persistence.morpheus_queue import OutstandingRun, parse_durable_queue_flag
+
+        conn = _postgres_tx(tx).conn
+        # Serialize admissions through the same run table that receives the
+        # admitted row. This lock conflicts with another admission lock and
+        # is held through the insert in the caller's transaction.
+        await conn.execute("LOCK TABLE morpheus_runs IN SHARE ROW EXCLUSIVE MODE")
+        rows = await conn.fetch(
+            "SELECT id, config, namespace FROM morpheus_runs WHERE status = 'running' AND phase IS NOT NULL"
+        )
+        return [
+            OutstandingRun(str(row["id"]), row["namespace"], parse_durable_queue_flag(row["config"])) for row in rows
+        ]
+
+    async def begin_queued_run(
+        self,
+        tx: Transaction,
+        *,
+        triggered_by: str,
+        window_hours: int,
+        cluster_min_size: int,
+        config: dict,
+        namespace: str | None,
+    ) -> str:
+        from mnemos.persistence.morpheus_queue import QUEUED_PHASE
+
+        run_id = await self.begin_run(
+            tx,
+            triggered_by=triggered_by,
+            window_hours=window_hours,
+            cluster_min_size=cluster_min_size,
+            config=config,
+            namespace=namespace,
+        )
+        await self.set_phase(tx, run_id, QUEUED_PHASE)
+        return run_id
+
+    async def claim_next_run(
+        self, tx: Transaction, *, owner: str, lease_seconds: float
+    ) -> tuple[str, dict, str] | None:
+        from mnemos.persistence.morpheus_queue import (
+            CLAIMED_PHASE,
+            DURABLE_QUEUE_KEY,
+            QUEUED_PHASE,
+            parsed_run_config,
+        )
+
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        conn = _postgres_tx(tx).conn
+        # The per-run row lock prevents duplicate claims of one run; the
+        # lease-table lock also makes the global one-active-run check atomic
+        # when workers select different candidates concurrently.
+        await conn.execute("LOCK TABLE morpheus_run_leases IN EXCLUSIVE MODE")
+        if await conn.fetchval("SELECT 1 FROM morpheus_run_leases WHERE expires_at > clock_timestamp() LIMIT 1"):
+            return None
+        for _ in range(64):
+            row = await conn.fetchrow(
+                "SELECT id, config FROM morpheus_runs WHERE status = 'running' AND phase = $1 "
+                "ORDER BY started_at, id LIMIT 1 FOR UPDATE SKIP LOCKED",
+                QUEUED_PHASE,
+            )
+            if row is None:
+                return None
+            run_id = str(row["id"])
+            config = parsed_run_config(row["config"])
+            if not config.get(DURABLE_QUEUE_KEY):
+                await conn.execute(
+                    "UPDATE morpheus_runs SET phase = $2 WHERE id = $1::uuid AND phase = $3",
+                    run_id,
+                    CLAIMED_PHASE,
+                    QUEUED_PHASE,
+                )
+                continue
+            token = uuid.uuid4().hex
+            lease = await conn.fetchval(
+                "INSERT INTO morpheus_run_leases (run_id, owner, token, expires_at) "
+                "VALUES ($1::uuid, $2, $3, clock_timestamp() + $4::double precision * INTERVAL '1 second') "
+                "ON CONFLICT (run_id) DO NOTHING RETURNING run_id",
+                run_id,
+                owner,
+                token,
+                lease_seconds,
+            )
+            if lease is None:
+                continue
+            updated = await conn.execute(
+                "UPDATE morpheus_runs SET phase = $2 WHERE id = $1::uuid AND phase = $3",
+                run_id,
+                CLAIMED_PHASE,
+                QUEUED_PHASE,
+            )
+            if _pg_result_count(updated) != 1:
+                await conn.execute(
+                    "DELETE FROM morpheus_run_leases WHERE run_id = $1::uuid AND owner = $2 AND token = $3",
+                    run_id,
+                    owner,
+                    token,
+                )
+                continue
+            return run_id, config, token
+        return None
+
+    async def heartbeat_run(
+        self, tx: Transaction, run_id: str, *, owner: str, token: str, lease_seconds: float
+    ) -> bool:
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        result = await _postgres_tx(tx).conn.execute(
+            "UPDATE morpheus_run_leases SET expires_at = clock_timestamp() + $4::double precision * INTERVAL '1 second' "
+            "WHERE run_id = $1::uuid AND owner = $2 AND token = $3 AND expires_at > clock_timestamp()",
+            run_id,
+            owner,
+            token,
+            lease_seconds,
+        )
+        return _pg_result_count(result) == 1
+
+    async def release_run(self, tx: Transaction, run_id: str, *, owner: str, token: str) -> bool:
+        result = await _postgres_tx(tx).conn.execute(
+            "DELETE FROM morpheus_run_leases WHERE run_id = $1::uuid AND owner = $2 AND token = $3 "
+            "AND expires_at > clock_timestamp()",
+            run_id,
+            owner,
+            token,
+        )
+        return _pg_result_count(result) == 1
+
+    async def verify_execution_lease(self, tx: Transaction, run_id: str, *, owner: str, token: str) -> bool:
+        row = await _postgres_tx(tx).conn.fetchrow(
+            "SELECT owner, token FROM morpheus_run_leases WHERE run_id = $1::uuid "
+            "AND expires_at > clock_timestamp() FOR UPDATE",
+            run_id,
+        )
+        return row is not None and str(row["owner"]) == owner and str(row["token"]) == token
+
+    async def rollback_blocked_by_lease(self, tx: Transaction, run_id: str) -> bool:
+        # PostgreSQL still executes queued jobs while holding the legacy
+        # session advisory slot. Take the matching xact lock first: it refuses
+        # rollback if a worker owns the slot, and prevents a worker entering
+        # after this check until the rollback transaction ends.
+        from mnemos.persistence.morpheus_jobs import _EXECUTION_LOCK
+
+        conn = _postgres_tx(tx).conn
+        acquired = await conn.fetchval("SELECT pg_try_advisory_xact_lock($1)", _EXECUTION_LOCK)
+        if not acquired:
+            return True
+        row = await _postgres_tx(tx).conn.fetchrow(
+            "SELECT 1 FROM morpheus_run_leases WHERE run_id = $1::uuid AND expires_at > clock_timestamp() FOR UPDATE",
+            run_id,
+        )
+        return row is not None
 
     async def begin_run(
         self,
@@ -7824,10 +8847,12 @@ class PostgresMorpheusRepository(MorpheusRepository):
         transaction.
         """
         conn = _postgres_tx(tx).conn
-        from mnemos.persistence.morpheus_jobs import _EXECUTION_LOCK, MorpheusExecutionActive
+        from mnemos.persistence.morpheus_queue import MorpheusExecutionActive
 
-        if not await conn.fetchval("SELECT pg_try_advisory_xact_lock($1)", _EXECUTION_LOCK):
-            raise MorpheusExecutionActive("A MORPHEUS worker is executing; retry rollback after it stops")
+        await conn.execute("LOCK TABLE morpheus_run_leases IN EXCLUSIVE MODE")
+        await conn.fetchrow("SELECT id FROM morpheus_runs WHERE id = $1::uuid FOR UPDATE", run_id)
+        if await self.rollback_blocked_by_lease(tx, run_id):
+            raise MorpheusExecutionActive("A MORPHEUS worker holds a live lease; retry rollback after it stops")
 
         extract_reset = await conn.execute(
             """
@@ -8078,6 +9103,8 @@ class PostgresMorpheusRepository(MorpheusRepository):
         ``jsonb_set`` preserve the exact audit key consumed by
         :meth:`rollback_run`; member lists use native ``ANY(text[])``.
         """
+        from mnemos.persistence.base import MorpheusConsolidationMemory
+
         conn = _postgres_tx(tx).conn
         run_row = await conn.fetchrow(
             "SELECT config, cluster_min_size, namespace FROM morpheus_runs WHERE id = $1::uuid FOR UPDATE",
@@ -8099,6 +9126,7 @@ class PostgresMorpheusRepository(MorpheusRepository):
         namespace = run_row["namespace"]
         memories_consolidated = 0
         clusters_consolidated = 0
+        changed_memories: list[MorpheusConsolidationMemory] = []
         eligibility_clause = _eligibility.eligible_for_morpheus("")
         # F-3: MORPHEUS rewrites permission_mode and metadata -- a local,
         # derived decision -- so it must never touch a replica.
@@ -8111,7 +9139,8 @@ class PostgresMorpheusRepository(MorpheusRepository):
                 await conn.fetch(
                     f"""
                     SELECT id, recall_count, created, permission_mode,
-                           consolidated_into, morpheus_run_id, metadata
+                           consolidated_into, morpheus_run_id, metadata,
+                           content, category, subcategory
                       FROM memories
                      WHERE id = ANY($1::text[])
                        AND {eligibility_clause}
@@ -8155,24 +9184,31 @@ class PostgresMorpheusRepository(MorpheusRepository):
             )
             if len(rows) + cluster_count < min_size:
                 continue
+            changed_ids_in_cluster: list[str] = []
             for row in rows:
                 member_id = str(row["id"])
                 if member_id == canonical_id:
                     continue
+                # SQL text literals with braces cannot sit in this f-string
+                # (``{fence_clause}`` above is the interpolation); bind them
+                # through names so a future edit cannot silently swallow a
+                # placeholder or emit a literal one.
+                empty_jsonb = "'{}'::jsonb"
+                pre_consolidate_path = "'{pre_consolidate_permission_mode}'"
                 result = await conn.execute(
-                    """
+                    f"""
                     UPDATE memories
                        SET consolidated_into = $2,
                            consolidated_at = NOW(),
                            permission_mode = $5,
                            morpheus_run_id = $3::uuid,
                            metadata = CASE
-                               WHEN COALESCE(metadata, '{}'::jsonb)
+                               WHEN COALESCE(metadata, {empty_jsonb})
                                     ? 'pre_consolidate_permission_mode'
-                               THEN COALESCE(metadata, '{}'::jsonb)
+                               THEN COALESCE(metadata, {empty_jsonb})
                                ELSE jsonb_set(
-                                   COALESCE(metadata, '{}'::jsonb),
-                                   '{pre_consolidate_permission_mode}',
+                                   COALESCE(metadata, {empty_jsonb}),
+                                   {pre_consolidate_path},
                                    to_jsonb(permission_mode), true
                                )
                            END
@@ -8188,10 +9224,28 @@ class PostgresMorpheusRepository(MorpheusRepository):
                     namespace,
                     int(consolidated_permission_mode),
                 )
+                if _pg_result_count(result):
+                    changed_ids_in_cluster.append(member_id)
                 cluster_count += _pg_result_count(result)
             if cluster_count:
                 memories_consolidated += cluster_count
                 clusters_consolidated += 1
+                # Fetch post-change data for changed memories in this cluster
+                if changed_ids_in_cluster:
+                    changed_rows = await conn.fetch(
+                        "SELECT id, content, category, subcategory, metadata FROM memories WHERE id = ANY($1::text[])",
+                        changed_ids_in_cluster,
+                    )
+                    for r in changed_rows:
+                        changed_memories.append(
+                            MorpheusConsolidationMemory(
+                                id=str(r["id"]),
+                                content=str(r["content"] or ""),
+                                category=r["category"],
+                                subcategory=r["subcategory"],
+                                metadata=_json_object(r["metadata"]),
+                            )
+                        )
 
         await self.update_counters(
             tx,
@@ -8199,7 +9253,11 @@ class PostgresMorpheusRepository(MorpheusRepository):
             memories_consolidated=memories_consolidated,
             clusters_consolidated=clusters_consolidated,
         )
-        return MorpheusConsolidationResult(memories_consolidated, clusters_consolidated)
+        return MorpheusConsolidationResult(
+            memories_consolidated=memories_consolidated,
+            clusters_consolidated=clusters_consolidated,
+            changed_memories=tuple(changed_memories),
+        )
 
     async def phase_synthesise_load(
         self,
@@ -8478,9 +9536,370 @@ class PostgresNatsDispatchLogRepository(NatsDispatchLogRepository):
         return row is not None
 
 
+class PostgresKronosRepository(KronosRepository):
+    """Bounded recall-series read for KRONOS over PostgreSQL.
+
+    The two-stage shape is the shared ABC contract (see
+    :mod:`mnemos.persistence.kronos_repository`): the read prefers the
+    per-recall event log (``memory_recall_log``), one observation per
+    recall newest first, and falls back to the per-memory counters on
+    ``memories`` only when the event table is absent or holds no row in
+    the window. The result reports which stage served it (``source``).
+
+    Both statements are bounded three ways: namespace, the mandatory
+    half-open window, and ``limit + 1`` rows so a hit cap is detectable.
+    The columns are compared directly against bound parameters of
+    ``timestamptz`` — no function wraps a column, so the range predicate
+    stays index-usable (``idx_memories_last_recalled_at`` on
+    ``memories.last_recalled_at``). Postgres compares timestamps by
+    instant, so the mixed-precision text artefacts the SQLite dialect has
+    to normalise in its ORDER BY cannot occur here: the row-id tie-break
+    alone makes a same-instant tie stable and a capped read keep the
+    newest instants. Non-positive counts are filtered in SQL *before*
+    the cap, so an all-zero tail never pushes a real observation past
+    the limit.
+
+    The counter fallback reads ``COALESCE(last_recalled_at, created)``:
+    a memory with recall bookkeeping but no recall instant is attributed
+    to the day it was created, matching the event-day bucketing the
+    analysis expects. The ``COALESCE`` branch is evaluated through the
+    same scan as the range predicate — the fallback semantics, not an
+    index-blocking function call on the predicate column.
+
+    The event table is operator-provisioned on Postgres (it is not part
+    of the startup schema), so its presence is checked with ``to_regclass``
+    before the primary read; an absent table takes the counter fallback
+    exactly as an empty window does.
+    """
+
+    async def recall_series(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        since: datetime,
+        until: datetime,
+        limit: int = DEFAULT_RECALL_SERIES_LIMIT,
+    ) -> RecallSeries:
+        start, end = require_recall_series_window(since=since, until=until)
+        cap = require_recall_series_limit(limit)
+        conn = _postgres_tx(tx).conn
+        event_rows = await self._read_event_rows(conn, namespace=namespace, start=start, end=end, cap=cap)
+        if event_rows is not None:
+            truncated = len(event_rows) > cap
+            return RecallSeries(
+                namespace=namespace,
+                since=start,
+                until=end,
+                limit=cap,
+                truncated=truncated,
+                rows=observations_from_rows(event_rows[:cap], since=start, until=end),
+                source=source_from_event_rows(event_rows),
+            )
+        rows = await self._read_counter_rows(conn, namespace=namespace, start=start, end=end, cap=cap)
+        truncated = len(rows) > cap
+        return RecallSeries(
+            namespace=namespace,
+            since=start,
+            until=end,
+            limit=cap,
+            truncated=truncated,
+            rows=observations_from_rows(rows[:cap], since=start, until=end),
+            source="counters",
+        )
+
+    async def _read_event_rows(
+        self, conn: Any, *, namespace: str, start: datetime, end: datetime, cap: int
+    ) -> list[Row] | None:
+        """Read the event log, or ``None`` when it is absent or empty there."""
+        if await conn.fetchval("SELECT to_regclass('memory_recall_log')") is None:
+            return None
+        # timestamptz parameters against the raw column: no function wraps
+        # ``recalled_at``, so the range predicate stays SARGable. The exact
+        # window is re-checked in Python by ``observations_from_rows``.
+        rows = await conn.fetch(
+            "SELECT memory_id, recalled_at, 1 AS recall_count "
+            "FROM memory_recall_log "
+            "WHERE namespace = $1 "
+            "AND recalled_at >= $2 "
+            "AND recalled_at < $3 "
+            "ORDER BY recalled_at DESC, id DESC "
+            "LIMIT $4",
+            namespace,
+            start,
+            end,
+            cap + 1,
+        )
+        return list(rows) or None
+
+    async def _read_counter_rows(
+        self, conn: Any, *, namespace: str, start: datetime, end: datetime, cap: int
+    ) -> list[Row]:
+        """The per-memory counter fallback, bounded identically."""
+        return list(
+            await conn.fetch(
+                "SELECT id AS memory_id, "
+                "COALESCE(last_recalled_at, created) AS recalled_at, "
+                "COALESCE(recall_count, 0) AS recall_count "
+                "FROM memories "
+                "WHERE namespace = $1 "
+                "AND deleted_at IS NULL "
+                "AND COALESCE(recall_count, 0) > 0 "
+                "AND COALESCE(last_recalled_at, created) IS NOT NULL "
+                "AND COALESCE(last_recalled_at, created) >= $2 "
+                "AND COALESCE(last_recalled_at, created) < $3 "
+                "ORDER BY COALESCE(last_recalled_at, created) DESC, id DESC "
+                "LIMIT $4",
+                namespace,
+                start,
+                end,
+                cap + 1,
+            )
+        )
+
+
+class PostgresAgentIdentityRepository(AgentIdentitySqlRepository):
+    """PostgreSQL rendering of the agent-identity and replay-nonce contract.
+
+    The semantics live in :mod:`mnemos.persistence.agent_identity_sql`; this
+    class supplies the dialect: asyncpg binds ``$n`` markers positionally and
+    reports a statement's affected rows in its command tag (``INSERT 0 1`` for
+    a fresh insert, ``INSERT 0 0`` for a conflict hit), which is the project's
+    existing conflict classification and works on every server version. The
+    tables come from ``migrations/0084_agent_identities.sql``.
+
+    Every statement runs on the caller's transaction, so the cap count and the
+    first-creation insert share one transaction and the race is decided by the
+    database's own unique index rather than by a check-then-write window.
+    """
+
+    def __init__(
+        self,
+        pool: Any,
+        *,
+        max_identities: int | None = None,
+        max_nonces: int | None = None,
+        max_nonces_per_agent: int | None = None,
+        max_key_history: int | None = None,
+    ) -> None:
+        # The facade builds with defaults; a test arm may pass explicit bounds
+        # so every contract case runs against the same small bound on every
+        # engine. ``None`` means "use the shared default".
+        bounds: dict[str, int] = {}
+        for name, value in (
+            ("max_identities", max_identities),
+            ("max_nonces", max_nonces),
+            ("max_nonces_per_agent", max_nonces_per_agent),
+            ("max_key_history", max_key_history),
+        ):
+            if value is not None:
+                bounds[name] = value
+        super().__init__(**bounds)
+        self._pool = pool
+
+    def _ops(self, tx: Transaction) -> Any:
+        conn = getattr(tx, "conn", None)
+        if conn is None:
+            raise AgentIdentityConflict("the agent identity repository needs an open transaction")
+        return PostgresAgentIdentityOps(conn)
+
+    @contextlib.asynccontextmanager
+    async def _call_scope(self) -> Any:
+        """Open one pooled connection inside one transaction and yield its ops.
+
+        The contract suite passes ``None`` for a handle-less call. This scope
+        acquires a connection from the pool, opens one transaction on it — the
+        same ``conn.transaction()`` scope :meth:`PostgresBackend.transactional`
+        opens — yields the ops running on that connection, and commits or
+        rolls back when the call returns.
+
+        The explicit transaction is what makes the engine's write fence real:
+        ``pg_advisory_xact_lock`` is transaction-scoped, so without a
+        transaction every fenced statement would lock and release on its own
+        and the critical section it guards would not be serialized at all.
+        The connection is released back to the pool when the scope ends, not
+        held.
+        """
+        from mnemos.persistence.agent_identity_sql import PostgresAgentIdentityOps, PoolConnectionHandle
+
+        async with PoolConnectionHandle(self._pool) as handle:
+            conn = handle.conn
+            async with conn.transaction():
+                yield PostgresAgentIdentityOps(conn)
+
+    async def _write_fence(self, ops: Any, key: str) -> None:
+        """The engine's fence for a cap-checked critical section.
+
+        PostgreSQL's transaction isolation does not serialize writers, so the
+        critical section takes the engine's own transaction-scoped advisory
+        lock, keyed by the fence key. The lock is held until the surrounding
+        transaction ends, which is why :meth:`_call_scope` opens one.
+        """
+        await ops.conn.execute("SELECT pg_advisory_xact_lock($1)", _agent_identity_fence_lock_key(key))
+
+    async def _insert_first(self, ops: Any, params: dict[str, Any]) -> bool:
+        """First-creation write; the command tag decides the conflict.
+
+        ``ON CONFLICT (agent_id) DO NOTHING`` plus the command tag is the
+        classification of fresh-vs-conflict on every server version: a fresh
+        insert reports ``INSERT 0 1`` and a conflict hit reports ``INSERT 0 0``.
+        Naming the target scopes the no-op to the row-key race this insert
+        exists to resolve, so a different uniqueness defect still surfaces.
+        """
+        placeholders = ", ".join(f"${index}" for index in range(1, len(IDENTITY_COLUMNS) + 1))
+        result = await ops.conn.execute(
+            f"INSERT INTO {IDENTITY_TABLE} ({', '.join(IDENTITY_COLUMNS)}) VALUES ({placeholders})"
+            " ON CONFLICT (agent_id) DO NOTHING",
+            *(params[column] for column in IDENTITY_COLUMNS),
+        )
+        return _pg_result_count(result) > 0
+
+
+class PostgresSourceIntakeRepository(SourceIntakeSqlRepository):
+    """PostgreSQL rendering of the source-intake contract.
+
+    The semantics live in :mod:`mnemos.persistence.source_intake_sql`;
+    this class supplies the dialect: asyncpg binds ``$n`` markers
+    positionally and reports a statement's affected rows in its command
+    tag (``INSERT 0 1`` for a fresh insert, ``INSERT 0 0`` for a
+    conflict hit), which is the project's existing conflict
+    classification and works on every server version. The tables come
+    from ``migrations/0091_source_intake.sql``.
+
+    ``config`` is stored as JSONB; reads go back through the same
+    JSON-text reader every engine uses, so an object the driver hands
+    back parsed and one it hands back as text decode identically. A
+    seen hash moves only ``last_seen_at`` forward under a strictly-newer
+    guard — the origin columns are never rewritten — and the winning
+    row is read back for ``RecordHashResult``.
+
+    Every statement runs on the caller's transaction, so the ceiling
+    count and the insert it guards share one transaction and the race
+    is decided by the database's own unique index rather than by a
+    check-then-write window.
+    """
+
+    def __init__(
+        self,
+        pool: Any,
+        *,
+        max_sources: int | None = None,
+        max_hashes: int | None = None,
+    ) -> None:
+        # The facade builds with defaults; a test arm may pass explicit
+        # bounds so every contract case runs against the same small
+        # bound on every engine. ``None`` means "use the shared
+        # default".
+        bounds: dict[str, int] = {}
+        for name, value in (
+            ("max_sources", max_sources),
+            ("max_hashes", max_hashes),
+        ):
+            if value is not None:
+                bounds[name] = value
+        super().__init__(**bounds)
+        self._pool = pool
+
+    def _ops(self, tx: Transaction) -> Any:
+        conn = getattr(tx, "conn", None)
+        if conn is None:
+            raise SourceIntakeError("the source intake repository needs an open transaction")
+        return PostgresSourceIntakeOps(conn)
+
+    @contextlib.asynccontextmanager
+    async def _call_scope(self) -> Any:
+        """Open one pooled connection inside one transaction and yield its ops."""
+        from mnemos.persistence.agent_identity_sql import PoolConnectionHandle
+
+        async with PoolConnectionHandle(self._pool) as handle:
+            conn = handle.conn
+            async with conn.transaction():
+                yield PostgresSourceIntakeOps(conn)
+
+    async def _write_fence(self, ops: Any, key: str) -> None:
+        """The engine's fence for a ceiling-checked critical section.
+
+        PostgreSQL's transaction isolation does not serialize writers,
+        so the critical section takes the engine's own
+        transaction-scoped advisory lock, keyed by the fence key. The
+        lock is held until the surrounding transaction ends, which is
+        why :meth:`_call_scope` opens one.
+        """
+        await ops.conn.execute("SELECT pg_advisory_xact_lock($1)", _source_intake_fence_lock_key(key))
+
+    async def _insert_first(self, ops: Any, params: dict[str, Any]) -> bool:
+        """First registration; the command tag decides the conflict."""
+        values = ", ".join(
+            f"CAST(${index} AS jsonb)" if column == "config" else f"${index}"
+            for index, column in enumerate(SOURCE_COLUMNS, start=1)
+        )
+        bound = tuple(_pg_jsonb(params[column]) if column == "config" else params[column] for column in SOURCE_COLUMNS)
+        result = await ops.conn.execute(
+            f"INSERT INTO intake_sources ({', '.join(SOURCE_COLUMNS)})"
+            f" VALUES ({values})"
+            " ON CONFLICT (source_id) DO NOTHING",
+            *bound,
+        )
+        return _pg_result_count(result) > 0
+
+    async def _claim_hash(self, ops: Any, params: dict[str, Any]) -> bool:
+        """First sighting wins; a repeat refreshes only ``last_seen_at``.
+
+        The first write is a create-or-nothing whose command tag is
+        the whole ``inserted`` decision: only the caller whose insert
+        landed reports True. A repeat then moves ``last_seen_at``
+        forward only when strictly newer. The advisory fence (taken by
+        the caller) holds the two writes against other writers; the
+        origin columns and ``recorded_at`` are never rewritten.
+        """
+        created = await ops.conn.execute(
+            "INSERT INTO intake_hashes (content_hash, memory_id, source_id, recorded_at, last_seen_at)"
+            " VALUES ($1, $2, $3, $4, $5)"
+            " ON CONFLICT (content_hash) DO NOTHING",
+            params["content_hash"],
+            params["memory_id"],
+            params["source_id"],
+            params["recorded_at"],
+            params["last_seen_at"],
+        )
+        if _pg_result_count(created):
+            return True
+        await ops.conn.execute(
+            "UPDATE intake_hashes SET last_seen_at = $1 WHERE content_hash = $2 AND $1 > last_seen_at",
+            params["last_seen_at"],
+            params["content_hash"],
+        )
+        return False
+
+
+def _pg_jsonb(text: Any) -> Any:
+    """Render canonical JSON text for a ``$n::jsonb`` binding.
+
+    The shared parameter builder stores ``config`` as canonical JSON
+    text (``json.dumps``). The tree's established asyncpg pattern is to
+    bind that text with an explicit ``::jsonb`` cast at the placeholder
+    (never a Python mapping, which the default codec rejects), so this
+    helper normalizes mappings back to their canonical text form and
+    passes text straight through — SQLite keeps binding the same text
+    to its ``TEXT`` column.
+    """
+    if isinstance(text, dict):
+        return json.dumps(text, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return text
+
+
+def _source_intake_fence_lock_key(key: str) -> int:
+    """Stable signed-int64 advisory-lock key for one source-intake fence key."""
+    import hashlib
+
+    digest = hashlib.sha256(f"source-intake-fence:{key}".encode("utf-8")).digest()[:8]
+    return int.from_bytes(digest, "big", signed=True)
+
+
 class PostgresBackend:
     """Postgres persistence facade backed by an asyncpg pool."""
 
+    lock_dialect = "postgres"
     _supports_core_persistence = True
     _supports_oauth_persistence = True
     _supports_sessions_persistence = True
@@ -8488,6 +9907,12 @@ class PostgresBackend:
     _supports_federation_persistence = True
     _supports_audit_persistence = True
     _supports_state_persistence = True
+    _supports_pinakes_review_persistence = True
+    _supports_export_snapshot_persistence = True
+    _supports_pinakes_records_persistence = True
+    _supports_agent_identities_persistence = True
+    _supports_source_intake_persistence = True
+    _supports_retrieval_weight_persistence = True
     _supports_acl_persistence = True
 
     supports_listen_notify = True
@@ -8517,6 +9942,11 @@ class PostgresBackend:
             # None so the guard is a no-op rather than a hard failure
             # at construction.
             self._memories._expected_embedding_dim = None
+        # The connected server's version slot, read once at open().
+        # insert_memory no longer branches on it (the DO NOTHING statement
+        # classifies fresh-vs-conflict on every version); it stays for the
+        # backend's feature reporting.
+        self._memories._server_version_num = None
         self._kg_triples = PostgresKGRepository()
         self._memory_versions = PostgresVersionRepository()
         self._memory_branches = PostgresBranchRepository()
@@ -8526,14 +9956,26 @@ class PostgresBackend:
         self._webhooks = PostgresWebhookRepository()
         self._nats_dispatch_log = PostgresNatsDispatchLogRepository()
         self._consultations_audit = PostgresConsultationAuditRepository()
+        self._admin_lifecycle = AdminLifecycleRepository()
+        self._deletion_fence = DeletionFenceAdapter()
+        self._shared_lock = SharedLockRepository(self)
+        self._pinakes_review = PinakesReviewAdapter()
+        self._export_snapshots = ExportSnapshotAdapter()
+        self._pinakes_records = CompiledRecordAdapter()
+        self._agent_identities = PostgresAgentIdentityRepository(self._pool)
+        self._source_intake = PostgresSourceIntakeRepository(self._pool)
+        self._retrieval_weights = PostgresRetrievalWeightRepository(retrieval_weight_default_from(settings))
         self._model_registry = PostgresModelRegistryRepository()
         self._oauth = PostgresOAuthRepository()
         self._sessions = PostgresSessionsRepository()
         self._consultations = PostgresConsultationsRepository()
-        self._federation = PostgresFederationRepository()
+        self._federation = PostgresFederationRepository(self)
         self._state_kv = PostgresStateRepository()
+        self._replica_consistency = PostgresReplicaConsistencyRepository()
         self._audit_chain = PostgresAuditChainRepository()
         self._acl = PostgresAclRepository()
+        self._kronos = PostgresKronosRepository()
+        self._retention = PostgresRetentionRepository(self)
         self._closed = False
         self._schema_ensured = False
         # Replica (hot-standby) mode: resolved in ``open()`` via
@@ -8541,6 +9983,8 @@ class PostgresBackend:
         # True skips migrations/CREATE EXTENSION at startup; reads stay
         # fully working; mutations are rejected with 503.
         self._replica_mode = False
+        #: ``server_version_num`` read at open(); None until then or when it could not be read.
+        self._server_version_num: int | None = None
 
     @property
     def settings(self) -> Any:
@@ -8552,12 +9996,98 @@ class PostgresBackend:
         return self._replica_mode
 
     @property
+    def server_version_num(self) -> int | None:
+        """PostgreSQL ``server_version_num`` (190000 is 19.0), or None before open() or when unreadable."""
+        return self._server_version_num
+
+    def pg_supports(self, feature: str) -> bool:
+        """True when the connected server has a PostgreSQL feature gated in ``epimone.pgversion``."""
+        return self._server_version_num is not None and pg_supports(feature, self._server_version_num)
+
+    #: Tables ``repack_tables`` rewrites when the caller names none: the high-churn core tables.
+    REPACK_DEFAULT_TABLES = ("memories", "memory_versions", "kg_triples")
+
+    async def repack_tables(
+        self,
+        tables: Sequence[str] | None = None,
+        *,
+        concurrently: bool = True,
+        allow_exclusive_lock: bool = False,
+        verbose: bool = False,
+    ) -> list[tuple[str, str]]:
+        """Rewrite tables to remove bloat; returns ``(table, statement)`` for each one run.
+
+        On PostgreSQL 19 this is ``REPACK (CONCURRENTLY)``. Earlier servers have no concurrent form, so the
+        call refuses (``RuntimeError``) unless ``allow_exclusive_lock`` is set, which runs ``VACUUM (FULL)``
+        and blocks readers and writers of each table while it runs. Tables that do not exist are skipped.
+        A replica serves reads only, so it refuses too. Each statement runs outside a transaction block.
+        """
+        if self._replica_mode:
+            raise RuntimeError("repack is not available on a read-only replica")
+        version = self._server_version_num
+        if version is None:
+            async with borrow_connection(self._pool, bounded_release=False) as conn:
+                version = await server_version_num(conn)
+        use_concurrent = concurrently and pg_supports("repack", version)
+        if concurrently and not use_concurrent and not allow_exclusive_lock:
+            raise RuntimeError(
+                "REPACK (CONCURRENTLY) needs PostgreSQL 19. This server is older; pass allow_exclusive_lock "
+                "to run VACUUM (FULL), which blocks the table while it runs."
+            )
+        ran: list[tuple[str, str]] = []
+        for table in tables or self.REPACK_DEFAULT_TABLES:
+            statement = repack_sql(table, version, verbose=verbose, concurrently=use_concurrent)
+            async with borrow_connection(self._pool, bounded_release=False) as conn:
+                # ``to_regclass`` folds an unquoted identifier to lowercase, so
+                # the existence check must use the same quoted form ``repack_sql``
+                # puts in the statement, or a mixed-case table the rewrite would
+                # target is silently skipped. ``repack_sql`` (called above) has
+                # already validated ``table`` as a name or schema.name of plain
+                # identifiers, so quoting each part mirrors its ``_quote_table``.
+                quoted = ".".join(f'"{part}"' for part in table.split("."))
+                if await conn.fetchval("SELECT to_regclass($1)", quoted) is None:
+                    continue
+                await conn.execute(statement)
+            ran.append((table, statement))
+        return ran
+
+    @property
     def capabilities(self) -> set[str]:
-        return {"core", "oauth", "sessions", "consultations", "federation", "audit", "state", "acl"}
+        return {
+            "core",
+            "oauth",
+            "sessions",
+            "consultations",
+            "federation",
+            "audit",
+            "state",
+            "acl",
+            "pinakes_review",
+            "export_snapshot",
+            "pinakes_records",
+            "agent_identities",
+            "source_intake",
+            "retrieval_weight",
+        }
 
     @property
     def capability_details(self) -> set[str]:
+        # KRONOS on Postgres is served through the recall-series repository
+        # ABC (``PostgresKronosRepository``), exactly like SQLite: the facade
+        # exposes ``recall_series`` and the capability is advertised.
         return set(POSTGRES_CAPABILITY_DETAILS)
+
+    @property
+    def kronos_series(self) -> KronosRepository:
+        """KRONOS bounded recall-series repository."""
+        return self._kronos
+
+    async def recall_series(
+        self, *, namespace: str, since: datetime, until: datetime, limit: int = DEFAULT_RECALL_SERIES_LIMIT
+    ) -> RecallSeries:
+        """Facade exposure of the KRONOS recall-series ABC (own read tx)."""
+        async with self.transactional(readonly=True) as tx:
+            return await self._kronos.recall_series(tx, namespace=namespace, since=since, until=until, limit=limit)
 
     async def embedding_column_dim(self, tx: Transaction | None = None) -> int | None:
         """Facade exposure of the repository ABC method.
@@ -8570,7 +10100,7 @@ class PostgresBackend:
             return await self._memories.embedding_column_dim(tx)
         if self._pool is None:
             return None
-        async with self._pool.acquire() as conn:
+        async with borrow_connection(self._pool, bounded_release=False) as conn:
             from mnemos.persistence.schema import read_postgres_embedding_column_dim
 
             return await read_postgres_embedding_column_dim(conn)
@@ -8585,7 +10115,8 @@ class PostgresBackend:
         # asyncpg speaks these level names natively and emits
         # BEGIN ISOLATION LEVEL <level> [READ ONLY], so Postgres needs no
         # translation layer -- the server enforces both properties.
-        async with self._pool.acquire() as conn:
+        # borrow_connection ends a connection that hit a fatal driver error instead of returning it to the pool.
+        async with borrow_connection(self._pool, bounded_release=False) as conn:
             kwargs: dict[str, Any] = {}
             if isolation is not None:
                 kwargs["isolation"] = isolation
@@ -8956,6 +10487,50 @@ class PostgresBackend:
         return self._nats_dispatch_log
 
     @property
+    def admin_lifecycle(self) -> AdminLifecycleRepository:
+        """Operator archive/restore + deletion lifecycle storage contract."""
+        return self._admin_lifecycle
+
+    @property
+    def shared_lock(self) -> SharedLockRepository:
+        """Engine-native PINAKES lifecycle shared lock."""
+        return self._shared_lock
+
+    @property
+    def deletion_fence(self) -> DeletionFenceRepository:
+        """Non-memory deletion write fence (KG / journal / state / entities / sessions)."""
+        return self._deletion_fence
+
+    @property
+    def pinakes_review(self) -> PinakesReviewRepository:
+        """PINAKES letter review lifecycle storage contract."""
+        return self._pinakes_review
+
+    @property
+    def export_snapshots(self) -> ExportSnapshotRepository:
+        """Resumable MPF v0.3 export snapshots (CROSS-T29)."""
+        return self._export_snapshots
+
+    @property
+    def pinakes_records(self) -> CompiledRecordRepository:
+        """PINAKES compiled-record storage contract (ID_EGO_ARCHITECTURE section 3)."""
+        return self._pinakes_records
+
+    @property
+    def agent_identities(self) -> AgentIdentityRepository:
+        """Signed agent identity and replay-nonce persistence (V8-O08 J2b)."""
+        return self._agent_identities
+
+    @property
+    def source_intake(self) -> SourceIntakeRepository:
+        """Source registration, pull state and content-hash index (V8-P11 J2)."""
+        return self._source_intake
+
+    @property
+    def retrieval_weights(self) -> RetrievalWeightRepository:
+        return self._retrieval_weights
+
+    @property
     def consultations_audit(self) -> ConsultationAuditRepository:
         return self._consultations_audit
 
@@ -8988,6 +10563,10 @@ class PostgresBackend:
         return self._state_kv
 
     @property
+    def replica_consistency(self) -> ReplicaConsistencyRepository:
+        return self._replica_consistency
+
+    @property
     def audit_chain(self) -> AuditChainRepository:
         return self._audit_chain
 
@@ -9001,9 +10580,10 @@ class PostgresBackend:
             return
         if self._replica_mode:
             await verify_postgres_replica_schema(self._pool, self._settings)
-            logger.info("[REPLICA] schema verified read-only on standby; " "migrations skipped (read-only API)")
+            logger.info("[REPLICA] schema verified read-only on standby; migrations skipped (read-only API)")
         else:
             await ensure_postgres_schema(self._pool, self._settings)
+            await ensure_postgres_lock_schema(self._pool)
         self._schema_ensured = True
 
     async def open(self) -> None:
@@ -9022,8 +10602,22 @@ class PostgresBackend:
         await replica_mode_set(self._replica_mode, reason="startup")
         if not self._schema_ensured:
             await self.ensure_schema()
-        async with self._pool.acquire() as conn:
+        async with borrow_connection(self._pool, bounded_release=False) as conn:
             await conn.execute("SELECT 1")
+            try:
+                self._server_version_num = await server_version_num(conn)
+            except Exception:  # noqa: BLE001 - the version only gates optional features
+                self._server_version_num = None
+                logger.debug("could not read server_version_num", exc_info=True)
+        # The memory repo keeps a copy of the version slot for its own
+        # reporting; insert_memory no longer branches on it.
+        self._memories._server_version_num = self._server_version_num
+        if self._server_version_num is not None:
+            logger.info(
+                "PostgreSQL server_version_num=%s%s",
+                self._server_version_num,
+                " (19 features available)" if self._server_version_num >= PG19 else "",
+            )
 
     async def ping(self) -> bool:
         try:

@@ -1,0 +1,12 @@
+{
+  "id": "v8-x03-adopt-the-shared-connection-layer-one",
+  "title": "Adopt the shared connection layer one backend at a time",
+  "kind": "refactor",
+  "status": "open",
+  "area": "epimone",
+  "refs": [
+    "V8-X03",
+    "epimone"
+  ],
+  "note": "V8 punch list item V8-X03 (epimone; engines: all)."
+}

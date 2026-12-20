@@ -25,10 +25,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator
 
@@ -41,6 +41,11 @@ from mnemos.persistence.base import (
     WebhookSubscriptionRecord,
 )
 from mnemos.persistence.db2 import Db2WebhookRepository
+from mnemos.persistence.schema import (
+    _is_benign_db2_error,
+    db2_migration_paths,
+    split_db2_statements,
+)
 
 DSN = os.environ.get("MNEMOS_TEST_DB2")
 
@@ -64,108 +69,239 @@ pytestmark = [
     pytest.mark.skipif(
         not _DB2_DRIVER_AVAILABLE,
         reason=(
-            "ibm_db_dbi driver is not installed in this environment — "
-            "install via 'pip install ibm_db' to run this test"
+            "ibm_db_dbi driver is not installed in this environment — install via 'pip install ibm_db' to run this test"
         ),
     ),
 ]
 
 
-WEBHOOK_SCHEMA_DDL: tuple[str, ...] = (
-    # Subscription table. VARCHAR(64) for synthetic UUID-shape ids,
-    # CLOB for the JSON events array.
+# The webhook schema is provisioned from the REAL Db2 migrations, not a
+# private copy of the DDL. ``0001_core_schema.sql`` creates the legacy
+# ``webhook_subscriptions`` / ``webhook_deliveries`` tables and
+# ``0083_webhook_repository.sql`` evolves them into the lease-aware
+# delivery-lifecycle shape the repository consumes. Building the test
+# schema from the migration files (rather than a hand-maintained DDL
+# tuple) keeps the integration and contract tests in lockstep with what
+# production actually applies, and surfaces any drift between the two
+# immediately instead of at deploy time.
+#
+# Only the two webhook tables are provisioned here. The full migration
+# set (``ensure_db2_schema``) also stands up ``memories`` and the other
+# core tables, but that is not what these webhook tests exercise, and
+# 0001's ``memories`` table carries a ``VECTOR`` embedding column whose
+# dimension and vector-index gating are unrelated to the webhook
+# contract. Extracting just the webhook ``CREATE TABLE`` statements from
+# 0001 keeps the test targeted while still building from the real
+# migration source.
+
+
+def _db2_migration_file(basename: str) -> Path:
+    """Resolve one Db2 migration file by basename out of the migration dir."""
+    for path in db2_migration_paths():
+        if path.name == basename:
+            return path
+    raise FileNotFoundError(f"Db2 migration {basename!r} not found under {db2_migration_paths()}")
+
+
+def _webhook_base_ddl() -> list[str]:
+    """The legacy ``webhook_subscriptions`` / ``webhook_deliveries`` CREATE
+    TABLE statements lifted verbatim from ``0001_core_schema.sql``.
+
+    These are the base shape 0083 evolves. Extracting them from the real
+    migration (rather than restating the DDL) is what keeps the test in
+    lockstep with production; the statements are split with the same
+    production splitter the runner uses, so a future edit to 0001's
+    webhook tables flows into the test automatically.
     """
-    CREATE TABLE webhook_subscriptions (
-        id              VARCHAR(64)   NOT NULL PRIMARY KEY,
-        url             VARCHAR(2000) NOT NULL,
-        events          CLOB          NOT NULL,
-        secret          VARCHAR(2000) NOT NULL,
-        description     VARCHAR(2000),
-        owner_id        VARCHAR(256)  NOT NULL,
-        namespace       VARCHAR(256)  NOT NULL,
-        created         TIMESTAMP     DEFAULT CURRENT TIMESTAMP NOT NULL,
-        revoked         SMALLINT      DEFAULT 0 NOT NULL,
-        revoked_at      TIMESTAMP
-    )
-    """,
-    "CREATE INDEX idx_webhook_subscriptions_owner "
-    "    ON webhook_subscriptions(owner_id, namespace)",
+    sql = _db2_migration_file("0001_core_schema.sql").read_text(encoding="utf-8")
+    webhook: list[str] = []
+    for statement in split_db2_statements(sql):
+        head = statement.lstrip().upper()
+        if head.startswith("CREATE TABLE WEBHOOK_SUBSCRIPTIONS") or head.startswith("CREATE TABLE WEBHOOK_DELIVERIES"):
+            webhook.append(statement)
+    if len(webhook) != 2:
+        raise AssertionError(
+            f"expected 0001_core_schema.sql to create exactly the two webhook "
+            f"tables, found {len(webhook)} matching CREATE TABLE statements"
+        )
+    return webhook
+
+
+def _webhook_migration_statements() -> list[str]:
+    """Every statement of ``0083_webhook_repository.sql``, split with the
+    production splitter. This is the lease-aware evolution the repository
+    consumes, applied on top of the 0001 base shape.
     """
-    CREATE TABLE webhook_deliveries (
-        id               VARCHAR(64)   NOT NULL PRIMARY KEY,
-        subscription_id  VARCHAR(64)   NOT NULL,
-        event_type       VARCHAR(256)  NOT NULL,
-        payload          CLOB          NOT NULL,
-        payload_hash     VARCHAR(64)   NOT NULL,
-        attempt_num      INTEGER       DEFAULT 1 NOT NULL,
-        status           VARCHAR(32)   DEFAULT 'pending' NOT NULL,
-        response_status  INTEGER,
-        response_body    CLOB,
-        error            VARCHAR(2000),
-        scheduled_at     TIMESTAMP     DEFAULT CURRENT TIMESTAMP NOT NULL,
-        delivered_at     TIMESTAMP,
-        created          TIMESTAMP     DEFAULT CURRENT TIMESTAMP NOT NULL,
-        lease_token      VARCHAR(64),
-        lease_expires_at TIMESTAMP,
-        writer_revision  INTEGER       DEFAULT 0 NOT NULL,
-        status_updated_at TIMESTAMP    DEFAULT CURRENT TIMESTAMP NOT NULL,
-        superseded       SMALLINT      DEFAULT 0 NOT NULL
-    )
-    """,
-    "CREATE INDEX idx_webhook_deliveries_subscription "
-    "    ON webhook_deliveries(subscription_id, created DESC)",
-    "CREATE INDEX idx_webhook_deliveries_pending "
-    "    ON webhook_deliveries(scheduled_at)",
-    "CREATE INDEX idx_webhook_deliveries_lease_expires_at "
-    "    ON webhook_deliveries(lease_expires_at)",
-    # Functional unique indexes — Db2 treats NULL values in unique
-    # indexes as non-conflicting, which gives us "partial unique" for
-    # the live-chain-attempt and succeeded-chain constraints.
-    "CREATE UNIQUE INDEX uq_webhook_deliveries_live_chain_attempt "
-    "    ON webhook_deliveries("
-    "        CASE WHEN status IN ('pending','retrying') AND superseded = 0 "
-    "             THEN subscription_id || '|' || event_type || '|' "
-    "                  || payload_hash || '|' || attempt_num "
-    "             ELSE NULL END"
-    "    )",
-    "CREATE UNIQUE INDEX uq_webhook_deliveries_succeeded_chain "
-    "    ON webhook_deliveries("
-    "        CASE WHEN status = 'succeeded' "
-    "             THEN subscription_id || '|' || event_type || '|' || payload_hash "
-    "             ELSE NULL END"
-    "    )",
-    # Db2 doesn't have BEFORE UPDATE triggers as easily as Postgres/Oracle;
-    # we rely on the application-layer invariant (the SQL in
-    # ``Db2WebhookRepository.finalize_delivery`` carries the
-    # ``status IN ('pending','retrying') AND superseded = 0`` guard
-    # before the success UPDATE). The trigger equivalent would be a
-    # ``CREATE TRIGGER ... BEFORE UPDATE`` referencing ``CURRENT TIMESTAMP``;
-    # we leave that out here because (a) the contract test enforces the
-    # invariant end-to-end and (b) Db2 trigger DDL syntax varies across
-    # versions.
-)
+    sql = _db2_migration_file("0083_webhook_repository.sql").read_text(encoding="utf-8")
+    return split_db2_statements(sql)
 
 
-# Db2 needs its ``;`` terminator on every statement including the last
-# one, and rejects multi-statement strings. We split on top-level
-# semicolons (no DDL here has nested BEGIN ... END).
-_SPLIT_DDL_RE = re.compile(r";\s*\n", re.MULTILINE)
+def _db2_driver_error_types() -> tuple[type, ...]:
+    """Db2 driver error type, or empty when the driver is absent.
+
+    Mirrors the Oracle sibling (``tests/test_oracle_webhook_repository.py``),
+    which narrows its swallow to ``oracledb.DatabaseError``: the Db2 helper
+    only swallows exceptions raised by the Db2 driver (``ibm_db_dbi.Error``)
+    — never unrelated errors like connection teardown. When the driver is
+    not installed the tuple is empty, so ``_apply_schema_statements``
+    swallows nothing and every error propagates; that path is only
+    reachable with a live driver anyway (the fixture skips without one).
+    """
+    try:
+        import ibm_db_dbi as _db2mod  # type: ignore[import-not-found]
+
+        # ibm_db_dbi raises SQL warnings (e.g. SQL0605W, index already exists)
+        # as ibm_db_dbi.Warning, which is not an Error subclass.
+        return (_db2mod.Error, _db2mod.Warning)
+    except ImportError:
+        return ()
 
 
-def _split_db2_statements(sql: str) -> list[str]:
-    return [s.strip() for s in _SPLIT_DDL_RE.split(sql) if s.strip()]
+async def _apply_schema_statements(pool: Any, statements: list[str]) -> None:
+    """Apply raw SQL statements, tolerating benign Db2 replay errors.
 
-
-async def _ensure_webhook_schema(pool: Any) -> None:
+    Only driver-raised errors (``ibm_db_dbi.Error``) are candidates for the
+    benign-replay swallow; any other exception propagates immediately, so
+    genuine failures (closed pool, broken connection) never masquerade as
+    "already exists". With no driver error type known the guard swallows
+    nothing at all.
+    """
+    driver_errors = _db2_driver_error_types()
     async with pool.acquire() as conn:
         cur = conn.cursor()
         try:
-            for ddl in WEBHOOK_SCHEMA_DDL:
-                for stmt in _split_db2_statements(ddl):
+            for stmt in statements:
+                if not driver_errors:
                     await cur.execute(stmt)
+                    continue
+                try:
+                    await cur.execute(stmt)
+                except driver_errors as exc:
+                    if "SQL0605W" in str(exc):
+                        continue
+                    if not _is_benign_db2_error(stmt, exc):
+                        raise
         finally:
             await cur.close()
         await conn.commit()
+
+
+async def _ensure_webhook_schema(pool: Any) -> None:
+    """Idempotent Db2 webhook-schema provisioning from the real migrations.
+
+    Applies the 0001 base webhook tables and then the full 0083 migration.
+    Both are idempotent: 0001's ``CREATE TABLE`` raises SQLSTATE 42710 when
+    the table already exists, and 0083 guards every DDL with a
+    ``CONTINUE HANDLER FOR SQLSTATE '42710'`` plus benign backfill/repair
+    statements. The per-statement guard below tolerates the 42710 results
+    (and the benign backfill/repair no-ops) and lets every other error
+    propagate, so re-provisioning an already-provisioned database is a
+    no-op. Db2 keeps a transaction alive across statement-level errors, so
+    the loop continues and the final commit persists whatever was missing.
+    """
+    statements = [*_webhook_base_ddl(), *_webhook_migration_statements()]
+    await _apply_schema_statements(pool, statements)
+
+
+@pytest.mark.asyncio
+async def test_webhook_migration_applies_fresh_and_is_idempotent(db2_pool) -> None:
+    """0083 applies cleanly on a bare database and replays without change.
+
+    Drops both webhook tables, rebuilds them from the real 0001 base DDL
+    plus the full 0083 migration (the same statements ``_ensure_webhook_schema``
+    uses), then replays the same statement list a second time. The second
+    pass must not raise: every 0083 DDL block carries a
+    ``CONTINUE HANDLER FOR SQLSTATE '42710'`` and the backfill/repair
+    statements are replay-safe no-ops. A final delivery write and read
+    through the repository proves the migrated shape serves the contract.
+    """
+    drop_errors = _db2_driver_error_types()
+    async with db2_pool.acquire() as conn:
+        cur = conn.cursor()
+        try:
+            for table in ("webhook_deliveries", "webhook_subscriptions"):
+                if not drop_errors:
+                    await cur.execute(f"DROP TABLE {table}")
+                    continue
+                try:
+                    await cur.execute(f"DROP TABLE {table}")
+                except drop_errors as exc:
+                    if "42704" not in str(exc):
+                        raise
+        finally:
+            await cur.close()
+        await conn.commit()
+    statements = [*_webhook_base_ddl(), *_webhook_migration_statements()]
+    await _apply_schema_statements(db2_pool, statements)
+    await _apply_schema_statements(db2_pool, statements)
+
+    # The replay must be a schema-level no-op, not just error-free: every
+    # lease-aware column 0083 adds is present in the live catalog (Db2
+    # reports catalog names in upper case through SYSCAT.COLUMNS), and the
+    # functional uniqueness indexes exist.
+    expected_columns = {
+        "PAYLOAD_HASH",
+        "ATTEMPT_NUM",
+        "STATUS",
+        "RESPONSE_STATUS",
+        "RESPONSE_BODY",
+        "ERROR",
+        "SCHEDULED_AT",
+        "DELIVERED_AT",
+        "LEASE_TOKEN",
+        "LEASE_EXPIRES_AT",
+        "WRITER_REVISION",
+        "STATUS_UPDATED_AT",
+        "SUPERSEDED",
+    }
+    async with db2_pool.acquire() as conn:
+        cur = conn.cursor()
+        try:
+            await cur.execute("SELECT COLNAME FROM SYSCAT.COLUMNS WHERE TABNAME = 'WEBHOOK_DELIVERIES'")
+            live_columns = {str(row[0]).upper() for row in await cur.fetchall()}
+            await cur.execute("SELECT INDNAME FROM SYSCAT.INDEXES WHERE TABNAME = 'WEBHOOK_DELIVERIES'")
+            live_indexes = {str(row[0]).upper() for row in await cur.fetchall()}
+        finally:
+            await cur.close()
+    assert expected_columns <= live_columns, (
+        f"0083 replay left webhook_deliveries missing columns: {sorted(expected_columns - live_columns)}"
+    )
+    for index in (
+        "UQ_WEBHOOK_DELIVERIES_LIVE_CHAIN_ATTEMPT",
+        "UQ_WEBHOOK_DELIVERIES_SUCCEEDED_CHAIN",
+    ):
+        assert index in live_indexes, f"0083 replay left {index} missing"
+
+    repo = Db2WebhookRepository()
+    sub_id = str(uuid.uuid4())
+    async with _tx(db2_pool) as tx:
+        await repo.create_subscription(
+            tx,
+            subscription_id=sub_id,
+            url="https://example.com/migration-replay",
+            events=("memory.created",),
+            secret="s",
+            description=None,
+            owner_id="webhook_repo_migration_user",
+            namespace="default",
+        )
+        intents = await repo.dispatch_event(
+            tx,
+            "memory.created",
+            {"memory_id": "replay-proof"},
+            owner_id="webhook_repo_migration_user",
+            namespace="default",
+        )
+        assert len(intents) == 1
+    async with _tx(db2_pool) as tx:
+        deliveries = await repo.list_deliveries(
+            tx,
+            subscription_id=sub_id,
+            owner_id="webhook_repo_migration_user",
+            namespace="default",
+            limit=10,
+        )
+    assert [d.id for d in deliveries] == [intents[0].delivery_id]
 
 
 def _payload_for(event_type: str, data: dict[str, Any]) -> str:
@@ -189,7 +325,9 @@ async def db2_pool() -> AsyncIterator[Any]:
     """Yield a Db2 pool and provision the webhook schema."""
     pytest.importorskip("ibm_db_dbi")  # gate the test on the driver
     from mnemos.persistence.db2 import create_db2_pool
+    from tests.purge_prefix import scoped_like_pattern, unique_prefix
 
+    pattern = scoped_like_pattern(unique_prefix("webhook_repo"))
     pool = await create_db2_pool(DSN, min_size=1, max_size=4)
     await _ensure_webhook_schema(pool)
     try:
@@ -201,12 +339,10 @@ async def db2_pool() -> AsyncIterator[Any]:
                 await cur.execute(
                     "DELETE FROM webhook_deliveries WHERE subscription_id IN "
                     "(SELECT id FROM webhook_subscriptions "
-                    "  WHERE owner_id LIKE 'webhook_repo_%')"
+                    "  WHERE owner_id LIKE ?)",
+                    (pattern,),
                 )
-                await cur.execute(
-                    "DELETE FROM webhook_subscriptions "
-                    "WHERE owner_id LIKE 'webhook_repo_%'"
-                )
+                await cur.execute("DELETE FROM webhook_subscriptions WHERE owner_id LIKE ?", (pattern,))
             finally:
                 await cur.close()
             await conn.commit()
@@ -233,7 +369,7 @@ async def repo(db2_pool) -> Db2WebhookRepository:
 async def _tx(db2_pool: Any):
     """Yield a Db2 transaction wrapped around a real pool acquire."""
     async with db2_pool.acquire() as conn:
-        await conn.begin()
+        # Db2 connections open a transaction implicitly (autocommit off); there is no begin().
         tx = SimpleNamespace(conn=conn, closed=False)
 
         async def _commit():
@@ -332,9 +468,7 @@ async def test_list_subscriptions_partial_scope_is_rejected(repo, db2_pool):
 
 
 @pytest.mark.asyncio
-async def test_list_subscriptions_respects_revoked_flag_and_owner_scope(
-    repo, db2_pool
-):
+async def test_list_subscriptions_respects_revoked_flag_and_owner_scope(repo, db2_pool):
     sub_a = str(uuid.uuid4())
     sub_b = str(uuid.uuid4())
     sub_c = str(uuid.uuid4())
@@ -486,7 +620,8 @@ async def test_dispatch_event_creates_pending_deliveries(repo, db2_pool):
             "memory.created",
             {"memory_id": "abc", "count": 7},
             owner_id="webhook_repo_dispatch_user",
-            namespace="default",)
+            namespace="default",
+        )
         delivery_ids = [intent.delivery_id for intent in _intents]
     assert len(delivery_ids) == 1
 
@@ -515,9 +650,7 @@ async def test_dispatch_event_creates_pending_deliveries(repo, db2_pool):
 
 
 @pytest.mark.asyncio
-async def test_claim_delivery_returns_claim_and_blocks_concurrent_claim(
-    repo, db2_pool
-):
+async def test_claim_delivery_returns_claim_and_blocks_concurrent_claim(repo, db2_pool):
     sub_id = str(uuid.uuid4())
     async with _tx(db2_pool) as tx:
         await repo.create_subscription(
@@ -532,12 +665,16 @@ async def test_claim_delivery_returns_claim_and_blocks_concurrent_claim(
         )
 
     async with _tx(db2_pool) as tx:
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "x"},
-            owner_id="webhook_repo_claim_user",
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "x"},
+                owner_id="webhook_repo_claim_user",
+                namespace="default",
+            )
+        ]
 
     async with _tx(db2_pool) as tx:
         claim = await repo.claim_delivery(
@@ -583,12 +720,16 @@ async def test_claim_due_deliveries_returns_pending_in_order(repo, db2_pool):
         )
 
     async with _tx(db2_pool) as tx:
-        [d_id_a] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "abc"},
-            owner_id="webhook_repo_due_user",
-            namespace="default",)]
+        [d_id_a] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "abc"},
+                owner_id="webhook_repo_due_user",
+                namespace="default",
+            )
+        ]
 
     extra1 = str(uuid.uuid4())
     extra2 = str(uuid.uuid4())
@@ -645,9 +786,7 @@ async def test_claim_due_deliveries_returns_pending_in_order(repo, db2_pool):
 
 
 @pytest.mark.asyncio
-async def test_finalize_success_marks_row_succeeded_and_returns_applied(
-    repo, db2_pool
-):
+async def test_finalize_success_marks_row_succeeded_and_returns_applied(repo, db2_pool):
     sub_id = str(uuid.uuid4())
     async with _tx(db2_pool) as tx:
         await repo.create_subscription(
@@ -662,12 +801,16 @@ async def test_finalize_success_marks_row_succeeded_and_returns_applied(
         )
 
     async with _tx(db2_pool) as tx:
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "abc"},
-            owner_id="webhook_repo_fin_user",
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "abc"},
+                owner_id="webhook_repo_fin_user",
+                namespace="default",
+            )
+        ]
 
     async with _tx(db2_pool) as tx:
         claim = await repo.claim_delivery(
@@ -685,9 +828,7 @@ async def test_finalize_success_marks_row_succeeded_and_returns_applied(
             tx,
             delivery_id=delivery_id,
             lease_token="lease-fin",
-            outcome=WebhookDeliveryOutcome(
-                succeeded=True, response_status=200, response_body="ok"
-            ),
+            outcome=WebhookDeliveryOutcome(succeeded=True, response_status=200, response_body="ok"),
             max_attempts=3,
             backoff_schedule=[1, 2, 5],
         )
@@ -724,12 +865,16 @@ async def test_finalize_wrong_lease_token_returns_not_applied(repo, db2_pool):
             namespace="default",
         )
     async with _tx(db2_pool) as tx:
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "x"},
-            owner_id="webhook_repo_fin2_user",
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "x"},
+                owner_id="webhook_repo_fin2_user",
+                namespace="default",
+            )
+        ]
     async with _tx(db2_pool) as tx:
         await repo.claim_delivery(
             tx,
@@ -745,9 +890,7 @@ async def test_finalize_wrong_lease_token_returns_not_applied(repo, db2_pool):
             tx,
             delivery_id=delivery_id,
             lease_token="wrong-lease",
-            outcome=WebhookDeliveryOutcome(
-                succeeded=True, response_status=200, response_body="ok"
-            ),
+            outcome=WebhookDeliveryOutcome(succeeded=True, response_status=200, response_body="ok"),
             max_attempts=3,
             backoff_schedule=[1, 2, 5],
         )
@@ -755,9 +898,7 @@ async def test_finalize_wrong_lease_token_returns_not_applied(repo, db2_pool):
 
 
 @pytest.mark.asyncio
-async def test_finalize_failure_enqueues_next_attempt_via_backoff(
-    repo, db2_pool
-):
+async def test_finalize_failure_enqueues_next_attempt_via_backoff(repo, db2_pool):
     sub_id = str(uuid.uuid4())
     async with _tx(db2_pool) as tx:
         await repo.create_subscription(
@@ -771,12 +912,16 @@ async def test_finalize_failure_enqueues_next_attempt_via_backoff(
             namespace="default",
         )
     async with _tx(db2_pool) as tx:
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "x"},
-            owner_id="webhook_repo_fin3_user",
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "x"},
+                owner_id="webhook_repo_fin3_user",
+                namespace="default",
+            )
+        ]
 
     async with _tx(db2_pool) as tx:
         await repo.claim_delivery(
@@ -793,11 +938,9 @@ async def test_finalize_failure_enqueues_next_attempt_via_backoff(
             tx,
             delivery_id=delivery_id,
             lease_token="retry-lease",
-            outcome=WebhookDeliveryOutcome(
-                succeeded=False, response_status=503, error="upstream-down"
-            ),
+            outcome=WebhookDeliveryOutcome(succeeded=False, response_status=503, error="upstream-down"),
             max_attempts=3,
-            backoff_schedule=[0, 1, 5],
+            backoff_schedule=[1, 2, 5],
         )
     assert result.applied is True
     assert result.successor_delivery_id is not None
@@ -814,17 +957,13 @@ async def test_finalize_failure_enqueues_next_attempt_via_backoff(
     statuses = sorted((d.attempt_num, d.status, d.superseded) for d in deliveries)
     assert (1, "abandoned", True) in statuses
     assert any(
-        d.id == result.successor_delivery_id and d.attempt_num == 2
-        and d.status == "pending"
-        and d.superseded is False
+        d.id == result.successor_delivery_id and d.attempt_num == 2 and d.status == "pending" and d.superseded is False
         for d in deliveries
     )
 
 
 @pytest.mark.asyncio
-async def test_repair_delivery_chains_terminalizes_obsolete_live_rows(
-    repo, db2_pool
-):
+async def test_repair_delivery_chains_terminalizes_obsolete_live_rows(repo, db2_pool):
     sub_id = str(uuid.uuid4())
     async with _tx(db2_pool) as tx:
         await repo.create_subscription(
@@ -896,9 +1035,7 @@ async def test_repair_delivery_chains_terminalizes_obsolete_live_rows(
 
 
 @pytest.mark.asyncio
-async def test_store_delivery_response_body_does_not_change_status(
-    repo, db2_pool
-):
+async def test_store_delivery_response_body_does_not_change_status(repo, db2_pool):
     sub_id = str(uuid.uuid4())
     async with _tx(db2_pool) as tx:
         await repo.create_subscription(
@@ -912,12 +1049,16 @@ async def test_store_delivery_response_body_does_not_change_status(
             namespace="default",
         )
     async with _tx(db2_pool) as tx:
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "body"},
-            owner_id="webhook_repo_body_user",
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "body"},
+                owner_id="webhook_repo_body_user",
+                namespace="default",
+            )
+        ]
     body = '{"hello":"world"}'
     async with _tx(db2_pool) as tx:
         stored = await repo.store_delivery_response_body(

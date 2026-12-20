@@ -25,19 +25,24 @@ from __future__ import annotations
 
 import base64
 import logging
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
+from mnemos.api.audit_lineage import (
+    audit_chain_repo_or_503,
+    checked_audit_backend,
+    read_audit_lineage,
+)
 from mnemos.api.dependencies import UserContext, get_current_user
 from mnemos.api.persistence_helpers import (
-    AUDIT_CAPABILITY,
     backend_or_503 as _backend_or_503,
+    maybe_set_pg_rls,
 )
-from mnemos.api.persistence_helpers import _capability_503, maybe_set_pg_rls
 from mnemos.audit import derive_writer_keypair, load_root_keypair
 from mnemos.audit.crypto import merkle_leaf, merkle_proof, merkle_root
-from mnemos.audit.route_helper import memory_id_to_audit_bytes
+from mnemos.audit.route_helper import memory_id_to_audit_bytes, verified_audit_entry_from_row
 from mnemos.core.security import is_root
 from mnemos.persistence.visibility import VisibilityFilter
 from mnemos.workers.audit_sealer import audit_chain_enabled
@@ -47,13 +52,7 @@ router = APIRouter(prefix="/v1/audit", tags=["audit"])
 
 
 def _require_audit_backend():
-    backend = _backend_or_503()
-    capabilities = getattr(backend, "capabilities", None)
-    if capabilities is not None and AUDIT_CAPABILITY not in set(capabilities):
-        raise _capability_503(AUDIT_CAPABILITY, backend)
-    if not hasattr(backend, "audit_chain"):
-        raise _capability_503(AUDIT_CAPABILITY, backend)
-    return backend
+    return checked_audit_backend(_backend_or_503())
 
 
 @router.get("/pubkey")
@@ -156,11 +155,7 @@ async def audit_proof_head(
             detail="audit chain disabled (MNEMOS_AUDIT_CHAIN not 'on')",
         )
     backend = _require_audit_backend()
-    if backend.audit_chain is None:
-        raise HTTPException(
-            status_code=503,
-            detail="backend has no audit_chain repository",
-        )
+    audit_chain_repo = audit_chain_repo_or_503(backend)
 
     try:
         memory_id_bytes = memory_id_to_audit_bytes(memory_id_str)
@@ -197,7 +192,7 @@ async def audit_proof_head(
                 status_code=404,
                 detail=f"no audit entries for memory_id={memory_id_str}",
             )
-        row = await backend.audit_chain.get_latest_audit_entry(tx, memory_id_bytes)
+        row = await audit_chain_repo.get_latest_audit_entry(tx, memory_id_bytes)
 
     if row is None:
         # Memory row is visible but has no chain entry (audit chain
@@ -221,6 +216,11 @@ async def audit_proof_head(
         "signed_at": _to_iso(row["signed_at"]),
         "sealed": row.get("global_root") is not None,
     }
+    # Which canonical payload the head entry was signed over: 1 covers the
+    # content fields, 2 also covers owner, namespace and permission mode.
+    # ``None`` means the stored signature verifies under no known version.
+    verified = verified_audit_entry_from_row(row)
+    out["payload_version"] = verified.payload_version if verified is not None else None
     if row.get("global_root") is not None:
         out["global_root"] = row["global_root"].hex()
         out["global_seq"] = row.get("global_seq")
@@ -260,11 +260,7 @@ async def audit_inclusion_proof(
             detail="audit chain disabled (MNEMOS_AUDIT_CHAIN not 'on')",
         )
     backend = _require_audit_backend()
-    if backend.audit_chain is None:
-        raise HTTPException(
-            status_code=503,
-            detail="backend has no audit_chain repository",
-        )
+    audit_chain_repo = audit_chain_repo_or_503(backend)
 
     try:
         entry_id_bytes = bytes.fromhex(entry_id)
@@ -281,15 +277,19 @@ async def audit_inclusion_proof(
 
     async with backend.transactional() as tx:
         await maybe_set_pg_rls(tx, user)
-        target_row = await backend.audit_chain.get_audit_entry_by_id(tx, entry_id_bytes)
+        target_row = await audit_chain_repo.get_audit_entry_by_id(tx, entry_id_bytes)
         visibility = VisibilityFilter.for_read(
-            user, namespace=None if is_root(user) else user.namespace,
+            user,
+            namespace=None if is_root(user) else user.namespace,
             include_secrets=is_root(user),
         )
         memory_row = None
         if target_row is not None:
             memory_row = await backend.memories.get_memory_by_audit_key(
-                tx, target_row["memory_id"], visibility=visibility, include_archived=True,
+                tx,
+                target_row["memory_id"],
+                visibility=visibility,
+                include_archived=True,
             )
         if memory_row is None:
             raise HTTPException(
@@ -307,7 +307,7 @@ async def audit_inclusion_proof(
             )
 
         global_root_bytes = target_row["global_root"]
-        window_rows = await backend.audit_chain.list_window_entries(tx, global_root_bytes)
+        window_rows = await audit_chain_repo.list_window_entries(tx, global_root_bytes)
 
     if not window_rows:
         # Should never happen — target said it was sealed under this
@@ -353,6 +353,85 @@ async def audit_inclusion_proof(
     }
 
 
+@router.get("/lineage")
+async def audit_lineage(
+    memory_id_str: str = Query(
+        ...,
+        description="Memory ID (string form, e.g. 'mem_1779637500000_abc123')",
+    ),
+    entries: bool = Query(True, description="Include the per-entry chain listing"),
+    user: UserContext = Depends(get_current_user),
+) -> dict:
+    """Verify the lineage of one memory end to end. Read-only.
+
+    Returns a structured report with five sections: the
+    per-memory audit chain (every signature, every link back to the first
+    entry, every writer key compared against the deployment's session
+    secret), Merkle inclusion of every sealed entry in its sealed window
+    (root recomputed, inclusion proof, root signature against the current
+    root key), the signed origin
+    (an ``origin`` block is covered by the head entry's signature over
+    the row as stored now), version contiguity on the main branch, and
+    the trust comparison behind the verdict.
+    ``verified`` is true when no check failed; ``failures`` and
+    ``warnings`` carry stable codes. A broken lineage is a 200 with
+    ``verified: false``, never an error status.
+
+    Visibility is the same as ``GET /v1/audit/proof``: the memory must be
+    readable by the caller, and "not visible" answers with the same 404
+    as "does not exist". The report describes the memory's own entries
+    only; other entries of a shared sealed window are counted, not listed.
+    """
+    return await read_audit_lineage(memory_id_str, entries, user)
+
+
+class ReceiptVerifyRequest(BaseModel):
+    """A recall receipt to check, optionally with the result set it came with."""
+
+    #: The ``receipt`` object of a search response.
+    receipt: Dict[str, Any]
+    #: Optional: the ``memories`` list of the same response (each item needs
+    #: ``id`` and ``content``, or ``id`` and ``content_sha256``). When given,
+    #: the receipt must name exactly these results in this order.
+    results: Optional[List[Dict[str, Any]]] = Field(None, max_length=1000)
+    #: Optional: the search request the receipt answers. A mapping with any
+    #: of ``namespace``, ``category``, ``tags``, ``limit``, ``mode``; extra
+    #: keys are ignored and missing keys take the receipt defaults
+    #: (``mode`` defaults to ``"lexical"``). Malformed values (non-list
+    #: tags, non-integer limit) fail the check with ``request_malformed``.
+    #: Bounded to 20 keys and short scalar values so a stateless check
+    #: cannot be used as a CPU probe.
+    request: Optional[Dict[str, Any]] = Field(None, max_length=20)
+
+
+@router.post("/receipt/verify")
+async def audit_verify_receipt(
+    body: ReceiptVerifyRequest,
+    user: UserContext = Depends(get_current_user),
+) -> dict:
+    """Check a signed recall receipt against this instance's audit root key.
+
+    Stateless and read-only: nothing about the receipt is stored or looked
+    up. ``valid`` is true when the signature verifies under the root key
+    (the one ``GET /v1/audit/pubkey`` returns), when a supplied ``results``
+    names exactly the receipt's result set, and when a supplied ``request``
+    hashes to the receipt's request hash. A receipt proves
+    what this server returned for one search; it does not prove the
+    content is true or still current. A verifier that does not want to
+    trust this endpoint can run the same check offline with
+    ``mnemos.audit.receipts.verify_recall_receipt`` and the public key.
+
+    503 when the audit chain is off or the root key is not loaded.
+    """
+    from mnemos.api.recall_receipts import recall_receipt_public_key
+    from mnemos.audit.receipts import verify_recall_receipt
+
+    public_key = recall_receipt_public_key()
+    return verify_recall_receipt(
+        body.receipt, public_key=public_key, results=body.results, request=body.request
+    ).as_dict()
+
+
 @router.get("/health")
 async def audit_health(
     user: UserContext = Depends(get_current_user),
@@ -378,11 +457,7 @@ async def audit_health(
     re-enabling).
     """
     backend = _require_audit_backend()
-    if backend.audit_chain is None:
-        raise HTTPException(
-            status_code=503,
-            detail="backend has no audit_chain repository",
-        )
+    audit_chain_repo = audit_chain_repo_or_503(backend)
     chain_configured = audit_chain_enabled()
     chain_errors: list[str] = []
     if chain_configured:
@@ -406,7 +481,7 @@ async def audit_health(
     }
     try:
         async with backend.transactional() as tx:
-            stats = await backend.audit_chain.get_chain_stats(tx)
+            stats = await audit_chain_repo.get_chain_stats(tx)
         out.update(stats)
     except Exception as exc:
         logger.exception("[audit/health] get_chain_stats failed")

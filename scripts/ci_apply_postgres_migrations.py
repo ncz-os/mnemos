@@ -1,42 +1,5 @@
 #!/usr/bin/env python3
-"""
-Resolve the canonical PostgreSQL migration list from
-``mnemos/installer/db.py`` (the single source of truth, also pinned by
-``tests/test_migration_lists_sync.py``) and apply each file against the
-configured DSN via psql.
-
-F18 fix: the previous GitLab CI integration job hardcoded
-``db/migrations.sql`` and friends, but the repo layout has not had a
-top-level ``db/`` directory for several versions — the real paths live
-under ``mnemos/db_migrations/``. The old job's
-``if [ -f "$f" ]; then ... else echo "skip $f (not present)"; fi``
-silently skipped every file, so the test always passed against an
-empty database. The parity check job (which used
-``tests.test_migration_lists_sync.EXPECTED_MIGRATIONS`` with a ``db/``
-prefix) hit the same stale paths and FAILED on the first missing file
-— inconsistent failure modes for the same underlying bug.
-
-This script:
-
-  1. Imports ``mnemos.installer.db`` and pulls its ``migration_files``
-     list (the same one ``tests/test_migration_lists_sync.py`` pins).
-  2. Verifies every path exists on disk. ANY missing path is a hard
-     failure — silently skipping a real check is worse than a job
-     that's a little too strict.
-  3. Streams the basenames through psql with ``ON_ERROR_STOP=1`` so the
-     first SQL error also aborts the whole apply sequence.
-
-Usage from CI:
-
-    python3 scripts/ci_apply_postgres_migrations.py \\
-        --dsn "postgresql://postgres:test@postgres:5432/mnemos_test"
-
-Exit code 0 on success, 1 if any path is missing or any apply fails.
-
-This script deliberately does NOT import any mnemos Python runtime code
-that needs a live pool — it is plain AST + subprocess so it can run in
-the GitLab ``before_script`` before the suite starts.
-"""
+"""Apply the PostgreSQL bootstrap manifest in order with psql."""
 
 from __future__ import annotations
 
@@ -51,14 +14,7 @@ REPO = Path(__file__).resolve().parent.parent
 
 
 def _extract_migration_list(source_path: Path, func_name: str) -> list[str]:
-    """Walk the AST for ``migration_files = [...]`` inside ``func_name``
-    and return the list of .sql basenames.
-
-    This is the same AST-walk shape
-    ``tests.test_migration_lists_sync._extract_migration_list`` uses, so
-    the CI's view of "what migrations exist" cannot drift from the
-    pin-test's view.
-    """
+    """Read a legacy installer supplied with --installer."""
     tree = ast.parse(source_path.read_text())
 
     for node in ast.walk(tree):
@@ -79,9 +35,7 @@ def _extract_migration_list(source_path: Path, func_name: str) -> list[str]:
                                 if sub.value.endswith(".sql"):
                                     last_str = sub.value
                         if last_str is None:
-                            raise AssertionError(
-                                f"could not find .sql filename in list element: {ast.dump(elt)}"
-                            )
+                            raise AssertionError(f"could not find .sql filename in list element: {ast.dump(elt)}")
                         names.append(last_str)
                     return names
     raise AssertionError(f"no migration_files list found in {source_path}::{func_name}")
@@ -110,7 +64,7 @@ def _resolve_under_db_migrations(basenames: list[str]) -> list[Path]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[1])
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--dsn",
         required=True,
@@ -128,8 +82,14 @@ def main() -> int:
         print(f"[migrate] installer not found at {installer}", file=sys.stderr)
         return 1
 
-    basenames = _extract_migration_list(installer, "run_migrations")
-    paths = _resolve_under_db_migrations(basenames)
+    if installer == (REPO / "mnemos" / "installer" / "db.py").resolve():
+        sys.path.insert(0, str(REPO))
+        from mnemos.db_migrations import postgres_bootstrap_paths
+
+        paths = postgres_bootstrap_paths()
+    else:
+        basenames = _extract_migration_list(installer, "run_migrations")
+        paths = _resolve_under_db_migrations(basenames)
 
     # F18: hard-fail on missing paths. The pre-fix CI silently skipped
     # every file because it referenced a non-existent ``db/`` directory;
@@ -139,13 +99,6 @@ def main() -> int:
         print(f"[migrate] FAIL — {len(missing)} migration path(s) missing on disk:", file=sys.stderr)
         for m in missing:
             print(f"  - {m}", file=sys.stderr)
-        print(
-            "[migrate] The canonical migration list is computed from "
-            "mnemos/installer/db.py and resolved against "
-            "mnemos/db_migrations/. Add the missing files or remove the "
-            "offending entry from the installer's migration_files list.",
-            file=sys.stderr,
-        )
         return 1
 
     # Apply. ON_ERROR_STOP=1 + non-zero exit on the first failure so a

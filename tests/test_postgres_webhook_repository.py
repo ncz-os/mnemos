@@ -101,16 +101,11 @@ WEBHOOK_SCHEMA_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_pending "
     "    ON webhook_deliveries(scheduled_at) "
     "    WHERE status IN ('pending', 'retrying')",
-    "ALTER TABLE webhook_deliveries "
-    "    ADD COLUMN IF NOT EXISTS lease_token UUID NULL",
-    "ALTER TABLE webhook_deliveries "
-    "    ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ NULL",
-    "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_lease_expires_at "
-    "    ON webhook_deliveries(lease_expires_at)",
-    "ALTER TABLE webhook_deliveries "
-    "    ADD COLUMN IF NOT EXISTS writer_revision INTEGER DEFAULT 0",
-    "ALTER TABLE webhook_deliveries "
-    "    ADD COLUMN IF NOT EXISTS status_updated_at TIMESTAMPTZ",
+    "ALTER TABLE webhook_deliveries     ADD COLUMN IF NOT EXISTS lease_token UUID NULL",
+    "ALTER TABLE webhook_deliveries     ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ NULL",
+    "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_lease_expires_at     ON webhook_deliveries(lease_expires_at)",
+    "ALTER TABLE webhook_deliveries     ADD COLUMN IF NOT EXISTS writer_revision INTEGER DEFAULT 0",
+    "ALTER TABLE webhook_deliveries     ADD COLUMN IF NOT EXISTS status_updated_at TIMESTAMPTZ",
     "ALTER TABLE webhook_deliveries "
     "    ALTER COLUMN status_updated_at SET DEFAULT clock_timestamp(),"
     "    ALTER COLUMN status_updated_at SET NOT NULL",
@@ -132,8 +127,7 @@ WEBHOOK_SCHEMA_DDL: tuple[str, ...] = (
     "    BEFORE UPDATE ON webhook_deliveries "
     "    FOR EACH ROW "
     "    EXECUTE FUNCTION webhook_deliveries_set_status_updated_at()",
-    "ALTER TABLE webhook_deliveries "
-    "    ADD COLUMN IF NOT EXISTS superseded BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE webhook_deliveries     ADD COLUMN IF NOT EXISTS superseded BOOLEAN NOT NULL DEFAULT FALSE",
     "CREATE UNIQUE INDEX IF NOT EXISTS uq_webhook_deliveries_live_chain_attempt "
     "    ON webhook_deliveries(subscription_id, event_type, payload_hash, attempt_num) "
     "    WHERE status IN ('pending', 'retrying') AND NOT superseded",
@@ -185,6 +179,9 @@ def _expected_payload_hash(payload: str) -> str:
 
 @pytest_asyncio.fixture
 async def pg_pool() -> AsyncIterator[asyncpg.Pool]:
+    from tests.purge_prefix import scoped_like_pattern, unique_prefix
+
+    pattern = scoped_like_pattern(unique_prefix("webhook_repo"))
     pool = await asyncpg.create_pool(PG_URL, min_size=1, max_size=4)
     async with pool.acquire() as conn:
         await _ensure_webhook_schema(conn)
@@ -194,12 +191,11 @@ async def pg_pool() -> AsyncIterator[asyncpg.Pool]:
         async with pool.acquire() as conn:
             await conn.execute(
                 "DELETE FROM webhook_deliveries WHERE subscription_id IN "
-                "(SELECT id FROM webhook_subscriptions WHERE owner_id LIKE 'webhook_repo_%')"
+                "(SELECT id FROM webhook_subscriptions WHERE owner_id LIKE $1)",
+                pattern,
             )
-            await conn.execute(
-                "DELETE FROM webhook_subscriptions WHERE owner_id LIKE 'webhook_repo_%'"
-            )
-            await conn.execute("DELETE FROM users WHERE id LIKE 'webhook_repo_%'")
+            await conn.execute("DELETE FROM webhook_subscriptions WHERE owner_id LIKE $1", pattern)
+            await conn.execute("DELETE FROM users WHERE id LIKE $1", pattern)
         await pool.close()
 
 
@@ -389,7 +385,8 @@ async def test_dispatch_event_appends_first_attempt_pending_rows(repo, pg_pool, 
             "memory.created",
             payload,
             owner_id=user_id,
-            namespace="default",)
+            namespace="default",
+        )
         delivery_ids = [intent.delivery_id for intent in _intents]
     assert len(delivery_ids) == 1
     delivery_id = delivery_ids[0]
@@ -450,12 +447,16 @@ async def test_claim_delivery_assigns_lease_and_winner_takes_all(repo, pg_pool, 
             owner_id=user_id,
             namespace="default",
         )
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "claim-me"},
-            owner_id=user_id,
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "claim-me"},
+                owner_id=user_id,
+                namespace="default",
+            )
+        ]
 
     lease_seconds = 30
     async with _tx(pg_pool) as tx:
@@ -508,12 +509,16 @@ async def test_claim_delivery_rejects_stale_writer_revision(repo, pg_pool, make_
             owner_id=user_id,
             namespace="default",
         )
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "mem"},
-            owner_id=user_id,
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "mem"},
+                owner_id=user_id,
+                namespace="default",
+            )
+        ]
     async with _tx(pg_pool) as tx:
         claim = await repo.claim_delivery(
             tx,
@@ -527,9 +532,7 @@ async def test_claim_delivery_rejects_stale_writer_revision(repo, pg_pool, make_
 
 
 @pytest.mark.asyncio
-async def test_claim_due_deliveries_skip_locked_keeps_workers_independent(
-    repo, pg_pool, make_user
-):
+async def test_claim_due_deliveries_skip_locked_keeps_workers_independent(repo, pg_pool, make_user):
     user_id = "webhook_repo_skip_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
@@ -544,20 +547,28 @@ async def test_claim_due_deliveries_skip_locked_keeps_workers_independent(
             owner_id=user_id,
             namespace="default",
         )
-        [first_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "due-0"},
-            owner_id=user_id,
-            namespace="default",)]
-        extra_ids = []
-        for i in range(1, 4):
-            [did] = [intent.delivery_id for intent in await repo.dispatch_event(
+        [first_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
                 tx,
                 "memory.created",
-                {"memory_id": f"due-{i}"},
+                {"memory_id": "due-0"},
                 owner_id=user_id,
-                namespace="default",)]
+                namespace="default",
+            )
+        ]
+        extra_ids = []
+        for i in range(1, 4):
+            [did] = [
+                intent.delivery_id
+                for intent in await repo.dispatch_event(
+                    tx,
+                    "memory.created",
+                    {"memory_id": f"due-{i}"},
+                    owner_id=user_id,
+                    namespace="default",
+                )
+            ]
             extra_ids.append(did)
     all_ids = {first_id, *extra_ids}
     assert len(all_ids) == 4
@@ -612,12 +623,16 @@ async def test_release_delivery_claim_keeps_row_live(repo, pg_pool, make_user):
             owner_id=user_id,
             namespace="default",
         )
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "release-me"},
-            owner_id=user_id,
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "release-me"},
+                owner_id=user_id,
+                namespace="default",
+            )
+        ]
     token = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
         claim = await repo.claim_delivery(
@@ -679,12 +694,16 @@ async def test_release_delivery_claim_rejects_wrong_token(repo, pg_pool, make_us
             owner_id=user_id,
             namespace="default",
         )
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "x"},
-            owner_id=user_id,
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "x"},
+                owner_id=user_id,
+                namespace="default",
+            )
+        ]
     token = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
         claim = await repo.claim_delivery(
@@ -722,12 +741,16 @@ async def test_guard_delivery_claim_returns_true_when_owned(repo, pg_pool, make_
             owner_id=user_id,
             namespace="default",
         )
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "guard-me"},
-            owner_id=user_id,
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "guard-me"},
+                owner_id=user_id,
+                namespace="default",
+            )
+        ]
     token = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
         claim = await repo.claim_delivery(
@@ -765,12 +788,16 @@ async def test_finalize_delivery_success_creates_chain_terminal(repo, pg_pool, m
             owner_id=user_id,
             namespace="default",
         )
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "ok"},
-            owner_id=user_id,
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "ok"},
+                owner_id=user_id,
+                namespace="default",
+            )
+        ]
     token = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
         claim = await repo.claim_delivery(
@@ -817,9 +844,7 @@ async def test_finalize_delivery_success_creates_chain_terminal(repo, pg_pool, m
 
 
 @pytest.mark.asyncio
-async def test_finalize_delivery_retryable_failure_schedules_successor(
-    repo, pg_pool, make_user
-):
+async def test_finalize_delivery_retryable_failure_schedules_successor(repo, pg_pool, make_user):
     user_id = "webhook_repo_retry_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
@@ -834,12 +859,16 @@ async def test_finalize_delivery_retryable_failure_schedules_successor(
             owner_id=user_id,
             namespace="default",
         )
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "retry-me"},
-            owner_id=user_id,
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "retry-me"},
+                owner_id=user_id,
+                namespace="default",
+            )
+        ]
     token = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
         claim = await repo.claim_delivery(
@@ -891,15 +920,11 @@ async def test_finalize_delivery_retryable_failure_schedules_successor(
     assert attempts[1].payload_hash == attempts[0].payload_hash
     now_utc = datetime.now(timezone.utc)
     assert attempts[1].scheduled_at.replace(tzinfo=timezone.utc) > now_utc
-    assert attempts[1].scheduled_at.replace(tzinfo=timezone.utc) - now_utc <= timedelta(
-        seconds=120
-    )
+    assert attempts[1].scheduled_at.replace(tzinfo=timezone.utc) - now_utc <= timedelta(seconds=120)
 
 
 @pytest.mark.asyncio
-async def test_finalize_delivery_exhaustion_ends_abandoned_no_successor(
-    repo, pg_pool, make_user
-):
+async def test_finalize_delivery_exhaustion_ends_abandoned_no_successor(repo, pg_pool, make_user):
     user_id = "webhook_repo_exhaust_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
@@ -914,12 +939,16 @@ async def test_finalize_delivery_exhaustion_ends_abandoned_no_successor(
             owner_id=user_id,
             namespace="default",
         )
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "exhaust"},
-            owner_id=user_id,
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "exhaust"},
+                owner_id=user_id,
+                namespace="default",
+            )
+        ]
     # Promote the row to attempt_num=max_attempts so any failure exhausts.
     async with pg_pool.acquire() as conn:
         await conn.execute(
@@ -969,9 +998,7 @@ async def test_finalize_delivery_exhaustion_ends_abandoned_no_successor(
 
 
 @pytest.mark.asyncio
-async def test_finalize_delivery_failure_after_lease_expired_returns_not_applied(
-    repo, pg_pool, make_user
-):
+async def test_finalize_delivery_failure_after_lease_expired_returns_not_applied(repo, pg_pool, make_user):
     user_id = "webhook_repo_expired_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
@@ -986,12 +1013,16 @@ async def test_finalize_delivery_failure_after_lease_expired_returns_not_applied
             owner_id=user_id,
             namespace="default",
         )
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "exp"},
-            owner_id=user_id,
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "exp"},
+                owner_id=user_id,
+                namespace="default",
+            )
+        ]
     token = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
         claim = await repo.claim_delivery(
@@ -1037,9 +1068,7 @@ async def test_finalize_delivery_failure_after_lease_expired_returns_not_applied
 
 
 @pytest.mark.asyncio
-async def test_finalize_delivery_success_after_lease_expired_with_matching_token(
-    repo, pg_pool, make_user
-):
+async def test_finalize_delivery_success_after_lease_expired_with_matching_token(repo, pg_pool, make_user):
     """Spec: 'success may commit after expiry when the fencing token still
     matches, preserving a received 2xx'. Verify the ABC implementation
     honors that."""
@@ -1057,12 +1086,16 @@ async def test_finalize_delivery_success_after_lease_expired_with_matching_token
             owner_id=user_id,
             namespace="default",
         )
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "late-ok"},
-            owner_id=user_id,
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "late-ok"},
+                owner_id=user_id,
+                namespace="default",
+            )
+        ]
     token = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
         claim = await repo.claim_delivery(
@@ -1094,9 +1127,7 @@ async def test_finalize_delivery_success_after_lease_expired_with_matching_token
 
 
 @pytest.mark.asyncio
-async def test_finalize_delivery_duplicate_success_converges_as_abandoned(
-    repo, pg_pool, make_user
-):
+async def test_finalize_delivery_duplicate_success_converges_as_abandoned(repo, pg_pool, make_user):
     """A second worker that races a 2xx into the same chain must converge
     to abandoned/superseded instead of writing a second success row.
 
@@ -1122,12 +1153,16 @@ async def test_finalize_delivery_duplicate_success_converges_as_abandoned(
             owner_id=user_id,
             namespace="default",
         )
-        [first_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "chain-1"},
-            owner_id=user_id,
-            namespace="default",)]
+        [first_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "chain-1"},
+                owner_id=user_id,
+                namespace="default",
+            )
+        ]
 
     # Worker A claims + succeeds attempt_num=1.
     token_a = str(uuid.uuid4())
@@ -1252,12 +1287,16 @@ async def test_store_delivery_response_body_does_not_change_status(repo, pg_pool
             owner_id=user_id,
             namespace="default",
         )
-        [delivery_id] = [intent.delivery_id for intent in await repo.dispatch_event(
-            tx,
-            "memory.created",
-            {"memory_id": "body"},
-            owner_id=user_id,
-            namespace="default",)]
+        [delivery_id] = [
+            intent.delivery_id
+            for intent in await repo.dispatch_event(
+                tx,
+                "memory.created",
+                {"memory_id": "body"},
+                owner_id=user_id,
+                namespace="default",
+            )
+        ]
     body = '{"hello":"world"}'
     async with _tx(pg_pool) as tx:
         stored = await repo.store_delivery_response_body(
@@ -1283,9 +1322,7 @@ async def test_store_delivery_response_body_does_not_change_status(repo, pg_pool
 
 
 @pytest.mark.asyncio
-async def test_repair_delivery_chains_terminalizes_obsolete_live_rows(
-    repo, pg_pool, make_user
-):
+async def test_repair_delivery_chains_terminalizes_obsolete_live_rows(repo, pg_pool, make_user):
     user_id = "webhook_repo_repair_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())

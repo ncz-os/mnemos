@@ -33,7 +33,10 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from .crypto import (
+    PAYLOAD_VERSION_ACTOR,
+    PAYLOAD_VERSION_CONTENT,
     AuditEntry,
+    _check_actor,
     derive_writer_keypair,
     entry_hash,
     sign_entry,
@@ -67,6 +70,8 @@ def build_entry(
     writer_id: str,
     session_secret: bytes,
     signed_at: datetime | None = None,
+    payload_version: int = PAYLOAD_VERSION_CONTENT,
+    actor: str = "",
 ) -> tuple[AuditEntry, bytes]:
     """Build + sign a new audit entry.
 
@@ -80,6 +85,12 @@ def build_entry(
     - ``prev_entry_hash`` (when set) must be 32 bytes
     - ``prev_entry_id`` and ``prev_entry_hash`` must both be set, or
       both be None (no half-state)
+
+    ``payload_version`` names the canonical payload ``payload_hash`` was
+    computed over (see ``mnemos.audit.crypto``); it is part of the signed
+    bytes for every version after the first. ``actor`` names the acting
+    agent and is part of the signed bytes from version 3; it must be the
+    empty string for older versions.
     """
     if len(memory_id) != 16:
         raise ValueError(f"memory_id must be 16 bytes (got {len(memory_id)})")
@@ -91,6 +102,9 @@ def build_entry(
         raise ValueError(f"prev_entry_id must be 16 bytes (got {len(prev_entry_id)})")
     if prev_entry_hash is not None and len(prev_entry_hash) != 32:
         raise ValueError(f"prev_entry_hash must be 32 bytes (got {len(prev_entry_hash)})")
+    actor = _check_actor(actor)
+    if payload_version != PAYLOAD_VERSION_ACTOR and actor != "":
+        raise ValueError("actor is only carried by payload version 3")
 
     private_key, pubkey = derive_writer_keypair(session_secret, writer_id)
     ts = (signed_at or datetime.now(tz=timezone.utc)).isoformat()
@@ -104,6 +118,8 @@ def build_entry(
         writer_id=writer_id,
         writer_pubkey=pubkey,
         signed_at=ts,
+        payload_version=payload_version,
+        actor=actor if payload_version == PAYLOAD_VERSION_ACTOR else "",
     )
     signature = sign_entry(entry, private_key)
     return entry, signature

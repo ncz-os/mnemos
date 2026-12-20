@@ -1,0 +1,12 @@
+{
+  "id": "postgres-deletion-log-timestamp-binding",
+  "title": "Bind deletion-log timestamps on PostgreSQL",
+  "kind": "fix",
+  "status": "merged",
+  "area": "persistence",
+  "refs": [
+    "v8-cross",
+    "backport-review"
+  ],
+  "note": "Landed with 7.3.4: deletion-log SQL binds timestamps as datetimes on PostgreSQL."
+}

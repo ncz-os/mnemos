@@ -21,6 +21,7 @@ SERVICE_NAMES: tuple[str, ...] = (
     "deletion_request_worker",
     "persephone_archival_worker",
     "audit_sealer_worker",
+    "federation_journal_compaction_worker",
     "federation_sync_worker",
     "federation_local_embed_worker",
     "federation_nats_consumers",
@@ -40,6 +41,10 @@ LEGACY_SERVICE_DEFAULTS: dict[str, bool] = {
     "deletion_request_worker": True,
     "persephone_archival_worker": True,
     "audit_sealer_worker": True,
+    # Off by default: this worker is an operator-chosen schedule, and its own
+    # interval gate keeps it idle unless MNEMOS_FEDERATION_JOURNAL_COMPACTION_
+    # INTERVAL_SECONDS is positive.
+    "federation_journal_compaction_worker": False,
     "federation_sync_worker": True,
     "federation_local_embed_worker": True,
     "federation_nats_consumers": True,
@@ -149,6 +154,9 @@ SERVICE_ENV_OVERRIDES: dict[str, tuple[str, ...]] = {
     "deletion_request_worker": ("MNEMOS_DELETION_REQUEST_WORKER_ENABLED", "MNEMOS_WORKER_ENABLED"),
     "persephone_archival_worker": ("MNEMOS_PERSEPHONE_ENABLED",),
     "audit_sealer_worker": ("MNEMOS_AUDIT_SEALER_ENABLED", "MNEMOS_WORKER_ENABLED"),
+    # The interval knob is the on/off switch (see SERVICE_ENV_PARSERS): a
+    # positive cadence schedules the bounded compaction run, 0 leaves it off.
+    "federation_journal_compaction_worker": ("MNEMOS_FEDERATION_JOURNAL_COMPACTION_INTERVAL_SECONDS",),
     "federation_sync_worker": ("MNEMOS_FEDERATION_ENABLED",),
     "federation_local_embed_worker": ("MNEMOS_FEDERATION_LOCAL_EMBED_ENABLED",),
     "federation_nats_consumers": ("MNEMOS_NATS_FEDERATION_ENABLED",),
@@ -192,6 +200,14 @@ def parse_component_selection(raw: str | None) -> tuple[str, ...]:
 
 
 def parse_bool_flag(raw: Any) -> bool | None:
+    """A boolean knob, or ``None`` when the value says nothing either way.
+
+    ``None`` is "leave the default unchanged": an absent (``None``) or empty
+    value, and any spelling that is neither true nor false, all mean "no
+    opinion here". An on/off knob therefore *keeps* its compiled default on an
+    empty value -- unlike a cadence knob (see :func:`parse_cadence_flag`),
+    where an empty value is itself the "no schedule" answer.
+    """
     if raw is None:
         return None
     value = str(raw).strip().lower()
@@ -201,6 +217,43 @@ def parse_bool_flag(raw: Any) -> bool | None:
         return False
     return None
 
+
+def parse_cadence_flag(raw: Any) -> bool | None:
+    """A non-negative duration knob as an on/off decision.
+
+    Some services have no separate enable flag: the cadence value *is* the
+    switch. ``0`` or an **explicitly set but empty** value means "no
+    schedule" (``False``); any positive number means "run on that cadence"
+    (``True``); and a spelling that parses as neither a number nor a bool
+    (e.g. ``"yes"``) is left to :func:`parse_bool_flag` so the usual
+    true/false words still work.
+
+    The one deliberate asymmetry with :func:`parse_bool_flag`: an empty
+    string is ``False`` here, not ``None``. For an on/off knob ``""`` means
+    "I have no opinion, keep the default"; for a cadence knob the operator
+    setting the variable at all *is* the statement, and an empty value is the
+    clearest way to say "off" without inventing a number. ``None`` (absent /
+    not passed) still returns ``None``, so the default schedule survives when
+    the variable is simply unset.
+    """
+    if raw is None:
+        return None
+    value = str(raw).strip()
+    if not value:
+        return False
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return parse_bool_flag(value)
+    return seconds > 0
+
+
+#: Services whose env knob is a cadence rather than a boolean. Left out of
+#: ``SERVICE_ENV_OVERRIDES`` in spirit only -- they are listed there with the
+#: cadence variable's name, and parsed here so ``0`` reads as "off".
+SERVICE_ENV_PARSERS: dict[str, Any] = {
+    "federation_journal_compaction_worker": parse_cadence_flag,
+}
 
 def resolve_profile_services(
     *,
@@ -232,9 +285,10 @@ def resolve_profile_services(
         services = dict(LEGACY_SERVICE_DEFAULTS)
 
     for service_name, env_names in SERVICE_ENV_OVERRIDES.items():
+        parser = SERVICE_ENV_PARSERS.get(service_name, parse_bool_flag)
         for env_name in env_names:
             if env_name in env:
-                parsed = parse_bool_flag(env.get(env_name))
+                parsed = parser(env.get(env_name))
                 if parsed is not None:
                     services[service_name] = parsed
                     break

@@ -101,7 +101,7 @@ async def set_state(
     owner_id: Optional[str] = Query(None, description="Admin-only: write on behalf of another owner"),
     namespace: Optional[str] = Query(None, description="Admin-only: write into another namespace"),
 ):
-    from mnemos.api.persistence_helpers import require_write_allowed
+    from mnemos.api.persistence_helpers import assert_scope_not_deleting, require_write_allowed
 
     require_write_allowed()
     backend = require_state_backend()
@@ -109,6 +109,26 @@ async def set_state(
     target_ns = scope_namespace(user, namespace)
     try:
         async with backend.transactional() as tx:
+            # CROSS-T33 deletion fence: scope probe joined to the write's OWN
+            # transaction (``tx=tx``), so the fence read and the set are one
+            # unit of work and no confirmation can slip between them. The
+            # probed scope is the write's own target scope
+            # (``target_owner``/``target_ns``), which already folds in the
+            # root-only ``?owner_id=``/``?namespace=`` overrides — a root
+            # write into another tenant's mid-deletion scope is therefore
+            # still refused. Root keeps the documented tombstone-injection
+            # bypass on its own scope only. The scope fence answers first;
+            # the repository's reserved-key 409 below stays distinct.
+            await assert_scope_not_deleting(
+                backend,
+                owner_id=target_owner,
+                namespace=target_ns,
+                tx=tx,
+                skip_root_scope=(
+                    user.role == "root" and target_owner == user.user_id and target_ns == user.namespace
+                ),
+                user_role=user.role,
+            )
             row = await backend.state_kv.set(
                 tx,
                 key,

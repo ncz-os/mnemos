@@ -5,6 +5,11 @@ clock. A short feed transaction assigns sequences only to committed outbox rows.
 The cursor orders published changes, while each payload represents the latest
 authorized state. A scope change therefore revokes an old subscriber and gives
 a still-authorized subscriber the current row, using the same source version.
+
+Compaction eligibility follows master's rule: a published event is removable only
+when a later published event exists for the same memory and that successor is
+itself older than the cutoff. This prevents retiring the only published event
+older than the cutoff when the successor is still recent.
 """
 
 from __future__ import annotations
@@ -28,6 +33,23 @@ _JOURNAL_EMBEDDING_FRAGMENTS = frozenset(
         ("FROM_VECTOR(m.embedding)", ""),
     }
 )
+
+
+def _journal_embedding_projection_allowed(embedding_sql, embedding_join_sql):
+    """True when a backend's embedding projection is a known-safe fragment.
+
+    Backends advertise their embedding projection through
+    ``_journal_embedding_sql`` / ``_journal_embedding_join``; those strings are
+    spliced into the query, so only the exact literals below are permitted. The
+    comparison normalises inter-token whitespace first so a purely cosmetic
+    difference (extra space, trailing newline) cannot break federation reads.
+    """
+
+    def norm(fragment):
+        return " ".join(str(fragment or "").split())
+
+    allowed = {(norm(sql), norm(join)) for sql, join in _JOURNAL_EMBEDDING_FRAGMENTS}
+    return (norm(embedding_sql), norm(embedding_join_sql)) in allowed
 
 
 class FeedRows(list):
@@ -156,8 +178,10 @@ async def _current_states(ops, ids, prefer_compressed=False, *, repo=None, inclu
     if include_embedding and getattr(repo, "_journal_embedding_sql", None):
         # Backend fragments are selected only from the constant set below.
         embedding_sql = getattr(repo, "_journal_embedding_sql")
-        embedding_join_sql = getattr(repo, "_journal_embedding_join", None)
-        if (embedding_sql, embedding_join_sql) not in _JOURNAL_EMBEDDING_FRAGMENTS:
+        # Backends with no join (e.g. MySQL ``FROM_VECTOR``) may omit the attr;
+        # default to the empty-string fragment, not ``None``.
+        embedding_join_sql = getattr(repo, "_journal_embedding_join", "")
+        if not _journal_embedding_projection_allowed(embedding_sql, embedding_join_sql):
             raise ValueError("Unsupported journal embedding projection")
         embedding_column = ", " + embedding_sql + " AS journal_embedding_value"
         embedding_join = embedding_join_sql
@@ -502,11 +526,62 @@ async def accept_event(tx, peer_name, remote_id, *, sequence, remote_updated, wi
     return True
 
 
+def _peer_cursor_scope_sql(dialect: str) -> tuple[str, int]:
+    """The NULL-safe ``filter_signature`` scope predicate for one dialect.
+
+    Returns ``(predicate, extra_binds)``: the predicate text and how many
+    times the caller must bind ``filter_signature`` beyond the one the
+    ``peer_id`` equality already consumes.
+
+    The caller in ``mnemos/domain/federation.py`` always derives a sha256
+    hex signature, so the stored value is normally non-NULL and plain ``=``
+    is enough. A legacy or manually-seeded row can still carry NULL, and
+    ``filter_signature = NULL`` is never true there -- the reader would
+    report "no cursor" forever and every poll would replay the journal from
+    sequence 0. The predicate therefore has to compare NULL-safely, and no
+    single spelling works on all six backends:
+
+    * ``IS <parameter>`` parses only on SQLite, and there a non-NULL
+      operand makes it identical to ``=`` anyway -- so it fixes nothing.
+    * ``IS NOT DISTINCT FROM`` is the NULL-safe equality on Postgres and
+      SQLite (the repository's documented null-safe form for those two,
+      base.py).
+    * ``<=>`` is the NULL-safe equality on MySQL/MariaDB.
+    * Oracle and Db2 reject a parameter as the right operand of ``IS``
+      entirely and have no ``IS NOT DISTINCT FROM``; the portable form
+      there is the explicit ``= ? OR (col IS NULL AND ? IS NULL)``
+      identity test, the same shape the lifecycle ``_scope`` helper
+      already uses on those dialects. ``_Ops.sql`` rewrites the second
+      ``? IS NULL`` to a typed form (``CAST(? AS VARCHAR(256)) IS NULL``
+      on Db2), so the marker keeps a type for ibm_db to infer.
+    """
+    if dialect in {"postgres", "sqlite"}:
+        return "filter_signature IS NOT DISTINCT FROM ?", 0
+    if dialect == "mysql":
+        # MySQL and MariaDB share the ``_Ops`` "mysql" dialect.
+        return "filter_signature <=> ?", 0
+    # Oracle and Db2: NULL-safe equality without a dialect-specific operator.
+    return "(filter_signature = ? OR (filter_signature IS NULL AND ? IS NULL))", 1
+
+
 async def load_peer_cursor(tx, peer_id, filter_signature):
-    row = await _ops(tx).fetchone(
-        "SELECT cursor_value FROM federation_peer_cursors WHERE peer_id = ? AND filter_signature = ?",
+    """The cursor stored for this peer and filter scope, or ``None``.
+
+    The scope comparison is NULL-safe on every backend via
+    :func:`_peer_cursor_scope_sql`: a stored ``NULL`` signature (a legacy or
+    manually-seeded row) matches a ``NULL`` request instead of reading as
+    "no cursor" and forcing a full journal replay on every poll. The normal
+    path -- a non-NULL sha256 signature from ``sync_peer`` -- behaves
+    identically to plain ``=``, and the statement stays valid on all six
+    dialects (``IS <parameter>`` is not: it parses only on SQLite).
+    """
+    ops = _ops(tx)
+    predicate, extra_binds = _peer_cursor_scope_sql(ops.dialect)
+    row = await ops.fetchone(
+        "SELECT cursor_value FROM federation_peer_cursors "
+        f"WHERE peer_id = ? AND {predicate}",
         peer_id,
-        filter_signature,
+        *([filter_signature] * (1 + extra_binds)),
     )
     return row["cursor_value"] if row else None
 
@@ -531,36 +606,103 @@ async def save_peer_cursor(tx, peer_id, cursor_value, filter_signature):
         )
 
 
-def _cutoff(days: int) -> datetime:
+def _cutoff(days: int, dialect: str | None = None) -> datetime | str:
     """The retention cutoff, as a tz-aware UTC ``datetime``.
 
-    Never a pre-formatted string: ``_Ops.sql`` only rewrites ``?`` to ``$n``
-    for Postgres, and the column type differs per backend (TEXT on SQLite,
-    TIMESTAMPTZ on Postgres) -- the ``_Ops`` wrapper decides how a
-    ``datetime`` is bound for each dialect.
+    Never a pre-formatted string by default: ``_Ops.sql`` only rewrites ``?``
+    to ``$n`` for Postgres, and the column type differs per backend
+    (TIMESTAMPTZ on Postgres, an ISO-8601 TEXT on SQLite) -- the ``_Ops``
+    wrapper decides how a ``datetime`` is bound for each dialect.
+
+    SQLite is the exception the wrapper does not cover. ``federation_changes.
+    changed_at`` is TEXT there (migration 0062), and the driver's text
+    comparison is only chronological for the exact spelling the trigger
+    writes. Two distinct mismatches made this a silent no-op:
+
+    * An unadapted ``datetime`` is bound by its default adapter to a
+      space-separated form that not even the row's own value matches, so
+      every age comparison quietly answered "not older". The caller therefore
+      passes the dialect and SQLite gets the ISO-8601 ``T`` spelling.
+    * The trigger writes ``strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')``,
+      whose ``%f`` is SQLite's **milliseconds** (three fractional digits), not
+      Python's microseconds (six). A six-digit cutoff is longer than every
+      stored value, so for the same instant ``'...T..:SS.981+00:00' <
+      '...T..:SS.981643+00:00'`` -- and more generally two instants inside the
+      same second compare on their (differently long) tails, not on time.
+      Truncating to the trigger's three digits keeps the comparison both
+      chronological and format-identical.
     """
-    return datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))
+    if dialect == "sqlite":
+        # Milliseconds, matching ``strftime('%Y-%m-%dT%H:%M:%f+00:00')``
+        # exactly -- the spelling the trigger writes.
+        return cutoff.strftime("%Y-%m-%dT%H:%M:%S.%f")[:23] + "+00:00"
+    return cutoff
 
 
-def compaction_sql(dialect: str) -> str:
+def compaction_sql(dialect: str, batch: int | None = None) -> str:
     """``DELETE`` superseded journal events; one dialect-valid statement each.
 
-    Two shapes, because the statement cannot be written once:
+    Three shapes, because the statement cannot be written once:
 
     * MySQL/MariaDB forbid a correlated subquery that references the table
       being deleted from (error 1093), so the newest event per memory is
-      materialised by a derived table and the delete joins ``NOT IN``.
+      materialised by a derived table and the delete joins ``NOT IN``. MySQL
+      also refuses ``DELETE FROM (<derived>)``, so the bound is applied by a
+      join against a ``SELECT ... LIMIT`` derived table.
     * Oracle has no ``DELETE FROM t WHERE ...`` over a joined target unless
       the target is aliased, and Db2 rejects the unaliased form for the same
       statement, so those two use the ``stale`` alias one level up from the
       correlation.
+    * Everything else -- SQLite and Postgres -- takes the plain correlated
+      ``EXISTS``. SQLite does not accept ``DELETE FROM (<select>)`` (verified
+      on 3.53.4), so its bound is a ``rowid IN (SELECT ... LIMIT)``
+      subquery, which every SQLite version since 3.8.3 accepts.
 
-    Everything else -- SQLite and Postgres -- takes the plain correlated
-    ``EXISTS``, which is also the shape the SQLite tests exercise.
+    Eligibility requires a compactable successor: a row is removable only
+    when a later published event exists for the same memory *and* that
+    successor is itself older than the cutoff (newer.changed_at < cutoff).
+    This keeps a consumer from losing its only published event when the
+    newest successor is still recent. Only rows with a compactable successor
+    are candidates; the cutoff is applied to both the candidate and its
+    successor.
+
+    ``batch`` bounds one transaction's work: the statement deletes at most
+    that many eligible rows, so a caller can resume from exactly where it
+    stopped without holding row locks over the whole eligible set. The cap is
+    applied to the *eligible* rows at every layer that has one, so a full
+    batch means more eligible rows exist and a short one means they do not --
+    the signal :func:`compact_all` terminates on. When ``batch`` is ``None``
+    the statement is unbounded -- the single-statement form every earlier
+    release shipped, kept for the dialect-shape tests.
+
+    The ``batch`` value is interpolated, never bound: Oracle and Db2 take
+    ``FETCH FIRST`` as a literal, and every caller passes an ``int`` that was
+    already normalised by :func:`compaction_batch_size`. No user text can
+    reach the statement.
     """
+    cap = None if batch is None else max(1, int(batch))
     if dialect == "mysql":
-        return (
-            "DELETE FROM federation_changes WHERE seq IS NOT NULL AND changed_at < ? AND seq NOT IN ("
+        # The survivor set is "the newest published event of each memory"
+        # among rows older than the cutoff. The keeper set is age-filtered:
+        # a row is kept only if it is the newest published event *and* it is
+        # itself older than the cutoff, or if it is the newest published event
+        # overall and therefore not a candidate for removal. A recent successor
+        # does not retire its older predecessor because the successor is not
+        # compactable; the age filter belongs on both the candidate and the
+        # keeper set.
+        #
+        # ``batch`` is applied to the eligible rows themselves, not to
+        # ``event_id`` or ``seq`` (which are opaque text): a bounded DELETE
+        # has no ``LIMIT`` on this dialect until 8.0.19, so the targets are
+        # materialised first -- the eligible rows, minus the keepers, ordered
+        # and capped -- and the delete joins that derived table. MySQL rejects
+        # a subquery over the delete target unless it is wrapped in its own
+        # derived table, hence the two levels.
+        eligible = (
+            "SELECT event_id FROM federation_changes "
+            "WHERE seq IS NOT NULL AND changed_at < ? "
+            "AND seq NOT IN ("
             "  SELECT keep_seq FROM ("
             "    SELECT MAX(seq) AS keep_seq FROM federation_changes "
             "    WHERE seq IS NOT NULL AND changed_at < ? "
@@ -568,9 +710,17 @@ def compaction_sql(dialect: str) -> str:
             "  ) AS keep"
             ")"
         )
-    if dialect in {"oracle", "db2"}:
+        if cap is None:
+            return f"DELETE FROM federation_changes WHERE event_id IN ({eligible})"
         return (
-            "DELETE FROM federation_changes stale "
+            "DELETE FROM federation_changes WHERE event_id IN ("
+            "  SELECT event_id FROM ("
+            f"    {eligible} ORDER BY changed_at, event_id LIMIT {cap}"
+            "  ) AS bounded"
+            ")"
+        )
+    if dialect in {"oracle", "db2"}:
+        stale_where = (
             "WHERE stale.seq IS NOT NULL "
             "AND stale.changed_at < ? "
             "AND EXISTS ("
@@ -578,8 +728,99 @@ def compaction_sql(dialect: str) -> str:
             "  WHERE newer.memory_id = stale.memory_id "
             "  AND newer.seq IS NOT NULL "
             "  AND newer.seq > stale.seq "
-            # A successor only retires a row if it is itself compactable.
             "  AND newer.changed_at < ?"
+            ")"
+        )
+        if cap is None:
+            return f"DELETE FROM federation_changes stale {stale_where}"
+        # Neither engine accepts a row-limiting clause on DELETE itself, so
+        # the cap is applied to a derived table of target keys that the
+        # delete selects from. The derived-table alias carries no ``AS``
+        # (Oracle rejects it).
+        return (
+            "DELETE FROM federation_changes WHERE event_id IN ("
+            "  SELECT event_id FROM ("
+            "    SELECT stale.event_id FROM federation_changes stale "
+            f"    {stale_where} "
+            f"    ORDER BY stale.changed_at, stale.event_id FETCH FIRST {cap} ROWS ONLY"
+            "  ) bounded"
+            ")"
+        )
+    if cap is not None:
+        if dialect == "sqlite":
+            # Two levels, and both are load-bearing.
+            #
+            # The inner SELECT materialises the stale rows and the cap; the
+            # outer one deletes them. With the cap *and* a correlated
+            # ``EXISTS`` in one statement, SQLite stops the inner subquery as
+            # soon as the outer statement has consumed ``cap`` rows, so a
+            # correlated predicate that discards a candidate leaves the
+            # delete short of its cap -- and a short batch is the signal that
+            # ends the drain, so the loop would stop with work left.
+            #
+            # The keeper is the row the feed resolves to: ``MAX(seq)`` per
+            # memory (``_current_states`` joins on it). ``seq`` is assigned at
+            # *publish* time from one clock while ``rowid``/``event_id`` track
+            # *insert* order, and the two invert -- a batch published later
+            # gets higher sequences than one inserted earlier. Selecting the
+            # keeper by ``MAX(rowid)`` kept an arbitrary row and deleted the
+            # live one. The keeper set is built from ``MAX(seq)`` per memory
+            # and maps straight back to its ``event_id``; ``seq IS NOT NULL``
+            # guards the ``MAX`` (unpublished rows have a NULL seq) exactly as
+            # the other dialects do.
+            #
+            # ``DELETE ... WHERE event_id IN (... LIMIT)`` rather than
+            # ``rowid IN``: ``event_id`` is the integer PRIMARY KEY (an alias
+            # for ``rowid``) and, unlike ``rowid``, cannot be shadowed by a
+            # column. The uncorrelated ``NOT IN (bounded keepers)`` paired
+            # with the ``EXISTS`` successor test is what keeps a single-pass
+            # drain possible: a stale row is one with a later published event
+            # of the same memory above it that is itself older than the cutoff,
+            # i.e. one that is not its memory's newest *compactable* published
+            # row.
+            return (
+                "DELETE FROM federation_changes WHERE event_id IN ("
+                "  SELECT event_id FROM ("
+                "    SELECT event_id FROM federation_changes "
+                "    WHERE seq IS NOT NULL "
+                "    AND changed_at < ? "
+                "    AND event_id NOT IN ("
+                "      SELECT event_id FROM ("
+                "        SELECT federation_changes.event_id FROM federation_changes "
+                "        JOIN ("
+                "          SELECT memory_id, MAX(seq) AS keep_seq FROM federation_changes "
+                "          WHERE seq IS NOT NULL GROUP BY memory_id"
+                "        ) AS keep ON keep.memory_id = federation_changes.memory_id "
+                "        AND keep.keep_seq = federation_changes.seq"
+                "      ) AS keepers"
+                "    ) "
+                "    AND EXISTS ("
+                "      SELECT 1 FROM federation_changes AS newer "
+                "      WHERE newer.memory_id = federation_changes.memory_id "
+                "      AND newer.seq IS NOT NULL "
+                "      AND newer.seq > federation_changes.seq "
+                "      AND newer.changed_at < ?"
+                "    ) "
+                f"    ORDER BY seq LIMIT {cap}"
+                "  ) AS bounded"
+                ")"
+            )
+        # Postgres: the stale rows are selected and capped first, then the
+        # correlation is applied to that set, so the cap counts rows the
+        # statement can actually delete.
+        return (
+            "DELETE FROM federation_changes "
+            "WHERE event_id IN ("
+            "  SELECT event_id FROM federation_changes "
+            "  WHERE seq IS NOT NULL AND changed_at < ? "
+            "  AND EXISTS ("
+            "    SELECT 1 FROM federation_changes AS newer "
+            "    WHERE newer.memory_id = federation_changes.memory_id "
+            "    AND newer.seq IS NOT NULL "
+            "    AND newer.seq > federation_changes.seq "
+            "    AND newer.changed_at < ?"
+            "  ) "
+            f"  ORDER BY event_id LIMIT {cap}"
             ")"
         )
     return (
@@ -591,22 +832,149 @@ def compaction_sql(dialect: str) -> str:
         "  WHERE newer.memory_id = federation_changes.memory_id "
         "  AND newer.seq IS NOT NULL "
         "  AND newer.seq > federation_changes.seq "
-        # Only a *compactable* successor retires a row. Without this the
-        # newest published event can be dropped when a later, still-recent
-        # event exists (it is inside a consumer's in-flight page, so it is
-        # not itself a keeper), which would hide the memory from the feed.
         "  AND newer.changed_at < ?"
         ")"
     )
 
 
-async def compact(tx: Any, *, older_than_days: int = 30) -> int:
+def compaction_eligible_sql(dialect: str) -> str:
+    """The *selection* clause shared by :func:`compaction_backlog` and the drain.
+
+    Two predicates decide what compaction may ever remove:
+
+    * ``seq IS NOT NULL`` -- an unpublished event has not been handed to a
+      consumer yet; ``_publish`` owns that backlog and compaction never races
+      it.
+    * a compactable successor exists -- the feed resolves a memory through its
+      newest published event, so a published event is removable only when a
+      later published event exists *and* that successor is itself older than
+      the cutoff. This prevents retiring an event whose only successor is
+      still recent.
+
+    Kept in one place so the count a caller schedules on and the rows a
+    delete removes cannot drift apart: a backlog that reports work the delete
+    will never do makes ``compact_all`` spin, and one that reports none hides
+    a backlog forever. The statement forms differ per dialect -- MySQL cannot
+    correlate a subquery with the delete target -- so the eligibility is
+    expressed in whatever shape that dialect accepts.
+    """
+    if dialect == "mysql":
+        return (
+            "seq IS NOT NULL AND changed_at < ? AND seq NOT IN ("
+            "  SELECT keep_seq FROM ("
+            "    SELECT MAX(seq) AS keep_seq FROM federation_changes "
+            "    WHERE seq IS NOT NULL AND changed_at < ? "
+            "    GROUP BY memory_id"
+            "  ) AS keep"
+            ")"
+        )
+    exists = (
+        "EXISTS ("
+        "  SELECT 1 FROM federation_changes AS newer "
+        "  WHERE newer.memory_id = e.memory_id "
+        "  AND newer.seq IS NOT NULL "
+        "  AND newer.seq > e.seq "
+        "  AND newer.changed_at < ?"
+        ")"
+    )
+    return f"e.seq IS NOT NULL AND e.changed_at < ? AND {exists}"
+
+
+#: Events one compaction transaction removes by default. Bounds the row locks
+#: a single DELETE holds on a large outbox; the next transaction resumes from
+#: whatever is still eligible, so a run over a big backlog is a sequence of
+#: short transactions rather than one long one.
+COMPACTION_BATCH = 500
+
+#: Upper bound accepted for one bounded transaction. A larger request is
+#: clamped, never rejected: the statement size is the operator's cost knob,
+#: not a correctness input.
+MAX_COMPACTION_BATCH = 100_000
+
+
+def compaction_batch_size(batch: int | None = None) -> int:
+    """Normalise a compaction batch cap to ``[1, MAX_COMPACTION_BATCH]``.
+
+    ``None`` is the default cap. A non-integer raises: silently coercing it
+    would hide a caller bug behind an unpredictable bound.
+    """
+    if batch is None:
+        return COMPACTION_BATCH
+    if isinstance(batch, bool) or not isinstance(batch, int):
+        raise TypeError("compaction batch must be an int")
+    return max(1, min(int(batch), MAX_COMPACTION_BATCH))
+
+
+async def compaction_backlog(tx: Any, *, older_than_days: int = 30, batch: int | None = None) -> int:
+    """How many more eligible events one bounded request would try to remove.
+
+    The *selection* is exactly what a bounded :func:`compact` call attempts
+    -- the same eligibility predicate, published, older than the cutoff and
+    inside the same cap -- so it is the batch size the next drain would try,
+    capped the same way :func:`compact` caps it. A positive value means a
+    further call is worthwhile; ``0`` means this read saw nothing to remove.
+
+    It is only an upper bound, never a promise, and the two steps are not
+    atomic: rows published or re-aged between this count and the delete change
+    the answer. ``0`` therefore means "nothing eligible *as of this read*",
+    not "the journal can never grow again" -- a concurrent publisher can make
+    a later call worthwhile. Conversely a positive count here can still be
+    followed by a delete of ``0`` if the rows stopped being eligible in
+    between. Callers use this to decide whether to *schedule* work; the drain
+    itself (:func:`compact_all`) stops on a short delete, not on this count.
+
+    Returns ``0`` when ``MNEMOS_FEDERATION_JOURNAL_COMPACTION`` is off, so a
+    disabled deployment never schedules work.
+    """
+    from mnemos.core.config import federation_journal_compaction_enabled
+
+    if not federation_journal_compaction_enabled():
+        return 0
+    ops = _ops(tx)
+    cap = compaction_batch_size(batch)
+    # The same literal cap the bounded DELETE carries -- not ``_limit``, whose
+    # 10 001-row clamp belongs to page reads. A larger compaction cap that the
+    # backlog silently topped out at would under-report work the delete would
+    # happily remove, so the two shapes must agree on the bound.
+    if ops.dialect in {"oracle", "db2"}:
+        bound = f" FETCH FIRST {cap} ROWS ONLY"
+    else:
+        bound = f" LIMIT {cap}"
+    sql = (
+        "SELECT e.event_id FROM federation_changes e WHERE "
+        + compaction_eligible_sql(ops.dialect)
+        + " ORDER BY e.event_id"
+        + bound
+    )
+    # Two binds where the dialect filters the age of the row, plus one where
+    # a correlated form repeats nothing. ``compaction_eligible_sql`` owns the
+    # count, so the caller never has to know which shape it got.
+    rows = await ops.fetchall(sql, *([_cutoff(older_than_days, ops.dialect)] * sql.count("?")))
+    return len(rows)
+
+
+async def compact(
+    tx: Any,
+    *,
+    older_than_days: int = 30,
+    batch: int | None = None,
+) -> int:
     """F-4: drop superseded journal events, keeping one per memory.
 
     The feed resolves each memory through its newest published event, so
     every event except that one contributes nothing to any future consumer
     and has already been acknowledged by every cursor past it. This deletes
     those.
+
+    One call removes **at most ``batch`` events** (default
+    :data:`COMPACTION_BATCH`) inside the caller's transaction, so the locks
+    it holds cover a bounded slice of the outbox rather than every eligible
+    row. Accumulated work is drained by calling again -- or by
+    :func:`compact_all` / ``mnemos db compact-federation-journal``, which
+    repeat the bounded call until it returns a short batch. An interruption
+    between two transactions loses nothing: the unwritten remainder is still
+    eligible for the next batch, because eligibility is a predicate on the
+    stored rows, not in-memory progress.
 
     Two guards make it safe to run on a live source:
 
@@ -627,19 +995,80 @@ async def compact(tx: Any, *, older_than_days: int = 30) -> int:
     of insertion order), so "the newest published event" is the ``MAX(seq)``
     the feed itself uses -- see :func:`compaction_sql`.
 
-    Returns the number of events removed. ``0`` when
-    ``MNEMOS_FEDERATION_JOURNAL_COMPACTION`` is off.
+    Returns the number of events removed by this call. ``0`` when
+    ``MNEMOS_FEDERATION_JOURNAL_COMPACTION`` is off, and ``0`` when nothing
+    eligible remains. A return equal to ``batch`` means the cap was reached
+    and another call may still have work.
     """
     from mnemos.core.config import federation_journal_compaction_enabled
 
     if not federation_journal_compaction_enabled():
         return 0
     ops = _ops(tx)
-    cutoff = _cutoff(older_than_days)
-    sql = compaction_sql(ops.dialect)
-    # Every dialect's statement now takes the cutoff twice: the outer
-    # candidate filter and the "is there a compactable successor" test.
-    return int(await ops.execute(sql, cutoff, cutoff))
+    cap = compaction_batch_size(batch)
+    cutoff = _cutoff(older_than_days, ops.dialect)
+    sql = compaction_sql(ops.dialect, cap)
+    # Dialect statement shapes take the cutoff twice or three times: the
+    # candidate filter, the "is there a compactable successor" test and, on
+    # MySQL/SQLite/Postgres, the bounded selection of the delete itself.
+    binds = sql.count("?")
+    return int(await ops.execute(sql, *([cutoff] * binds)))
+
+
+async def compact_all(
+    repo: Any,
+    *,
+    older_than_days: int = 30,
+    batch: int | None = None,
+    max_batches: int | None = None,
+) -> int:
+    """Drain the eligible backlog in bounded transactions; return the total.
+
+    ``repo`` is a federation repository -- the ABC surface, not the backend
+    engine. A pass opens ``repo.transactional()``, deletes at most ``batch``
+    events with :func:`compact_sql` for that transaction's dialect, and
+    commits before the next pass opens, so the row locks a run holds never
+    cover more than one batch.
+
+    The loop ends on the first *short* batch. That answer is definitive
+    rather than a guess: every eligible row is selected by one predicate, so
+    a pass that removed fewer than ``batch`` rows saw fewer than ``batch``
+    that qualified -- there was nothing else to remove at that moment.
+    (Counting matches first and deleting the survivors would blur that: rows
+    the delete skips leave the count full and the run spinning.)
+
+    ``max_batches`` caps one run's work; a backlog left behind is picked up
+    by the next call or scheduled run. Nothing is carried between passes, so
+    a crash, a cancellation or a skipped tick loses nothing: the next run
+    re-reads eligibility from the stored rows and resumes at the first one.
+    """
+    from mnemos.core.config import federation_journal_compaction_enabled
+
+    if not federation_journal_compaction_enabled():
+        return 0
+    cap = compaction_batch_size(batch)
+    if max_batches is None:
+        remaining_passes = None
+    else:
+        if isinstance(max_batches, bool) or not isinstance(max_batches, int):
+            raise TypeError("max_batches must be an int")
+        if max_batches < 1:
+            raise ValueError("max_batches must be >= 1")
+        remaining_passes = max_batches
+    removed = 0
+    while remaining_passes is None or remaining_passes > 0:
+        async with repo.transactional() as tx:
+            ops = _ops(tx)
+            sql = compaction_sql(ops.dialect, cap)
+            deleted = int(await ops.execute(sql, *([_cutoff(older_than_days, ops.dialect)] * sql.count("?"))))
+        if deleted <= 0:
+            break
+        removed += deleted
+        if remaining_passes is not None:
+            remaining_passes -= 1
+        if deleted < cap:
+            break
+    return removed
 
 
 def _redispatch_eligible_predicate() -> str:

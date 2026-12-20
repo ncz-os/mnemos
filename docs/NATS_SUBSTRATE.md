@@ -74,6 +74,11 @@ payload hash — never the payload body.
 on durable `mnemos_webhooks_outbox_dispatch`, records the event in
 `nats_dispatch_log` before acting, and schedules the delivery attempt.
 
+Run the outbox consumer as a separate PostgreSQL worker with the NATS extra
+installed. Use the API's PostgreSQL connection settings, set
+`MNEMOS_NATS_WEBHOOKS_ENABLED=true` and `MNEMOS_NATS_URL`, then run
+`python -m mnemos.workers.webhooks_dispatch_nats_consumer`.
+
 ### Federation memory upsert — `mnemos.federation.memory.>` (`MNEMOS_FEDERATION`)
 
 Enabled by `MNEMOS_NATS_FEDERATION_ENABLED`. Repository-level memory writes

@@ -16,8 +16,7 @@ CREATE TABLE IF NOT EXISTS nats_dispatch_log (
     subject       VARCHAR(256)   NOT NULL,
     dispatched_at DATETIME(6)    NOT NULL DEFAULT NOW(6),
 
-    PRIMARY KEY (event_id, subject)
+    PRIMARY KEY (event_id, subject),
+    KEY idx_nats_dispatch_log_dispatched_at (dispatched_at)
 ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 ;
-
-KEY idx_nats_dispatch_log_dispatched_at (dispatched_at);

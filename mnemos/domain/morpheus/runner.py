@@ -12,11 +12,14 @@ once an operator is ready for soft mutation paths.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from dataclasses import replace
 import json
 import logging
 import math
-from typing import Any, List, Optional, Tuple
+from typing import Any, AsyncIterator, List, Optional, Tuple
 from uuid import UUID, uuid4
 
 # asyncpg is still referenced for the ``pool: asyncpg.Pool`` type hints
@@ -27,6 +30,9 @@ from uuid import UUID, uuid4
 import asyncpg  # noqa: F401
 import numpy as np
 
+from mnemos.persistence.morpheus_jobs import MorpheusExecutionActive as AdvisoryExecutionActive
+from mnemos.persistence.morpheus_queue import LeaseLost, MorpheusExecutionActive
+
 from mnemos.core.config import (
     get_settings,
     hot_rs_enabled,
@@ -36,6 +42,17 @@ from mnemos.core.config import (
 from mnemos.core.extras import is_extra_installed
 from mnemos.core.native_accel import load_hot_rs
 from mnemos.core.ids import new_memory_id
+from mnemos.domain.deletion_fence import assert_no_active_deletion
+from mnemos.persistence.base import AuditPersistence, Transaction
+from mnemos.persistence.deletion_fence import DeletionFenceUnavailable
+from mnemos.persistence.savepoint_state import (
+    _FATAL_SAVEPOINT_TXS,
+    clear_fatal_savepoint_marks,  # noqa: F401 — retained as a test-facing compatibility hook
+    clear_savepoint_fatal as _clear_savepoint_fatal,
+    mark_savepoint_fatal as _mark_savepoint_fatal,
+    savepoint_rollback_marked,  # noqa: F401 — retained as a test-facing compatibility hook
+    is_transaction_fatal_error as _is_transaction_fatal_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +74,193 @@ class MorpheusExtractionError(RuntimeError):
 # CTE-with-FOR-UPDATE-SKIP-LOCKED sweep is now owned by
 # ``PostgresMorpheusRepository._SWEEP_ORPHAN_RUNS_SQL``. The runner
 # routes through ``backend.morpheus.sweep_orphan_runs`` instead.
+
+
+def _queue_enabled(backend: Any) -> bool:
+    """Whether ``backend`` serves the lease-based queued-execution contract."""
+    from mnemos.persistence.morpheus_queue import queue_served_by
+
+    return queue_served_by(backend)
+
+
+async def _write_morpheus_audit_entry(
+    backend: AuditPersistence,
+    tx: Transaction,
+    *,
+    op: str,
+    memory_id: str,
+    content: str,
+    category: str,
+    subcategory: str | None,
+    metadata: dict[str, Any] | None,
+    writer_id: str,
+) -> None:
+    """Write one audit entry for a MORPHEUS phase mutation.
+
+    Mirrors the MPF/CHARON import audit contract: audit write happens inside
+    the caller's transaction so a chain failure rolls back the memory mutation.
+    Honors MNEMOS_AUDIT_CHAIN=on/required semantics:
+    - ``on``: best-effort — audit-local errors (constraint, signing, encode) are
+      logged and swallowed with the savepoint. Transaction-fatal errors (deadlock,
+      timeout, aborted-transaction state) are NOT swallowable: re-raise so the
+      run fails and rolls back.
+    - ``required``: hard fail — the error propagates and the entire
+      transaction (data + audit) rolls back.
+    """
+    if getattr(backend, "audit_chain", None) is None:
+        return
+    from mnemos.audit import write_audit_entry
+    from mnemos.core.config import audit_chain_required_flag, get_settings
+    from mnemos.core.config import audit_chain_enabled_flag
+
+    if not audit_chain_enabled_flag():
+        return
+    session_secret = (getattr(get_settings().server, "session_secret", "") or "").encode("utf-8")
+    if not session_secret:
+        raise RuntimeError(
+            "MNEMOS_AUDIT_CHAIN is enabled but session_secret is empty; "
+            "refusing MORPHEUS phase without a signing secret (set "
+            "MNEMOS_SESSION_SECRET or unset MNEMOS_AUDIT_CHAIN)."
+        )
+    required = audit_chain_required_flag()
+    try:
+        async with tx.savepoint():
+            try:
+                await write_audit_entry(
+                    backend,
+                    tx,
+                    op=op,
+                    memory_id_str=memory_id,
+                    content=content,
+                    category=category,
+                    subcategory=subcategory,
+                    metadata=metadata,
+                    embedding=None,
+                    writer_id=writer_id,
+                    session_secret=session_secret,
+                    enforce_continuity=True,
+                )
+            except Exception as exc:
+                # O04-FIX13c: on the MySQL family a transaction-fatal audit
+                # error (server deadlock 1213, lock wait timeout 1205,
+                # ER_CHECKREAD 1020) leaves the savepoint GONE: the server
+                # rolled the whole transaction back, so the savepoint context
+                # manager's ``ROLLBACK TO SAVEPOINT`` fails with 1305 "SAVEPOINT
+                # does not exist" and would REPLACE the original error the
+                # caller must surface. Mark the savepoint so its rollback step
+                # is skipped and the ORIGINAL exception propagates untouched;
+                # the outer run transaction rolls back and fails cleanly.
+                if _is_transaction_fatal_error(exc):
+                    _mark_savepoint_fatal(tx)
+                raise
+    except Exception as exc:
+        # Classify transaction-fatal errors that have ALREADY rolled back the
+        # data transaction server-side. In ON mode, these must NOT be swallowed:
+        # the run must fail and roll back, not continue with a broken transaction.
+        if _is_transaction_fatal_error(exc):
+            # In REQUIRED mode, always raise
+            if required:
+                raise
+            # In ON mode, still raise: the transaction is already broken
+            logger.warning(
+                "[AUDIT_MORPHEUS] transaction-fatal audit write error op=%s memory=%s — "
+                "re-raising (transaction already rolled back server-side) (code=O04-FIX11)",
+                op,
+                memory_id,
+            )
+            raise
+        # Audit-local errors (constraint, signing, encode) are swallowable in ON mode
+        if required:
+            raise
+        logger.warning(
+            "[AUDIT_MORPHEUS] best-effort audit write failed op=%s memory=%s — "
+            "data transaction unaffected (code=O04-FIX9)",
+            op,
+            memory_id,
+        )
+    finally:
+        # The mark only has to survive until the savepoint context above
+        # has unwound; drop it here so a recycled ``id(tx)`` can never
+        # suppress an unrelated later savepoint rollback.
+        _clear_savepoint_fatal(tx)
+
+
+@dataclass(frozen=True)
+class _ExecutionLease:
+    """The claim a queued worker holds while it executes one run."""
+
+    run_id: str
+    owner: str
+    token: str
+
+
+#: The lease the current execution holds, when it runs under one.
+#:
+#: Set by :func:`execute_existing_run` for the duration of a claimed run and
+#: read by :func:`run_tx`, so every transaction the run writes through can
+#: fence itself without a token parameter threaded through every phase
+#: helper. A context variable (rather than a global) keeps concurrent runs in
+#: one process from seeing each other's token, and the value is invisible
+#: outside the task that set it, so a cron-triggered run never inherits a
+#: worker's lease.
+_ACTIVE_LEASE: ContextVar[_ExecutionLease | None] = ContextVar("mnemos_morpheus_active_lease", default=None)
+
+
+@asynccontextmanager
+async def _run_transaction(backend: Any, *, run_id: str | None = None) -> AsyncIterator[Any]:
+    """One write transaction for a run, fenced by the active lease.
+
+    Opens ``backend.transactional()`` and, when the run executes under a
+    lease, verifies that lease before yielding the handle. The verification
+    runs inside the transaction and against the database clock, so a worker
+    whose lease expired, was released, or was superseded raises
+    :class:`~mnemos.persistence.morpheus_queue.LeaseLost` and the
+    transaction rolls back before any of its writes land.
+
+    ``run_id`` defaults to the leased run; a caller that writes a different
+    run (the operator paths below) passes it explicitly and is only fenced
+    when it is in fact the leased run.
+    """
+    lease = _ACTIVE_LEASE.get()
+    async with backend.transactional() as tx:
+        if lease is not None and (run_id is None or run_id == lease.run_id):
+            _held = await backend.morpheus.verify_execution_lease(
+                tx,
+                lease.run_id,
+                owner=lease.owner,
+                token=lease.token,
+            )
+            if not _held:
+                raise LeaseLost(f"MORPHEUS run {lease.run_id} is no longer leased by this worker")
+        try:
+            yield tx
+        finally:
+            # O04-FIX13c: never leak a fatal-savepoint mark past the
+            # transaction that earned it — the mark is consulted by the
+            # savepoint context managers while this transaction is alive,
+            # and a leaked id could match a recycled object later.
+            _FATAL_SAVEPOINT_TXS.discard(id(tx))
+        if lease is not None and (run_id is None or run_id == lease.run_id):
+            # Verify again immediately before the commit: a write that was
+            # delayed past the deadline must not commit under an expired lease.
+            # Raising here rolls the whole transaction back.
+            if not await backend.morpheus.verify_execution_lease(
+                tx,
+                lease.run_id,
+                owner=lease.owner,
+                token=lease.token,
+            ):
+                raise LeaseLost(f"MORPHEUS run {lease.run_id} lease expired before its write committed")
+
+
+def run_tx(backend: Any, *, run_id: str | None = None) -> Any:
+    """Transaction context every MORPHEUS run write should use.
+
+    Plain helper so call sites keep the ``async with`` shape of
+    ``backend.transactional()``: the returned context manager performs the
+    lease check (see :func:`_run_transaction`) before yielding the handle.
+    """
+    return _run_transaction(backend, run_id=run_id)
 
 
 def _get_backend() -> Any:
@@ -303,7 +507,7 @@ async def set_phase(backend: Any, run_id: str, phase: str) -> None:
     ``backend.morpheus.set_phase``. Same behaviour as the pre-11a
     raw-asyncpg path on every hive backend.
     """
-    async with backend.transactional() as tx:
+    async with run_tx(backend, run_id=run_id) as tx:
         await backend.morpheus.set_phase(tx, run_id, phase)
     logger.info("[MORPHEUS] run %s → phase=%s", run_id, phase)
 
@@ -326,7 +530,7 @@ async def update_counters(
     ``backend.morpheus.update_counters`` with the same partial-update
     semantic — only the kwargs explicitly passed are written.
     """
-    async with backend.transactional() as tx:
+    async with run_tx(backend, run_id=run_id) as tx:
         await backend.morpheus.update_counters(
             tx,
             run_id,
@@ -392,7 +596,7 @@ async def increment_extract_counters(
         return
     # ABC form.
     backend = conn_or_backend
-    async with backend.transactional() as tx:
+    async with run_tx(backend, run_id=run_id) as tx:
         await backend.morpheus.increment_extract_counters(
             tx,
             run_id,
@@ -408,7 +612,7 @@ async def finish_run(backend: Any, run_id: str) -> None:
     through ``backend.morpheus.finish_run``. Same behaviour as the
     pre-11a raw-asyncpg path on every hive backend.
     """
-    async with backend.transactional() as tx:
+    async with run_tx(backend, run_id=run_id) as tx:
         await backend.morpheus.finish_run(tx, run_id)
     logger.info("[MORPHEUS] run %s finished SUCCESS", run_id)
 
@@ -420,7 +624,7 @@ async def fail_run(backend: Any, run_id: str, error: str) -> None:
     through ``backend.morpheus.fail_run``. Same behaviour as the
     pre-11a raw-asyncpg path on every hive backend.
     """
-    async with backend.transactional() as tx:
+    async with run_tx(backend, run_id=run_id) as tx:
         await backend.morpheus.fail_run(tx, run_id, error)
     logger.warning("[MORPHEUS] run %s finished FAILED: %s", run_id, error[:200])
 
@@ -443,6 +647,9 @@ async def sweep_orphan_runs(
     ``threshold_hours`` ago are flipped to ``failed``.
     """
     threshold_hours = _orphan_timeout_hours(max_age_hours)
+    # The sweep is the operator recovery path and names no single run, so it
+    # takes a plain transaction: it must be able to record a terminal state
+    # for a run whose lease was lost, which a lease fence would refuse.
     async with backend.transactional() as tx:
         rows = await backend.morpheus.sweep_orphan_runs(
             tx,
@@ -486,12 +693,40 @@ async def rollback_run(
     Synthesis rows are run-created and still deleted. Consolidated
     originals are restored in place from their metadata audit before
     that delete runs, so rollback never hard-deletes user memories.
+
+    A live, unexpired execution lease refuses the rollback with
+    :class:`~mnemos.persistence.morpheus_queue.MorpheusExecutionActive`
+    (the API answers 409), so a running worker cannot keep writing after
+    its work was undone. The lease is part of the queued-execution
+    contract; engines without it have no live worker to fence off.
+
+    The guard and the rollback share one transaction, and the guard locks
+    the run and lease rows on engines with real row locks, so a concurrent
+    claim cannot take the execution slot between the check and the rollback
+    that follows it. A worker still holding the lease cannot roll itself
+    back: the guard refuses exactly as it would for an operator, and the
+    worker's own writes are fenced separately.
     """
     try:
         UUID(run_id)
     except (ValueError, TypeError):
         raise ValueError(f"invalid run_id: {run_id!r}")
     async with backend.transactional() as tx:
+        queue_enabled = _queue_enabled(backend)
+        lease_rollback = getattr(backend, "supports_morpheus_lease_rollback", False)
+        if queue_enabled or lease_rollback:
+            blocked = (
+                await backend.morpheus.rollback_blocked_by_lease(tx, run_id)
+                if queue_enabled
+                else await backend.morpheus.rollback_blocked_by_live_lease(tx, run_id)
+            )
+            if blocked:
+                execution_active_error = (
+                    AdvisoryExecutionActive if lease_rollback and not queue_enabled else MorpheusExecutionActive
+                )
+                raise execution_active_error(
+                    f"MORPHEUS run {run_id} is executing under a live lease; retry rollback after it finishes"
+                )
         n_deleted, n_run = await backend.morpheus.rollback_run(
             tx,
             run_id,
@@ -524,7 +759,7 @@ async def phase_replay(pool: asyncpg.Pool, run_id: str) -> int:
     """
     _ = pool  # backwards-compat: phase-chain callers still pass a pool.
     backend = _get_backend()
-    async with backend.transactional() as tx:
+    async with run_tx(backend, run_id=run_id) as tx:
         n = await backend.morpheus.replay_scan_count(tx, run_id=run_id)
     await update_counters(backend, run_id, memories_scanned=int(n or 0))
     return int(n or 0)
@@ -571,7 +806,7 @@ async def phase_cluster(pool: asyncpg.Pool, run_id: str) -> int:
     # touching the signature (test fixtures still pass a Pool shape).
 
     backend = _get_backend()
-    async with backend.transactional() as tx:
+    async with run_tx(backend, run_id=run_id) as tx:
         ctx = await backend.morpheus.fetch_cluster_candidates(
             tx,
             run_id=run_id,
@@ -615,7 +850,7 @@ async def phase_cluster(pool: asyncpg.Pool, run_id: str) -> int:
     surviving = [c for c in clusters if len(c["members"]) >= min_size]
     cluster_payload = [{"cluster_id": i, "member_memory_ids": c["members"]} for i, c in enumerate(surviving)]
 
-    async with backend.transactional() as tx:
+    async with run_tx(backend, run_id=run_id) as tx:
         await backend.morpheus.merge_run_config(
             tx,
             run_id,
@@ -648,12 +883,35 @@ async def phase_consolidate(pool: asyncpg.Pool, run_id: str) -> int:
     """
     _ = pool
     backend = _get_backend()
-    async with backend.transactional() as tx:
+    async with run_tx(backend, run_id=run_id) as tx:
         result = await backend.morpheus.phase_consolidate(
             tx,
             run_id=run_id,
             consolidated_permission_mode=_CONSOLIDATED_PERMISSION_MODE,
         )
+        # Write per-memory audit entries for each changed memory inside the same transaction.
+        # Bounded batching prevents memory exhaustion on large runs.
+        if result is not None and result.memories_consolidated > 0:
+            changed = result.changed_memories or ()
+            batch_size = 500
+            for i in range(0, len(changed), batch_size):
+                batch = changed[i : i + batch_size]
+                for mem in batch:
+                    await _write_morpheus_audit_entry(
+                        backend,
+                        tx,
+                        op="update",
+                        memory_id=mem.id,
+                        content=mem.content,
+                        category=mem.category or "morpheus",
+                        subcategory=mem.subcategory or "consolidate",
+                        metadata={
+                            "morpheus_run_id": run_id,
+                            "consolidated_into": True,
+                        }
+                        | (mem.metadata or {}),
+                        writer_id="morpheus_runner",
+                    )
     if result is None:
         return 0
     logger.info(
@@ -705,7 +963,7 @@ async def phase_synthesise(pool: asyncpg.Pool, run_id: str) -> int:
     _ = pool
     use_llm = get_settings().morpheus.use_llm
     backend = _get_backend()
-    async with backend.transactional() as tx:
+    async with run_tx(backend, run_id=run_id) as tx:
         loaded = await backend.morpheus.phase_synthesise_load(tx, run_id=run_id)
     if loaded is None:
         await update_counters(backend, run_id, summaries_created=0)
@@ -724,6 +982,8 @@ async def phase_synthesise(pool: asyncpg.Pool, run_id: str) -> int:
                 [member.content for member in visible_members],
                 use_llm=use_llm,
             )
+            if not summary:
+                continue
             # After partitioning, every member in ``visible_members``
             # shares the same (owner_id, namespace). Use those values
             # directly — no more ``_majority`` on owner/namespace.
@@ -743,10 +1003,11 @@ async def phase_synthesise(pool: asyncpg.Pool, run_id: str) -> int:
                 "synthesis_mode": "llm" if use_llm else "extractive",
                 "isolation": "per_owner_namespace",  # F01 audit trail
             }
-            async with backend.transactional() as tx:
+            async with run_tx(backend, run_id=run_id) as tx:
+                memory_id = new_memory_id()
                 await backend.morpheus.phase_synthesise_store(
                     tx,
-                    memory_id=new_memory_id(),
+                    memory_id=memory_id,
                     content=summary,
                     category=category,
                     owner_id=owner_id,
@@ -754,6 +1015,19 @@ async def phase_synthesise(pool: asyncpg.Pool, run_id: str) -> int:
                     run_id=run_id,
                     source_memory_ids=visible_member_ids,
                     metadata=metadata,
+                )
+                # Audit write for the synthesised memory creation.
+                # This mirrors the MPF/CHARON import audit contract.
+                await _write_morpheus_audit_entry(
+                    backend,
+                    tx,
+                    op="create",
+                    memory_id=memory_id,
+                    content=summary,
+                    category=category,
+                    subcategory=None,
+                    metadata=metadata,
+                    writer_id=owner_id,
                 )
             n_created += 1
 
@@ -783,7 +1057,7 @@ async def phase_extract(pool: asyncpg.Pool, run_id: str) -> int:
     max_input_count = settings.extract_max_input_count
     max_failures = settings.extract_max_failures
     backend = _get_backend()
-    async with backend.transactional() as tx:
+    async with run_tx(backend, run_id=run_id) as tx:
         batch = await backend.morpheus.phase_extract_load(
             tx,
             run_id=run_id,
@@ -821,7 +1095,7 @@ async def phase_extract(pool: asyncpg.Pool, run_id: str) -> int:
                     triples,
                 )
         except MorpheusExtractionError as exc:
-            async with backend.transactional() as tx:
+            async with run_tx(backend, run_id=run_id) as tx:
                 failure = await backend.morpheus.phase_extract_failure(
                     tx,
                     memory_id=candidate.id,
@@ -857,7 +1131,20 @@ async def phase_extract(pool: asyncpg.Pool, run_id: str) -> int:
             )
             for triple in triples
         ]
-        async with backend.transactional() as tx:
+        async with run_tx(backend, run_id=run_id) as tx:
+            if stored:
+                try:
+                    await assert_no_active_deletion(
+                        backend, owner_id=candidate.owner_id, namespace=candidate.namespace, tx=tx
+                    )
+                except DeletionFenceUnavailable:
+                    logger.warning(
+                        "[MORPHEUS] deletion scope unavailable for memory %s (scope %s/%s); skipping candidate",
+                        candidate.id,
+                        candidate.owner_id,
+                        candidate.namespace,
+                    )
+                    continue
             claimed = await backend.morpheus.phase_extract_store(
                 tx,
                 run_id=run_id,
@@ -1050,7 +1337,7 @@ def _parse_verifier_confidences(raw: object, n_triples: int) -> dict[int, float]
         else:
             raw_idx = fallback_idx
             raw_confidence = item
-        if not isinstance(raw_idx, int) or not 0 <= raw_idx < n_triples:
+        if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or not 0 <= raw_idx < n_triples:
             continue
         confidence = _validated_confidence(raw_confidence)
         if confidence is None:
@@ -1127,6 +1414,8 @@ def _first_sentence(text: str) -> str:
     if not text:
         return ""
     text = text.strip()
+    if text.startswith("[BEGIN UNTRUSTED MEMORY DATA"):
+        text = text.split("]", 1)[-1].strip()
     for sep in (". ", ".\n", "\n\n", "\n"):
         idx = text.find(sep)
         if idx > 0:
@@ -1134,6 +1423,19 @@ def _first_sentence(text: str) -> str:
     if text.endswith("."):
         return text[:-1]
     return text[:200].strip()
+
+
+def _distinct_contents(contents: List[str]) -> List[str]:
+    """Drop members whose text repeats an earlier member (whitespace and case ignored)."""
+    seen: set[str] = set()
+    distinct: List[str] = []
+    for content in contents:
+        key = " ".join((content or "").casefold().split())
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        distinct.append(content)
+    return distinct
 
 
 async def _synthesise_cluster_summary(contents: List[str], *, use_llm: bool) -> str:
@@ -1148,11 +1450,26 @@ async def _synthesise_cluster_summary(contents: List[str], *, use_llm: bool) -> 
     """
     if not contents:
         return ""
+    member_count = len(contents)
+    contents = _distinct_contents(contents)
+    if member_count > 1 and len(contents) < 2:
+        # Near-duplicates of one memory carry no new information; a summary of them is noise.
+        return ""
     if not use_llm:
-        bullets = [f"• {_first_sentence(c)}" for c in contents]
+        seen_bullets: set[str] = set()
+        bullets = []
+        for content in contents:
+            sentence = _first_sentence(content)
+            key = " ".join(sentence.casefold().split())
+            if not key or key in seen_bullets:
+                continue
+            seen_bullets.add(key)
+            bullets.append(f"• {sentence}")
+        if not bullets or (member_count > 1 and len(bullets) < 2):
+            return ""
         return (
             "MORPHEUS synthesis (extractive — first sentence of each "
-            f"member of this {len(contents)}-memory cluster):\n\n" + "\n".join(bullets)
+            f"member of this {len(bullets)}-point cluster):\n\n" + "\n".join(bullets)
         )
     if not is_extra_installed("graeae"):
         return await _synthesise_cluster_summary(contents, use_llm=False)
@@ -1216,24 +1533,76 @@ async def run_dream(
     return await execute_existing_run(pool, run_id, config=config)
 
 
-async def execute_existing_run(pool: asyncpg.Pool, run_id: str, *, config: Optional[dict] = None) -> str:
-    """Execute an already persisted run (also used by the durable queue)."""
+class LeaseLostError(MorpheusExecutionActive):
+    """The run's lease is gone; the run was stopped without further writes.
+
+    A subclass of :class:`~mnemos.persistence.morpheus_queue.MorpheusExecutionActive`
+    so a caller that already handles "the run is being executed elsewhere"
+    keeps working, while the queue worker can tell a lost fence apart from an
+    ordinary phase failure and leave the run's terminal state to whoever
+    holds or inspects the lease.
+    """
+
+
+async def execute_existing_run(
+    pool: asyncpg.Pool | None,
+    run_id: str,
+    *,
+    config: Optional[dict] = None,
+    lease_owner: str | None = None,
+    lease_token: str | None = None,
+) -> str:
+    """Execute an already persisted run (also used by the durable queue).
+
+    ``pool`` is a compatibility argument the phase helpers accept and do not
+    dereference: every phase reaches the database through the persistence
+    ABC, so the queue worker passes ``None`` instead of reaching into a
+    backend's driver pool.
+
+    ``lease_owner``/``lease_token`` are the claim the caller holds. When they
+    are given, every transaction this run writes through verifies that claim
+    first and aborts with :class:`LeaseLost` once it is no longer live, so a
+    worker that cannot renew its lease cannot write run state, counters or
+    phase names. The run is then returned to the caller without recording a
+    terminal state — see :func:`run_tx`.
+
+    A :class:`LeaseLost` raised while a lease is held is surfaced as
+    :class:`LeaseLostError` and is never turned into a ``failed`` run: the
+    old owner has no standing to record the outcome, so the run keeps the
+    phase it reached for the recovery path to inspect.
+    """
+    if lease_token is not None and lease_owner is None:
+        raise ValueError("lease_token requires lease_owner")
+    lease = _ExecutionLease(run_id=run_id, owner=lease_owner, token=lease_token) if lease_token is not None else None
+    token = _ACTIVE_LEASE.set(lease)
     try:
-        await set_phase(_get_backend(), run_id, "replay")
-        await phase_replay(pool, run_id)
-        await set_phase(_get_backend(), run_id, "cluster")
-        await phase_cluster(pool, run_id)
-        if _consolidate_enabled(config):
-            await set_phase(_get_backend(), run_id, "consolidate")
-            await phase_consolidate(pool, run_id)
-        await set_phase(_get_backend(), run_id, "synthesise")
-        await phase_synthesise(pool, run_id)
-        if _extract_enabled(config):
-            await set_phase(_get_backend(), run_id, "extract")
-            await phase_extract(pool, run_id)
-        await set_phase(_get_backend(), run_id, "commit")
-        await finish_run(_get_backend(), run_id)
-    except Exception as exc:
-        logger.exception("[MORPHEUS] run %s failed in phase", run_id)
-        await fail_run(_get_backend(), run_id, f"{type(exc).__name__}: {exc}")
+        try:
+            await set_phase(_get_backend(), run_id, "replay")
+            await phase_replay(pool, run_id)
+            await set_phase(_get_backend(), run_id, "cluster")
+            await phase_cluster(pool, run_id)
+            if _consolidate_enabled(config):
+                await set_phase(_get_backend(), run_id, "consolidate")
+                await phase_consolidate(pool, run_id)
+            await set_phase(_get_backend(), run_id, "synthesise")
+            await phase_synthesise(pool, run_id)
+            if _extract_enabled(config):
+                await set_phase(_get_backend(), run_id, "extract")
+                await phase_extract(pool, run_id)
+            await set_phase(_get_backend(), run_id, "commit")
+            await finish_run(_get_backend(), run_id)
+        except LeaseLost as exc:
+            if lease is None:
+                raise
+            logger.warning(
+                "[MORPHEUS] run %s stopped: this worker no longer holds its lease (%s)",
+                run_id,
+                exc,
+            )
+            raise LeaseLostError(f"MORPHEUS run {run_id} lost its lease during execution") from exc
+        except Exception as exc:
+            logger.exception("[MORPHEUS] run %s failed in phase", run_id)
+            await fail_run(_get_backend(), run_id, f"{type(exc).__name__}: {exc}")
+    finally:
+        _ACTIVE_LEASE.reset(token)
     return run_id

@@ -1,0 +1,12 @@
+{
+  "id": "v8-p07-scheduled-budgeted-background-runs-off-by",
+  "title": "Scheduled, budgeted background runs (off by default, kill switch)",
+  "kind": "feature",
+  "status": "open",
+  "area": "pinakes",
+  "refs": [
+    "V8-P07",
+    "pinakes"
+  ],
+  "note": "V8 punch list item V8-P07 (pinakes; engines: sqlite, postgres, mysql, mariadb, oracle, db2). See CROSS-T37."
+}

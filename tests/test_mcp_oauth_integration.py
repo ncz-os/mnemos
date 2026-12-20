@@ -68,7 +68,6 @@ import urllib.request
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import timedelta
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -76,6 +75,8 @@ import anyio
 import jwt
 import pytest
 import pytest_asyncio
+
+from tests.mcp_client_compat import read_timeout_seconds
 
 from httpx import ASGITransport, AsyncClient, Client
 from urllib.parse import parse_qs, urlparse
@@ -422,7 +423,7 @@ async def _real_sse_tool_names(base_url: str, access_token: str) -> list[str]:
             async with ClientSession(
                 read_stream,
                 write_stream,
-                read_timeout_seconds=timedelta(seconds=TRANSPORT_TIMEOUT_SECONDS),
+                read_timeout_seconds=read_timeout_seconds(TRANSPORT_TIMEOUT_SECONDS),
             ) as session:
                 await session.initialize()
                 result = await session.list_tools()

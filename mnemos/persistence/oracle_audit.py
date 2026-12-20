@@ -32,6 +32,13 @@ from mnemos.persistence.oracle_helpers import _call, _conn_from_tx, _fetch_all_d
 from mnemos.persistence.types import Row
 
 
+def _actor_out(row: dict) -> dict:
+    """Oracle stores the empty string as NULL; the shared layer reads no actor as ``""``."""
+    if "actor" in row and row["actor"] is None:
+        row["actor"] = ""
+    return row
+
+
 class OracleAuditChainRepository(AuditChainRepository):
     """Oracle impl of v6.2 M-2.2.1 audit chain.
 
@@ -61,7 +68,7 @@ class OracleAuditChainRepository(AuditChainRepository):
                 SELECT * FROM (
                     SELECT entry_id, memory_id, prev_entry_id, prev_entry_hash,
                            op, payload_hash, writer_id, writer_pubkey,
-                           signature, signed_at, global_root, global_seq
+                           signature, signed_at, global_root, global_seq, actor
                     FROM memory_audit_chain
                     WHERE memory_id = :memory_id
                     ORDER BY signed_at DESC
@@ -73,7 +80,7 @@ class OracleAuditChainRepository(AuditChainRepository):
             if row is None:
                 return None
             cols = [d[0].lower() for d in cursor.description]
-            return dict(zip(cols, row))
+            return _actor_out(dict(zip(cols, row)))
         finally:
             await _call(cursor.close)
 
@@ -91,6 +98,7 @@ class OracleAuditChainRepository(AuditChainRepository):
         writer_pubkey: bytes,
         signature: bytes,
         signed_at: Any,
+        actor: str = "",
     ) -> None:
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
@@ -101,12 +109,12 @@ class OracleAuditChainRepository(AuditChainRepository):
                 INSERT INTO memory_audit_chain (
                     entry_id, memory_id, prev_entry_id, prev_entry_hash,
                     op, payload_hash, writer_id, writer_pubkey,
-                    signature, signed_at
+                    signature, signed_at, actor
                 )
                 VALUES (
                     :entry_id, :memory_id, :prev_entry_id, :prev_entry_hash,
                     :op, :payload_hash, :writer_id, :writer_pubkey,
-                    :signature, TO_TIMESTAMP_TZ(:signed_at, 'YYYY-MM-DD"T"HH24:MI:SS.FFTZH:TZM')
+                    :signature, TO_TIMESTAMP_TZ(:signed_at, 'YYYY-MM-DD"T"HH24:MI:SS.FFTZH:TZM'), :actor
                 )
                 """,
                 {
@@ -120,6 +128,7 @@ class OracleAuditChainRepository(AuditChainRepository):
                     "writer_pubkey": writer_pubkey,
                     "signature": signature,
                     "signed_at": signed_at,
+                    "actor": actor,
                 },
             )
         finally:
@@ -264,6 +273,31 @@ class OracleAuditChainRepository(AuditChainRepository):
         finally:
             await _call(cursor.close)
 
+    async def get_audit_root(
+        self,
+        tx: Transaction,
+        global_root: bytes,
+    ) -> Row | None:
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                """
+                SELECT global_root, entry_count, root_signature, signer_pubkey, sealed_at
+                FROM memory_audit_roots
+                WHERE global_root = :root
+                """,
+                {"root": global_root},
+            )
+            row = await _call(cursor.fetchone)
+            if row is None:
+                return None
+            cols = [d[0].lower() for d in cursor.description]
+            return dict(zip(cols, row))
+        finally:
+            await _call(cursor.close)
+
     async def get_audit_entry_by_id(
         self,
         tx: Transaction,
@@ -277,7 +311,7 @@ class OracleAuditChainRepository(AuditChainRepository):
                 """
                 SELECT entry_id, memory_id, prev_entry_id, prev_entry_hash,
                        op, payload_hash, writer_id, writer_pubkey,
-                       signature, signed_at, global_root, global_seq
+                       signature, signed_at, global_root, global_seq, actor
                 FROM memory_audit_chain
                 WHERE entry_id = :eid
                 """,
@@ -287,7 +321,7 @@ class OracleAuditChainRepository(AuditChainRepository):
             if row is None:
                 return None
             cols = [d[0].lower() for d in cursor.description]
-            return dict(zip(cols, row))
+            return _actor_out(dict(zip(cols, row)))
         finally:
             await _call(cursor.close)
 
@@ -357,7 +391,7 @@ class OracleAuditChainRepository(AuditChainRepository):
                 f"""
                 SELECT entry_id, memory_id, prev_entry_id, prev_entry_hash,
                        op, payload_hash, writer_id, writer_pubkey,
-                       signature, signed_at, global_root, global_seq
+                       signature, signed_at, global_root, global_seq, actor
                 FROM (
                   SELECT m.*,
                          ROW_NUMBER() OVER (
@@ -377,7 +411,7 @@ class OracleAuditChainRepository(AuditChainRepository):
             cols = [d[0].lower() for d in cursor.description]
             out: dict[bytes, Row] = {}
             for r in rows:
-                d = dict(zip(cols, r))
+                d = _actor_out(dict(zip(cols, r)))
                 out[d["memory_id"]] = d
             return out
         finally:

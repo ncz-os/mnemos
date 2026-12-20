@@ -19,13 +19,19 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
-from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterator
-
 import anyio
 import pytest
+
+from tests.mcp_client_compat import (
+    call_read_timeout_seconds,
+    call_result_is_error,
+    read_timeout_seconds,
+    streamable_http_client,
+    tool_input_schema,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -220,11 +226,11 @@ def _assert_canonical_tool_registry(tools: list[Any]) -> None:
     expected = set(TOOL_REGISTRY)
     observed = {tool.name for tool in tools}
     assert observed == expected
-    assert all(tool.inputSchema["type"] == "object" for tool in tools)
+    assert all(tool_input_schema(tool)["type"] == "object" for tool in tools)
 
 
 def _assert_search_payload(call_result: Any) -> dict[str, Any]:
-    assert call_result.isError is False
+    assert call_result_is_error(call_result) is False
     assert len(call_result.content) == 1
     content = call_result.content[0]
     assert content.type == "text"
@@ -261,7 +267,7 @@ async def _run_stdio_smoke(server_params: Any) -> dict[str, Any]:
             async with ClientSession(
                 read_stream,
                 write_stream,
-                read_timeout_seconds=timedelta(seconds=TRANSPORT_TIMEOUT_SECONDS),
+                read_timeout_seconds=read_timeout_seconds(TRANSPORT_TIMEOUT_SECONDS),
             ) as session:
                 await session.initialize()
                 tools_result = await session.list_tools()
@@ -269,7 +275,7 @@ async def _run_stdio_smoke(server_params: Any) -> dict[str, Any]:
                 call_result = await session.call_tool(
                     "search_memories",
                     {"query": SEARCH_QUERY, "limit": 1},
-                    read_timeout_seconds=timedelta(seconds=TRANSPORT_TIMEOUT_SECONDS),
+                    read_timeout_seconds=call_read_timeout_seconds(TRANSPORT_TIMEOUT_SECONDS),
                 )
                 return _assert_search_payload(call_result)
 
@@ -347,7 +353,7 @@ async def _run_sse_smoke(base_url: str) -> dict[str, Any]:
             async with ClientSession(
                 read_stream,
                 write_stream,
-                read_timeout_seconds=timedelta(seconds=TRANSPORT_TIMEOUT_SECONDS),
+                read_timeout_seconds=read_timeout_seconds(TRANSPORT_TIMEOUT_SECONDS),
             ) as session:
                 await session.initialize()
                 tools_result = await session.list_tools()
@@ -355,7 +361,7 @@ async def _run_sse_smoke(base_url: str) -> dict[str, Any]:
                 call_result = await session.call_tool(
                     "search_memories",
                     {"query": SEARCH_QUERY, "limit": 1},
-                    read_timeout_seconds=timedelta(seconds=TRANSPORT_TIMEOUT_SECONDS),
+                    read_timeout_seconds=call_read_timeout_seconds(TRANSPORT_TIMEOUT_SECONDS),
                 )
                 return _assert_search_payload(call_result)
 
@@ -363,10 +369,9 @@ async def _run_sse_smoke(base_url: str) -> dict[str, Any]:
 async def _run_streamable_http_smoke(base_url: str) -> dict[str, Any]:
     """Exercise the preferred Streamable HTTP endpoint with the real SDK."""
     from mcp.client.session import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
 
     with anyio.fail_after(TRANSPORT_TIMEOUT_SECONDS):
-        async with streamablehttp_client(
+        async with streamable_http_client(
             f"{base_url}/mcp",
             headers={"Authorization": f"Bearer {MCP_EDGE_TOKEN}"},
             timeout=2,
@@ -375,7 +380,7 @@ async def _run_streamable_http_smoke(base_url: str) -> dict[str, Any]:
             async with ClientSession(
                 read_stream,
                 write_stream,
-                read_timeout_seconds=timedelta(seconds=TRANSPORT_TIMEOUT_SECONDS),
+                read_timeout_seconds=read_timeout_seconds(TRANSPORT_TIMEOUT_SECONDS),
             ) as session:
                 await session.initialize()
                 tools_result = await session.list_tools()
@@ -383,7 +388,7 @@ async def _run_streamable_http_smoke(base_url: str) -> dict[str, Any]:
                 call_result = await session.call_tool(
                     "search_memories",
                     {"query": SEARCH_QUERY, "limit": 1},
-                    read_timeout_seconds=timedelta(seconds=TRANSPORT_TIMEOUT_SECONDS),
+                    read_timeout_seconds=call_read_timeout_seconds(TRANSPORT_TIMEOUT_SECONDS),
                 )
                 return _assert_search_payload(call_result)
 

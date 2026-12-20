@@ -1,0 +1,12 @@
+{
+  "id": "v8-e11-live-engine-verification-environments-and-a",
+  "title": "Live-engine verification environments and a full-suite run per engine",
+  "kind": "docs",
+  "status": "open",
+  "area": "engine-parity",
+  "refs": [
+    "V8-E11",
+    "engine-parity"
+  ],
+  "note": "V8 punch list item V8-E11 (engine-parity; engines: sqlite, postgres, mysql, mariadb, oracle, db2)."
+}

@@ -16,9 +16,14 @@ from mnemos.api.persistence_helpers import (
 )
 from mnemos.core.security import is_root
 from mnemos.core.visibility import handle_trigger_pgerror
-from mnemos.persistence.visibility import VisibilityFilter, VisibilityScope
+from mnemos.persistence.visibility import (
+    DEFAULT_EXCLUDED_NAMESPACES,
+    VisibilityFilter,
+    VisibilityScope,
+)
 from mnemos.api.read_policy import _should_frame_data, _should_redact_secrets
-from mnemos.domain.models import MemoryItem, row_to_memory as _row_to_memory
+from mnemos.domain.memory_origin import extract_origin
+from mnemos.domain.models import MemoryItem, MemoryOrigin, row_to_memory as _row_to_memory
 from mnemos.persistence.types import MEMORY_COLS
 
 logger = logging.getLogger(__name__)
@@ -46,6 +51,9 @@ class MemoryVersion(BaseModel):
     source_provider: Optional[str] = None
     source_session: Optional[str] = None
     source_agent: Optional[str] = None
+    # The snapshot's origin, read from the reserved ``origin`` metadata key
+    # so version history keeps the origin through reverts.
+    origin: Optional[MemoryOrigin] = None
     snapshot_at: str
     snapshot_by: Optional[str] = None
     change_type: str   # create | update | delete
@@ -84,6 +92,30 @@ def _snapshot_at_str(value) -> str:
     if hasattr(value, "isoformat"):
         return value.isoformat()
     return str(value)
+
+
+def _origin_from_metadata(raw_meta) -> Optional[MemoryOrigin]:
+    """Read the reserved ``origin`` metadata key off a snapshot row.
+
+    Returns ``None`` when the snapshot carries no origin or the stored
+    block is not the validated shape. A block that somehow passes the
+    shared extractor but fails the model's own checks is treated as
+    absent here rather than raised — a read surface never 500s on a
+    foreign stored block — but the refusal is logged so a corrupt block
+    is visible to an operator instead of vanishing silently.
+    """
+    block = extract_origin(raw_meta)
+    if block is None:
+        return None
+    try:
+        return MemoryOrigin(**block)
+    except Exception as exc:
+        logger.warning(
+            "version snapshot carries an origin block that failed model "
+            "validation; treated as absent on read: %s",
+            exc,
+        )
+        return None
 
 
 def _row_to_version(row, *, redact_secrets: bool = False, frame_data: bool = False) -> MemoryVersion:
@@ -141,6 +173,7 @@ def _row_to_version(row, *, redact_secrets: bool = False, frame_data: bool = Fal
         source_provider=row.get("source_provider"),
         source_session=row.get("source_session"),
         source_agent=row.get("source_agent"),
+        origin=_origin_from_metadata(raw_meta),
         snapshot_at=_snapshot_at_str(row["snapshot_at"]),
         snapshot_by=row.get("snapshot_by"),
         change_type=row["change_type"],
@@ -199,8 +232,14 @@ async def _assert_memory_readable(conn, memory_id: str, user: UserContext) -> No
 def _history_visibility(user: UserContext) -> VisibilityFilter:
     """Build the per-snapshot read envelope for version-history routes.
 
-    Root bypasses the predicate (same as the pre-ABC route SQL); non-root
-    callers get the full ``READABLE`` envelope pinned to their namespace.
+    Root bypasses the tenancy predicate (same as the pre-ABC route SQL);
+    non-root callers get the full ``READABLE`` envelope pinned to their
+    namespace. Both carry the secret-vault subtraction
+    (``exclude_namespaces``): a vault-namespace snapshot is outside the
+    history read for every caller, so the list/get/diff routes answer "not
+    found" instead of returning the row and relying on output masking
+    alone. Root's explicit vault fetch is the ``GET /v1/memories/{id}``
+    path, not version history.
     """
     if is_root(user):
         return VisibilityFilter(
@@ -208,12 +247,14 @@ def _history_visibility(user: UserContext) -> VisibilityFilter:
             user_id=None,
             group_ids=(),
             namespace=None,
+            exclude_namespaces=DEFAULT_EXCLUDED_NAMESPACES,
         )
     return VisibilityFilter(
         scope=VisibilityScope.READABLE,
         user_id=user.user_id,
         group_ids=tuple(user.group_ids),
         namespace=user.namespace,
+        exclude_namespaces=DEFAULT_EXCLUDED_NAMESPACES,
     )
 
 

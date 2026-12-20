@@ -105,6 +105,26 @@ async def fresh_db(pool):
 
 
 SEED_MEMORY_ID = "mem_charon_alice_001"
+SEED_CONTENT = "Paris is the capital of France."
+
+
+def _seed_metadata() -> dict[str, Any]:
+    """Seed metadata as a real write stores it: caller keys plus the
+    server-stamped classification markers, so the roundtrip proves the
+    markers survive export and import rather than being re-stamped."""
+    from mnemos.core.persisted_text_classification import classify_persisted_text_fields
+
+    return dict(
+        classify_persisted_text_fields(
+            content=SEED_CONTENT,
+            verbatim_content=SEED_CONTENT,
+            metadata={"src": "charon-roundtrip-test"},
+            namespace="alice-ns",
+        ).metadata
+    )
+
+
+_SEED_METADATA = _seed_metadata()
 SEED_KG_ID = "kg_charon_alice_001"
 SEED_OWNER = "alice"
 SEED_NAMESPACE = "alice-ns"
@@ -141,7 +161,7 @@ async def _seed(pool):
                 "Paris is the capital of France.",
                 "facts",
                 "geography",
-                json.dumps({"src": "charon-roundtrip-test"}),
+                json.dumps(_SEED_METADATA),
                 85,
                 SEED_OWNER,
                 SEED_NAMESPACE,
@@ -406,11 +426,66 @@ async def test_charon_full_round_trip(fresh_db):
 
     after = await _snapshot(pool)
 
+    # A pool without a jsonb codec returns metadata as JSON text; decode it so
+    # the comparisons below see the same dict shape on every driver setup.
+    def _decoded(rows):
+        return [
+            {**row, "metadata": json.loads(row["metadata"]) if isinstance(row["metadata"], str) else row["metadata"]}
+            for row in rows
+        ]
+
+    before = {**before, "memories": _decoded(before["memories"])}
+    after = {**after, "memories": _decoded(after["memories"])}
+
     # Direct equality: every column we care about must match across
     # the round-trip. JSON columns serialize to dicts (asyncpg
-    # auto-decodes), so plain == comparison is correct.
-    assert after["memories"] == before["memories"], (
+    # auto-decodes), so plain == comparison is correct. The server-only
+    # secret-classification markers are stamped per write and stripped
+    # from caller-supplied metadata on both sides — exactly like the
+    # import idempotency check — so they are excluded from the comparison.
+    # They are asserted SEPARATELY below: stripping before comparing would
+    # otherwise let an export that dropped them (or an import that failed to
+    # re-classify) pass this round-trip test silently. The private module
+    # constants are read through their names rather than re-typed here, so a
+    # renamed marker cannot make these assertions vacuous.
+    from mnemos.core import persisted_text_classification as classification
+    from mnemos.core.persisted_text_classification import (
+        classify_persisted_text_fields,
+        strip_caller_secret_metadata,
+    )
+
+    def _server_only_markers(metadata):
+        return {
+            key: value
+            for key, value in (metadata or {}).items()
+            if str(key).startswith(classification._SERVER_ONLY_METADATA_PREFIX)
+        }
+
+    def _comparable(rows):
+        return [{**row, "metadata": strip_caller_secret_metadata(row["metadata"])} for row in rows]
+
+    assert _comparable(after["memories"]) == _comparable(before["memories"]), (
         f"memory roundtrip lost data:\n  before: {before['memories']}\n  after:  {after['memories']}"
+    )
+    before_row = before["memories"][0]
+    after_row = after["memories"][0]
+    # (1) The server-stamped markers survive the export/import unchanged.
+    assert _server_only_markers(after_row["metadata"]) == _server_only_markers(before_row["metadata"]), (
+        "memory roundtrip lost or rewrote server-only classification metadata:\n"
+        f"  before: {_server_only_markers(before_row['metadata'])}\n"
+        f"  after:  {_server_only_markers(after_row['metadata'])}"
+    )
+    # (2) Recomputing the verdict from the restored content reaches the same
+    # redaction spans the server recorded — not merely "no markers present".
+    replayed = classify_persisted_text_fields(
+        content=after_row["content"],
+        metadata=strip_caller_secret_metadata(after_row["metadata"]),
+        namespace=after_row["namespace"],
+        classified_at="charon_roundtrip",
+    )
+    assert replayed.redact_fields == after_row["metadata"].get("secret_redact_fields", {}), (
+        "server-only classification recomputed on the restored row disagrees:\n"
+        f"  restored: {after_row['metadata']}\n  replayed: {replayed.metadata}"
     )
     assert after["kg_triples"] == before["kg_triples"], (
         f"kg_triples roundtrip lost data:\n  before: {before['kg_triples']}\n  after:  {after['kg_triples']}"

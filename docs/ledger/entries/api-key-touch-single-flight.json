@@ -1,0 +1,12 @@
+{
+  "id": "api-key-touch-single-flight",
+  "title": "Coalesce API key last-used updates",
+  "kind": "fix",
+  "status": "merged",
+  "area": "api",
+  "refs": [
+    "v8-cross",
+    "backport-review"
+  ],
+  "note": "Merged: last-used updates coalesce into one active flush and recover after a cancelled update."
+}

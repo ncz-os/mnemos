@@ -141,7 +141,8 @@ async def test_admin_deletion_log_endpoint_is_root_only(monkeypatch):
     requested_at = datetime(2026, 5, 1, 11, 30, tzinfo=timezone.utc)
     executed_at = datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc)
     conn = MagicMock()
-    conn.fetchval = AsyncMock(return_value=1)
+    # The adapter reads the page total with a scalar SELECT over ``fetchrow``.
+    conn.fetchrow = AsyncMock(return_value={"count": 1})
     conn.fetch = AsyncMock(
         return_value=[
             {
@@ -164,8 +165,13 @@ async def test_admin_deletion_log_endpoint_is_root_only(monkeypatch):
     monkeypatch.setattr(lifecycle, "get_pool_manager", lambda: pool_manager)
     monkeypatch.setattr(lifecycle, "_pool", MagicMock())
     backend = install_fake_backend(monkeypatch)
+
+    class PostgresTx(SimpleNamespace):
+        """Transaction double that resolves the postgres dialect for the
+        adapter, matching the asyncpg-shaped ``conn`` this test drives."""
+
     backend.transactional = MagicMock(
-        return_value=_AsyncContext(SimpleNamespace(conn=conn))
+        return_value=_AsyncContext(PostgresTx(conn=conn))
     )
 
     params = {

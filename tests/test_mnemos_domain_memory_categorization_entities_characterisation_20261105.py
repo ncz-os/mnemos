@@ -14,7 +14,8 @@ the three ``update_entity`` write branches (both fields / description
 only / metadata only) plus the neither-field no-op, the bidirectional
 link (forward + reverse UPDATE, zero-match case), the related-entities
 traversal (missing entity / no links / missing link field / no pool),
-and every ``except`` handler.
+the shared deletion-fence rule (root own-scope bypass vs non-root 409 on
+create/link/update), and every ``except`` handler.
 
 Everything external is faked: the "database" is an in-memory
 asyncpg-shaped connection (no ``pglast`` parsing — these are
@@ -56,7 +57,10 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
+from unittest.mock import AsyncMock
+
 import pytest
+from fastapi import HTTPException
 
 from mnemos.core.auth_context import UserContext
 from mnemos.domain.memory_categorization.constants import ENTITY_TYPES
@@ -73,6 +77,16 @@ def _user(user_id: str = "alice", namespace: str = "alice-ns") -> UserContext:
         user_id=user_id,
         group_ids=[],
         role="user",
+        namespace=namespace,
+        authenticated=True,
+    )
+
+
+def _root(user_id: str = "root", namespace: str = "root-ns") -> UserContext:
+    return UserContext(
+        user_id=user_id,
+        group_ids=[],
+        role="root",
         namespace=namespace,
         authenticated=True,
     )
@@ -105,6 +119,7 @@ class _Conn:
         val: Any = None,
         result: str = "UPDATE 1",
         raise_on: Optional[Dict[str, BaseException]] = None,
+        active_deletion: Optional[Dict] = None,
     ):
         self.row = row
         self.rows = list(rows or [])
@@ -112,11 +127,25 @@ class _Conn:
         self.result = result
         self.raise_on = raise_on or {}
         self.calls: List[tuple] = []
+        # Row the deletion-fence probe returns for the scope; None = no
+        # request in flight. The fake is lent through the REAL
+        # PostgresBackend.transactional, whose wrapper exposes this
+        # connection as ``tx.conn`` — probe, scope lock and write all run
+        # through the production path.
+        self.active_deletion = active_deletion
 
     def _record(self, method: str, sql: str, args: tuple) -> None:
         self.calls.append((method, sql, args))
 
+    def transaction(self):
+        return AsyncMock()
+
     async def fetchrow(self, sql: str, *args):
+        if "FROM deletion_requests" in sql:
+            # The fence probe: recorded under its own label so the write
+            # assertions below keep counting only the mutator's statements.
+            self._record("probe", sql, args)
+            return self.active_deletion
         self._record("fetchrow", sql, args)
         if "fetchrow" in self.raise_on:
             raise self.raise_on["fetchrow"]
@@ -135,6 +164,11 @@ class _Conn:
         return self.val
 
     async def execute(self, sql: str, *args):
+        if "pg_advisory_xact_lock_shared" in sql:
+            # The fence's scope lock: recorded under its own label so the
+            # UPDATE-count assertions below keep counting only the writes.
+            self._record("lock", sql, args)
+            return "SELECT 1"
         self._record("execute", sql, args)
         if "execute" in self.raise_on:
             raise self.raise_on["execute"]
@@ -797,6 +831,88 @@ async def test_get_statistics_total_is_fetched_before_the_grouped_rows():
     await manager.get_statistics(user=_user())
 
     assert [method for method, _, _ in conn.calls] == ["fetchval", "fetch"]
+
+
+# ── deletion fence: one rule for every mutator ─────────────────────────────
+#
+# The manager derives owner/namespace from the caller's own context
+# (``_scope``), so root here always writes its OWN scope: the documented
+# root bypass applies to create, link and update alike, and every non-root
+# write is fenced. The probe/lock labels recorded by the fake pin that the
+# fence call is really on each mutator's path — removing it fails these
+# tests even where the write itself would succeed.
+
+_LEFT = "11111111-1111-1111-1111-111111111111"
+_RIGHT = "22222222-2222-2222-2222-222222222222"
+
+
+def _fenced_conn() -> _Conn:
+    """A fake whose scope is inside an active deletion's grace window."""
+    return _Conn(
+        row={"id": _LEFT},
+        active_deletion={"status": "soft_deleted", "restore_by": "2027-01-01T00:00:00+00:00"},
+    )
+
+
+async def _mutate(manager: EntityManager, op: str, user: UserContext):
+    if op == "create":
+        return await manager.create_entity("person", "Alice", user=user)
+    if op == "link":
+        return await manager.link_entities(_LEFT, _RIGHT, user=user)
+    return await manager.update_entity(_LEFT, description="d", user=user)
+
+
+@pytest.mark.parametrize("op", ["create", "link", "update"])
+async def test_root_own_scope_writes_succeed_during_active_deletion(op):
+    manager, conn = _manager(_fenced_conn())
+
+    assert await _mutate(manager, op, _root())
+
+    # The bypass skips the probe entirely: no fence read, no scope lock.
+    assert _statements(conn, "probe") == []
+    assert _statements(conn, "lock") == []
+
+
+@pytest.mark.parametrize("op", ["create", "link", "update"])
+async def test_non_root_writes_are_fenced_during_active_deletion(op):
+    manager, conn = _manager(_fenced_conn())
+
+    with pytest.raises(HTTPException) as refused:
+        await _mutate(manager, op, _user())
+
+    assert refused.value.status_code == 409
+    assert "active deletion" in refused.value.detail
+    assert _statements(conn, "fetchrow") == []  # no INSERT ran
+    assert _statements(conn, "execute") == []  # no UPDATE ran
+
+
+@pytest.mark.parametrize("op", ["create", "link", "update"])
+async def test_non_root_writes_probe_the_fence_even_without_an_active_request(op):
+    manager, conn = _manager(_Conn(row={"id": _LEFT}))
+
+    assert await _mutate(manager, op, _user())
+
+    assert len(_statements(conn, "probe")) == 1
+    assert len(_statements(conn, "lock")) == 1
+
+
+async def test_root_bypass_requires_the_target_scope_to_be_the_callers_own():
+    # The bypass is scoped, not role-global: root writing a FOREIGN mid-deletion
+    # scope is still fenced. The public mutators always target the caller's own
+    # scope, so this pins the shared rule at the helper itself.
+    manager, conn = _manager(_fenced_conn())
+    root = _root("alice", "alice-ns")  # own scope is ("alice", "alice-ns")
+
+    async with manager._backend.transactional() as tx:
+        await manager._assert_fence(tx, user=root, owner_id="alice", namespace="alice-ns")
+        with pytest.raises(HTTPException) as foreign_owner:
+            await manager._assert_fence(tx, user=root, owner_id="someone-else", namespace="alice-ns")
+        assert foreign_owner.value.status_code == 409
+        with pytest.raises(HTTPException) as foreign_ns:
+            await manager._assert_fence(tx, user=root, owner_id="alice", namespace="other-ns")
+        assert foreign_ns.value.status_code == 409
+
+    assert len(_statements(conn, "probe")) == 2  # own-scope bypass issued none
 
 
 # ── module surface ───────────────────────────────────────────────────────

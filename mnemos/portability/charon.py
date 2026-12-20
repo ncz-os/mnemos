@@ -58,19 +58,26 @@ from __future__ import annotations
 import array as _array
 import asyncio
 import json
+import logging
+import os
 import tempfile
 import uuid
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import ExitStack, suppress
 from datetime import date, datetime, timezone
 from pathlib import Path
 from time import time
 from typing import Any
 
 from mnemos.domain.deletion_fence import assert_no_active_deletion_for_scopes
-from mnemos.persistence.base import is_duplicate_memory_error, memory_insert_succeeded
+from mnemos.persistence.base import AuditPersistence, Transaction, is_duplicate_memory_error, memory_insert_succeeded
+from mnemos.persistence.row_types import normalize_integer_row_value
 from mnemos.portability import mif
 
+logger = logging.getLogger(__name__)
+
 MANIFEST_NAME = "mif-manifest.json"
+_INCOMPLETE_EXPORT = ".mif-incomplete"
 MIF_VERSION = "1.0.0"
 MIF_SCHEMA_ID = "https://mif-spec.dev/schema/mif.schema.json"
 
@@ -230,6 +237,11 @@ def _row_get(row: Any, key: str, default: Any = None) -> Any:
 
 
 def _plain_row(row: Any) -> dict[str, Any]:
+    if hasattr(row, "keys"):
+        row = dict(row)
+        for key in ("quality_rating", "permission_mode", "version_num", "compressed_tokens"):
+            if key in row:
+                row[key] = normalize_integer_row_value(key, row[key])
     out = _jsonable(row)
     return out if isinstance(out, dict) else {"value": out}
 
@@ -285,17 +297,40 @@ def _safe_sidecar_batch_size(value: int) -> int:
 
 
 def _resolve_bundle_path(root: Path, manifest_path: str) -> Path:
-    """Resolve a manifest-controlled path and ensure it stays under root."""
+    """Resolve a manifest-controlled path and ensure it stays under root.
+
+    Paths are normalised lexically before containment is checked, so a benign
+    component such as ``sub/../ok.md`` resolves to ``<root>/ok.md`` and is
+    accepted; only a path whose normalised form leaves ``root`` (e.g.
+    ``../secret.md``) is rejected. Symlinks are then resolved with
+    ``os.path.realpath`` (``strict=False``) so a link inside the bundle that
+    points outside it is detected by its resolved location and rejected — the
+    target need not exist.
+    """
     rel = Path(manifest_path)
     if rel.is_absolute():
         raise ValueError(f"bundle path must be relative: {manifest_path!r}")
+
     base = root.resolve(strict=False)
-    resolved = (base / rel).resolve(strict=False)
     try:
+        resolved = Path(os.path.realpath((base / rel).as_posix(), strict=False))
         resolved.relative_to(base)
     except ValueError as exc:
         raise ValueError(f"bundle path escapes root: {manifest_path!r}") from exc
     return resolved
+
+
+def _int_or_default(value: Any, field: str, default: int | None) -> int | None:
+    """Normalize an integer-typed insert value, refusing a fractional value.
+
+    ``None`` becomes ``default``; an integral ``Decimal``/``float`` becomes
+    ``int``; anything else passes through ``normalize_integer_row_value``,
+    which raises :class:`NonIntegralValueError` on a fractional number so a
+    corrupt stored value is never silently rounded into an integer column.
+    """
+    if value is None:
+        return default
+    return normalize_integer_row_value(field, value)
 
 
 def _parse_datetime(value: Any, *, field: str) -> Any:
@@ -422,6 +457,12 @@ def _merge_memory_import_row(concept_memory: dict[str, Any], base_row: dict[str,
             memory["metadata"] = _coerce_json_text(base["metadata"])
         if "metadata_json" in base and "metadata" not in memory:
             memory["metadata"] = _coerce_json_text(base["metadata_json"])
+        concept_type = concept_memory.get("metadata", {}).get("mif_type")
+        if concept_type and concept_type != mif.category_to_mif_type(memory.get("category")):
+            metadata = _coerce_json_text(memory.get("metadata_json") or memory.get("metadata"))
+            if isinstance(metadata, dict) and "mif_type" not in metadata:
+                memory["metadata"] = {**metadata, "mif_type": concept_type}
+                memory.pop("metadata_json", None)
     return _parse_timestamp_fields(memory)
 
 
@@ -441,8 +482,15 @@ def _read_jsonl(
 ) -> list[dict[str, Any]]:
     """Read a JSONL file. Declared sidecars are required and count-checked."""
     resolved_root = root.resolve(strict=False)
-    resolved_path = path.resolve(strict=False)
-    relative_path = resolved_path.relative_to(resolved_root)
+    # Anchor relative paths to the bundle root (not the process CWD) so a
+    # relative sidecar path resolves inside the bundle regardless of where the
+    # importer runs.
+    candidate = path if path.is_absolute() else (resolved_root / path)
+    try:
+        resolved_path = candidate.resolve(strict=False)
+        relative_path = resolved_path.relative_to(resolved_root)
+    except ValueError:
+        raise ValueError(f"{label} path is outside the bundle root: {path}")
     path = _resolve_bundle_path(resolved_root, relative_path.as_posix())
     if not path.is_file():
         if required:
@@ -499,7 +547,7 @@ async def _fetch_and_write_sidecar_batch(
 ) -> tuple[int, bool]:
     """Fetch one memory-id batch and append its rows to ``fh``.
 
-    Returns ``(rows_written, truncated)``. Honours the caller's remaining
+    Returns ``(rows_written, truncated)``. Honors the caller's remaining
     budget via the repos' ``hard_limit + 1`` sentinel convention, and
     restores the historical exact-limit edge: when the budget is already
     exhausted (``remaining <= 0``) this reports ``truncated=True`` without
@@ -721,10 +769,17 @@ def import_bundle(in_dir: str | Path) -> list[dict[str, Any]]:
     is present (so a hand-authored MIF directory imports too)."""
     src = Path(in_dir)
     manifest_path = src / MANIFEST_NAME
+    if (src / _INCOMPLETE_EXPORT).exists():
+        raise ValueError("incomplete MIF export")
     md_paths: list[Path]
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        md_paths = [_resolve_bundle_path(src, str(e["path"])) for e in manifest.get("concepts", [])]
+        concepts = manifest.get("concepts") if isinstance(manifest, dict) else None
+        if not isinstance(concepts, list):
+            raise ValueError("manifest requires a concepts array")
+        if "count" in manifest and (type(manifest["count"]) is not int or manifest["count"] != len(concepts)):
+            raise ValueError("manifest count does not match concepts")
+        md_paths = [_resolve_bundle_path(src, str(e["path"])) for e in concepts]
     else:
         md_paths = sorted(p for p in src.rglob("*.md"))
     memories: list[dict[str, Any]] = []
@@ -1036,70 +1091,50 @@ async def export_bundle_from_backend(
     # compression) need every exported id, but the full list must not be
     # retained in memory. Spooled under ``out_dir`` so it lives on the same
     # filesystem as the bundle (no /tmp dependency).
-    id_index = tempfile.NamedTemporaryFile(
-        mode="w+", encoding="utf-8", dir=out, prefix=".charon-ids-", suffix=".tmp", delete=False
-    )
-    id_index_path = Path(id_index.name)
-    # Manifest concept entries are spooled the same way so the in-memory
-    # entry list never grows with the corpus.
-    entry_index = tempfile.NamedTemporaryFile(
-        mode="w+", encoding="utf-8", dir=out, prefix=".charon-entries-", suffix=".tmp", delete=False
-    )
-    entry_index_path = Path(entry_index.name)
-    try:
-        await _stream_concepts_and_memories_sidecar(
-            backend,
-            out,
-            id_index=id_index,
-            entry_index=entry_index,
-            owner_id=owner_id,
-            namespace=namespace,
-            include_vault=include_vault,
-            redact_vault=redact_vault,
-            page_size=page_size,
-            include_archived=include_archived,
-            include_memories_sidecar=include_sidecars,
-            on_progress=on_progress,
+    marker = out / _INCOMPLETE_EXPORT
+    spools: list[Path] = []
+    writing_memories = False
+
+    def open_index(stack: ExitStack, prefix: str):
+        handle = tempfile.NamedTemporaryFile(
+            mode="w+", encoding="utf-8", dir=out, prefix=prefix, suffix=".tmp", delete=False
         )
-    except (asyncio.CancelledError, GeneratorExit, BaseException):
-        # Close the spool handles before unlinking: on Windows a file with
-        # open handles cannot be removed, and the finally below would only
-        # run after this block. close() is idempotent, so the finally
-        # retries harmlessly.
-        for handle in (id_index, entry_index):
-            try:
-                handle.close()
-            except OSError:
-                pass
-        for partial in (
-            out / MANIFEST_NAME,
-            out / SIDECAR_DIR / MEMORIES_SIDECAR,
-            id_index_path,
-            entry_index_path,
-        ):
-            partial.unlink(missing_ok=True)
-        raise
-    finally:
-        try:
-            id_index.close()
-        except OSError:
-            pass
-        try:
-            entry_index.close()
-        except OSError:
-            pass
-    count = _count_index_lines(entry_index_path)
+        spools.append(Path(handle.name))
+        return stack.enter_context(handle)
 
-    manifest: dict[str, Any] = {
-        "mif_version": MIF_VERSION,
-        "schema": MIF_SCHEMA_ID,
-        "context": mif.MIF_CONTEXT_URI,
-        "generator": "mnemos-core",
-        "count": count,
-    }
-
-    sidecar_block: dict[str, Any] = {}
     try:
+        with ExitStack() as stack:
+            id_index = open_index(stack, ".charon-ids-")
+            entry_index = open_index(stack, ".charon-entries-")
+            id_index_path, entry_index_path = spools
+            marker.touch()
+            writing_memories = include_sidecars
+            await _stream_concepts_and_memories_sidecar(
+                backend,
+                out,
+                id_index=id_index,
+                entry_index=entry_index,
+                owner_id=owner_id,
+                namespace=namespace,
+                include_vault=include_vault,
+                redact_vault=redact_vault,
+                page_size=page_size,
+                include_archived=include_archived,
+                include_memories_sidecar=include_sidecars,
+                on_progress=on_progress,
+            )
+        writing_memories = False
+        count = _count_index_lines(entry_index_path)
+
+        manifest: dict[str, Any] = {
+            "mif_version": MIF_VERSION,
+            "schema": MIF_SCHEMA_ID,
+            "context": mif.MIF_CONTEXT_URI,
+            "generator": "mnemos-core",
+            "count": count,
+        }
+
+        sidecar_block: dict[str, Any] = {}
         if include_sidecars:
             sidecar_dir = out / SIDECAR_DIR
             sidecar_dir.mkdir(parents=True, exist_ok=True)
@@ -1226,13 +1261,20 @@ async def export_bundle_from_backend(
         # (:func:`import_bundle` prefers the on-disk manifest), and every
         # in-repo consumer only needs ``count`` / ``sidecars`` / vault keys.
         _write_spooled_manifest(out / MANIFEST_NAME, manifest, entry_index_path)
+        marker.unlink()
         return manifest
+    except BaseException:
+        if marker.exists():
+            with suppress(OSError):
+                (out / MANIFEST_NAME).unlink(missing_ok=True)
+        if writing_memories:
+            with suppress(OSError):
+                (out / SIDECAR_DIR / MEMORIES_SIDECAR).unlink(missing_ok=True)
+        raise
     finally:
-        for spool in (id_index_path, entry_index_path):
-            try:
+        for spool in spools:
+            with suppress(OSError):
                 spool.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 def _write_spooled_manifest(manifest_path: Path, manifest: dict[str, Any], entry_index_path: Path) -> None:
@@ -1350,7 +1392,7 @@ async def _stream_concepts_and_memories_sidecar(
                 if mid is not None:
                     id_index.write(str(mid) + "\n")
                 if sidecar_fh is not None:
-                    sidecar_fh.write(json.dumps(_jsonable(memory), ensure_ascii=False) + "\n")
+                    sidecar_fh.write(json.dumps(_plain_row(memory), ensure_ascii=False) + "\n")
                 count += 1
             # Advance the keyset from the raw row, not the filtered memory:
             # filtered-out rows (vault / archived) still occupy keyset space
@@ -1369,14 +1411,14 @@ async def _stream_concepts_and_memories_sidecar(
             await asyncio.sleep(0)
             if len(rows) < page_size:
                 break
-    except (asyncio.CancelledError, GeneratorExit):
-        raise
-    finally:
+    except BaseException:
         if sidecar_fh is not None:
-            try:
+            with suppress(OSError):
                 sidecar_fh.close()
-            except OSError:
-                pass
+        raise
+    else:
+        if sidecar_fh is not None:
+            sidecar_fh.close()
     id_index.flush()
     entry_index.flush()
     return count
@@ -1419,19 +1461,22 @@ async def import_bundle_to_backend(
         backend contract requires a caller-supplied id, so ``preserve_ids=
         False`` falls back to minting a fresh ``mem_…`` id (UUID4-hex).
     redact_vault:
-        Forwarded to :func:`mif.memory_to_concept` on the export side; the
-        *import* side has nothing to redact (vault semantics live on the
-        target backend's ``namespace``), so this is currently a forward-
-        compat parameter only.
+        Set to ``False`` for an authorized complete restore. Vault sidecars
+        are restored only when the manifest explicitly includes the vault
+        without redaction.
 
     Returns a small report: ``{"memories_inserted": N, "memories_skipped":
     N, "kg_triples_inserted": N, "memory_versions_inserted": N,
     "compressed_variants_inserted": N}``. Sidecars absent from the bundle
     are simply omitted from the report (count == 0).
+
+    Idempotent replay contract: a memory whose row already exists is
+    counted in ``memories_skipped`` (not deleted and not re-inserted),
+    but its identity mapping is recorded regardless, so its sidecar rows
+    are still replayed through their own insert paths (each
+    duplicate-guarded there). Re-applying a bundle is therefore safe and
+    never silently drops sidecar content.
     """
-    # Mirror the parameter — currently unused but documented so a future
-    # redaction-on-import policy has a stable hook.
-    del redact_vault
     from mnemos.persistence.visibility import VisibilityFilter, VisibilityScope
 
     src = Path(in_dir)
@@ -1441,10 +1486,15 @@ async def import_bundle_to_backend(
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     memories = import_bundle(src)
+    restore_vault = (
+        redact_vault is False and manifest.get("vault_included") is True and manifest.get("vault_redacted") is False
+    )
     sidecars = _declared_sidecars(manifest)
     memory_sidecar_rows = _sidecar_rows(src, sidecars, "memories", MEMORIES_SIDECAR)
     memory_rows_by_id = {
-        str(row["id"]): row for row in memory_sidecar_rows if row.get("id") is not None and not _is_vault_namespace(row)
+        str(row["id"]): row
+        for row in memory_sidecar_rows
+        if row.get("id") is not None and (restore_vault or not _is_vault_namespace(row))
     }
 
     versions_sidecar_declared = "memory_versions" in sidecars
@@ -1472,6 +1522,24 @@ async def import_bundle_to_backend(
     }
     pending_memory_updates: list[tuple[str, dict[str, Any]]] = []
     versioned_branch_keys_for_head_rebuild: set[tuple[str, str]] = set()
+
+    # Resolve audit configuration once before the loop to avoid repeated overhead
+    # on every iteration. This is a performance optimization for large bundles.
+    audit_chain_active = False
+    session_secret = b""
+    if getattr(backend, "audit_chain", None) is not None:
+        from mnemos.core.config import get_settings
+        from mnemos.workers.audit_sealer import audit_chain_enabled
+
+        if audit_chain_enabled():
+            audit_chain_active = True
+            session_secret = (getattr(get_settings().server, "session_secret", "") or "").encode("utf-8")
+            if not session_secret:
+                raise RuntimeError(
+                    "MNEMOS_AUDIT_CHAIN is enabled but session_secret is empty; "
+                    "refusing to import without a signing secret (set "
+                    "MNEMOS_SESSION_SECRET or unset MNEMOS_AUDIT_CHAIN)."
+                )
 
     root_visibility = VisibilityFilter(
         scope=VisibilityScope.ROOT_BYPASS,
@@ -1521,6 +1589,15 @@ async def import_bundle_to_backend(
     )
 
     async with backend.transactional() as tx:
+        await assert_no_active_deletion_for_scopes(
+            backend,
+            (
+                (row.get("owner_id") or "default", row.get("namespace") or "default")
+                for row in kg_rows
+                if restore_vault or not _is_vault_namespace(row)
+            ),
+            tx=tx,
+        )
         if versions_sidecar_declared:
             await backend.memories.set_suppress_version_snapshot(tx)
 
@@ -1542,11 +1619,28 @@ async def import_bundle_to_backend(
             # path doesn't); the backend doesn't want them as kwargs.
             memory.pop("embedding_model", None)
             memory.pop("embedding_dim", None)
-            # Backend-required scalar defaults.
+            # Backend-required scalar defaults. Oracle's NUMBER and Db2's
+            # DECIMAL columns reach the insert as decimal.Decimal on the
+            # engines whose drivers return them; normalize them to int
+            # here so the backend's integer-typed columns receive a plain
+            # Python int. A non-integral value is refused (raise) rather
+            # than rounded, so a corrupt stored value is never silently
+            # rewritten on import.
             memory.setdefault("category", "facts")
             memory.setdefault("namespace", "default")
-            memory.setdefault("permission_mode", 0)
-            memory.setdefault("quality_rating", 50)
+            memory["permission_mode"] = _int_or_default(memory.get("permission_mode"), "permission_mode", 0)
+            memory["quality_rating"] = _int_or_default(memory.get("quality_rating"), "quality_rating", 50)
+            # Record the old -> new identity mapping BEFORE the insert,
+            # whether or not the row lands: a memory the backend already
+            # holds (DuplicateMemoryError / 0 0 skip branch) is skipped as
+            # a row, but its sidecar rows (KG triples, versions,
+            # compression) still resolve through this map and replay —
+            # each replay is independently duplicate-guarded by its own
+            # insert path. Dropping the mapping for skipped memories
+            # silently discarded every sidecar row for them.
+            if old_mid is not None:
+                memory_id_map[str(old_mid)] = str(mid)
+            metadata_json = _memory_metadata_json(memory)
             try:
                 insert_result = await backend.memories.insert_memory(
                     tx,
@@ -1554,11 +1648,11 @@ async def import_bundle_to_backend(
                     content=memory.get("content") or "",
                     category=memory.get("category") or "facts",
                     subcategory=memory.get("subcategory"),
-                    metadata_json=_memory_metadata_json(memory),
-                    quality_rating=int(memory.get("quality_rating") or 50),
+                    metadata_json=metadata_json,
+                    quality_rating=memory["quality_rating"],
                     owner_id=memory.get("owner_id") or "default",
                     namespace=memory.get("namespace") or "default",
-                    permission_mode=int(memory.get("permission_mode") or 0),
+                    permission_mode=memory["permission_mode"],
                     source_model=memory.get("source_model"),
                     source_provider=memory.get("source_provider"),
                     source_session=memory.get("source_session"),
@@ -1571,8 +1665,6 @@ async def import_bundle_to_backend(
                 if not memory_insert_succeeded(insert_result):
                     memories_skipped += 1
                     continue
-                if old_mid is not None:
-                    memory_id_map[str(old_mid)] = str(mid)
                 update_fields = {
                     key: memory[key]
                     for key in _MEMORY_POST_INSERT_UPDATE_KEYS
@@ -1583,6 +1675,7 @@ async def import_bundle_to_backend(
                         update_fields["updated"] = memory["updated"]
                     pending_memory_updates.append((str(mid), update_fields))
                 memories_inserted += 1
+
             except Exception as exc:  # noqa: BLE001 — see below
                 # Idempotent re-import: a pre-existing row is fine. The
                 # backend raises DuplicateMemoryError, but some backends
@@ -1592,6 +1685,23 @@ async def import_bundle_to_backend(
                     memories_skipped += 1
                     continue
                 raise
+
+            # Audit write is OUTSIDE the insert try/except so that audit
+            # uniqueness failures are not swallowed as duplicate memory errors.
+            # In ``required`` mode, audit failure propagates and rolls back the
+            # entire import. In ``on`` mode, the savepoint isolates the audit SQL.
+            if audit_chain_active:
+                await _write_charon_import_audit_entry(
+                    backend,
+                    tx,
+                    memory_id=mid,
+                    content=memory.get("content") or "",
+                    category=memory.get("category") or "facts",
+                    subcategory=memory.get("subcategory"),
+                    metadata=json.loads(metadata_json),
+                    embedding=None,
+                    writer_id=memory.get("owner_id") or "default",
+                )
 
         for mid, update_fields in pending_memory_updates:
             if "archived_at" in update_fields:
@@ -1611,14 +1721,14 @@ async def import_bundle_to_backend(
 
         # ── KG triples sidecar ─────────────────────────────────────────
         for row in kg_rows:
-            if _is_vault_namespace(row):
+            if not restore_vault and _is_vault_namespace(row):
                 continue
             memory_id = row.get("memory_id")
             if memory_id is not None:
                 memory_id = memory_id_map.get(str(memory_id))
                 if memory_id is None:
                     continue
-            await backend.kg_triples.insert_kg_triple(
+            status = await backend.kg_triples.insert_kg_triple(
                 tx,
                 triple_id=_sidecar_id_for_insert(
                     row["id"],
@@ -1639,11 +1749,12 @@ async def import_bundle_to_backend(
                 owner_id=row.get("owner_id") or "default",
                 namespace=row.get("namespace") or "default",
             )
-            kg_inserted += 1
+            if memory_insert_succeeded(status):
+                kg_inserted += 1
 
         # ── memory versions sidecar ────────────────────────────────────
         for row in version_rows:
-            if _is_vault_namespace(row):
+            if not restore_vault and _is_vault_namespace(row):
                 continue
             memory_id = memory_id_map.get(str(row.get("memory_id")))
             if memory_id is None:
@@ -1659,11 +1770,11 @@ async def import_bundle_to_backend(
                 parent_version_id = _mapped_version_ref(parent_version_id)
             branch_value = row.get("branch")
             branch = str(branch_value) if branch_value is not None else "main"
-            await backend.memory_versions.insert_memory_version(
+            status = await backend.memory_versions.insert_memory_version(
                 tx,
                 version_id=version_id,
                 memory_id=memory_id,
-                version_num=int(row.get("version_num") or 1),
+                version_num=_int_or_default(row.get("version_num"), "version_num", 1),
                 content=row.get("content") or "",
                 category=row.get("category"),
                 subcategory=row.get("subcategory"),
@@ -1671,7 +1782,7 @@ async def import_bundle_to_backend(
                 verbatim_content=row.get("verbatim_content"),
                 owner_id=row.get("owner_id") or "default",
                 namespace=row.get("namespace"),
-                permission_mode=row.get("permission_mode"),
+                permission_mode=_int_or_default(row.get("permission_mode"), "permission_mode", None),
                 source_model=row.get("source_model"),
                 source_provider=row.get("source_provider"),
                 source_session=row.get("source_session"),
@@ -1685,7 +1796,8 @@ async def import_bundle_to_backend(
                 merge_parents=merge_parents,
             )
             versioned_branch_keys_for_head_rebuild.add((memory_id, branch))
-            ver_inserted += 1
+            if memory_insert_succeeded(status):
+                ver_inserted += 1
 
         if versioned_branch_keys_for_head_rebuild:
             memory_ids_for_head_rebuild = sorted(
@@ -1712,12 +1824,12 @@ async def import_bundle_to_backend(
 
         # ── compression sidecar ────────────────────────────────────────
         for row in compression_rows:
-            if _is_vault_namespace(row):
+            if not restore_vault and _is_vault_namespace(row):
                 continue
             memory_id = memory_id_map.get(str(row.get("memory_id")))
             if memory_id is None:
                 continue
-            await backend.compression.insert_compressed_variant(
+            status = await backend.compression.insert_compressed_variant(
                 tx,
                 memory_id=memory_id,
                 owner_id=row.get("owner_id") or "default",
@@ -1733,7 +1845,8 @@ async def import_bundle_to_backend(
                 judge_model=row.get("judge_model"),
                 selected_at=_parse_datetime(row.get("selected_at"), field="selected_at"),
             )
-            comp_inserted += 1
+            if memory_insert_succeeded(status):
+                comp_inserted += 1
 
     return {
         "memories_inserted": memories_inserted,
@@ -1744,7 +1857,95 @@ async def import_bundle_to_backend(
     }
 
 
-# Single source of truth lives on the persistence contract, next to
-# DuplicateMemoryError itself; this alias keeps the historical private name
-# working for existing call sites in this module.
 _is_duplicate_memory_error = is_duplicate_memory_error
+
+
+async def _write_charon_import_audit_entry(
+    backend: AuditPersistence,
+    tx: Transaction,
+    *,
+    memory_id: str,
+    content: str,
+    category: str,
+    subcategory: str | None,
+    metadata: dict[str, Any] | None,
+    embedding: bytes | None,
+    writer_id: str,
+) -> None:
+    """Write one audit entry for a CHARON-imported memory.
+
+    Mirrors the MPF import audit contract: audit write happens inside the
+    caller's transaction so a chain failure rolls back the memory insert.
+    Honors MNEMOS_AUDIT_CHAIN=on/required semantics:
+    - ``on``: best-effort — errors are logged and the data transaction is
+      unharmed (the savepoint isolates the audit SQL).
+    - ``required``: hard fail — the error propagates and the entire
+      transaction (data + audit) rolls back.
+    """
+    if getattr(backend, "audit_chain", None) is None:
+        return
+    from mnemos.audit import write_audit_entry
+    from mnemos.core.config import audit_chain_required_flag, get_settings
+    from mnemos.workers.audit_sealer import audit_chain_enabled
+
+    if not audit_chain_enabled():
+        return
+    session_secret = (getattr(get_settings().server, "session_secret", "") or "").encode("utf-8")
+    if not session_secret:
+        raise RuntimeError(
+            "MNEMOS_AUDIT_CHAIN is enabled but session_secret is empty; "
+            "refusing to import without a signing secret (set "
+            "MNEMOS_SESSION_SECRET or unset MNEMOS_AUDIT_CHAIN)."
+        )
+    from mnemos.domain.morpheus.runner import (
+        _clear_savepoint_fatal,
+        _is_transaction_fatal_error,
+        _mark_savepoint_fatal,
+    )
+
+    required = audit_chain_required_flag()
+    try:
+        async with tx.savepoint():
+            try:
+                await write_audit_entry(
+                    backend,
+                    tx,
+                    op="create",
+                    memory_id_str=memory_id,
+                    content=content,
+                    category=category,
+                    subcategory=subcategory,
+                    metadata=metadata,
+                    embedding=embedding,
+                    writer_id=writer_id,
+                    session_secret=session_secret,
+                    enforce_continuity=True,
+                )
+            except Exception as exc:
+                # A transaction-fatal error (MySQL/MariaDB 1213/1205/1020,
+                # Db2 SQL0911N, ...) leaves the savepoint GONE: the server
+                # already rolled the whole transaction back. The mark has to
+                # be set HERE, inside the savepoint block, so the savepoint
+                # context manager sees it when it unwinds and skips its
+                # ROLLBACK TO SAVEPOINT; otherwise that step fails (1305 on
+                # MySQL/MariaDB, SQL0880N on Db2) and the masking error
+                # replaces the deadlock the caller must see.
+                if _is_transaction_fatal_error(exc):
+                    _mark_savepoint_fatal(tx)
+                raise
+    except Exception as exc:
+        if _is_transaction_fatal_error(exc):
+            # The server already rolled the whole transaction back: re-raise
+            # in BOTH modes. Continuing in mode on would report a successful
+            # import whose earlier inserts no longer exist.
+            raise
+        if required:
+            raise
+        logger.warning(
+            "[AUDIT_CHARON] best-effort audit write failed op=create memory=%s — "
+            "data transaction unaffected (code=O04-FIX9)",
+            memory_id,
+        )
+    finally:
+        # The mark only has to survive until the savepoint has unwound.
+        _clear_savepoint_fatal(tx)

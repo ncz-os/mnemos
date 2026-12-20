@@ -44,6 +44,7 @@ from mnemos.api.dependencies import UserContext
 from mnemos.api.routes import dag as dag_handler
 from mnemos.api.routes import versions as versions_handler
 from mnemos.domain.models import MemoryUpdateRequest
+from mnemos.persistence.visibility import DEFAULT_EXCLUDED_NAMESPACES
 
 SECRET = "hunter2"
 SECRET_TEXT = "the guest wifi password is hunter2 for the lab network"
@@ -280,14 +281,18 @@ class _VersionConn:
         if "SELECT version_num, content FROM memory_versions" in compact:
             if "permission_mode % 10" in compact:
                 # NG2-MN-018 diff slice: repository path carries the
-                # per-snapshot visibility predicate + namespace pin
-                # (memory_id=$1, nums=$2, branch=$3, vis..., ns=last).
+                # per-snapshot visibility predicate + namespace pin, then
+                # the ``exclude_namespaces`` subtraction binds. The
+                # namespace is therefore not the trailing argument; the
+                # double reads it by position (memory_id=$1, nums=$2,
+                # branch=$3, vis..., ns, excl...).
+                ns_pos = len(args) - 1 - len(DEFAULT_EXCLUDED_NAMESPACES)
                 kept = []
                 for r in self.diff_rows:
                     row = {"memory_id": "mem-1", "owner_id": "alice",
                            "namespace": "alice-ns", "permission_mode": 600,
                            **r}
-                    namespace = args[-1]
+                    namespace = args[ns_pos]
                     caller = args[3]
                     if row.get("namespace") != namespace:
                         continue
@@ -357,6 +362,23 @@ def test_list_versions_preview_is_masked(monkeypatch):
     assert "[REDACTED]" in summaries[0].content_preview
 
 
+def test_history_visibility_subtracts_the_vault_for_every_caller():
+    """The history routes hand the repository the vault subtraction.
+
+    Output masking is the last line of defence, not the first: a vault
+    snapshot is outside the history read envelope, so list/get/diff never
+    receive it in the first place. Both the root bypass and the non-root
+    readable envelope carry ``DEFAULT_EXCLUDED_NAMESPACES``.
+    """
+    from mnemos.persistence.visibility import DEFAULT_EXCLUDED_NAMESPACES
+
+    assert DEFAULT_EXCLUDED_NAMESPACES == ("vault",)
+
+    for user in (_alice(), _root()):
+        envelope = versions_handler._history_visibility(user)
+        assert envelope.exclude_namespaces == DEFAULT_EXCLUDED_NAMESPACES
+
+
 # ── versions.py: diff ───────────────────────────────────────────────────────
 
 
@@ -369,7 +391,11 @@ def test_non_root_diff_masks_both_sides(monkeypatch):
     )
     _install_pool(monkeypatch, conn)
 
-    diff = asyncio.run(versions_handler.diff_versions("mem-1", from_version=1, to_version=2, user=_alice()))
+    diff = asyncio.run(
+        versions_handler.diff_versions(
+            "mem-1", from_version=1, to_version=2, branch="main", user=_alice()
+        )
+    )
 
     assert SECRET not in diff.diff
     assert "[REDACTED]" in diff.diff

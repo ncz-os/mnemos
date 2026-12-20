@@ -15,7 +15,7 @@
 -- below is what actually enforces referential integrity and deletes ACL
 -- rows when their parent memory is purged.
 CREATE TABLE IF NOT EXISTS memory_acl (
-  memory_id  VARCHAR(256) NOT NULL,
+  memory_id  VARCHAR(64) CHARACTER SET ascii NOT NULL,
   principal  VARCHAR(512) NOT NULL,
   perm       INT NOT NULL DEFAULT 4,
   granted_by VARCHAR(256),
@@ -25,6 +25,6 @@ CREATE TABLE IF NOT EXISTS memory_acl (
       REFERENCES memories(id) ON DELETE CASCADE,
   CONSTRAINT chk_memory_acl_principal CHECK (principal LIKE 'user:%' OR principal LIKE 'group:%'),
   CONSTRAINT chk_memory_acl_perm CHECK (perm >= 0 AND perm <= 7)
-);
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE INDEX IF NOT EXISTS idx_memory_acl_principal ON memory_acl(principal);

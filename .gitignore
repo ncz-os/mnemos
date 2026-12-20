@@ -13,6 +13,7 @@ __pycache__/
 # Backup files
 *.bak
 *.bak.*
+*.bak*
 *.backup
 *.orig
 
@@ -135,3 +136,32 @@ REVIEW_VERDICT_*.json
 .review1.json
 .review1.err
 VERIFY_*.json
+
+# Per-task plans and free-buffer review summaries are local work notes.
+PLAN-FB*
+FREEBUFF-*SUMMARY*
+
+# Local benchmark scratch and pytest temporary directories.
+.bench/
+pytest-of-*
+
+# Rebase-analysis scratch: saved side-by-side file snapshots, diff patches and
+# probe scripts a rebase/fix run leaves behind. They duplicate live modules
+# (a second copy of `series.py`, `kronos.py`, …) and saved diffs, so a commit
+# that sweeps them in adds dead code to the tree and makes the review diff
+# unreadable. Scratch is per-run, never a deliverable.
+.rebase_analysis/
+
+# Local podman/gtest scratch store (never committed)
+.pgtest/
+
+# stray work-product debris (never publish)
+/workspace_artifacts/
+/verify-logs/
+/head_failures.txt
+/zz_repro_conftest.py
+/VERIFY_*.md
+
+# Rebase-analysis notes that returned through merges (never tracked)
+REBASE_BLOCKER_*
+docs/refresh-rebase-*

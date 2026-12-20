@@ -20,21 +20,31 @@ from typing import Any
 
 import httpx
 import mcp.types as types
-from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
+from mnemos.mcp._sdk_compat import build_tool_server
 from mnemos.mcp.tools import TOOL_REGISTRY, execute_tool, tool_input_schema, user_from_context
 
 # Stderr-only logging — stdout is reserved for JSON-RPC frames
 logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
 logger = logging.getLogger("mnemos-mcp")
 
-app = Server("mnemos")
-
 
 # ── Tool registry ─────────────────────────────────────────────────────────────
+#
+# The `mcp` SDK changed its low-level `Server` registration API between
+# 1.x (decorator-based: `@app.list_tools()` / `@app.call_tool()`, handlers
+# take no arguments and return bare lists) and 2.x (constructor callbacks
+# `on_list_tools` / `on_call_tool`, handlers take `(ctx, params)` and must
+# return fully-shaped result models — `ListToolsResult` / `CallToolResult` —
+# which the runner serializes directly onto the wire).
+#
+# MNEMOS pins `mcp>=1.30.0,<2`, but fleet/CI hosts carry both. This module
+# registers the SAME two behaviors on either API without changing dispatch
+# semantics: `execute_tool(name, arguments, user=user_from_context())` runs
+# exactly as before, and the returned text is the same JSON payload.
+# The SDK-specific binding lives in `mnemos.mcp._sdk_compat.build_tool_server`.
 
-@app.list_tools()
 async def list_tools() -> list[types.Tool]:
     return [
         types.Tool(name=name, description=tool["description"], inputSchema=tool_input_schema(tool))
@@ -44,7 +54,6 @@ async def list_tools() -> list[types.Tool]:
 
 # ── Tool dispatch ─────────────────────────────────────────────────────────────
 
-@app.call_tool()
 async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
     try:
         result = await execute_tool(name, arguments or {}, user=user_from_context())
@@ -67,16 +76,47 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextCont
         )]
 
 
+# The one shared server instance: the stdio bridge runs it, and the HTTP/SSE
+# bridge imports it (mnemos/mcp/http.py) so both transports expose the same
+# tool surface. Wiring goes through build_tool_server so the module imports
+# cleanly on both mcp 1.x and mcp 2.x.
+app = build_tool_server(
+    "mnemos",
+    list_tools=list_tools,
+    call_tool=call_tool,
+)
+
+
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 async def main():
     try:
         async with stdio_server() as (read_stream, write_stream):
-            await app.run(
-                read_stream,
-                write_stream,
-                app.create_initialization_options(),
-            )
+            init_options = app.create_initialization_options()
+            if hasattr(app, "list_tools"):
+                # mcp 1.x — Server.run drives the handshake session.
+                await app.run(
+                    read_stream,
+                    write_stream,
+                    init_options,
+                )
+            else:
+                # mcp 2.x — Server.run drives a dual-era loop whose init gate
+                # rejects legacy handshake clients; serve_loop drives the
+                # classic initialize-once/session flow stdio clients expect.
+                # serve_loop requires an entered lifespan state, so enter the
+                # server's lifespan context manager for the duration of the
+                # connection (the streamable-HTTP manager does the same).
+                from mcp.server.runner import serve_loop
+
+                async with app.lifespan(app) as lifespan_state:
+                    await serve_loop(
+                        app,
+                        read_stream,
+                        write_stream,
+                        lifespan_state=lifespan_state,
+                        init_options=init_options,
+                    )
     finally:
         # Round-3 residual #2 of #146 (#149): drain in-flight MCP
         # audit persist tasks before the loop closes. Without this,

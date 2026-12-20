@@ -10,10 +10,37 @@ declared width never moved. MySQL/MariaDB also sized their DDL from the
 
 These tests drive each backend's ``open()`` (or the schema helper it calls)
 against a fake pool that records the SQL, so they run without a live server.
+
+Unreadable-width reason codes (the documented table, matching
+``schema.EMBEDDING_DIM_UNREADABLE_REASONS``): every outcome where a reader
+cannot report the live column width logs exactly one WARNING carrying the
+stable code ``embedding_dim_unreadable:<reason>``:
+
+======================  ==================================================
+reason                  outcome
+======================  ==================================================
+``no_table``            the table is absent (fresh schema / thin catalog)
+``no_column``           the table exists but carries no EMBEDDING column
+``not_vector``          the column exists but is not a vector type
+``flexible_dimension``  the vector declaration has no fixed width (``*``)
+``ambiguous``           more than one matching declaration was found
+``out_of_range``        the width is not an exact int inside 1..16000
+``probe_error``         the catalog probe itself failed (privileges, etc.)
+``unreadable``          the shape is a vector but the width is not
+                        reportable (overlong/non-ASCII digit runs)
+======================  ==================================================
+
+The mismatch contract: a width that disagrees with the configuration raises
+``schema.EmbeddingDimMismatch`` (a ``RuntimeError`` subclass). The stable
+human message names the two widths and ``MNEMOS_EMBEDDING_DIM``; the
+machine-readable form is the instance's ``code`` attribute plus
+``configured_dim`` / ``column_dim`` / ``engine``, which is what
+:func:`schema.embedding_dimension_mismatch_attributes` also returns.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -68,6 +95,9 @@ class _FakeCursor:
 
     async def fetchone(self):
         last = self.executed[-1][0] if self.executed else ""
+        if "column_name = 'slug'" in last.lower():
+            # The Pinakes slug and namespace collation check at open: columns are already binary.
+            return ("utf8mb4_bin", "utf8mb4_bin")
         if "information_schema.columns" in last.lower():
             return (self.column_type,) if self.column_type is not None else None
         if last.lower().startswith("select 1 from "):
@@ -239,6 +269,9 @@ class _CatalogCursor:
     async def fetchone(self):
         return self._row
 
+    async def fetchall(self):
+        return [] if self._row is None else [self._row]
+
     async def close(self):
         return None
 
@@ -256,46 +289,253 @@ class _CatalogConn:
 
 
 @pytest.mark.parametrize(
-    ("checker", "reported_type"),
+    ("checker", "row"),
     [
-        (schema.check_oracle_embedding_dim, "VECTOR(1024, FLOAT32)"),
-        (schema.check_db2_embedding_dim, "VECTOR(1024, FLOAT32)"),
+        (
+            schema.check_oracle_embedding_dim,
+            {"ddl": 'CREATE TABLE "MEMORIES" ("EMBEDDING" VECTOR(1024, FLOAT32))'},
+        ),
+        (schema.check_db2_embedding_dim, {"TYPENAME": "VECTOR", "LENGTH": 1024}),
     ],
 )
-async def test_oracle_and_db2_accept_a_matching_column(checker, reported_type: str) -> None:
-    conn = _CatalogConn(_CatalogCursor((reported_type,)))
+async def test_oracle_and_db2_accept_a_matching_column(checker, row) -> None:
+    conn = _CatalogConn(_CatalogCursor(row))
     await checker(conn, 1024)  # no raise
 
 
-@pytest.mark.parametrize("checker", [schema.check_oracle_embedding_dim, schema.check_db2_embedding_dim])
-async def test_oracle_and_db2_reject_a_stale_column_width(checker) -> None:
-    conn = _CatalogConn(_CatalogCursor(("VECTOR(768, FLOAT32)",)))
+@pytest.mark.parametrize(
+    ("checker", "row"),
+    [
+        (
+            schema.check_oracle_embedding_dim,
+            {"ddl": 'CREATE TABLE "MEMORIES" ("EMBEDDING" VECTOR(768, FLOAT32))'},
+        ),
+        (schema.check_db2_embedding_dim, {"TYPENAME": "VECTOR", "LENGTH": 768}),
+    ],
+)
+async def test_oracle_and_db2_reject_a_stale_column_width(checker, row) -> None:
+    conn = _CatalogConn(_CatalogCursor(row))
     with pytest.raises(RuntimeError, match="MNEMOS_EMBEDDING_DIM=1024"):
         await checker(conn, 1024)
 
 
 @pytest.mark.parametrize("checker", [schema.check_oracle_embedding_dim, schema.check_db2_embedding_dim])
-async def test_oracle_and_db2_skip_when_the_table_is_absent(checker) -> None:
-    """A fresh schema (migration just created it) or a thin catalog → no row."""
+async def test_oracle_and_db2_skip_when_the_table_is_absent(checker, caplog) -> None:
+    """A fresh schema (migration just created it) or a thin catalog → no row.
+
+    The skip is fail-open (no raise), but it is no longer SILENT: exactly one
+    WARNING carrying the stable reason code ``embedding_dim_unreadable:
+    no_table`` is logged, so an operator can see why the check did not run.
+    """
     conn = _CatalogConn(_CatalogCursor(None))
-    await checker(conn, 1024)  # no raise
+    with caplog.at_level("WARNING"):
+        await checker(conn, 1024)  # no raise
+    reasons = _unreadable_reasons(caplog)
+    assert reasons == ["no_table"], f"expected exactly one no_table reason, got {reasons}"
+
+
+def _unreadable_reasons(caplog) -> list[str]:
+    """The reason codes of the unreadable-width WARNINGs in a caplog run."""
+    pattern = re.compile(r"embedding_dim_unreadable:(\w+)")
+    reasons = []
+    for record in caplog.records:
+        if record.levelno != logging.WARNING:
+            continue
+        match = pattern.search(record.getMessage())
+        if match is not None:
+            reasons.append(match.group(1))
+    return reasons
 
 
 @pytest.mark.parametrize("checker", [schema.check_oracle_embedding_dim, schema.check_db2_embedding_dim])
 async def test_oracle_and_db2_warn_and_continue_when_the_probe_fails(checker, caplog) -> None:
-    """A catalog privilege error is not evidence of a mismatch."""
+    """A catalog privilege error is not evidence of a mismatch.
+
+    Fail-open stays, but the skip carries exactly one WARNING with the stable
+    reason code ``embedding_dim_unreadable:probe_error``.
+    """
     cursor = _CatalogCursor(None)
     cursor.execute = AsyncMock(side_effect=PermissionError("ORA-00942"))
     conn = _CatalogConn(cursor)
     with caplog.at_level("WARNING"):
         await checker(conn, 1024)  # no raise
-    assert any("catalog probe failed" in r.getMessage() for r in caplog.records)
+    # Exactly one WARNING with the stable reason code — no second legacy
+    # "probe failed" line for the same outcome.
+    assert _unreadable_reasons(caplog) == ["probe_error"]
 
 
-@pytest.mark.parametrize("checker", [schema.check_oracle_embedding_dim, schema.check_db2_embedding_dim])
-async def test_oracle_and_db2_accept_a_mapping_row(checker) -> None:
-    """oracledb can hand back a dict-like row; the width must still be read."""
-    conn = _CatalogConn(_CatalogCursor({"DATA_TYPE": "VECTOR(768, FLOAT32)"}))
+@pytest.mark.parametrize(
+    ("checker", "row", "reason"),
+    [
+        (
+            schema.check_oracle_embedding_dim,
+            {"ddl": 'CREATE TABLE "MEMORIES" ("EMBEDDING" VECTOR(*, FLOAT32))'},
+            "flexible_dimension",
+        ),
+        (
+            schema.check_oracle_embedding_dim,
+            {"ddl": 'CREATE TABLE "MEMORIES" ("EMBEDDING" VARCHAR2(40))'},
+            "not_vector",
+        ),
+        (
+            schema.check_oracle_embedding_dim,
+            {"ddl": 'CREATE TABLE "MEMORIES" ("ID" NUMBER)'},
+            "no_column",
+        ),
+        (
+            schema.check_oracle_embedding_dim,
+            {"ddl": 'CREATE TABLE "MEMORIES" ("EMBEDDING" VECTOR(7, FLOAT32), "EMBEDDING" VECTOR(9, FLOAT32))'},
+            "ambiguous",
+        ),
+        (
+            schema.check_db2_embedding_dim,
+            {"TYPENAME": "INTEGER", "LENGTH": 4},
+            "not_vector",
+        ),
+        (
+            schema.check_db2_embedding_dim,
+            {"TYPENAME": "VECTOR", "LENGTH": 1000000000},
+            "out_of_range",
+        ),
+        (
+            schema.check_db2_embedding_dim,
+            {"TYPENAME": "VECTOR", "LENGTH": True},
+            "out_of_range",
+        ),
+        (
+            schema.check_db2_embedding_dim,
+            {"TYPENAME": "VECTOR", "LENGTH": 1024.9},
+            "out_of_range",
+        ),
+    ],
+)
+async def test_unreadable_width_outcomes_log_exactly_one_reason(checker, row, reason, caplog) -> None:
+    """Every unreadable-width outcome logs exactly one WARNING with its code.
+
+    The fail-open-with-warning policy stays (no raise), but a silently-skipped
+    check left zero log lines on a live Oracle with CURRENT_SCHEMA=SYSTEM;
+    each outcome now carries the stable code ``embedding_dim_unreadable:
+    <reason>`` so the skip is visible.
+    """
+    conn = _CatalogConn(_CatalogCursor(row))
+    with caplog.at_level("WARNING"):
+        await checker(conn, 768)  # no raise: fail-open
+    reasons = _unreadable_reasons(caplog)
+    assert reasons == [reason], f"expected exactly one {reason} reason, got {reasons}"
+
+
+@pytest.mark.parametrize("engine", ["Oracle", "Db2"])
+async def test_mismatch_error_carries_structured_attributes(engine, caplog) -> None:
+    """The mismatch error carries the structured fields as attributes.
+
+    The documented contract (:class:`schema.EmbeddingDimMismatch`) is that
+    ``configured_dim``, ``column_dim``, ``engine`` and the stable code
+    ``'embedding_dim_mismatch'`` are real attributes on the instance — the
+    code lives on ``.code``, not in the message. The message keeps ONE
+    assertion on its stable human text: it names the live column width and
+    ``MNEMOS_EMBEDDING_DIM`` (so an operator reading only the log line sees
+    both widths and the variable that has to change).
+    """
+    checker = schema.check_oracle_embedding_dim if engine == "Oracle" else schema.check_db2_embedding_dim
+    row = (
+        {"ddl": 'CREATE TABLE "MEMORIES" ("EMBEDDING" VECTOR(768, FLOAT32))'}
+        if engine == "Oracle"
+        else {"TYPENAME": "VECTOR", "LENGTH": 768}
+    )
+    conn = _CatalogConn(_CatalogCursor(row))
+    with pytest.raises(schema.EmbeddingDimMismatch) as excinfo:
+        await checker(conn, 1024)
+    error = excinfo.value
+    # The machine-readable form: the four documented attributes.
+    assert error.code == "embedding_dim_mismatch"
+    assert error.configured_dim == 1024
+    assert error.column_dim == 768
+    assert error.engine.lower() == engine.lower()
+    # ONE assertion on the stable human text: the message names the live
+    # column width and the configuration variable (never a DSN, password
+    # or host).
+    message = str(error)
+    assert "768" in message
+    assert "MNEMOS_EMBEDDING_DIM=1024" in message
+    # The structured companion helper agrees with the instance attributes.
+    attributes = schema.embedding_dimension_mismatch_attributes(1024, 768, engine=engine)
+    assert attributes == {
+        "configured_dim": 1024,
+        "column_dim": 768,
+        "engine": engine,
+        "code": "embedding_dim_mismatch",
+    }
+
+
+def test_validate_embedding_width_accepts_only_exact_integers_in_range() -> None:
+    """One shared validator: exact int only (type(x) is int), 1..16000."""
+    from decimal import Decimal
+
+    assert schema.validate_embedding_width(1, "Db2") == 1
+    assert schema.validate_embedding_width(16000, "Db2") == 16000
+    assert schema.validate_embedding_width(1024, "Oracle") == 1024
+    # bool is an int subclass but never a width.
+    assert schema.validate_embedding_width(True, "Db2") is None
+    assert schema.validate_embedding_width(False, "Db2") is None
+    # All non-int types are refused (float, Decimal, strings).
+    assert schema.validate_embedding_width(1024.9, "Db2") is None
+    assert schema.validate_embedding_width(0.5, "Db2") is None
+    assert schema.validate_embedding_width(1024.0, "Db2") is None
+    assert schema.validate_embedding_width(Decimal("1024"), "Db2") is None
+    assert schema.validate_embedding_width(Decimal("1024.5"), "Db2") is None
+    # Out of range.
+    assert schema.validate_embedding_width(0, "Db2") is None
+    assert schema.validate_embedding_width(-1, "Db2") is None
+    assert schema.validate_embedding_width(16001, "Db2") is None
+    assert schema.validate_embedding_width(1000000000, "Db2") is None
+    # Non-numeric.
+    assert schema.validate_embedding_width(None, "Db2") is None
+    assert schema.validate_embedding_width("1024", "Db2") is None
+
+
+def test_validate_embedding_width_logs_one_bounded_warning(caplog) -> None:
+    """A refused width logs exactly one WARNING with the out_of_range code."""
+    with caplog.at_level("WARNING"):
+        assert schema.validate_embedding_width(1000000000, "Db2") is None
+    reasons = _unreadable_reasons(caplog)
+    assert reasons == ["out_of_range"]
+
+
+def test_embedding_width_range_constant_is_stated_once() -> None:
+    """The range constant and the reason table are documented once each.
+
+    The reason-code set is the documented table (also printed in this
+    module's docstring): every outcome a reader can label. ``unreadable``
+    is a real code — a vector shape whose digit run is overlong or
+    non-ASCII is refused there instead of crashing the reader.
+    """
+    assert schema.EMBEDDING_WIDTH_MIN == 1
+    assert schema.EMBEDDING_WIDTH_MAX == 16000
+    assert set(schema.EMBEDDING_DIM_UNREADABLE_REASONS) == {
+        "no_table",
+        "no_column",
+        "not_vector",
+        "flexible_dimension",
+        "ambiguous",
+        "out_of_range",
+        "probe_error",
+        "unreadable",
+    }
+
+
+@pytest.mark.parametrize(
+    ("checker", "row"),
+    [
+        (
+            schema.check_oracle_embedding_dim,
+            {"ddl": 'CREATE TABLE "MEMORIES" ("EMBEDDING" VECTOR(768, FLOAT32))'},
+        ),
+        (schema.check_db2_embedding_dim, {"TYPENAME": "VECTOR", "LENGTH": 768}),
+    ],
+)
+async def test_oracle_and_db2_accept_a_mapping_row(checker, row) -> None:
+    """The drivers can hand back a dict-like row; the width must still be read."""
+    conn = _CatalogConn(_CatalogCursor(row))
     with pytest.raises(RuntimeError, match="768"):
         await checker(conn, 1024)
 

@@ -179,16 +179,11 @@ def test_the_owner_cat_index_that_covers_owner_id_still_exists() -> None:
     """The covering index must NOT be dropped with it."""
     sql = (REPO_ROOT / "mnemos" / "db_migrations" / "migrations_v1_multiuser.sql").read_text()
     assert "CREATE INDEX IF NOT EXISTS idx_memories_owner_cat ON memories(owner_id, category);" in sql
+    assert "idx_memories_owner_id" not in sql
 
 
-def test_the_drop_runs_after_the_index_it_drops_is_created() -> None:
-    """Migration order: the drop must come after the creation.
-
-    ``migrations_v1_multiuser.sql`` creates ``idx_memories_owner_id``
-    and the numbered ``0067`` drops it. If the order were reversed the
-    drop would be a no-op on a fresh database and the index would
-    come back.
-    """
+def test_the_drop_runs_after_the_covering_index_is_created() -> None:
+    """Install the covering index before removing the legacy index."""
     from mnemos.persistence.schema import postgres_migration_paths
 
     names = [path.name for path in postgres_migration_paths()]

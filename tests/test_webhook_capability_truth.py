@@ -27,7 +27,7 @@ def test_capability_details_hide_webhooks_for_unknown_backend() -> None:
     assert capability_details_for_backend(backend) == {"memory_crud"}
 
 
-def test_sqlite_exposes_repository_without_claiming_webhook_delivery() -> None:
+def test_sqlite_exposes_repository_and_claims_webhook_delivery() -> None:
     from mnemos.persistence.base import (
         WEBHOOKS_CAPABILITY,
         capability_details_for_backend,
@@ -36,8 +36,8 @@ def test_sqlite_exposes_repository_without_claiming_webhook_delivery() -> None:
 
     backend = SqliteBackend(":memory:", SimpleNamespace())
 
-    assert backend.supports_webhooks is False
-    assert WEBHOOKS_CAPABILITY not in capability_details_for_backend(backend)
+    assert backend.supports_webhooks is True
+    assert WEBHOOKS_CAPABILITY in capability_details_for_backend(backend)
     assert isinstance(backend.webhooks, SqliteWebhookRepository)
 
 
@@ -48,22 +48,17 @@ def test_sqlite_exposes_repository_without_claiming_webhook_delivery() -> None:
         ("mnemos.persistence.db2", "Db2Backend", "Db2WebhookRepository"),
     ],
 )
-def test_enterprise_backends_expose_repository_without_claiming_delivery(
+def test_enterprise_backends_expose_repository_and_claim_delivery(
     module_name: str,
     backend_name: str,
     repo_name: str,
 ) -> None:
-    import importlib
-
     from mnemos.persistence.base import (
         WEBHOOKS_CAPABILITY,
         capability_details_for_backend,
     )
 
-    try:
-        module = importlib.import_module(module_name)
-    except ModuleNotFoundError as exc:
-        pytest.skip(f"optional backend driver unavailable: {exc.name}")
+    module = pytest.importorskip(module_name)
     backend_type = getattr(module, backend_name)
     backend = object.__new__(backend_type)
     repository = getattr(module, repo_name)()
@@ -81,23 +76,23 @@ def test_enterprise_backends_expose_repository_without_claiming_delivery(
         ("mnemos.persistence.mariadb", "MariadbBackend", "MariadbWebhookRepository"),
     ],
 )
-def test_mysql_family_exposes_repository_without_claiming_delivery(
+def test_mysql_family_exposes_repository_and_claims_delivery(
     module_name: str,
     backend_name: str,
     repo_name: str,
 ) -> None:
-    import importlib
-
     from mnemos.persistence.base import (
+        MYSQL_CAPABILITY_DETAILS,
         WEBHOOKS_CAPABILITY,
         capability_details_for_backend,
     )
 
-    module = importlib.import_module(module_name)
+    module = pytest.importorskip(module_name)
     backend = object.__new__(getattr(module, backend_name))
     repository = getattr(module, repo_name)()
     backend._webhooks_repo = repository
 
+    assert WEBHOOKS_CAPABILITY in MYSQL_CAPABILITY_DETAILS
     assert backend.supports_webhooks is False
     assert WEBHOOKS_CAPABILITY not in capability_details_for_backend(backend)
     assert backend.webhooks is repository
@@ -127,6 +122,19 @@ async def test_delivery_attempt_without_supported_handle_fails_loud(monkeypatch)
     monkeypatch.setattr(lifecycle, "_persistence_backend", None)
 
     with pytest.raises(RuntimeError, match="cannot run without a supported persistence handle"):
+        await _attempt_delivery("delivery_test")
+
+
+@pytest.mark.asyncio
+async def test_delivery_attempt_rejects_backend_without_webhook_capability(monkeypatch) -> None:
+    from mnemos.core import lifecycle
+    from mnemos.persistence.base import BackendCapabilityMissing
+    from mnemos.webhooks.sender import _attempt_delivery
+
+    monkeypatch.setattr(lifecycle, "_persistence_backend", SimpleNamespace(supports_webhooks=False))
+    monkeypatch.setattr(lifecycle, "_pool", None)
+
+    with pytest.raises(BackendCapabilityMissing, match="webhooks"):
         await _attempt_delivery("delivery_test")
 
 

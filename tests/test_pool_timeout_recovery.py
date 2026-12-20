@@ -18,7 +18,7 @@ class error into something terminal:
      logged but the wedged pool is reused next iteration —
      reconnect never fires.
 
-The fix in mnemos.core.pool.is_infrastructure_error +
+The fix in mnemos.persistence.pool.is_infrastructure_error +
 mnemos.domain.compression.worker_contest +
 mnemos.workers.distillation is what these tests pin.
 """
@@ -30,7 +30,7 @@ from unittest.mock import MagicMock
 import asyncpg
 import pytest
 
-from mnemos.core.pool import (
+from mnemos.persistence.pool import (
     INFRASTRUCTURE_ERRORS,
     is_infrastructure_error,
 )

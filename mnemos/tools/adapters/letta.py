@@ -57,12 +57,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from mnemos.tools.adapters._mnemos_import import (
-    accumulate_import_response,
-    import_totals_failed,
-    new_import_totals,
-    normalize_record_for_mnemos,
+from mnemos.tools.adapters._http import (
+    DEFAULT_BATCH_SIZE,
+    post_envelope_to_mnemos,
 )
+from mnemos.tools.adapters._mnemos_import import import_totals_failed
 
 MPF_VERSION = "0.1.0"
 # /v1/import only admits mnemos-3.1; Letta provenance is preserved via
@@ -668,41 +667,15 @@ def _post_to_mnemos(
     endpoint: str,
     api_key: str,
     *,
-    batch_size: int = 200,
+    batch_size: int = DEFAULT_BATCH_SIZE,
 ) -> Dict[str, Any]:
-    records = envelope.get("records") or []
-    totals = new_import_totals()
-    base = endpoint.rstrip("/") + "/v1/import?preserve_owner=true"
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}",
-    }
-    for start in range(0, len(records), batch_size):
-        chunk = {
-            "mpf_version": envelope["mpf_version"],
-            "source_system": envelope.get("source_system"),
-            "source_version": envelope.get("source_version"),
-            "exported_at": envelope["exported_at"],
-            "records": [normalize_record_for_mnemos(record) for record in records[start : start + batch_size]],
-        }
-        data = json.dumps(chunk).encode("utf-8")
-        req = urllib.request.Request(base, data=data, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                body = json.loads(resp.read())
-                accumulate_import_response(totals, body)
-                print(
-                    f"  batch {start // batch_size + 1}: "
-                    f"imported={body.get('imported')} "
-                    f"skipped={body.get('skipped')} "
-                    f"failed={body.get('failed')}",
-                    file=sys.stderr,
-                )
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", "replace")[:300]
-            print(f"  WARNING /v1/import HTTP {e.code}: {body}", file=sys.stderr)
-            totals["failed"] += max(1, len(chunk["records"]))
-    return totals
+    """POST to MNEMOS /v1/import?preserve_owner=true in batches.
+
+    The transport itself is shared with the Mem0 adapter and lives in
+    :mod:`mnemos.tools.adapters._http`; this wrapper keeps the adapter's
+    call sites and return shape unchanged.
+    """
+    return post_envelope_to_mnemos(envelope, endpoint, api_key, batch_size=batch_size)
 
 
 # ─── CLI ────────────────────────────────────────────────────────────────────

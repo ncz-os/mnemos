@@ -321,6 +321,32 @@ def _replica_fence(alias: str = "") -> str:
     return f" AND {fence}" if fence else ""
 
 
+async def lock_deletion_scope(ops: _Ops, owner_id: str, *, for_sweep: bool = False) -> bool:
+    """Order guarded writes and sweep activation for an owner across namespaces."""
+    if ops.dialect == "postgres":
+        key = int.from_bytes(
+            hashlib.blake2b(owner_id.encode(), digest_size=8, person=b"deletion-sweep").digest(),
+            "big",
+            signed=True,
+        )
+        if for_sweep:
+            return bool(await ops.scalar("SELECT pg_try_advisory_xact_lock(?)", key))
+        await ops.execute("SELECT pg_advisory_xact_lock_shared(?)", key)
+    elif ops.dialect == "mysql":
+        name = "mnemos:sweep:" + hashlib.sha256(owner_id.encode()).hexdigest()[:48]
+        if not ops.tx.named_lock_held(name):
+            acquired = await ops.scalar("SELECT GET_LOCK(?, ?)", name, 0 if for_sweep else 10)
+            if acquired != 1:
+                return False
+            ops.tx.hold_named_lock(name)
+    elif ops.dialect in {"oracle", "db2"} and not for_sweep:
+        # These engines use the table lock to order probes against the
+        # sweep's status UPDATE, including scopes without a request row.
+        await ops.execute("LOCK TABLE deletion_requests IN SHARE MODE")
+    # SQLite already holds its writer lock.
+    return True
+
+
 async def _claim(ops: _Ops, *, hard: bool) -> dict[str, Any] | None:
     if hard:
         where = "status = 'soft_deleted' AND restore_by < ?"
@@ -330,54 +356,72 @@ async def _claim(ops: _Ops, *, hard: bool) -> dict[str, Any] | None:
         where = "status = 'confirmed'"
         order = "confirmed_at ASC, requested_at ASC"
         params = ()
-    base_sql = f"SELECT * FROM deletion_requests WHERE {where} ORDER BY {order}"
-    if ops.dialect in {"mysql", "postgres"}:
-        sql = base_sql + " LIMIT 1 FOR UPDATE SKIP LOCKED"
-    elif ops.dialect == "db2":
-        # Native Db2. ROWNUM exists only under DB2_COMPATIBILITY_VECTOR=ORA,
-        # so the previous shared Oracle branch made the deletion worker depend
-        # on an instance-wide Oracle-compatibility setting that a Db2
-        # deployment is not required to enable. FETCH FIRST, FOR UPDATE, the
-        # isolation clause and SKIP LOCKED DATA are all core Db2 LUW SQL and
-        # carry no such dependency.
-        #
-        # KEEP UPDATE LOCKS promotes the row lock at read time, so a
-        # concurrent worker cannot read the same row and race to the UPDATE;
-        # SKIP LOCKED DATA makes the others step over it rather than block.
-        sql = base_sql + " FETCH FIRST 1 ROWS ONLY FOR UPDATE WITH RS USE AND KEEP UPDATE LOCKS SKIP LOCKED DATA"
-    elif ops.dialect == "oracle":
-        # Oracle rejects FOR UPDATE against an inline view carrying ROWNUM /
-        # DISTINCT / GROUP BY (ORA-02014). That covers FETCH FIRST, and it
-        # also covers the "SELECT * FROM (ordered) WHERE ROWNUM <= 1 FOR
-        # UPDATE" form this used to build -- the lock still targets the view.
-        # Measured on the production 26ai primary: the old statement raised
-        # ORA-02014 every tick, so both deletion workers sat in a permanent
-        # error state and /health reported degraded.
-        #
-        # Lock the base TABLE and let the ordering and the limit live in a
-        # scalar subquery, which is only a predicate. An empty queue yields
-        # NULL, so `id = NULL` matches nothing and the caller sees None --
-        # the same "nothing to claim" result as the other dialects.
-        inner = f"SELECT id FROM deletion_requests WHERE {where} ORDER BY {order}"
-        sql = (
-            "SELECT * FROM deletion_requests WHERE id = "
-            f"(SELECT id FROM ({inner}) WHERE ROWNUM = 1) "
-            "FOR UPDATE SKIP LOCKED"
+    # Claim the oldest eligible request whose owner is not mid-write. A busy
+    # owner (its nonblocking scope lock is held by a guarded write) is skipped
+    # for this call, so one owner with steady writes cannot hold up every
+    # other owner's deletion. Bounded so one tick stays cheap.
+    busy_owners: list[str] = []
+    for _ in range(8):
+        excluded = "" if not busy_owners else " AND target_user_id NOT IN (" + ", ".join("?" for _ in busy_owners) + ")"
+        candidate_where = where + excluded
+        candidate_params = (*params, *busy_owners)
+        base_sql = f"SELECT * FROM deletion_requests WHERE {candidate_where} ORDER BY {order}"
+        if ops.dialect in {"mysql", "postgres"}:
+            sql = base_sql + " LIMIT 1 FOR UPDATE SKIP LOCKED"
+        elif ops.dialect == "db2":
+            # Native Db2. ROWNUM exists only under DB2_COMPATIBILITY_VECTOR=ORA,
+            # so the previous shared Oracle branch made the deletion worker depend
+            # on an instance-wide Oracle-compatibility setting that a Db2
+            # deployment is not required to enable. FETCH FIRST, FOR UPDATE, the
+            # isolation clause and SKIP LOCKED DATA are all core Db2 LUW SQL and
+            # carry no such dependency.
+            #
+            # KEEP UPDATE LOCKS promotes the row lock at read time, so a
+            # concurrent worker cannot read the same row and race to the UPDATE;
+            # SKIP LOCKED DATA makes the others step over it rather than block.
+            sql = base_sql + " FETCH FIRST 1 ROWS ONLY FOR UPDATE WITH RS USE AND KEEP UPDATE LOCKS SKIP LOCKED DATA"
+        elif ops.dialect == "oracle":
+            # Oracle rejects FOR UPDATE against an inline view carrying ROWNUM /
+            # DISTINCT / GROUP BY (ORA-02014). That covers FETCH FIRST, and it
+            # also covers the "SELECT * FROM (ordered) WHERE ROWNUM <= 1 FOR
+            # UPDATE" form this used to build -- the lock still targets the view.
+            # Measured on the production 26ai primary: the old statement raised
+            # ORA-02014 every tick, so both deletion workers sat in a permanent
+            # error state and /health reported degraded.
+            #
+            # Lock the base TABLE and let the ordering and the limit live in a
+            # scalar subquery, which is only a predicate. An empty queue yields
+            # NULL, so `id = NULL` matches nothing and the caller sees None --
+            # the same "nothing to claim" result as the other dialects.
+            inner = f"SELECT id FROM deletion_requests WHERE {candidate_where} ORDER BY {order}"
+            sql = (
+                "SELECT * FROM deletion_requests WHERE id = "
+                f"(SELECT id FROM ({inner}) WHERE ROWNUM = 1) "
+                "FOR UPDATE SKIP LOCKED"
+            )
+        else:
+            sql = base_sql + " LIMIT 1"
+        row = await ops.fetchone(sql, *candidate_params)
+        if row is None:
+            return None
+        # The claim SELECT may already hold a row lock. The owner lock must
+        # therefore be nonblocking so a foreground writer can finish its probe.
+        owner_id = row["target_user_id"]
+        if not await lock_deletion_scope(ops, owner_id, for_sweep=True):
+            busy_owners.append(owner_id)
+            continue
+        expected = "soft_deleted" if hard else "confirmed"
+        next_status = "hard_deleting" if hard else "sweep_verifying"
+        changed = await ops.execute(
+            "UPDATE deletion_requests SET status = ? WHERE id = ? AND status = ?",
+            next_status,
+            row["id"],
+            expected,
         )
-    else:
-        sql = base_sql + " LIMIT 1"
-    row = await ops.fetchone(sql, *params)
-    if row is None:
-        return None
-    expected = "soft_deleted" if hard else "confirmed"
-    next_status = "hard_deleting" if hard else "sweep_verifying"
-    changed = await ops.execute(
-        "UPDATE deletion_requests SET status = ? WHERE id = ? AND status = ?",
-        next_status,
-        row["id"],
-        expected,
-    )
-    return row if changed == 1 else None
+        if changed == 1:
+            return row
+        busy_owners.append(owner_id)
+    return None
 
 
 async def _scope_counts(ops: _Ops, user_id: str, namespace: str | None) -> dict[str, int]:
@@ -443,7 +487,8 @@ async def _audit_scope(ops, user_id, namespace, predicate, op, *extra):
     # payload between its audit snapshot and the destructive mutation.
     suffix = "" if ops.dialect == "sqlite" else " FOR UPDATE"
     rows = await ops.fetchall(
-        f"SELECT id, content, category, subcategory, metadata, embedding FROM memories WHERE {_scope('owner_id')} "
+        f"SELECT id, content, category, subcategory, metadata, embedding, "
+        f"owner_id, namespace, permission_mode FROM memories WHERE {_scope('owner_id')} "
         f"AND {predicate}" + suffix,
         user_id,
         namespace,
@@ -756,8 +801,7 @@ async def sweep_for_archival(
             # Db2 needs SKIP LOCKED DATA, and FETCH FIRST takes an integer
             # rather than a marker, so the validated batch size is inlined.
             claim_sql = (
-                base_sql
-                + f" FETCH FIRST {limit} ROWS ONLY "
+                base_sql + f" FETCH FIRST {limit} ROWS ONLY "
                 "FOR UPDATE WITH RS USE AND KEEP UPDATE LOCKS SKIP LOCKED DATA"
             )
             claim_params = (cutoff, cutoff, namespace)

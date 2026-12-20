@@ -223,6 +223,9 @@ class _RouteTx:
 
 
 class _RouteBackend:
+    def __init__(self, admin_lifecycle=None):
+        self.admin_lifecycle = admin_lifecycle
+
     def transactional(self):
         return _RouteTx()
 
@@ -298,8 +301,9 @@ async def test_restore_route_rejects_owner_match_in_wrong_namespace(monkeypatch)
         }
     )
     monkeypatch.setattr(admin, "_require_persephone_enabled", lambda: None)
-    monkeypatch.setattr(admin, "backend_or_503", lambda: _RouteBackend())
-    monkeypatch.setattr(admin, "_admin_lifecycle_repo", repo)
+    # The route resolves the repository from the backend facade, so hand the
+    # recording repo to the fake backend rather than a module global.
+    monkeypatch.setattr(admin, "backend_or_503", lambda: _RouteBackend(repo))
 
     with pytest.raises(HTTPException) as excinfo:
         await admin.persephone_restore_memory("m_cross", user=_alice("tenant-a"))
@@ -323,8 +327,9 @@ async def test_restore_route_passes_owner_namespace_filters(monkeypatch):
         }
     )
     monkeypatch.setattr(admin, "_require_persephone_enabled", lambda: None)
-    monkeypatch.setattr(admin, "backend_or_503", lambda: _RouteBackend())
-    monkeypatch.setattr(admin, "_admin_lifecycle_repo", repo)
+    # The route resolves the repository from the backend facade, so hand the
+    # recording repo to the fake backend rather than a module global.
+    monkeypatch.setattr(admin, "backend_or_503", lambda: _RouteBackend(repo))
     monkeypatch.setattr(admin, "_invalidate_memory_read_caches", AsyncMock())
 
     response = await admin.persephone_restore_memory("m_same", user=_alice("tenant-a"))

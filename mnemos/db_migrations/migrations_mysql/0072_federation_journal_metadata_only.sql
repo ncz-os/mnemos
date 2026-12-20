@@ -14,7 +14,11 @@
 -- table it has not SELECTed from, so the branch is a single DELETE, never a
 -- SELECT-then-WRITE pair.
 
-ALTER TABLE federation_changes ADD COLUMN event_kind VARCHAR(16) DEFAULT 'content';
+-- Explicit collation matches every other utf8mb4 text column in the inline
+-- runtime DDL; without it the column inherits the database default
+-- (utf8mb4_0900_ai_ci on MySQL 9) and joins against table-default columns
+-- fail with ER_CANT_AGGREGATE_2COLLATIONS.
+ALTER TABLE federation_changes ADD COLUMN event_kind VARCHAR(16) COLLATE utf8mb4_unicode_ci DEFAULT 'content';
 
 CREATE INDEX idx_fed_changes_memory_event ON federation_changes(memory_id, event_id);
 

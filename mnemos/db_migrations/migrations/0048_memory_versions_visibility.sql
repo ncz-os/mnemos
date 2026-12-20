@@ -1,8 +1,15 @@
 -- Freeze group tenancy on snapshots; ACLs remain normalized in memory_acl and
 -- are joined through memory_versions.memory_id.
-ALTER TABLE memory_versions ADD COLUMN IF NOT EXISTS group_id TEXT;
-UPDATE memory_versions mv SET group_id = m.group_id FROM memories m
- WHERE mv.memory_id = m.id AND mv.group_id IS NULL;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'memory_versions'::regclass
+                 AND attname = 'group_id' AND NOT attisdropped) THEN
+    ALTER TABLE memory_versions ADD COLUMN group_id TEXT;
+    UPDATE memory_versions mv SET group_id = m.group_id FROM memories m
+     WHERE mv.memory_id = m.id AND mv.group_id IS NULL;
+  END IF;
+END;
+$$;
 CREATE INDEX IF NOT EXISTS idx_mv_group ON memory_versions(group_id);
 CREATE OR REPLACE FUNCTION mnemos_version_group_snapshot() RETURNS trigger AS $$
 BEGIN

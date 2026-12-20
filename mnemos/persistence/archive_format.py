@@ -13,11 +13,10 @@ the domain runner re-exports it for existing callers.
 
 from __future__ import annotations
 
+import functools
 import json
 from datetime import date, datetime
 from typing import Any
-
-import zstandard as zstd
 
 ARCHIVE_SCHEMA_VERSION = 1
 ARCHIVE_CONTENT_PREFIX = "ARCHIVED:"
@@ -91,6 +90,22 @@ def _archive_payload(row: Any) -> dict[str, Any]:
     }
 
 
+@functools.lru_cache(maxsize=1)
+def _zstd() -> Any:
+    """Import zstandard on first use.
+
+    zstandard ships in the persephone extra, not the base closure, and this
+    module is imported at startup by the PostgreSQL backend. Importing it at
+    module scope made a base install fail to boot.
+    """
+    from mnemos.core.extras import require_extra
+
+    require_extra("persephone")
+    import zstandard
+
+    return zstandard
+
+
 def _compress_payload(payload: dict[str, Any]) -> tuple[bytes, int]:
     raw = json.dumps(
         payload,
@@ -98,12 +113,13 @@ def _compress_payload(payload: dict[str, Any]) -> tuple[bytes, int]:
         separators=(",", ":"),
         default=_json_default,
     ).encode("utf-8")
-    compressed = zstd.ZstdCompressor().compress(raw)
+    compressed = _zstd().ZstdCompressor().compress(raw)
     return compressed, len(raw)
 
 
 def _decompress_payload(compressed: bytes) -> dict[str, Any]:
-    raw = zstd.ZstdDecompressor().decompress(bytes(compressed))
+    # bytes(): drivers may return memoryview/bytearray for binary columns.
+    raw = _zstd().ZstdDecompressor().decompress(bytes(compressed))
     payload = json.loads(raw.decode("utf-8"))
     if int(payload.get("schema_version") or 0) != ARCHIVE_SCHEMA_VERSION:
         raise ValueError("unsupported memory archive schema_version")

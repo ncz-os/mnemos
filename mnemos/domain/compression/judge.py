@@ -43,13 +43,14 @@ import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 
 from mnemos.core.config import get_settings, hot_rs_enabled
 from mnemos.core.native_accel import load_hot_rs
 from mnemos.runtime.bounded_cpu import BoundedExecutor
+from mnemos.core.safe_http import OutboundResponseTooLarge, PROVIDER_POLICY, make_provider_client, read_bounded_body
 
 from .gpu_guard import get_guard
 
@@ -290,6 +291,36 @@ Output ONE line of valid JSON, exactly this shape, no prose around it:
 Output:"""
 
 
+async def _parse_provider_answer(response: Any) -> Any:
+    """Parse the judge provider's answer under ``PROVIDER_POLICY``'s bound.
+
+    Same contract as APOLLO's reader: the shared reader counts the DECODED
+    bytes as they arrive so a compressed answer cannot expand past the
+    bound, and an answer with no readable stream is size-checked from its
+    materialised form rather than trusted.
+    """
+    try:
+        raw = await read_bounded_body(response, PROVIDER_POLICY.body_limit(decoded=True))
+    except AttributeError:
+        # A materialised answer with no byte stream (a buffered transport
+        # or a test double): there is nothing to stream, so the answer is
+        # size-checked from its materialised form instead.
+        raw = b""
+    if raw:
+        return json.loads(raw)
+    payload = response.json()
+    if isinstance(payload, dict):
+        encoded = len(json.dumps(payload).encode("utf-8"))
+        if encoded > PROVIDER_POLICY.max_response_bytes:
+            raise OutboundResponseTooLarge(
+                f"decoded response exceeds {PROVIDER_POLICY.max_response_bytes} bytes (buffered {encoded})",
+                received=encoded,
+                max_bytes=PROVIDER_POLICY.max_response_bytes,
+                decoded=True,
+            )
+    return payload
+
+
 class LLMJudge(Judge):
     """GPU-backed fidelity judge.
 
@@ -318,7 +349,10 @@ class LLMJudge(Judge):
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=self._timeout)
+            # The GPU endpoint is operator configuration, so provider
+            # policy applies (not the peer fence); the answer is read
+            # under its byte bound where it is consumed.
+            self._client = make_provider_client(timeout=self._timeout)
         return self._client
 
     async def close(self) -> None:
@@ -356,7 +390,11 @@ class LLMJudge(Judge):
         )
         try:
             client = await self._get_client()
-            response = await client.post(
+            # Streamed request: the body is read through the bounded
+            # reader under PROVIDER_POLICY, so the decoded answer is
+            # counted as it arrives on every status code.
+            async with client.stream(
+                "POST",
                 f"{self.gpu_url}/v1/completions",
                 json={
                     "prompt": prompt,
@@ -365,9 +403,9 @@ class LLMJudge(Judge):
                     "top_p": 1.0,
                 },
                 timeout=self._timeout,
-            )
-            response.raise_for_status()
-            payload = response.json()
+            ) as response:
+                response.raise_for_status()
+                payload = await _parse_provider_answer(response)
             raw = (payload.get("choices", [{}])[0].get("text", "") if isinstance(payload, dict) else "").strip()
         except Exception as exc:
             logger.warning(

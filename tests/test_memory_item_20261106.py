@@ -43,6 +43,7 @@ DOCUMENTED_FIELDS = {
     "source_provider",
     "source_session",
     "source_agent",
+    "origin",
     "archived_at",
     "archived",
     "embedding",

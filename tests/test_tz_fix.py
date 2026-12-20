@@ -20,8 +20,12 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest_asyncio.fixture
-async def legacy_timestamp_pool():
+async def legacy_timestamp_pool(monkeypatch):
     import asyncpg
+
+    from mnemos.core import lifecycle
+    from mnemos.core.config import get_settings
+    from mnemos.persistence.postgres import PostgresBackend
 
     schema = f"tz_fix_{uuid.uuid4().hex}"
     admin = await asyncpg.connect(PG_URL)
@@ -34,6 +38,14 @@ async def legacy_timestamp_pool():
         max_size=2,
         server_settings={"search_path": f"{schema},public"},
     )
+    # Item 11b/11d moved every phase write through the lifecycle-owned
+    # Postgres persistence backend, so install one bound to this pool
+    # before calling phase_cluster. ``open()`` would ensure the full
+    # shipped schema and create its own tables in ``public``; this
+    # fixture deliberately drives ``PostgresBackend`` directly against
+    # the minimal legacy-shaped schema it creates below instead.
+    backend = PostgresBackend(pool, get_settings())
+    monkeypatch.setattr(lifecycle, "_persistence_backend", backend)
     try:
         yield pool
     finally:
@@ -47,18 +59,22 @@ async def legacy_timestamp_pool():
 
 @pytest.mark.asyncio
 async def test_morpheus_cluster_phase_handles_legacy_timestamp_columns_after_tz_migration(
-    legacy_timestamp_pool,
+    legacy_timestamp_pool, monkeypatch
 ):
     from mnemos.domain.morpheus.runner import phase_cluster
+    from mnemos.core.config import get_settings
+
+    # ``phase_cluster`` reads ``morpheus.cluster_max_input_count`` from
+    # process settings; pin it so the assertion is about the timestamp
+    # migration, not about whatever cap this host happens to configure.
+    monkeypatch.setattr(get_settings().morpheus, "cluster_max_input_count", 1000)
 
     run_id = uuid.uuid4()
     legacy_created = datetime(2026, 4, 3, 6, 49, 29)
     window_start = legacy_created.replace(tzinfo=timezone.utc) - timedelta(minutes=5)
     window_end = legacy_created.replace(tzinfo=timezone.utc) + timedelta(minutes=5)
     migration_sql = (
-        Path(__file__).resolve().parents[1]
-        / "mnemos" / "db_migrations"
-        / "migrations_v5_0_3_timestamp_tz_upgrade.sql"
+        Path(__file__).resolve().parents[1] / "mnemos" / "db_migrations" / "migrations_v5_0_3_timestamp_tz_upgrade.sql"
     ).read_text()
 
     async with legacy_timestamp_pool.acquire() as conn:
@@ -88,7 +104,8 @@ async def test_morpheus_cluster_phase_handles_legacy_timestamp_columns_after_tz_
                 morpheus_run_id UUID,
                 deleted_at TIMESTAMPTZ,
                 archived_at TIMESTAMPTZ,
-                consolidated_into TEXT
+                consolidated_into TEXT,
+                federation_source TEXT
             );
 
             CREATE TABLE compression_quality_log (
@@ -104,7 +121,7 @@ async def test_morpheus_cluster_phase_handles_legacy_timestamp_columns_after_tz_
             );
 
             CREATE TABLE morpheus_runs (
-                id UUID PRIMARY KEY,
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 cluster_min_size INT NOT NULL,
                 window_started_at TIMESTAMPTZ,
                 window_ended_at TIMESTAMPTZ,

@@ -17,7 +17,17 @@ from httpx import ASGITransport, AsyncClient
 # helper modules so each test file does not redefine them; importing them here
 # puts them in the shared conftest namespace for discovery by pytest.
 from tests.oauth_backend_helpers import oauth_database  # noqa: F401
+from tests.namespace_helpers import pg_app  # noqa: F401
 from tests.test_mcp_oauth_integration import mcp_http_app  # noqa: F401
+
+
+def _flatten_routes(routes):
+    for route in routes:
+        original_router = getattr(route, "original_router", None)
+        if original_router is not None:
+            yield from _flatten_routes(original_router.routes)
+        else:
+            yield route
 
 
 def _utcnow():
@@ -316,7 +326,12 @@ class FakeConnection:
 
                 record["est_cost_usd"] = Decimal(str(getattr(self, "_next_ledger_cost", 0)))
             self.state["usage_ledger"].append(record)
-            return {"id": ledger_id, "est_cost_usd": record["est_cost_usd"], "registry_match": True, "auth_method": "api"}
+            return {
+                "id": ledger_id,
+                "est_cost_usd": record["est_cost_usd"],
+                "registry_match": True,
+                "auth_method": "api",
+            }
 
         if compact.startswith("INSERT INTO webhook_subscriptions"):
             webhook_id = str(uuid4())
@@ -571,7 +586,9 @@ class FakeConnection:
             ]
 
         if "FROM usage_ledger" in compact and "SUM(est_cost_usd)" in compact:
-            return [{"spent_usd": sum(float(row.get("est_cost_usd") or 0) for row in self.state.get("usage_ledger", []))}]
+            return [
+                {"spent_usd": sum(float(row.get("est_cost_usd") or 0) for row in self.state.get("usage_ledger", []))}
+            ]
 
         if "FROM pantheon_routing_audit" in compact:
             return list(self.state.get("pantheon_routing_audit", []))

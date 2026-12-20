@@ -161,6 +161,7 @@ class TunnelBridge(ABC):
         self._info: Optional[TunnelInfo] = None
         self._output: Deque[str] = deque(maxlen=OUTPUT_RING_SIZE)
         self._drain_task: Optional[asyncio.Task] = None
+        self._reap_task: Optional[asyncio.Task] = None
 
     # ── binary discovery ─────────────────────────────────────────────
 
@@ -353,11 +354,21 @@ class TunnelBridge(ABC):
 
     async def _reap(self) -> None:
         """Terminate the child, then cancel the drain task. Idempotent."""
+        if self._reap_task is None:
+            self._reap_task = asyncio.create_task(self._terminate_and_drain())
+        task = self._reap_task
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.shield(task)
+            raise
+        finally:
+            if task.done() and self._reap_task is task:
+                self._reap_task = None
+
+    async def _terminate_and_drain(self) -> None:
         proc = self._proc
-        self._proc = None
-        self._info = None
         drain = self._drain_task
-        self._drain_task = None
 
         if proc is not None and proc.returncode is None:
             with contextlib.suppress(ProcessLookupError):
@@ -382,3 +393,6 @@ class TunnelBridge(ABC):
             drain.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await drain
+        self._proc = None
+        self._info = None
+        self._drain_task = None

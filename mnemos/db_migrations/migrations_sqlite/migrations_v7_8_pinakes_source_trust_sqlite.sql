@@ -1,0 +1,22 @@
+-- PINAKES source trust — SQLite mirror of the pinakes_review source_metadata.
+--
+-- The publish trust gate (P5) reads the source tier a compiler recorded with a
+-- letter's content, and the provenance record behind it. Both live in one JSON
+-- document on the review row rather than in columns: the record is opaque to
+-- SQL, is never queried by value, and is written and read whole by the review
+-- lifecycle on the caller's transaction.
+--
+-- An upgraded database created by migrations_v7_6_... has the table without
+-- the column, so the column is added with ALTER TABLE here. A fresh database
+-- already carries it in ``migrations_sqlite/migrations.sql``'s ``CREATE``, and
+-- because that ``CREATE`` is ``IF NOT EXISTS`` the earlier v7_6 entry is a
+-- no-op on a fresh file; this ALTER is then executed against a table that has
+-- the column and raises "duplicate column name". SQLite has no
+-- ``ADD COLUMN IF NOT EXISTS``, so the manifest replay treats exactly that
+-- error as a no-op (``SqliteBackend._apply_migrations``), and
+-- ``_ensure_repository_columns`` re-probes the column on every open: a fresh
+-- and an upgraded database converge on the shape ``migrations.sql`` declares,
+-- and every other error still propagates.
+-- ---------------------------------------------------------------------------
+
+ALTER TABLE pinakes_review ADD COLUMN source_metadata TEXT;

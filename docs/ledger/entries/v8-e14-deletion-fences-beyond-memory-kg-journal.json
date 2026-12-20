@@ -1,0 +1,12 @@
+{
+  "id": "v8-e14-deletion-fences-beyond-memory-kg-journal",
+  "title": "Deletion fences beyond memory (KG, journal, state, entities, sessions)",
+  "kind": "hardening",
+  "status": "merged",
+  "area": "engine-parity",
+  "refs": [
+    "V8-E14",
+    "engine-parity"
+  ],
+  "note": "V8 punch list item V8-E14 (engine-parity; engines: sqlite, postgres, mysql, mariadb, oracle, db2). See CROSS-T33. Part 1 covers transaction-scoped fences for KG and entity API writes, embedded entity writes, MORPHEUS extraction, and KG sidecar imports through MPF and CHARON. Part 2 covers journal creation, REST and library state upserts, export snapshot storage, and chat session creation, message appends, memory injections, and metrics updates."
+}

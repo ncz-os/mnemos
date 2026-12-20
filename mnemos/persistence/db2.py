@@ -28,7 +28,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
-from functools import lru_cache
+from functools import lru_cache, wraps
 from typing import Any, AsyncIterator
 from urllib.parse import unquote, urlparse
 
@@ -46,8 +46,10 @@ from mnemos.persistence.oracle import (
     OracleConsultationsRepository,
     OracleFederationRepository,
     OracleKGRepository,
+    OracleKronosRepository,
     OracleMemoryRepository,
     OracleMorpheusRepository,
+    OracleNatsDispatchLogRepository,
     OracleOAuthRepository,
     OracleSessionsRepository,
     OracleStateRepository,
@@ -62,6 +64,7 @@ from mnemos.persistence.oracle import (
     _is_unique_violation,
     _json_text,
     _json_value,
+    _oracle_webhook_subscription,
     _raw_to_uuid,
     _raw_token,
     _raw_token_text,
@@ -71,14 +74,50 @@ from mnemos.persistence.oracle import (
     _uuid_to_raw,
     _validate_and_format_vector,
 )
-from mnemos.persistence.base import IsolationLevel, Transaction
-from mnemos.persistence.model_registry_unsupported import Db2ModelRegistryRepository
-from mnemos.persistence.schema import ensure_db2_schema
+from mnemos.persistence.source_intake_oracle import Db2SourceIntakeRepository
+from mnemos.persistence.base import (
+    AgentIdentityRepository,
+    IsolationLevel,
+    ModelRegistryRepository,
+    peer_flag_is_true as _peer_flag,
+    Transaction,
+)
+from mnemos.persistence.base import (
+    AUDIT_KEY_WIDTH,
+    audit_key_bytes,
+    memory_id_audit_key,
+)
+from mnemos.persistence.admin_lifecycle import AdminLifecycleRepository
+from mnemos.persistence.pinakes_lock import (
+    SharedLockRepository,
+    ensure_db2_lock_schema,
+)
+from mnemos.persistence.export_snapshot import ExportSnapshotAdapter
+from mnemos.persistence.base import DeletionFenceRepository
+from mnemos.persistence.deletion_fence import DeletionFenceAdapter
+from mnemos.persistence.oracle_retention import Db2RetentionRepository
+from mnemos.persistence.pinakes_review import PinakesReviewAdapter
+from mnemos.persistence.base import CompiledRecordRepository, ExportSnapshotRepository, PinakesReviewRepository
+from mnemos.persistence.db2_agent_identity import Db2AgentIdentityRepository
+from mnemos.persistence.db2_model_registry import Db2ModelRegistryRepository
+from mnemos.persistence.db2_pinakes_records import Db2CompiledRecordRepository
+from mnemos.persistence.schema import ensure_db2_schema, resolve_embedding_dim
 from mnemos.persistence.types import Row, metadata_json_path, normalize_metadata_eq
 from mnemos.persistence.visibility import VisibilityFilter
 from mnemos.persistence.base import WebhookDeliveryIntent
+from mnemos.persistence.morpheus_queue import (
+    CLAIMED_PHASE,
+    DURABLE_QUEUE_KEY,
+    QUEUED_PHASE,
+    OutstandingRun,
+    parse_durable_queue_flag,
+    parsed_run_config,
+)
 
 _LOG = logging.getLogger(__name__)
+
+
+_DB2_QUEUE_MAX_PASSES = 64
 
 
 def _rank_score_sort_key(row: Row) -> float:
@@ -124,6 +163,40 @@ def _boosted_rank_score_sort_key(row: Row, *, today: date, recency_weight: float
 def _boosted_rank_supersession_sort_key(row: Row, *, today: date, recency_weight: float) -> tuple[bool, float]:
     superseded = isinstance(row, dict) and bool(row.get("superseded_by") or row.get("consolidated_into"))
     return superseded, _boosted_rank_score_sort_key(row, today=today, recency_weight=recency_weight)
+
+
+def _version_root_predicate(visibility: Any) -> tuple[str, list[Any]]:
+    """Root-bypass version-read predicate for Db2 (``?`` positional).
+
+    Root skips the per-snapshot tenancy predicate but still honours an
+    explicit ``namespace`` pin and the ``exclude_namespaces``
+    subtraction: version history never unlocks a vault snapshot through
+    the root bypass. This is the Db2 counterpart of the SQLite
+    ``_version_read_clause`` root arm and the Oracle/MySQL
+    ``_version_root_exclusion``.
+
+    Returns ``(conjunct, params)`` where ``conjunct`` is a bare SQL
+    fragment with NO leading ``AND`` (callers add their own separator)
+    and ``("", [])`` means nothing applies. Single source of truth for
+    BOTH Db2 root paths (``list_memory_versions`` and
+    ``fetch_version_contents``); keeping the logic here means a fix to
+    the exclusion rule lands in one place.
+    """
+    parts: list[str] = []
+    params: list[Any] = []
+    namespace = getattr(visibility, "namespace", None)
+    if namespace is not None:
+        parts.append("namespace = ?")
+        params.append(namespace)
+    excl = tuple(getattr(visibility, "exclude_namespaces", ()) or ())
+    # An explicit pin to an otherwise-excluded namespace (the root-only
+    # vault opt-in) makes it visible; subtracting it too would render an
+    # empty read.
+    if excl and namespace not in excl:
+        ph = ", ".join(["?"] * len(excl))
+        parts.append(f"(namespace IS NULL OR namespace NOT IN ({ph}))")
+        params += list(excl)
+    return " AND ".join(parts), params
 
 
 def _version_visibility_clause(
@@ -174,8 +247,7 @@ def _version_visibility_clause(
         "owner_id = ?"
         " OR (MOD(COALESCE(permission_mode, 0), 10)) >= 4"
         " OR ((MOD(TRUNC(COALESCE(permission_mode, 0) / 10), 10)) >= 4 "
-        "AND group_id IS NOT NULL AND " + group_clause + ")"
-        + acl_clause + ")"
+        "AND group_id IS NOT NULL AND " + group_clause + ")" + acl_clause + ")"
     )
     # The caller filter's namespace pin is applied alongside this
     # fragment (see ``list_memory_versions`` / ``fetch_memory_version``):
@@ -190,10 +262,7 @@ def _version_visibility_clause(
     excl = tuple(exclude_namespaces or ())
     if excl:
         placeholders = ", ".join(["?"] * len(excl))
-        clause = (
-            f"{clause} AND (namespace IS NULL "
-            f"OR namespace NOT IN ({placeholders}))"
-        )
+        clause = f"{clause} AND (namespace IS NULL OR namespace NOT IN ({placeholders}))"
         params += list(excl)
     return clause, params
 
@@ -330,6 +399,16 @@ def _translate_sql_cached(sql: str) -> tuple[str, tuple[str, ...]]:
         adapted = adapted.replace(oracle_tok, db2_tok)
     adapted = re.sub(r"\bFROM\s+DUAL\b", "FROM SYSIBM.SYSDUMMY1", adapted, flags=re.IGNORECASE)
     adapted = _TO_VECTOR_RE.sub("VECTOR", adapted)
+    # Db2 rejects a bare FOR UPDATE on a join (SQL0511N: read-only cursor).
+    # The equivalent row-lock request on a join is a read-only cursor that
+    # keeps update locks.
+    if re.search(r"\bJOIN\b", adapted, flags=re.IGNORECASE):
+        adapted = re.sub(
+            r"\bFOR\s+UPDATE\s*$",
+            "FOR READ ONLY WITH RS USE AND KEEP UPDATE LOCKS",
+            adapted.rstrip(),
+            flags=re.IGNORECASE,
+        )
     names = tuple(_BIND_RE.findall(adapted))
     adapted = _BIND_RE.sub("?", adapted)
     return _unmask_sql(adapted, restore_map), names
@@ -488,8 +567,8 @@ class _Db2AsyncConnectionPool:
         acquire_timeout: float = 30.0,
     ):
         self._dsn_kwargs = dsn_kwargs
-        self._min_size = max(0, min_size)
         self._max_size = max(1, max_size)
+        self._min_size = min(max(0, min_size), self._max_size)
         self._acquire_timeout = acquire_timeout
         self._idle: list[_Db2AsyncConnection] = []
         self._in_use: set[_Db2AsyncConnection] = set()
@@ -532,6 +611,67 @@ class _Db2AsyncConnectionPool:
         async with self._lock:
             self._idle.extend(opened)
 
+    async def _release_reservation(self, opening: asyncio.Task, conn: _Db2AsyncConnection | None = None) -> None:
+        """Undo the slot reservation taken by a failed/cancelled ``acquire``.
+
+        Called from the ``except`` arm of :meth:`acquire` while the reserved
+        slot has not yet been turned into an ``_in_use`` connection. The
+        reservation is always dropped, and a connection that the shielded
+        ``opening`` task still produces is closed exactly once.
+
+        ``conn`` is the connection the failed ``acquire`` had received from
+        ``opening`` but not yet adopted, if any. Ownership is decided by
+        handoff, not by ``opening.done()``: once the shield has returned a
+        connection to this task the open task is done by construction, so
+        only the caller can say whether it still owns the connection.
+        Deciding from ``opening.done()`` alone races the success path that
+        adds the connection to ``_in_use``.
+        """
+        close_inline: _Db2AsyncConnection | None = None
+        detach = False
+        async with self._lock:
+            self._reserved -= 1
+            self._not_full.notify_all()
+            if conn is not None:
+                # Received from the open but never added to ``_in_use``: it is
+                # ours to close. Safe even when the pool is closed.
+                close_inline = conn
+            elif not opening.done():
+                detach = True
+            elif not opening.cancelled():
+                try:
+                    close_inline = opening.result()
+                except BaseException:
+                    close_inline = None
+
+        if close_inline is not None:
+            await close_inline.close()
+            return
+
+        if not detach:
+            return
+
+        async def reclaim():
+            try:
+                opened = await opening
+            except BaseException:
+                return
+            async with self._lock:
+                if opened in self._in_use:
+                    # The open won the race against the failure and the
+                    # connection is live; the caller owns closing it.
+                    return
+                await opened.close()
+
+        def cleanup_done(task):
+            self._pending_cleanup.discard(task)
+            if not task.cancelled() and task.exception() is not None:
+                _LOG.warning("Db2 connection cleanup failed")
+
+        cleanup = asyncio.create_task(reclaim())
+        self._pending_cleanup.add(cleanup)
+        cleanup.add_done_callback(cleanup_done)
+
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[_Db2AsyncConnection]:
         loop = asyncio.get_event_loop()
@@ -572,37 +712,27 @@ class _Db2AsyncConnectionPool:
         # Heavy connect happens OUTSIDE the lock; readers/releasers progress freely.
         if need_open:
             opening = asyncio.create_task(self._open())
+            reserved = True
             try:
                 conn = await asyncio.shield(opening)
                 async with self._lock:
                     if self._closed:
                         raise RuntimeError("DB2 pool is closed")
                     self._reserved -= 1
+                    reserved = False
                     self._in_use.add(conn)
                     self._not_full.notify_all()
             except BaseException:
-                released = asyncio.Event()
-
-                async def reclaim():
-                    async with self._lock:
-                        self._reserved -= 1
-                        self._not_full.notify_all()
-                        released.set()
-                    try:
-                        opened = await opening
-                    except BaseException:
-                        return
-                    await opened.close()
-
-                def cleanup_done(task):
-                    self._pending_cleanup.discard(task)
-                    if not task.cancelled() and task.exception() is not None:
-                        _LOG.warning("Db2 connection cleanup failed")
-
-                cleanup = asyncio.create_task(reclaim())
-                self._pending_cleanup.add(cleanup)
-                cleanup.add_done_callback(cleanup_done)
-                await asyncio.shield(released.wait())
+                # Release the reservation inside the lock BEFORE any shielded
+                # wait: a cancellation of this task during the open would
+                # otherwise unwind straight past a reclaim that is still
+                # queued behind ``asyncio.shield``, leaving ``_reserved``
+                # permanently incremented and shrinking the pool by one slot
+                # for the lifetime of the process. The shielded ``opening``
+                # task is allowed to finish; a detached reclaim task closes
+                # whatever it produced.
+                if reserved:
+                    await self._release_reservation(opening, conn)
                 raise
 
         try:
@@ -967,7 +1097,7 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
     The override emits ``VECTOR_DISTANCE(..., EUCLIDEAN)`` +
     ``FETCH APPROX FIRST K ROWS ONLY`` so the vector index created by
     ``mnemos/db_migrations/migrations_db2/0001_core_schema.sql`` is actually used by the
-    app path (not only by ``scripts/bench_v4.py``).
+    app path (not only by ``scripts/archive/bench_v4.py``).
 
     Mode is selected by ``_resolve_db2_vector_index_mode`` — see
     module-level docstring.
@@ -985,12 +1115,81 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
     # the inherited ``OracleMemoryRepository`` constructor signature.
     _settings: Any = None
 
+    @wraps(OracleMemoryRepository.fetch_deletion_log_for_export)
+    async def fetch_deletion_log_for_export(self, tx: Transaction, **kwargs: Any) -> list[Row]:
+        conn = _conn_from_tx(tx)
+        if isinstance(conn, _Db2NativeAsyncConnection):
+            tx = _Db2Transaction(_Db2AsyncConnection(conn._conn))
+        return await super().fetch_deletion_log_for_export(tx, **kwargs)
+
+    async def get_memory_by_audit_key(
+        self,
+        tx: Any,
+        audit_key: bytes,
+        *,
+        visibility: VisibilityFilter,
+        include_archived: bool = False,
+    ) -> Row | None:
+        """Bounded audit-key lookup.
+
+        The predicate is the first ``AUDIT_KEY_WIDTH`` bytes of
+        ``HASH(m.id, 2)`` compared with the bound key. The two-argument
+        ``HASH`` with algorithm 2 is Db2 LUW's SHA-256 (the ``HASH_*``
+        convenience form does not exist on LUW — it raises SQL0440N — and
+        ``HASH`` rejects LOBs, but ``id`` is ``VARCHAR(100)`` so no cast is
+        needed). ``HASH`` returns the raw 32-byte digest as ``VARBINARY``,
+        so the predicate hex-encodes the leading ``AUDIT_KEY_WIDTH`` bytes
+        with ``LOWER(HEX(...))`` and compares them with the key's lowercase
+        hex form: character to character, so the bind type never depends on
+        driver binary handling. The SQL is emitted Db2-native (``?`` binds,
+        ``WITH UR``), the same shape as the other overrides here, so it
+        passes the native cursor guard unchanged. The same visibility
+        predicate ``get_memory`` applies narrows the candidates, each id is
+        re-hashed in Python, and only a confirmed match is read back through
+        ``get_memory``.
+        """
+        key = audit_key_bytes(audit_key)
+        if not key:
+            return None
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            clause, vis_params = _render_visibility(visibility, table_alias="m")
+            where = [
+                "m.deleted_at IS NULL",
+                f"LOWER(HEX(SUBSTR(HASH(m.id, 2), 1, {AUDIT_KEY_WIDTH}))) = ?",
+            ]
+            # HASH(m.id, 2) is Db2's SHA-256 over the id text as raw VARBINARY;
+            # the first AUDIT_KEY_WIDTH bytes are hex-encoded server-side and
+            # compared with the key's lowercase hex form.
+            params_list: list[Any] = [key.hex()]
+            if not include_archived:
+                where.append("m.archived_at IS NULL")
+            if clause:
+                pos_clause = _BIND_RE.sub("?", clause)
+                for m in _BIND_RE.finditer(clause):
+                    params_list.append(vis_params[m.group(1)])
+                where.append(pos_clause)
+            sql = "SELECT m.id FROM memories m WHERE " + " AND ".join(where) + " WITH UR"
+            await _call(cursor.execute, sql, tuple(params_list))
+            rows = await _call(cursor.fetchall)
+        finally:
+            await _call(cursor.close)
+        for row in rows:
+            memory_id = row[0] if not isinstance(row, dict) else row["id"]
+            if memory_id_audit_key(memory_id) != key:
+                continue
+            found = await self.get_memory(tx, str(memory_id), visibility=visibility, include_archived=include_archived)
+            if found is not None:
+                return found
+        return None
+
     async def embedding_column_dim(self, tx: Any) -> int | None:
         """The live width of Db2's ``memories.embedding`` column.
 
-        Db2 reports the column type through ``SYSCAT.COLUMNS.TYPENAME``
-        (``VECTOR(1024, FLOAT32)``), which is a different catalog from
-        Oracle's ``ALL_TAB_COLUMNS`` — so the inherited Oracle read would
+        Db2 reports ``TYPENAME = 'VECTOR'`` and the width through
+        ``SYSCAT.COLUMNS.LENGTH`` — a different catalog from Oracle's
+        ``ALL_TAB_COLUMNS`` / DDL read, so the inherited Oracle read would
         query the wrong catalog and answer "unknown" for every Db2 node.
         """
         from mnemos.persistence.schema import read_db2_embedding_column_dim
@@ -1380,6 +1579,163 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
 
         await asyncio.to_thread(_go_clear)
 
+    async def fetch_memory_content_revision(self, tx: Any, memory_id: str) -> str | None:
+        """Read the committed content revision (stored ``content_hash``). See the ABC.
+
+        Db2 override: positional bind (?) vs Oracle :name, with the same
+        sync-connection fast path as the unconditional clear.
+        """
+        conn = _conn_from_tx(tx)
+        sync_conn = getattr(conn, "_conn", None)
+        sql = "SELECT content_hash FROM memories WHERE id = ? AND deleted_at IS NULL"
+        if sync_conn is None:
+            cursor = await _call(conn.cursor)
+            try:
+                await _call(cursor.execute, sql, (memory_id,))
+                row = await _call(cursor.fetchone)
+            finally:
+                await _call(cursor.close)
+        else:
+
+            def _go_fetch() -> Any:
+                cur = sync_conn.cursor()
+                try:
+                    cur.execute(sql, (memory_id,))
+                    return cur.fetchone()
+                finally:
+                    cur.close()
+
+            row = await asyncio.to_thread(_go_fetch)
+        # ``fetchone`` returns None when no live row matches; guard against
+        # an empty/None row before subscripting so a driver edge case cannot
+        # raise. A present row carries the single ``content_hash`` column.
+        if not row:
+            return None
+        value = row.get("content_hash") if isinstance(row, dict) else row[0]
+        return None if value is None else str(value)
+
+    async def set_memory_embedding_if_revision(
+        self,
+        tx: Any,
+        memory_id: str,
+        embedding: Sequence[float],
+        *,
+        expected_revision: str,
+    ) -> bool:
+        """Revision-fenced vector write (CROSS-T02). See the ABC contract.
+
+        Db2 override: positional bind (?) vs Oracle :name, and the same
+        sync-connection fast path as the unconditional upsert. The fence
+        predicates the committed ``content_hash`` (kept current by
+        ``update_memory``) and ``deleted_at IS NULL``.
+
+        The match is read with ``SELECT ... FOR UPDATE``: the exclusive
+        row lock is held across the write, so a concurrent content update
+        cannot commit between the match check and the vector write (no
+        TOCTOU window). The result comes from that probe, not from
+        ``cursor.rowcount`` — Db2 reports 0 affected rows when the UPDATE
+        assigns an identical vector value (the common re-apply case),
+        which must still report ``True`` under the ABC contract. The
+        ``UPDATE`` carries the same fence predicate in its ``WHERE``
+        clause as defense-in-depth.
+        """
+        if not embedding:
+            return False
+        vec_literal = _validate_and_format_vector(embedding)
+        # Db2's VECTOR constructor requires the dimension as part of the
+        # statement structure — it cannot be bound as a parameter. ``dim``
+        # is ``len(embedding)``: always a non-negative int by Python
+        # semantics, and the empty case already returned above, so the
+        # statement is built only from a structurally safe literal (the
+        # same ``f"... VECTOR(?, {dim}, ...)"`` form the unconditional
+        # upsert in this backend uses). The vector value and the fence
+        # revision stay bound parameters (?).
+        dim = len(embedding)
+        conn = _conn_from_tx(tx)
+        sync_conn = getattr(conn, "_conn", None)
+        # The fence probe holds the exclusive row lock; the UPDATE applies
+        # the vector under the same fence.
+        probe_sql = "SELECT id FROM memories WHERE id = ? AND content_hash = ? AND deleted_at IS NULL FOR UPDATE"
+        probe_params = (memory_id, expected_revision)
+        # CROSS-T02: bump ``updated`` in the same atomic statement so an
+        # embedding refresh does not leave it stale.
+        sql = (
+            f"UPDATE memories SET embedding = VECTOR(?, {dim}, FLOAT32), "
+            "updated = CURRENT TIMESTAMP "
+            "WHERE id = ? AND content_hash = ? AND deleted_at IS NULL"
+        )
+        params = (vec_literal, memory_id, expected_revision)
+        if sync_conn is None:
+            cursor = await _call(conn.cursor)
+            try:
+                await _call(cursor.execute, probe_sql, probe_params)
+                if await _call(cursor.fetchone) is None:
+                    return False
+                await _call(cursor.execute, sql, params)
+                return True
+            finally:
+                await _call(cursor.close)
+
+        def _go() -> bool:
+            cur = sync_conn.cursor()
+            try:
+                cur.execute(probe_sql, probe_params)
+                if cur.fetchone() is None:
+                    return False
+                cur.execute(sql, params)
+                return True
+            finally:
+                cur.close()
+
+        return await asyncio.to_thread(_go)
+
+    async def clear_memory_embedding_if_revision(
+        self,
+        tx: Any,
+        memory_id: str,
+        *,
+        expected_revision: str,
+    ) -> bool:
+        """Revision-fenced vector clear (CROSS-T02). See the ABC contract.
+
+        Db2 override: positional bind (?) vs Oracle :name. The fence match
+        is read with ``SELECT ... FOR UPDATE`` (the exclusive row lock is
+        held across the clear). The result comes from the probe, not from
+        the ``UPDATE`` rowcount: Db2 reports 0 affected rows when
+        ``embedding`` is already NULL (the already-cleared case), which
+        must still report ``True``. The ``UPDATE`` carries the same fence
+        predicate in its ``WHERE`` clause.
+        """
+        conn = _conn_from_tx(tx)
+        sync_conn = getattr(conn, "_conn", None)
+        probe_sql = "SELECT id FROM memories WHERE id = ? AND content_hash = ? AND deleted_at IS NULL FOR UPDATE"
+        probe_params = (memory_id, expected_revision)
+        sql = "UPDATE memories SET embedding = NULL WHERE id = ? AND content_hash = ? AND deleted_at IS NULL"
+        params = (memory_id, expected_revision)
+        if sync_conn is None:
+            cursor = await _call(conn.cursor)
+            try:
+                await _call(cursor.execute, probe_sql, probe_params)
+                if await _call(cursor.fetchone) is None:
+                    return False
+                await _call(cursor.execute, sql, params)
+                return True
+            finally:
+                await _call(cursor.close)
+
+        def _go_clear() -> bool:
+            cur = sync_conn.cursor()
+            try:
+                cur.execute(probe_sql, probe_params)
+                if cur.fetchone() is None:
+                    return False
+                cur.execute(sql, params)
+                return True
+            finally:
+                cur.close()
+
+        return await asyncio.to_thread(_go_clear)
+
     async def update_memory(
         self,
         tx: Any,
@@ -1729,20 +2085,20 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
                 ("namespace", effective_ns),
                 ("category", category),
             ]:
-                if val is not None:
+                if val:
                     where.append(f"{col} = ?")
                     params_list.append(val)
             if record_cursor is not None:
                 where.append("(created > ? OR (created = ? AND id > ?))")
-                params_list.extend(
-                    [record_cursor[0], record_cursor[0], record_cursor[1]]
-                )
+                params_list.extend([record_cursor[0], record_cursor[0], record_cursor[1]])
             params_list.extend([offset, limit])
             sql = (
                 "SELECT id, content, category, subcategory, created, updated, "
                 "owner_id, group_id, namespace, permission_mode, quality_rating, "
                 "source_model, source_provider, source_session, source_agent, "
-                "metadata, verbatim_content, archived_at, consolidated_into, embedding "
+                "metadata, verbatim_content, archived_at, consolidated_into, embedding, "
+                "provenance AS prov_kind, morpheus_run_id, "
+                "source_memories, federation_source "
                 "FROM memories WHERE " + " AND ".join(where) + " "
                 "ORDER BY created ASC, id ASC "
                 "OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
@@ -1864,10 +2220,20 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
     # ── PR #8d: version-snapshot + recall + stats + memory-log (5 methods) ──
 
     async def set_suppress_version_snapshot(self, tx: Any) -> None:
-        # No-op — Db2 has no version-snapshot trigger to bypass.
-        # Oracle parent is also a no-op; this override prevents the
-        # compat-mixin from round-tripping through the cursor translator.
-        return None
+        # Tx-object scope (Postgres SET LOCAL semantics): dies with the
+        # transaction, so suppression can never leak into later writes.
+        # Db2 has no version-snapshot trigger; the flag is still honoured
+        # so import flows share one contract on every engine. Kept as a
+        # direct attribute write (no cursor round-trip) so the compat
+        # mixin never touches the cursor translator here.
+        tx._suppress_version_snapshot = True
+
+    async def _version_snapshot_suppressed(self, tx: Any) -> bool:
+        """Return True when the import path asked to skip snapshots this tx."""
+        try:
+            return bool(getattr(tx, "_suppress_version_snapshot", False))
+        except Exception:
+            return False
 
     async def fetch_versioned_memory_ids(self, tx: Any, memory_ids: Sequence[str]) -> list[Row]:
         if not memory_ids:
@@ -2496,10 +2862,7 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
         visibility = VisibilityFilter.for_caller(user)
 
         rows = await self.semantic_search(tx, embedding=embedding, limit=limit, visibility=visibility)
-        return [
-            {"id": row["id"], "content": row["content"], "namespace": row["namespace"]}
-            for row in rows
-        ]
+        return [{"id": row["id"], "content": row["content"], "namespace": row["namespace"]} for row in rows]
 
 
 class Db2KGRepository(_Db2OraCompatMixin, OracleKGRepository):
@@ -2510,6 +2873,14 @@ class Db2KGRepository(_Db2OraCompatMixin, OracleKGRepository):
     - ``CURRENT TIMESTAMP`` / ``CURRENT DATE`` (no ``SYSTIMESTAMP`` / ``SYSDATE``)
     - ``COALESCE`` (no ``NVL``)
     - ``DECFLOAT`` for confidence floats (no ``NUMBER``)
+
+    ``created`` is a ``DATE`` column. The ibm_db_dbi driver binds a Python
+    ``datetime`` to a ``DATE`` target only through an explicit
+    ``DATE(CAST(? AS TIMESTAMP))`` chain: a bare ``CAST(? AS DATE)`` over a
+    datetime bind fails with CLI0114E (SQLSTATE=22008, "Datetime field
+    overflow") because the CLI tries to fit the full timestamp into a date
+    field. The ``DATE(...)`` wrapper drops the time component first, which
+    is exactly the column's semantics.
     """
 
     async def insert_kg_triple(
@@ -2548,7 +2919,7 @@ class Db2KGRepository(_Db2OraCompatMixin, OracleKGRepository):
                     CAST(? AS TIMESTAMP),
                     ?,
                     COALESCE(CAST(? AS DECFLOAT), CAST(1.0 AS DECFLOAT)),
-                    COALESCE(CAST(? AS DATE), CURRENT DATE),
+                    COALESCE(CAST(DATE(CAST(? AS TIMESTAMP)) AS DATE), CURRENT DATE),
                     ?, COALESCE(CAST(? AS VARCHAR(100)), 'default')
                 FROM SYSIBM.SYSDUMMY1
                 WHERE NOT EXISTS (SELECT 1 FROM kg_triples WHERE id = ?)
@@ -2647,6 +3018,70 @@ class Db2KGRepository(_Db2OraCompatMixin, OracleKGRepository):
         finally:
             await _call(cursor.close)
 
+    async def fetch_kg_triples_for_page(
+        self,
+        tx: Any,
+        *,
+        subject: str | None,
+        obj: str | None,
+        predicates: Sequence[str],
+        namespace: str | None,
+        owner_id: str | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[Row], int]:
+        """Db2-native page-edge read: ``?`` positional binds, ``OFFSET``/``FETCH``.
+
+        The Oracle facade renders ``:name`` binds; Db2 executes only
+        positional binds, and the native cursor performs no Oracle→Db2
+        token translation, so this override emits the Db2 form directly.
+        """
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            where: list[str] = ["deleted_at IS NULL"]
+            params: list[Any] = []
+            if subject is not None:
+                where.append("subject = ?")
+                params.append(subject)
+            if obj is not None:
+                where.append("object = ?")
+                params.append(obj)
+            if predicates:
+                placeholders = ",".join("?" for _ in predicates)
+                where.append(f"predicate IN ({placeholders})")
+                params.extend(predicates)
+            if namespace is not None:
+                where.append("namespace = ?")
+                params.append(namespace)
+            if owner_id is not None:
+                where.append("owner_id = ?")
+                params.append(owner_id)
+            where_sql = " AND ".join(where)
+            await _call(
+                cursor.execute,
+                f"SELECT COUNT(*) FROM kg_triples WHERE {where_sql}",
+                tuple(params),
+            )
+            row = await _call(cursor.fetchone)
+            total = int(row[0]) if row else 0
+            # Db2's OFFSET/FETCH clause expects the offset first, then the
+            # fetch count; bind in that order so pagination is not inverted.
+            page_params = tuple(params) + (offset, limit)
+            await _call(
+                cursor.execute,
+                f"SELECT id, subject, predicate, object, subject_type, object_type, "
+                f"valid_from, valid_until, memory_id, confidence, created, owner_id, namespace "
+                f"FROM kg_triples WHERE {where_sql} "
+                f"ORDER BY valid_from ASC, created ASC, id ASC "
+                f"OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",
+                page_params,
+            )
+            rows = await _fetch_all_dicts(cursor)
+            return rows, int(total or 0)
+        finally:
+            await _call(cursor.close)
+
 
 class Db2VersionRepository(_Db2OraCompatMixin, OracleVersionRepository):
     """Version history repository — Db2-native overrides for insert + fetches.
@@ -2690,14 +3125,18 @@ class Db2VersionRepository(_Db2OraCompatMixin, OracleVersionRepository):
                 return []
             if isinstance(user, UserContext) and user.role == "root":
                 ph = ", ".join(["?"] * len(nums))
-                params: tuple[Any, ...] = (memory_id, branch, *nums)
+                # Root skips tenancy but still honours the vault
+                # subtraction and an explicit namespace pin (shared
+                # helper; no duplicated root logic here).
+                root_pred, root_pred_params = _version_root_predicate(visibility)
+                where = f"memory_id = ? AND branch = ? AND version_num IN ({ph}) AND deleted_at IS NULL"
+                if root_pred:
+                    where += f" AND ({root_pred})"
+                root_params: list[Any] = [memory_id, branch, *nums, *root_pred_params]
                 await _call(
                     cursor.execute,
-                    f"SELECT {cols} FROM memory_versions "
-                    f"WHERE memory_id = ? AND branch = ? "
-                    f"AND version_num IN ({ph}) "
-                    "AND deleted_at IS NULL ORDER BY version_num ASC",
-                    params,
+                    f"SELECT {cols} FROM memory_versions WHERE {where} ORDER BY version_num ASC",
+                    tuple(root_params),
                 )
                 return await _fetch_all_dicts(cursor)
             ns = getattr(user, "namespace", None)
@@ -2720,10 +3159,7 @@ class Db2VersionRepository(_Db2OraCompatMixin, OracleVersionRepository):
             # placeholders; the ordered clause params follow the base
             # (memory, branch, versions) binds.
             ph = ", ".join(["?"] * len(nums))
-            where = (
-                "memory_id = ? AND branch = ? "
-                f"AND version_num IN ({ph}) AND deleted_at IS NULL"
-            )
+            where = f"memory_id = ? AND branch = ? AND version_num IN ({ph}) AND deleted_at IS NULL"
             if clause:
                 where += f" AND ({clause})"
             await _call(
@@ -2877,12 +3313,18 @@ class Db2VersionRepository(_Db2OraCompatMixin, OracleVersionRepository):
         try:
             cols = "version_num, snapshot_at, snapshot_by, change_type, content, branch"
             if isinstance(user, UserContext) and user.role == "root":
+                # Root skips tenancy but still honours the vault
+                # subtraction and an explicit namespace pin (shared
+                # helper; no duplicated root logic here).
+                root_pred, root_pred_params = _version_root_predicate(visibility)
+                where = "memory_id = ? AND branch = ? AND deleted_at IS NULL"
+                if root_pred:
+                    where += f" AND ({root_pred})"
+                root_params: list[Any] = [memory_id, branch, *root_pred_params]
                 await _call(
                     cursor.execute,
-                    f"SELECT {cols} FROM memory_versions "
-                    "WHERE memory_id = ? AND branch = ? AND deleted_at IS NULL "
-                    "ORDER BY version_num ASC",
-                    (memory_id, branch),
+                    f"SELECT {cols} FROM memory_versions WHERE {where} ORDER BY version_num ASC",
+                    tuple(root_params),
                 )
                 return await _fetch_all_dicts(cursor)
             ns = getattr(user, "namespace", None)
@@ -3663,14 +4105,368 @@ class Db2MorpheusRepository(_Db2OraCompatMixin, OracleMorpheusRepository):
         finally:
             await _call(cursor.close)
 
+    # ── Queued execution (lease-based) ──────────────────────────────────
+    #
+    # Db2-native port of the SQLite lease queue (semantics) using the
+    # 0079 lease table. Db2 selects the candidate with
+    # ``FOR UPDATE SKIP LOCKED DATA`` (the trailing ``DATA`` keyword is
+    # required on Db2 12.1; the Oracle ``SKIP LOCKED`` form without it
+    # does not parse) and inserts the lease row inside the same write
+    # transaction, so two workers claiming at once cannot both win.
+    # Timestamps ride the database clock (``CURRENT TIMESTAMP``) on both
+    # sides of every comparison; a naive UTC ``datetime`` is the bind
+    # domain the ``TIMESTAMP(6)`` column already stores.
+
+    supports_queue = True
+
+    async def fetch_run(self, tx: Transaction, run_id: str) -> Row | None:
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                "SELECT "
+                "id, started_at, finished_at, status, phase, triggered_by, "
+                "window_started_at, window_ended_at, window_hours, cluster_min_size, "
+                "memories_scanned, clusters_found, summaries_created, "
+                "memories_consolidated, clusters_consolidated, triples_extracted, "
+                "memories_processed_for_extraction, error, config, namespace "
+                "FROM morpheus_runs WHERE id = ?",
+                (run_id,),
+            )
+            row = await _call(cursor.fetchone)
+            if row is None:
+                return None
+            return await _row_to_dict(cursor, row)
+        finally:
+            await _call(cursor.close)
+
+    async def list_outstanding_runs(self, tx: Transaction) -> list[OutstandingRun]:
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                "SELECT id, config, namespace FROM morpheus_runs WHERE status = 'running' AND phase IS NOT NULL",
+            )
+            out: list[OutstandingRun] = []
+            for row in await _fetch_all_dicts(cursor):
+                out.append(
+                    OutstandingRun(
+                        run_id=str(row["id"]),
+                        namespace=row["namespace"],
+                        durable_queue=parse_durable_queue_flag(row["config"]),
+                    )
+                )
+            return out
+        finally:
+            await _call(cursor.close)
+
+    async def begin_queued_run(
+        self,
+        tx: Transaction,
+        *,
+        triggered_by: str,
+        window_hours: int,
+        cluster_min_size: int,
+        config: dict,
+        namespace: str | None,
+    ) -> str:
+        run_id = await self.begin_run(
+            tx,
+            triggered_by=triggered_by,
+            window_hours=window_hours,
+            cluster_min_size=cluster_min_size,
+            config=config,
+            namespace=namespace,
+        )
+        await self.set_phase(tx, run_id, QUEUED_PHASE)
+        return run_id
+
+    async def claim_next_run(
+        self,
+        tx: Transaction,
+        *,
+        owner: str,
+        lease_seconds: float,
+    ) -> tuple[str, dict, str] | None:
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        conn = _conn_from_tx(tx)
+        token = uuid.uuid4().hex
+        # Db2 labeled durations take an integer count: bind whole
+        # microseconds and scale to seconds in SQL so a sub-second
+        # lease keeps its fraction without a DOUBLE bind marker.
+        lease_microseconds = int(round(float(lease_seconds) * 1_000_000))
+        if lease_microseconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        # Claim pipeline, all inside one cursor's try/finally on the caller's
+        # transaction (phases in order, each pinned by a fake-suite test):
+        #   1. LOCK TABLE morpheus_run_leases IN EXCLUSIVE MODE (serialize)
+        #   2. busy probe: a live lease means another worker won -> None
+        #   3. bounded candidate loop: SELECT queued run with NOT EXISTS
+        #      (skip stale-leased heads) -> park non-durable runs ->
+        #      INSERT the lease row (the claim) -> conditional phase UPDATE
+        #      -> orphan-lease DELETE on phase race -> return (run, config, token)
+        # Serialize concurrent claimants. The busy probe below is a plain
+        # read: without a lock, two workers could both observe an empty
+        # lease table and each insert a lease for a different run, breaking
+        # the one-execution-at-a-time invariant the SQLite template gets
+        # from BEGIN IMMEDIATE. ``LOCK TABLE ... IN EXCLUSIVE MODE`` is a
+        # documented, valid Db2 lock statement. A cursor's ``close()``
+        # never releases a table lock: locks taken by a statement belong
+        # to the connection's transaction and are held until that
+        # transaction commits or rolls back. One cursor therefore serves
+        # the lock, the probe and the entire claim loop below, and its
+        # ``close()`` runs only when this method returns — the exclusive
+        # lock provably covers the lease INSERT for the whole claim, and
+        # a second claimant blocks at the LOCK TABLE, then sees the first
+        # claimant's live lease and backs off. Claims are rare and the
+        # locked section is short, so heartbeats and releases only briefly
+        # wait out a claim.
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                "LOCK TABLE morpheus_run_leases IN EXCLUSIVE MODE",
+            )
+            await _call(
+                cursor.execute,
+                "SELECT 1 FROM morpheus_run_leases WHERE expires_at > CURRENT TIMESTAMP FETCH FIRST 1 ROW ONLY",
+            )
+            if await _call(cursor.fetchone) is not None:
+                return None
+            # Every pass of the loop either claims a run, parks a non-queue
+            # run, drops a lease whose phase flip was rejected, or skips a
+            # candidate whose lease INSERT was uniquely violated. Each
+            # outcome removes the candidate from the next select — by phase
+            # promotion, by a rival's phase change, or by the NOT EXISTS
+            # lease predicate — so no pass can re-select a run this pass
+            # already rejected, and the pass counter bounds the total work
+            # even if that invariant were ever broken: the loop can never
+            # spin past ``_DB2_QUEUE_MAX_PASSES`` statements or return
+            # without either a claim or None. Reusing one cursor across
+            # passes is safe: a unique-violation INSERT leaves the
+            # connection's transaction intact, and every pass issues its
+            # own fresh statement set (candidate SELECT, then lease INSERT
+            # + phase UPDATE) on it. The exclusive table lock still covers
+            # the whole loop, so a failed phase flip (``rowcount != 1``)
+            # can only mean a rival moved the run before this transaction
+            # started; dropping the just-written lease and trying the next
+            # candidate leaves no partial state.
+            for _ in range(_DB2_QUEUE_MAX_PASSES):
+                await _call(
+                    cursor.execute,
+                    "SELECT id, config FROM morpheus_runs "
+                    "WHERE status = 'running' AND phase = ? "
+                    # A run that still owns a lease row is not a candidate.
+                    # The busy probe above ruled out live leases, so any row
+                    # matched here is stale (an expired lease whose run was
+                    # never released). Selecting such a run anyway would make
+                    # its INSERT fail with a unique violation and ``continue``
+                    # -- and SKIP LOCKED DATA does not skip locks held by this
+                    # transaction, so every pass would re-select the same head
+                    # run, exhaust the pass budget and return None, starving
+                    # every claimable run queued behind it. NOT EXISTS drops
+                    # those runs from the candidate set at the source, so the
+                    # pass below moves to the next run instead of spinning.
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM morpheus_run_leases stale_lease "
+                    "WHERE stale_lease.run_id = morpheus_runs.id"
+                    ") "
+                    "ORDER BY started_at, id "
+                    # Db2 LUW 12.1 spells this with trailing DATA (unlike
+                    # Oracle's SKIP LOCKED); ORA-compat mode does not add it.
+                    "FETCH FIRST 1 ROW ONLY FOR UPDATE SKIP LOCKED DATA",
+                    (QUEUED_PHASE,),
+                )
+                cand = await _call(cursor.fetchone)
+                if cand is None:
+                    return None
+                desc = [col[0].lower() for col in cursor.description]
+                cand_row = dict(zip(desc, cand))
+                run_id = str(cand_row["id"])
+                config = parsed_run_config(cand_row["config"])
+                if not config.get(DURABLE_QUEUE_KEY):
+                    # Only queued API jobs are claimable. A run parked in the
+                    # queued phase without the marker would be selected again
+                    # on the next pass, so it is promoted to ``claimed`` (which
+                    # lifts it out of the queued set for operator inspection)
+                    # rather than skipped. Parking is a one-way promotion, so a
+                    # run of such rows is consumed a batch at a time and cannot
+                    # spin the loop; the pass counter bounds the total work.
+                    # This matches the SQLite template: the parked run is
+                    # deliberately NOT returned (it has no lease row), and the
+                    # loop moves on to the next queued candidate.
+                    await _call(
+                        cursor.execute,
+                        "UPDATE morpheus_runs SET phase = ? WHERE id = ? AND phase = ?",
+                        (CLAIMED_PHASE, run_id, QUEUED_PHASE),
+                    )
+                    continue
+                # Ticket first: the lease row is the claim. The candidate
+                # SELECT above already excludes runs that own a lease row, and
+                # the exclusive lock on the lease table rules out a concurrent
+                # insert for the life of this transaction, so a unique
+                # violation here is defense in depth rather than an expected
+                # path. If it ever fires, ``continue`` cannot spin the loop:
+                # the leased run is excluded from every later pass by the same
+                # NOT EXISTS predicate, so the scan moves to the next
+                # candidate. Nothing has been written for this candidate yet
+                # at this point, so ``continue`` leaves no partial state.
+                try:
+                    await _call(
+                        cursor.execute,
+                        "INSERT INTO morpheus_run_leases (run_id, owner, token, expires_at) "
+                        "VALUES (?, ?, ?, CURRENT TIMESTAMP + CAST(? AS BIGINT) MICROSECONDS)",
+                        (run_id, owner, token, lease_microseconds),
+                    )
+                except Exception as exc:
+                    if _is_unique_violation(exc):
+                        continue
+                    raise
+                await _call(
+                    cursor.execute,
+                    "UPDATE morpheus_runs SET phase = ? WHERE id = ? AND phase = ?",
+                    (CLAIMED_PHASE, run_id, QUEUED_PHASE),
+                )
+                if cursor.rowcount != 1:
+                    # Someone moved the run out of ``queued`` between the
+                    # select and here; the lease just written describes no live
+                    # claim, so drop it and try the next candidate.
+                    await _call(
+                        cursor.execute,
+                        "DELETE FROM morpheus_run_leases WHERE run_id = ? AND owner = ? AND token = ?",
+                        (run_id, owner, token),
+                    )
+                    continue
+                return run_id, config, token
+        finally:
+            await _call(cursor.close)
+        return None
+
+    async def heartbeat_run(
+        self,
+        tx: Transaction,
+        run_id: str,
+        *,
+        owner: str,
+        token: str,
+        lease_seconds: float,
+    ) -> bool:
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        lease_microseconds = int(round(float(lease_seconds) * 1_000_000))
+        if lease_microseconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        # ``expires_at > CURRENT TIMESTAMP`` is part of the WHERE clause,
+        # not a read that precedes the write: a lease that already expired
+        # cannot be revived by the worker that slept through its renewal
+        # window, so the fence closes at the deadline rather than whenever
+        # the worker notices. Same contract as sqlite.py heartbeat_run.
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                "UPDATE morpheus_run_leases SET expires_at = CURRENT TIMESTAMP + CAST(? AS BIGINT) MICROSECONDS "
+                "WHERE run_id = ? AND owner = ? AND token = ? AND expires_at > CURRENT TIMESTAMP",
+                (lease_microseconds, run_id, owner, token),
+            )
+            return cursor.rowcount > 0
+        finally:
+            await _call(cursor.close)
+
+    async def release_run(self, tx: Transaction, run_id: str, *, owner: str, token: str) -> bool:
+        # An expired lease is recovery evidence, not something its former
+        # owner may delete: only a live lease is released. Same contract
+        # as sqlite.py release_run.
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                "DELETE FROM morpheus_run_leases "
+                "WHERE run_id = ? AND owner = ? AND token = ? AND expires_at > CURRENT TIMESTAMP",
+                (run_id, owner, token),
+            )
+            return cursor.rowcount > 0
+        finally:
+            await _call(cursor.close)
+
+    async def verify_execution_lease(self, tx: Transaction, run_id: str, *, owner: str, token: str) -> bool:
+        # ``FOR UPDATE`` takes the row lock and holds it until the
+        # caller's transaction ends, so a concurrent release or claim
+        # waits rather than slipping between this check and the writes
+        # it guards. Blocking (not skipping) is intentional for a fence.
+        # Owner/token are compared in Python after the fetch — this is the
+        # SQLite template's shape (sqlite.py verify_execution_lease) and
+        # keeps the row locked even for a wrong-token caller, so a fence
+        # check cannot leak timing about lease state.
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                "SELECT owner, token FROM morpheus_run_leases "
+                "WHERE run_id = ? AND expires_at > CURRENT TIMESTAMP FOR UPDATE",
+                (run_id,),
+            )
+            row = await _call(cursor.fetchone)
+            if row is None:
+                return False
+            desc = [col[0].lower() for col in cursor.description]
+            lease = dict(zip(desc, row))
+            return str(lease["owner"]) == str(owner) and str(lease["token"]) == str(token)
+        finally:
+            await _call(cursor.close)
+
+    async def rollback_blocked_by_lease(self, tx: Transaction, run_id: str) -> bool:
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                "SELECT 1 FROM morpheus_run_leases "
+                "WHERE run_id = ? AND expires_at > CURRENT TIMESTAMP FETCH FIRST 1 ROW ONLY",
+                (run_id,),
+            )
+            return await _call(cursor.fetchone) is not None
+        finally:
+            await _call(cursor.close)
+
+
+def _db2_webhook_cursor_naive_utc(value: Any) -> datetime:
+    """Normalize a webhook listing cursor position to a naive UTC datetime.
+
+    The Db2 ``webhook_subscriptions.created_at`` column is a plain
+    ``TIMESTAMP`` and the Db2 session runs in UTC, so the column stores
+    a naive UTC wall clock. The cursor position is normalized to that
+    same domain: an aware value is converted to UTC and its offset
+    dropped, and a naive value is taken as UTC already — never as a
+    local wall clock.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, (bytes, bytearray)):
+        parsed = datetime.fromisoformat(value.decode("utf-8"))
+    elif isinstance(value, str):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    else:
+        raise ValueError(f"db2: expected datetime, got {type(value).__name__}")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+
 
 class Db2WebhookRepository(_Db2OraCompatMixin, OracleWebhookRepository):
-    """Webhook dispatch repository — Db2-native overrides for three methods.
+    """Webhook dispatch repository — Db2-native overrides for six methods.
 
     Mirrors :class:`OracleWebhookRepository` for the full 13-method contract
-    (item 6 of 12). Three methods have explicit Db2-native overrides —
-    ``dispatch_event``, ``claim_delivery``, ``claim_due_deliveries`` — and
-    the other ten inherit verbatim from Oracle.
+    (item 6 of 12). Six methods have explicit Db2-native overrides —
+    ``create_subscription``, ``revoke_subscription``, ``dispatch_event``,
+    ``claim_delivery``, ``claim_due_deliveries``, ``repair_delivery_chains``
+    — and the other seven inherit verbatim from Oracle.
 
     The cursor layer in :class:`_Db2AsyncCursor.execute` handles the
     majority of Oracle→Db2 SQL-token differences transparently
@@ -3714,15 +4510,274 @@ class Db2WebhookRepository(_Db2OraCompatMixin, OracleWebhookRepository):
       ``CURRENT TIMESTAMP``), so the DB clock drives the cross-process
       drift-sensitive paths.
 
-    * Oracle ``RETURNING ... INTO`` (Db2 has no equivalent). None of the
-      contract methods use ``RETURNING``; all INSERTs that need the new
-      row back follow up with a targeted SELECT in the same cursor.
-      Db2 handles ``UPDATE .. WHERE id IN (..)`` natively.
+    * Oracle ``RETURNING ... INTO`` (Db2 has no equivalent). Two
+      overrides need the written row back and read it with a targeted
+      SELECT in the same transaction instead: ``create_subscription``
+      reads ``created_at`` back by the caller-supplied id, and
+      ``repair_delivery_chains`` drops the Oracle target-table alias
+      (Db2 LUW rejects a correlation name on a searched UPDATE target)
+      while keeping the same predicate and SET. The other INSERTs that
+      need the new row back follow up with a targeted SELECT in the same
+      cursor. Db2 handles ``UPDATE .. WHERE id IN (..)`` natively.
 
     The net effect: every method on the ABC contract is implemented for
-    Db2 — three via explicit Db2-native SQL, ten via cursor-layer
+    Db2 — six via explicit Db2-native SQL, seven via cursor-layer
     translation of the Oracle SQL.
     """
+
+    async def create_subscription(
+        self,
+        tx: Any,
+        *,
+        subscription_id: str,
+        url: str,
+        events: Any,
+        secret: str,
+        description: str | None,
+        owner_id: str,
+        namespace: str,
+    ) -> Any:
+        """Db2-native subscription INSERT with a read-back of ``created_at``.
+
+        The Oracle parent's ``INSERT ... RETURNING id, created_at INTO
+        :new_id, :new_created`` plus ``cursor.var(...)`` OUT binds have no
+        Db2 equivalent — ``ibm_db_dbi`` offers neither a ``RETURNING``
+        clause nor a ``var`` method. Db2 does accept ``SELECT FROM FINAL
+        TABLE (INSERT ...)`` but the row it returns carries the *bound*
+        values, so a defaulted column would still need a follow-up read;
+        the id is caller-supplied and unique by primary key, so a plain
+        INSERT followed by a targeted ``SELECT created_at ... WHERE id =
+        ?`` in the same transaction is the direct read and reports the
+        value the column actually stored. The stored naive ``TIMESTAMP``
+        is read as the UTC instant that column stores (same normalizer
+        family the Oracle parent uses, naive form for Db2's plain
+        ``TIMESTAMP``).
+        """
+        import json as _json
+
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            events_json = _json.dumps(list(events), separators=(",", ":"))
+            await _call(
+                cursor.execute,
+                """
+                INSERT INTO webhook_subscriptions (
+                    id, url, events, secret, description, owner_id, namespace
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
+                (
+                    subscription_id,
+                    url,
+                    events_json,
+                    secret,
+                    description,
+                    owner_id,
+                    namespace,
+                ),
+            )
+            await _call(
+                cursor.execute,
+                "SELECT created_at FROM webhook_subscriptions WHERE id = ?",
+                (subscription_id,),
+            )
+            row = await _call(cursor.fetchone)
+        finally:
+            await _call(cursor.close)
+        if row is None or row[0] is None:
+            raise RuntimeError(f"db2: webhook subscription {subscription_id!r} has no stored created_at")
+        created_raw = row[0]
+        if isinstance(created_raw, datetime):
+            created = created_raw if created_raw.tzinfo is not None else created_raw.replace(tzinfo=timezone.utc)
+        elif isinstance(created_raw, str):
+            text = created_raw.strip()
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            created = datetime.fromisoformat(text)
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+        else:
+            raise RuntimeError(f"db2: webhook subscription {subscription_id!r} has no stored created_at")
+        record_dict = {
+            "id": subscription_id,
+            "url": url,
+            "description": description,
+            "owner_id": owner_id,
+            "namespace": namespace,
+            "created": created,
+            "revoked": 0,
+            "revoked_at": None,
+        }
+        return _oracle_webhook_subscription(record_dict, events_value=events_json)
+
+    async def revoke_subscription(
+        self,
+        tx: Any,
+        *,
+        subscription_id: str,
+        owner_id: str | None,
+        namespace: str | None,
+    ) -> bool:
+        """Db2-native revoke: UPDATE then read the row back.
+
+        The Oracle parent's ``UPDATE ... RETURNING id INTO :rid`` plus
+        ``cursor.var(str)`` OUT bind has no Db2 equivalent. The UPDATE
+        keeps the parent's ``revoked = 0`` fence (ABC: ``True`` only when
+        this call flips active to revoked, so a second revoke reports
+        ``False``), then a targeted SELECT reads the row back in the same
+        transaction: a missing row (never existed, or out of scope) or a
+        row that still reads active means this call changed nothing.
+        """
+        if (owner_id is None) != (namespace is None):
+            raise ValueError(
+                "revoke_subscription requires both owner_id and namespace to be set, "
+                "or both to be None for a root/operator view"
+            )
+        conn = _conn_from_tx(tx)
+        conditions = ["id = ?", "revoked = 0"]
+        params: list[Any] = [subscription_id]
+        if owner_id is not None:
+            assert namespace is not None  # guarded above
+            conditions.append("owner_id = ?")
+            params.append(owner_id)
+            conditions.append("namespace = ?")
+            params.append(namespace)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                "UPDATE webhook_subscriptions "
+                "SET revoked = 1, revoked_at = CURRENT TIMESTAMP "
+                f"WHERE {' AND '.join(conditions)}",
+                tuple(params),
+            )
+            # The flip signal is the UPDATE itself: the fence
+            # (``revoked = 0`` plus the scope predicates) means a matched
+            # row is a row this call just revoked. A second revoke — or
+            # an out-of-scope id — matches nothing and reports False,
+            # per the ABC contract.
+            flipped = int(getattr(cursor, "rowcount", 0) or 0) > 0
+        finally:
+            await _call(cursor.close)
+        return flipped
+
+    async def repair_delivery_chains(self, tx: Any) -> int:
+        """Db2-native chain-repair sweep as one searched UPDATE.
+
+        Db2 LUW rejects a correlation name on the target table of a
+        searched UPDATE (SQLSTATE 42802 / SQL0206N against an alias like
+        ``UPDATE webhook_deliveries d SET ...``), so the Oracle parent's
+        aliased UPDATE cannot run here. This override is the same
+        predicate and the same terminalizing SET with no target alias —
+        plain searched-UPDATE syntax valid on Db2 11.5 LUW. The
+        never-steal-an-unexpired-lease guard sits in the WHERE clause,
+        and an expired lease row keeps its run claimed until an operator
+        releases it (mirrors the merged SQLite behavior).
+        """
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                """
+                UPDATE webhook_deliveries
+                SET status = 'abandoned', superseded = 1,
+                    status_updated_at = CURRENT TIMESTAMP,
+                    lease_token = NULL, lease_expires_at = NULL
+                WHERE status IN ('pending', 'retrying')
+                  AND superseded = 0
+                  AND (lease_token IS NULL OR lease_expires_at < CURRENT TIMESTAMP)
+                  AND (
+                    EXISTS (
+                      SELECT 1 FROM webhook_deliveries newer
+                      WHERE newer.subscription_id = webhook_deliveries.subscription_id
+                        AND newer.event_type = webhook_deliveries.event_type
+                        AND newer.payload_hash = webhook_deliveries.payload_hash
+                        AND newer.attempt_num > webhook_deliveries.attempt_num
+                    )
+                    OR EXISTS (
+                      SELECT 1 FROM webhook_deliveries peer
+                      WHERE peer.subscription_id = webhook_deliveries.subscription_id
+                        AND peer.event_type = webhook_deliveries.event_type
+                        AND peer.payload_hash = webhook_deliveries.payload_hash
+                        AND peer.status = 'succeeded'
+                    )
+                  )
+                """,
+            )
+            return int(getattr(cursor, "rowcount", 0) or 0)
+        finally:
+            await _call(cursor.close)
+
+    async def list_subscriptions_page(
+        self,
+        tx: Any,
+        *,
+        owner_id: str | None,
+        namespace: str | None,
+        include_revoked: bool,
+        limit: int,
+        after: Any = None,
+    ) -> list[Any]:
+        """Db2-native bounded keyset page of newest subscriptions.
+
+        The Oracle implementation binds the cursor instant with
+        ``cursor.var(oracledb.DB_TYPE_TIMESTAMP_TZ)``. ``ibm_db_dbi``
+        has no equivalent OUT-variable type, so this override binds the
+        cursor as a plain positional value instead.
+
+        The Db2 ``webhook_subscriptions.created_at`` column is a plain
+        ``TIMESTAMP`` (see ``migrations_db2/0001_core_schema.sql``),
+        not a TZ column, and the Db2 session runs in UTC, so the cursor
+        instant is normalized to a *naive* UTC datetime — the domain
+        the column stores. Binding an aware value would compare a
+        wall-clock column against an offset-bearing value.
+
+        The listing order is ``created_at DESC, id ASC``; "strictly
+        after the cursor" therefore means an older ``created_at``, or
+        the same ``created_at`` with a greater ``id``.
+        """
+        if (owner_id is None) != (namespace is None):
+            raise ValueError(
+                "list_subscriptions_page requires both owner_id and namespace to be set, "
+                "or both to be None for a root/operator view"
+            )
+        conn = _conn_from_tx(tx)
+        conditions: list[str] = []
+        params: list[Any] = []
+        if not include_revoked:
+            conditions.append("revoked = 0")
+        if owner_id is not None:
+            assert namespace is not None  # guarded above
+            conditions.append("owner_id = ?")
+            params.append(owner_id)
+            conditions.append("namespace = ?")
+            params.append(namespace)
+        if after is not None:
+            conditions.append("(created_at < ? OR (created_at = ? AND id > ?))")
+            cursor_ts = _db2_webhook_cursor_naive_utc(after.created)
+            params.extend((cursor_ts, cursor_ts, after.id))
+        where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        params.append(int(limit))
+        sql = (
+            "SELECT id, url, events, description, owner_id, namespace, "
+            "created_at, revoked, revoked_at "
+            f"FROM webhook_subscriptions {where} "
+            "ORDER BY created_at DESC, id ASC FETCH FIRST ? ROWS ONLY"
+        )
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(cursor.execute, sql, tuple(params))
+            rows = await _call(cursor.fetchall) or []
+            out: list[Any] = []
+            for raw in rows:
+                d = await _row_to_dict(cursor, raw)
+                out.append(_oracle_webhook_subscription(d))
+        finally:
+            await _call(cursor.close)
+        return out
 
     async def dispatch_event(
         self,
@@ -3934,11 +4989,12 @@ class Db2WebhookRepository(_Db2OraCompatMixin, OracleWebhookRepository):
         max_attempts: int,
         writer_revision: int,
     ) -> list[Any]:
-        """Db2-native batch claim with ``SKIP LOCKED DATA`` and ``ROWNUM``-bounded subquery.
+        """Db2-native batch claim: ``FETCH FIRST`` bounded read with ``SKIP LOCKED DATA``.
 
-        The Db2 ORA-compat layer accepts ``ROWNUM`` (DB2_COMPATIBILITY_VECTOR=ORA)
-        and the inline-view + ``FOR UPDATE SKIP LOCKED DATA`` shape is
-        documented Db2 LUW SQL.
+        A ``FOR UPDATE`` cursor cannot be declared over this ordered,
+        sub-selected query on Db2, so candidates are read without locks and
+        the claim is made by a lease-guarded UPDATE; only rows now carrying
+        this lease token are returned.
         """
         if limit <= 0:
             return []
@@ -3956,34 +5012,33 @@ class Db2WebhookRepository(_Db2OraCompatMixin, OracleWebhookRepository):
             await _call(
                 cursor.execute,
                 """
-                SELECT id FROM (
-                    SELECT id FROM webhook_deliveries
-                    WHERE scheduled_at <= CURRENT TIMESTAMP
-                      AND attempt_num <= ?
-                      AND status IN ('pending', 'retrying')
-                      AND superseded = 0
-                      AND (lease_token IS NULL OR lease_expires_at < CURRENT TIMESTAMP)
-                      AND writer_revision = ?
-                      AND NOT EXISTS (
-                        SELECT 1 FROM webhook_deliveries peer
-                        WHERE peer.subscription_id = webhook_deliveries.subscription_id
-                          AND peer.event_type = webhook_deliveries.event_type
-                          AND peer.payload_hash = webhook_deliveries.payload_hash
-                          AND peer.status = 'succeeded'
-                      )
-                      AND (
-                        status = 'pending'
-                        OR NOT EXISTS (
-                          SELECT 1 FROM webhook_deliveries newer
-                          WHERE newer.subscription_id = webhook_deliveries.subscription_id
-                            AND newer.event_type = webhook_deliveries.event_type
-                            AND newer.payload_hash = webhook_deliveries.payload_hash
-                            AND newer.attempt_num > webhook_deliveries.attempt_num
-                        )
-                      )
-                    ORDER BY scheduled_at, id
-                ) WHERE ROWNUM <= ?
-                FOR UPDATE SKIP LOCKED DATA
+                SELECT id FROM webhook_deliveries
+                WHERE scheduled_at <= CURRENT TIMESTAMP
+                  AND attempt_num <= ?
+                  AND status IN ('pending', 'retrying')
+                  AND superseded = 0
+                  AND (lease_token IS NULL OR lease_expires_at < CURRENT TIMESTAMP)
+                  AND writer_revision = ?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM webhook_deliveries peer
+                    WHERE peer.subscription_id = webhook_deliveries.subscription_id
+                      AND peer.event_type = webhook_deliveries.event_type
+                      AND peer.payload_hash = webhook_deliveries.payload_hash
+                      AND peer.status = 'succeeded'
+                  )
+                  AND (
+                    status = 'pending'
+                    OR NOT EXISTS (
+                      SELECT 1 FROM webhook_deliveries newer
+                      WHERE newer.subscription_id = webhook_deliveries.subscription_id
+                        AND newer.event_type = webhook_deliveries.event_type
+                        AND newer.payload_hash = webhook_deliveries.payload_hash
+                        AND newer.attempt_num > webhook_deliveries.attempt_num
+                    )
+                  )
+                ORDER BY scheduled_at, id
+                FETCH FIRST ? ROWS ONLY
+                FOR READ ONLY WITH CS SKIP LOCKED DATA
                 """,
                 (int(max_attempts), int(writer_revision), int(limit)),
             )
@@ -4004,6 +5059,7 @@ class Db2WebhookRepository(_Db2OraCompatMixin, OracleWebhookRepository):
                         ELSE status_updated_at
                     END
                 WHERE id IN ({placeholders})
+                  AND (lease_token IS NULL OR lease_expires_at < CURRENT TIMESTAMP)
                 """,
                 (lease_token, lease_expires_at, *claimed_ids),
             )
@@ -4016,10 +5072,10 @@ class Db2WebhookRepository(_Db2OraCompatMixin, OracleWebhookRepository):
                 cursor.execute,
                 f"""
                 {oracle_webhook_delivery_select_clause()}
-                WHERE d.id IN ({placeholders})
+                WHERE d.id IN ({placeholders}) AND d.lease_token = ?
                 ORDER BY d.scheduled_at, d.id
                 """,
-                tuple(claimed_ids),
+                (*claimed_ids, lease_token),
             )
             rows = await _call(cursor.fetchall) or []
             # Build row dicts INSIDE the try block: cursor.description is
@@ -4162,20 +5218,93 @@ class Db2FederationRepository(_Db2OraCompatMixin, OracleFederationRepository):
                 "SELECT * FROM federation_peers WHERE id = ?",
                 (peer_id,),
             )
-            return await _row_to_dict(cursor, await _call(cursor.fetchone))
+            return self._peer_row(await _row_to_dict(cursor, await _call(cursor.fetchone)))
         finally:
             await _call(cursor.close)
 
-    async def delete_peer(self, tx: Any, peer_id: str) -> bool:
+    async def lock_peer_for_sync(self, tx: Any, peer_id: str) -> bool:
+        """Fence a sync against a concurrent deletion of the same peer.
+
+        ``FOR UPDATE ... USE AND KEEP UPDATE LOCKS`` holds the peer's row lock
+        until the transaction ends even though the cursor is closed here, so a deletion either committed before this call (the
+        peer is gone) or waits for this transaction and then purges what
+        it wrote.
+        """
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
         try:
             await _call(
                 cursor.execute,
-                "DELETE FROM federation_peers WHERE id = ?",
+                "SELECT id FROM federation_peers WHERE id = ? FOR UPDATE WITH RS USE AND KEEP UPDATE LOCKS",
                 (peer_id,),
             )
-            return int(getattr(cursor, "rowcount", 0) or 0) > 0
+            return await _call(cursor.fetchone) is not None
+        finally:
+            await _call(cursor.close)
+
+    async def purge_peer_state(
+        self,
+        tx: Any,
+        *,
+        peer_id: str,
+        peer_name: str,
+    ) -> dict[str, int]:
+        """Remove every durable sync-state row scoped to one peer.
+
+        See :meth:`mnemos.persistence.base.FederationRepository.purge_peer_state`
+        for the retention policy: no peer-scoped row is retained.
+        """
+        conn = _conn_from_tx(tx)
+        removed: dict[str, int] = {}
+        statements = (
+            ("sync_log", "DELETE FROM federation_sync_log WHERE peer_id = ?", (peer_id,)),
+            ("peer_cursors", "DELETE FROM federation_peer_cursors WHERE peer_id = ?", (peer_id,)),
+            ("receive_state", "DELETE FROM federation_receive_state WHERE peer_name = ?", (peer_name,)),
+            (
+                "consolidation_tombstones",
+                "DELETE FROM federation_consolidation_tombstones WHERE peer_name = ?",
+                (peer_name,),
+            ),
+        )
+        for key, sql, params in statements:
+            cursor = await _call(conn.cursor)
+            try:
+                await _call(cursor.execute, sql, params)
+                removed[key] = int(getattr(cursor, "rowcount", 0) or 0)
+            finally:
+                await _call(cursor.close)
+        return removed
+
+    async def delete_peer(self, tx: Any, peer_id: str) -> bool:
+        """Remove one peer and its durable sync state, holding the peer lock.
+
+        The peer row is selected ``FOR UPDATE`` on a cursor that stays open
+        for the whole method. Db2 holds the row lock until that cursor is
+        closed, so the cursor is reused for the purge and the peer DELETE and
+        is closed exactly once in the ``finally`` block -- only after the
+        DELETE has run. This keeps the lock held through the entire removal
+        while guaranteeing the cursor is released on every path, including
+        the early return when the peer is unknown.
+        """
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        removed = False
+        try:
+            await _call(
+                cursor.execute,
+                "SELECT id, name FROM federation_peers WHERE id = ? FOR UPDATE",
+                (peer_id,),
+            )
+            peer = await _row_to_dict(cursor, await _call(cursor.fetchone))
+            if peer is not None:
+                await self.purge_peer_state(tx, peer_id=peer_id, peer_name=peer["name"])
+                await _call(
+                    cursor.execute,
+                    "DELETE FROM federation_peers WHERE id = ?",
+                    (peer_id,),
+                )
+                removed = int(getattr(cursor, "rowcount", 0) or 0) > 0
+            return removed
         finally:
             await _call(cursor.close)
 
@@ -4212,8 +5341,8 @@ class Db2FederationRepository(_Db2OraCompatMixin, OracleFederationRepository):
     ) -> list[Row]:
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
-        columns = (
-            "id, content, category, subcategory, metadata, owner_id, namespace, updated" + (", content_hash" if include_content_hash else "")
+        columns = "id, content, category, subcategory, metadata, owner_id, namespace, updated" + (
+            ", content_hash" if include_content_hash else ""
         )
         try:
             if updated_after is not None and id_after is not None:
@@ -4250,6 +5379,7 @@ class Db2FederationRepository(_Db2OraCompatMixin, OracleFederationRepository):
         enabled: bool,
         sync_interval_secs: int,
         compat_mode: str,
+        power_managed: bool = False,
     ) -> Row:
         import json
         import uuid as _uuid
@@ -4263,10 +5393,11 @@ class Db2FederationRepository(_Db2OraCompatMixin, OracleFederationRepository):
                 """
                 INSERT INTO federation_peers (
                     id, name, base_url, auth_token, namespace_filter,
-                    category_filter, enabled, sync_interval_secs, compat_mode
+                    category_filter, enabled, sync_interval_secs, compat_mode,
+                    power_managed
                 ) VALUES (
                     ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?
+                    ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -4279,6 +5410,7 @@ class Db2FederationRepository(_Db2OraCompatMixin, OracleFederationRepository):
                     1 if enabled else 0,
                     sync_interval_secs,
                     compat_mode or "strict",
+                    1 if power_managed else 0,
                 ),
             )
         finally:
@@ -4649,8 +5781,8 @@ class Db2FederationRepository(_Db2OraCompatMixin, OracleFederationRepository):
             sets: list[str] = []
             params_list: list[Any] = []
             for col, value in updates.items():
-                if col == "enabled":
-                    sets.append("enabled = ?")
+                if col in ("enabled", "power_managed"):
+                    sets.append(f"{col} = ?")
                     params_list.append(1 if value else 0)
                 elif col in ("namespace_filter", "category_filter"):
                     sets.append(f"{col} = ?")
@@ -4722,10 +5854,20 @@ class Db2FederationRepository(_Db2OraCompatMixin, OracleFederationRepository):
         try:
             await _call(
                 cursor.execute,
-                "SELECT * FROM federation_peers WHERE id = ?",
+                """
+                SELECT id, name, base_url, auth_token, namespace_filter,
+                       category_filter, enabled, last_sync_cursor,
+                       compat_mode,
+                       COALESCE(copy_embeddings, 0) AS copy_embeddings,
+                       sync_interval_secs,
+                       COALESCE(power_managed, 0) AS power_managed,
+                       last_sync_at, last_unreachable_at, last_unreachable_reason
+                  FROM federation_peers
+                 WHERE id = ?
+                """,
                 (peer_id,),
             )
-            return await _row_to_dict(cursor, await _call(cursor.fetchone))
+            return self._peer_row(await _row_to_dict(cursor, await _call(cursor.fetchone)))
         finally:
             await _call(cursor.close)
 
@@ -4856,6 +5998,8 @@ class Db2FederationRepository(_Db2OraCompatMixin, OracleFederationRepository):
                     last_sync_cursor = ?,
                     last_error = NULL,
                     last_error_at = NULL,
+                    last_unreachable_at = NULL,
+                    last_unreachable_reason = NULL,
                     total_pulled = total_pulled + ?
                  WHERE id = ?
                 """,
@@ -5018,6 +6162,47 @@ class Db2FederationRepository(_Db2OraCompatMixin, OracleFederationRepository):
                 "UPDATE federation_peers SET consecutive_failures = ? WHERE id = ?",
                 (int(value), peer_id),
             )
+        finally:
+            await _call(cursor.close)
+
+    async def record_unreachable_peer(self, tx: Any, peer_id: str, *, reason: str) -> None:
+        """Record a pass that never reached the peer. See the ABC docstring."""
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            # last_unreachable_reason is VARCHAR(2000); enforce the same
+            # character limit before binding so a long exception cannot cause
+            # a SQL length error.
+            await _call(
+                cursor.execute,
+                """
+                UPDATE federation_peers
+                   SET last_unreachable_at = CURRENT TIMESTAMP,
+                       last_unreachable_reason = ?
+                 WHERE id = ?
+                """,
+                (reason[:2000], peer_id),
+            )
+        finally:
+            await _call(cursor.close)
+
+    async def list_peer_reachability(self, tx: Any) -> list[Row]:
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                """
+                SELECT id, name, sync_interval_secs, last_sync_at,
+                       last_unreachable_at, last_unreachable_reason,
+                       COALESCE(power_managed, 0) AS power_managed
+                  FROM federation_peers
+                 WHERE enabled = 1
+                 ORDER BY name
+                """,
+            )
+            rows = await _fetch_all_dicts(cursor)
+            return [{**dict(row), "power_managed": _peer_flag(row.get("power_managed"))} for row in rows]
         finally:
             await _call(cursor.close)
 
@@ -5193,10 +6378,17 @@ class Db2FederationRepository(_Db2OraCompatMixin, OracleFederationRepository):
 
         return await get_feed_memory(self, tx, memory_id, namespaces=namespaces, categories=categories)
 
-    async def compact_journal(self, tx, *, older_than_days: int = 30) -> int:
+    async def compact_journal(self, tx, *, older_than_days: int = 30, batch: int | None = None) -> int:
         from mnemos.persistence.federation_journal import compact
 
-        return await compact(tx, older_than_days=older_than_days)
+        return await compact(tx, older_than_days=older_than_days, batch=batch)
+
+    async def compact_journal_all(
+        self, *, older_than_days: int = 30, batch: int | None = None, max_batches: int | None = None
+    ) -> int:
+        from mnemos.persistence.federation_journal import compact_all
+
+        return await compact_all(self, older_than_days=older_than_days, batch=batch, max_batches=max_batches)
 
     async def _legacy_get_feed_memory(
         self,
@@ -5242,6 +6434,33 @@ class Db2FederationRepository(_Db2OraCompatMixin, OracleFederationRepository):
             )
             await _call(cursor.execute, sql, tuple(params_list))
             return await _row_to_dict(cursor, await _call(cursor.fetchone))
+        finally:
+            await _call(cursor.close)
+
+
+class Db2NatsDispatchLogRepository(OracleNatsDispatchLogRepository):
+    """NATS dispatch dedupe with Db2-native SQL (``?`` binds, no ``:name``).
+
+    The inherited Oracle statement uses named binds, which the native Db2
+    cursor rejects. A duplicate ``(event_id, subject)`` raises SQL0803N, which
+    ``_is_unique_violation`` maps to "already dispatched".
+    """
+
+    async def record_if_new(self, tx: Any, event_id: str, subject: str) -> bool:
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            try:
+                await _call(
+                    cursor.execute,
+                    "INSERT INTO nats_dispatch_log (event_id, subject) VALUES (?, ?)",
+                    (event_id, subject),
+                )
+            except Exception as exc:
+                if _is_unique_violation(exc):
+                    return False
+                raise
+            return int(getattr(cursor, "rowcount", 0) or 0) > 0
         finally:
             await _call(cursor.close)
 
@@ -5881,19 +7100,294 @@ class Db2ConsultationsRepository(OracleConsultationsRepository):
         return out
 
 
-class Db2AuditChainRepository(OracleAuditChainRepository):
-    """Db2 12.1.x impl of v6.2 M-2.2.1 audit chain.
+def _db2_audit_ts_text(value: Any) -> str:
+    """Render an audit timestamp as the Db2 ``CAST(? AS TIMESTAMP)`` string.
 
-    Inherits the Oracle implementation verbatim — Db2's Oracle
-    Compatibility Mode supports `TO_TIMESTAMP_TZ`, `NUMTODSINTERVAL`,
-    `ROWNUM`, `SYSTIMESTAMP`, and `FOR UPDATE SKIP LOCKED` (Db2 11.5+).
-    Cursor-level Ora→Db2 translation (`_ORA_TO_DB2_PAIRS` +
-    `_BIND_RE`) handles `SYSTIMESTAMP`→`CURRENT TIMESTAMP` and
-    `:name` → `?` bind conversion.
-
-    No override needed unless Db2 diverges on a specific call;
-    file a follow-up commit if/when that happens.
+    The audit layer signs the entry with the ISO 8601 UTC string
+    (``datetime.now(timezone.utc).isoformat()``); the stored column must
+    round trip to that exact string so the signature verifies on read.
+    Db2's ``CAST(? AS TIMESTAMP)`` accepts the ISO-style string
+    ``YYYY-MM-DD HH:MM:SS.ffffff`` (space separator, no zone) — the ISO
+    ``T``/``Z``/offset forms are rejected with SQL0180N. Aware values are
+    converted to UTC first and the offset is dropped because the column
+    has no zone component; a naive value is already UTC wall-clock by the
+    audit layer's contract.
     """
+    if value is None:
+        raise ValueError("signed_at is required for an audit entry")
+    if isinstance(value, datetime):
+        stamp = value
+    else:
+        text = str(value).strip()
+        try:
+            stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"signed_at {value!r} is not an ISO 8601 timestamp") from exc
+    if stamp.tzinfo is not None:
+        stamp = stamp.astimezone(timezone.utc).replace(tzinfo=None)
+    return stamp.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+class Db2AuditChainRepository(OracleAuditChainRepository):
+    """Db2 impl of v6.2 M-2.2.1 audit chain.
+
+    Emits Db2-native SQL (``?`` positional binds, ``FETCH FIRST n ROWS
+    ONLY``, ``CURRENT TIMESTAMP``, ``SYSIBM.SYSDUMMY1``) so the same
+    code works on both :class:`Db2Backend` (compat cursor) and
+    :class:`Db2BackendNative` (native cursor).  The compat cursor only
+    rewrites ``:name`` → ``?`` and a few Oracle tokens; ``?`` binds
+    pass through unchanged.  The native cursor rejects ``:name`` and
+    Oracle-only tokens outright.
+
+    Methods overridden here replace Oracle-specific constructs:
+    - ``ROWNUM`` → ``FETCH FIRST n ROWS ONLY``
+    - ``TO_TIMESTAMP_TZ`` → ``CAST(? AS TIMESTAMP)`` with a
+      ``YYYY-MM-DD HH:MM:SS.ffffff`` UTC string (Db2 rejects the ISO 8601
+      ``T``/offset form with SQL0180N; the same cast the other Db2
+      timestamp write paths use)
+    - ``NUMTODSINTERVAL`` → ``BIGINT ?`` (Db2 interval arithmetic)
+    - ``SYSTIMESTAMP`` → ``CURRENT TIMESTAMP``
+    - ``FOR UPDATE SKIP LOCKED`` → ``FOR UPDATE SKIP LOCKED DATA``
+    """
+
+    async def get_latest_audit_entry(
+        self,
+        tx: Transaction,
+        memory_id: bytes,
+    ) -> Row | None:
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                """
+                SELECT entry_id, memory_id, prev_entry_id, prev_entry_hash,
+                       op, payload_hash, writer_id, writer_pubkey,
+                       signature, signed_at, global_root, global_seq, actor
+                FROM memory_audit_chain
+                WHERE memory_id = ?
+                ORDER BY signed_at DESC, entry_id DESC
+                FETCH FIRST 1 ROWS ONLY
+                """,
+                (memory_id,),
+            )
+            row = await _call(cursor.fetchone)
+            if row is None:
+                return None
+            cols = [d[0].lower() for d in cursor.description]
+            return dict(zip(cols, row))
+        finally:
+            await _call(cursor.close)
+
+    async def insert_audit_entry(
+        self,
+        tx: Transaction,
+        *,
+        entry_id: bytes,
+        memory_id: bytes,
+        prev_entry_id: bytes | None,
+        prev_entry_hash: bytes | None,
+        op: str,
+        payload_hash: bytes,
+        writer_id: str,
+        writer_pubkey: bytes,
+        signature: bytes,
+        signed_at: Any,
+        actor: str = "",
+    ) -> None:
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                """
+                INSERT INTO memory_audit_chain (
+                    entry_id, memory_id, prev_entry_id, prev_entry_hash,
+                    op, payload_hash, writer_id, writer_pubkey,
+                    signature, signed_at, actor
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS TIMESTAMP), ?)
+                """,
+                (
+                    entry_id,
+                    memory_id,
+                    prev_entry_id,
+                    prev_entry_hash,
+                    op,
+                    payload_hash,
+                    writer_id,
+                    writer_pubkey,
+                    signature,
+                    _db2_audit_ts_text(signed_at),
+                    actor,
+                ),
+            )
+        finally:
+            await _call(cursor.close)
+
+    async def claim_unsealed_window(
+        self,
+        tx: Transaction,
+        *,
+        max_window_seconds: int,
+        limit: int,
+    ) -> list[Row]:
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                """
+                SELECT entry_id, signature, signed_at
+                FROM memory_audit_chain
+                WHERE global_root IS NULL
+                  AND signed_at <= CURRENT TIMESTAMP - BIGINT ? SECONDS
+                ORDER BY signed_at ASC, entry_id ASC
+                FETCH FIRST ? ROWS ONLY
+                FOR UPDATE SKIP LOCKED DATA
+                """,
+                (int(max_window_seconds), int(limit)),
+            )
+            rows = await _call(cursor.fetchall)
+            if not rows:
+                return []
+            cols = [d[0].lower() for d in cursor.description]
+            return [dict(zip(cols, r)) for r in rows]
+        finally:
+            await _call(cursor.close)
+
+    async def insert_audit_root(
+        self,
+        tx: Transaction,
+        *,
+        global_root: bytes,
+        window_start: Any,
+        window_end: Any,
+        entry_count: int,
+        root_signature: bytes,
+        signer_pubkey: bytes,
+        sealed_at: Any,
+    ) -> None:
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                """
+                INSERT INTO memory_audit_roots (
+                    global_root, window_start, window_end, entry_count,
+                    root_signature, signer_pubkey, sealed_at
+                )
+                VALUES (?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?, ?, CAST(? AS TIMESTAMP))
+                """,
+                (
+                    global_root,
+                    _db2_audit_ts_text(window_start),
+                    _db2_audit_ts_text(window_end),
+                    int(entry_count),
+                    root_signature,
+                    signer_pubkey,
+                    _db2_audit_ts_text(sealed_at),
+                ),
+            )
+        finally:
+            await _call(cursor.close)
+
+    async def get_audit_root(
+        self,
+        tx: Transaction,
+        global_root: bytes,
+    ) -> Row | None:
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                """
+                SELECT global_root, entry_count, root_signature, signer_pubkey, sealed_at
+                FROM memory_audit_roots
+                WHERE global_root = ?
+                FETCH FIRST 1 ROWS ONLY
+                """,
+                (global_root,),
+            )
+            row = await _call(cursor.fetchone)
+            if row is None:
+                return None
+            cols = [d[0].lower() for d in cursor.description]
+            return dict(zip(cols, row))
+        finally:
+            await _call(cursor.close)
+
+    async def get_audit_entry_by_id(
+        self,
+        tx: Transaction,
+        entry_id: bytes,
+    ) -> Row | None:
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                """
+                SELECT entry_id, memory_id, prev_entry_id, prev_entry_hash,
+                       op, payload_hash, writer_id, writer_pubkey,
+                       signature, signed_at, global_root, global_seq, actor
+                FROM memory_audit_chain
+                WHERE entry_id = ?
+                FETCH FIRST 1 ROWS ONLY
+                """,
+                (entry_id,),
+            )
+            row = await _call(cursor.fetchone)
+            if row is None:
+                return None
+            cols = [d[0].lower() for d in cursor.description]
+            return dict(zip(cols, row))
+        finally:
+            await _call(cursor.close)
+
+    async def get_latest_audit_entries_batch(
+        self,
+        tx: Transaction,
+        memory_ids: list[bytes],
+    ) -> dict[bytes, Row]:
+        if not memory_ids:
+            return {}
+        placeholders = ",".join("?" for _ in memory_ids)
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                f"""
+                SELECT entry_id, memory_id, prev_entry_id, prev_entry_hash,
+                       op, payload_hash, writer_id, writer_pubkey,
+                       signature, signed_at, global_root, global_seq, actor
+                FROM (
+                  SELECT m.*,
+                         ROW_NUMBER() OVER (
+                           PARTITION BY memory_id
+                           ORDER BY signed_at DESC, entry_id DESC
+                         ) AS rn
+                  FROM memory_audit_chain m
+                  WHERE memory_id IN ({placeholders})
+                )
+                WHERE rn = 1
+                """,
+                tuple(memory_ids),
+            )
+            rows = await _call(cursor.fetchall)
+            if not rows:
+                return {}
+            cols = [d[0].lower() for d in cursor.description]
+            out: dict[bytes, Row] = {}
+            for r in rows:
+                d = dict(zip(cols, r))
+                out[d["memory_id"]] = d
+            return out
+        finally:
+            await _call(cursor.close)
 
 
 class Db2AclRepository(OracleAclRepository):
@@ -5994,6 +7488,82 @@ class Db2AclRepository(OracleAclRepository):
             await _call(cursor.close)
 
 
+class Db2KronosRepository(OracleKronosRepository):
+    """Db2-native spelling of the KRONOS recall-series read.
+
+    Used by :class:`Db2BackendNative` (whose pass-through cursor rejects
+    Oracle ``:name`` binds) and by the compat :class:`Db2Backend`
+    (whose cursor also rewrites Oracle SQL to Db2 SQL).
+
+    Same two-stage contract: prefer ``memory_recall_log`` events,
+    fall back to ``memories`` counters. ``?`` positional binds,
+    ``FETCH FIRST ? ROWS ONLY`` for the cap (used elsewhere in this
+    module), no timestamp casts -- ``ibm_db_dbi`` binds aware-UTC
+    ``datetime`` values against ``TIMESTAMP`` columns directly. A
+    missing event table is SQLSTATE 42704 / SQLCODE -204 on Db2
+    (not ORA-00942), and only that maps to the counters fallback.
+    """
+
+    async def _read_event_rows(self, tx: Any, *, namespace: str, start: Any, end: Any, cap: int) -> list[Row] | None:
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            try:
+                await _call(
+                    cursor.execute,
+                    "SELECT memory_id, recalled_at, 1 AS recall_count "
+                    "FROM memory_recall_log "
+                    "WHERE namespace = ? "
+                    "AND recalled_at >= ? "
+                    "AND recalled_at < ? "
+                    "ORDER BY recalled_at DESC, id DESC "
+                    "FETCH FIRST ? ROWS ONLY",
+                    (namespace, start, end, cap + 1),
+                )
+            except Exception as exc:
+                if not _is_missing_table_db2(exc):
+                    raise
+                return None
+            rows = await _fetch_all_dicts(cursor)
+            return rows or None
+        finally:
+            await _call(cursor.close)
+
+    async def _read_counter_rows(self, tx: Any, *, namespace: str, start: Any, end: Any, cap: int) -> list[Row]:
+        # Fixed COALESCE expression as static SQL text; only the
+        # bounds and cap travel as bind values.
+        conn = _conn_from_tx(tx)
+        cursor = await _call(conn.cursor)
+        try:
+            await _call(
+                cursor.execute,
+                "SELECT id AS memory_id, "
+                "COALESCE(last_recalled_at, created) AS recalled_at, "
+                "COALESCE(recall_count, 0) AS recall_count "
+                "FROM memories "
+                "WHERE namespace = ? "
+                "AND deleted_at IS NULL "
+                "AND COALESCE(recall_count, 0) > 0 "
+                "AND COALESCE(last_recalled_at, created) IS NOT NULL "
+                "AND COALESCE(last_recalled_at, created) >= ? "
+                "AND COALESCE(last_recalled_at, created) < ? "
+                "ORDER BY COALESCE(last_recalled_at, created) DESC, id DESC "
+                "FETCH FIRST ? ROWS ONLY",
+                (namespace, start, end, cap + 1),
+            )
+            return await _fetch_all_dicts(cursor)
+        finally:
+            await _call(cursor.close)
+
+
+def _is_missing_table_db2(exc: BaseException) -> bool:
+    """True when ``exc`` is Db2's missing-table error (SQLSTATE 42704)."""
+    sqlstate = str(getattr(exc, "sqlstate", "")).upper()
+    sqlcode = str(getattr(exc, "sqlcode", ""))
+    msg = str(exc).upper()
+    return sqlstate == "42704" or sqlcode == "-204" or "SQLSTATE=42704" in msg or "SQL0204N" in msg
+
+
 _DB2_ISOLATION_CODE: dict[str, str] = {
     # Db2 names its isolation levels with two-letter codes rather than the
     # SQL-standard phrases. CS (Cursor Stability) is Db2's READ COMMITTED.
@@ -6033,6 +7603,19 @@ class Db2Backend(OracleBackend):
 
     _LIVENESS_PROBE_SQL = "SELECT 1 FROM SYSIBM.SYSDUMMY1"
 
+    # Oracle's retrieval-weight repository uses Oracle DDL and bind semantics;
+    # Db2 has not installed its own repository or migration in this release.
+    _supports_retrieval_weight_persistence = False
+
+    @property
+    def capability_details(self) -> set[str]:
+        from mnemos.persistence.base import FULL_STORAGE_CAPABILITY_DETAILS, RETRIEVAL_WEIGHT_CAPABILITY
+
+        # Oracle advertises the base set plus the retrieval-weight ledger; Db2
+        # excludes it explicitly. Expressed against the base constant (not
+        # ``super()``) so the static parity resolver can read the claim.
+        return set(FULL_STORAGE_CAPABILITY_DETAILS) - {RETRIEVAL_WEIGHT_CAPABILITY}
+
     supports_listen_notify = False
     supports_advisory_locks = False
     supports_row_level_security = False
@@ -6041,6 +7624,16 @@ class Db2Backend(OracleBackend):
     # functions identical to Oracle 26ai. DiskANN-style ANN index
     # lands in 12.1.5 (GA Jun 9 2026).
     supports_db2_vector = True
+
+    # PINAKES review lifecycle: served by the neutral adapter and delivered
+    # by 0075_pinakes_review_lifecycle.sql, so the capability is advertised
+    # like it is on the other engines (Db2 otherwise inherits Oracle's set).
+    _supports_pinakes_review_persistence = True
+    _supports_export_snapshot_persistence = True
+    # PINAKES compiled records: served by the native Db2 repository in
+    # mnemos/persistence/db2_pinakes_records.py and delivered by
+    # migrations_db2/0086_pinakes_compiled_records.sql.
+    _supports_pinakes_records_persistence = True
 
     _UNSUPPORTED_CAPABILITY_MARKERS = frozenset({})
 
@@ -6054,10 +7647,10 @@ class Db2Backend(OracleBackend):
     async def embedding_column_dim(self, tx: Any | None = None) -> int | None:
         """Facade exposure of the Db2 repository's ABC method.
 
-        Db2 reports the column type through ``SYSCAT.COLUMNS.TYPENAME``,
-        a different catalog from Oracle's ``ALL_TAB_COLUMNS`` — so the
-        inherited Oracle facade read would query the wrong catalog and
-        answer "unknown" for every Db2 node.
+        Db2 reports ``TYPENAME = 'VECTOR'`` and the width through
+        ``SYSCAT.COLUMNS.LENGTH`` — a different catalog from Oracle's DDL
+        read, so the inherited Oracle facade read would query the wrong
+        catalog and answer "unknown" for every Db2 node.
         """
         if tx is not None:
             return await self._memories_repo.embedding_column_dim(tx)
@@ -6107,7 +7700,7 @@ class Db2Backend(OracleBackend):
                 raise ValueError(f"unsupported isolation level for Db2: {isolation!r}")
         async with self._pool.acquire() as conn:
             previous = None
-            tx = _OracleTransaction(conn)
+            tx = _Db2Transaction(conn)
             try:
                 if level is not None:
                     cursor = await _call(conn.cursor)
@@ -6117,7 +7710,11 @@ class Db2Backend(OracleBackend):
                         previous = str(row[0]).strip() if row else ""
                         if previous not in {"", "UR", "CS", "RS", "RR"}:
                             raise ValueError("unsupported current Db2 isolation")
-                        await _call(conn.commit)
+                        try:
+                            await _call(conn.commit)
+                        except BaseException:
+                            conn._mnemos_discard = True
+                            raise
                         await _call(cursor.execute, f"SET CURRENT ISOLATION = {level}")
                     finally:
                         await _call(cursor.close)
@@ -6165,17 +7762,9 @@ class Db2Backend(OracleBackend):
             await _call(cursor.close)
         raw = row[0] if row else None
         if isinstance(raw, datetime):
-            return (
-                raw.astimezone(timezone.utc)
-                if raw.tzinfo
-                else raw.replace(tzinfo=timezone.utc)
-            )
+            return raw.astimezone(timezone.utc) if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
         parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-        return (
-            parsed.astimezone(timezone.utc)
-            if parsed.tzinfo
-            else parsed.replace(tzinfo=timezone.utc)
-        )
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
     async def insert_pantheon_routing_audit(
         self,
@@ -6209,6 +7798,8 @@ class Db2Backend(OracleBackend):
         finally:
             await _call(cursor.close)
 
+    lock_dialect = "db2"
+
     def __init__(self, pool: Any, settings: Any):
         # Call OracleBackend.__init__ so any new ``_X_repo`` attribute
         # added upstream is initialized (Opus review O15). Then rebind
@@ -6216,19 +7807,41 @@ class Db2Backend(OracleBackend):
         # settings, _closed, any future fields) inherits unchanged.
         super().__init__(pool, settings)
         self._memories_repo = Db2MemoryRepository()
+        self._source_intake = Db2SourceIntakeRepository(self._pool)
         # Settings reference flows to the override so it can read
         # ``settings.db2_vector_index`` (env var still wins).
         self._memories_repo._settings = settings
+        # Mirror the configured embedding width onto the Db2 memory repo
+        # (the Oracle facade wired its own repository instance; this is
+        # the Db2 subclass instance that actually serves reads). Db2
+        # applies no client-side dimension guard — the VECTOR column is
+        # fixed at CREATE TABLE time — so this slot is informational and
+        # ``None`` means "resolve the width from the live catalog".
+        try:
+            self._memories_repo._expected_embedding_dim = int(resolve_embedding_dim(settings))
+        except (TypeError, ValueError):
+            self._memories_repo._expected_embedding_dim = None
         self._kg_triples_repo = Db2KGRepository()
         self._memory_versions_repo = Db2VersionRepository()
         self._memory_branches_repo = Db2BranchRepository()
         self._compression_repo = Db2CompressionRepository()
         self._webhooks_repo = Db2WebhookRepository()
         self._consultations_audit_repo = Db2ConsultationAuditRepository()
+        self._admin_lifecycle = AdminLifecycleRepository()
+        self._deletion_fence = DeletionFenceAdapter()
+        self._shared_lock = SharedLockRepository(self)
+        self._pinakes_review = PinakesReviewAdapter()
+        self._export_snapshots = ExportSnapshotAdapter()
+        self._pinakes_records_repo = Db2CompiledRecordRepository()
         self._model_registry_repo = Db2ModelRegistryRepository()
-        self._federation_repo = Db2FederationRepository()
+        # Signed agent identity (V8-O08 J4): Db2-native SQL on BOTH Db2
+        # cursors (``?`` binds, no Oracle-only token), over the 0088
+        # agent-identity tables.
+        self._agent_identities_repo = Db2AgentIdentityRepository(self._pool)
+        self._federation_repo = Db2FederationRepository(self)
         self._morpheus_repo = Db2MorpheusRepository()
         self._state_kv_repo = Db2StateRepository()
+        self._nats_dispatch_log_repo = Db2NatsDispatchLogRepository()
         # RA-0/5/6: OAuth/Sessions/Consultations repos (the production host Oracle-only
         # uses these in production; Db2 needs them for cross-backend parity
         # so the same code paths exercise both backends in tests).
@@ -6237,6 +7850,12 @@ class Db2Backend(OracleBackend):
         self._consultations_repo = Db2ConsultationsRepository()
         self._audit_chain_repo = Db2AuditChainRepository()
         self._acl_repo = Db2AclRepository()
+        # Db2 (both compat and native) reports a missing event table as
+        # SQLSTATE 42704 / SQLCODE -204, not ORA-00942. Keep the native
+        # ``?``-bind spelling for both backend variants; the compat cursor
+        # does not need Oracle SQL translation for this repository.
+        self._kronos_repo = Db2KronosRepository()
+        self._retention = Db2RetentionRepository(self)
         # Startup registry-probe state, populated lazily by ``open()``.
         # ``None`` means "not yet probed"; otherwise stores the raw
         # registry value (``"YES"``, ``"NO"``, ``""``...) for the
@@ -6249,8 +7868,74 @@ class Db2Backend(OracleBackend):
         return super().__getattribute__(name)
 
     @property
+    def model_registry(self) -> ModelRegistryRepository:
+        """The model-registry contract, implemented on the Db2 phase-2 shape.
+
+        See :mod:`mnemos.persistence.db2_model_registry`; the physical shape
+        is the one ``migrations_db2/0073`` + ``0074`` establish.
+        This overrides the inherited Oracle accessor's docstring — the Db2
+        repository is not the Oracle one.
+        """
+        return self._model_registry_repo
+
+    @property
+    def admin_lifecycle(self) -> AdminLifecycleRepository:
+        """Operator archive/restore + deletion lifecycle storage contract."""
+        return self._admin_lifecycle
+
+    @property
+    def shared_lock(self) -> SharedLockRepository:
+        """Engine-native PINAKES lifecycle shared lock."""
+        return self._shared_lock
+
+    @property
+    def deletion_fence(self) -> DeletionFenceRepository:
+        """Non-memory deletion write fence (KG / journal / state / entities / sessions)."""
+        return self._deletion_fence
+
+    @property
+    def pinakes_review(self) -> PinakesReviewRepository:
+        """PINAKES letter review lifecycle storage contract."""
+        return self._pinakes_review
+
+    @property
+    def export_snapshots(self) -> ExportSnapshotRepository:
+        """Resumable MPF v0.3 export snapshots (CROSS-T29)."""
+        return self._export_snapshots
+
+    @property
+    def pinakes_records(self) -> CompiledRecordRepository:
+        """PINAKES compiled-record storage contract (ID_EGO_ARCHITECTURE section 3)."""
+        return self._pinakes_records_repo
+
+    @property
+    def agent_identities(self) -> AgentIdentityRepository:
+        """Signed agent identity and replay-nonce persistence (V8-O08 J4).
+
+        This overrides the inherited Oracle accessor — the Db2 repository is
+        the Db2-native rendering in :mod:`mnemos.persistence.db2_agent_identity`,
+        not the Oracle one, and it runs on both Db2 cursors. The tables come
+        from ``migrations_db2/0088_agent_identities.sql``.
+        """
+        return self._agent_identities_repo
+
+    @property
     def capabilities(self) -> set[str]:
-        return {"core", "oauth", "sessions", "consultations", "federation", "audit", "state", "acl"}
+        return {
+            "core",
+            "oauth",
+            "sessions",
+            "consultations",
+            "federation",
+            "audit",
+            "state",
+            "acl",
+            "pinakes_review",
+            "export_snapshot",
+            "pinakes_records",
+            "agent_identities",
+            "source_intake",
+        }
 
     async def register_oauth_token(self, tx: Any, **kwargs: Any) -> Row:
         return await self._oauth_repo.register_oauth_token(tx, **kwargs)
@@ -6665,6 +8350,7 @@ class Db2Backend(OracleBackend):
             result = parent_open()
             if hasattr(result, "__await__"):
                 await result
+        await ensure_db2_lock_schema(self._pool)
         await self._probe_vector_indexing_registry()
 
     async def _probe_vector_indexing_registry(self) -> None:
@@ -6720,6 +8406,26 @@ class Db2Backend(OracleBackend):
         return (self._db2_vector_indexing_value or "").upper() == "YES"
 
 
+class _Db2Transaction(_OracleTransaction):
+    """Oracle transaction with Db2's mandatory SAVEPOINT clause."""
+
+    _SAVEPOINT_CLAUSE = " ON ROLLBACK RETAIN CURSORS"
+
+    async def commit(self) -> None:
+        try:
+            await super().commit()
+        except BaseException:
+            self.conn._mnemos_discard = True
+            raise
+
+    async def rollback(self) -> None:
+        try:
+            await super().rollback()
+        except BaseException:
+            self.conn._mnemos_discard = True
+            raise
+
+
 class _Db2MorpheusTransaction:
     """Keep the caller's physical transaction while adapting inherited SQL."""
 
@@ -6732,8 +8438,6 @@ class _Db2MorpheusTransaction:
 
 
 def _morpheus_native_bridge(method):
-    from functools import wraps
-
     @wraps(method)
     async def call(self, tx, *args, **kwargs):
         if isinstance(tx.conn, _Db2NativeAsyncConnection):
@@ -6754,6 +8458,14 @@ class Db2MorpheusNativeBridge(Db2MorpheusRepository):
 
     begin_run = _morpheus_native_bridge(Db2MorpheusRepository.begin_run)
     set_phase = _morpheus_native_bridge(Db2MorpheusRepository.set_phase)
+    fetch_run = _morpheus_native_bridge(Db2MorpheusRepository.fetch_run)
+    list_outstanding_runs = _morpheus_native_bridge(Db2MorpheusRepository.list_outstanding_runs)
+    begin_queued_run = _morpheus_native_bridge(Db2MorpheusRepository.begin_queued_run)
+    claim_next_run = _morpheus_native_bridge(Db2MorpheusRepository.claim_next_run)
+    heartbeat_run = _morpheus_native_bridge(Db2MorpheusRepository.heartbeat_run)
+    release_run = _morpheus_native_bridge(Db2MorpheusRepository.release_run)
+    verify_execution_lease = _morpheus_native_bridge(Db2MorpheusRepository.verify_execution_lease)
+    rollback_blocked_by_lease = _morpheus_native_bridge(Db2MorpheusRepository.rollback_blocked_by_lease)
     update_counters = _morpheus_native_bridge(Db2MorpheusRepository.update_counters)
     increment_extract_counters = _morpheus_native_bridge(Db2MorpheusRepository.increment_extract_counters)
     finish_run = _morpheus_native_bridge(Db2MorpheusRepository.finish_run)
@@ -6829,17 +8541,21 @@ class Db2BackendNative(Db2Backend):
         self._morpheus_repo = Db2MorpheusNativeBridge()
         self._sessions_repo = Db2SessionsNativeBridge()
         self._consultations_repo = Db2ConsultationsNativeBridge()
+        self._kronos_repo = Db2KronosRepository()
 
 
 __all__ = [
     "Db2Backend",
     "Db2BackendNative",
     "Db2BranchRepository",
+    "Db2CompiledRecordRepository",
     "Db2CompressionRepository",
     "Db2ConsultationAuditRepository",
     "Db2FederationRepository",
     "Db2KGRepository",
+    "Db2KronosRepository",
     "Db2MemoryRepository",
+    "Db2NatsDispatchLogRepository",
     "Db2StateRepository",
     "Db2VersionRepository",
     "Db2WebhookRepository",

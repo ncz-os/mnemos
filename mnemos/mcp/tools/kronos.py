@@ -1,21 +1,21 @@
 """MCP KRONOS tool handlers.
 
-F-06 slice 2 (§0b ABC-first): KRONOS is classified **Postgres-only**, not
-routed through the persistence ABC. The domain functions take a pool and
-their SQL is Postgres-specific (``date_trunc``, ``AT TIME ZONE``,
-``NOW() - n * INTERVAL``, and a two-stage ``memory_recall_log`` ->
-``memories`` fallback), so the pool is the pool's own owner here — not a
-bypassed ABC. The direct ``_lc._pool`` read below is retained with that
-justification.
+KRONOS analysis runs over the engine-neutral recall series
+(``mnemos.persistence.kronos_repository.KronosRepository``), read through
+:func:`mnemos.persistence.kronos_series.read_recall_series` and bucketed in
+Python by :mod:`mnemos.domain.kronos.series`. No tool touches a raw pool, so
+SQLite and Postgres deployments produce the same buckets for the same rows.
 
-Backend *classification* goes through the persistence facade
-(``lifecycle._persistence_backend`` + ``isinstance``), not the pool: the
-backend is stable while the pool is transient (startup race / teardown can
-leave the pool briefly ``None`` on a Postgres deployment, and a pool object
-can exist while a non-Postgres backend is active). Classification is
-backend-based so those windows cannot flip the error message. On
-non-Postgres backends the tools return a null-valued, reason-bearing
-error instead of a fabricated 0-count success.
+Backend selection is capability-based, and a claim implies it is served:
+
+* a backend that advertises ``kronos_series`` (SQLite, Postgres, MySQL,
+  MariaDB, Oracle and Db2 in this slice) is read through the ABC and
+  analysed by :mod:`mnemos.domain.kronos.series`;
+* any other backend returns a null-valued, reason-bearing error instead
+  of a fabricated 0-count success.
+
+Every answer names the ``source`` that fed it: ``'events'`` for the per-recall
+recall log, ``'counters'`` for the per-memory recall counters.
 """
 
 from __future__ import annotations
@@ -26,7 +26,16 @@ from typing import Any
 import mnemos.core.lifecycle as _lc
 from mnemos.core.auth_context import UserContext
 from mnemos.core.config import get_settings
-from mnemos.domain.kronos import detect_recall_anomalies, forecast_recall_load
+from mnemos.domain.kronos import (
+    detect_recall_anomaly_series,
+    forecast_recall_load_series,
+)
+from mnemos.persistence.kronos_series import (
+    KronosBackendUnavailable,
+    default_recall_series_window,
+    forecast_recall_series_window,
+    read_recall_series,
+)
 
 from ._runtime import (
     _bounded_int,
@@ -57,33 +66,42 @@ async def tool_kronos_anomalies(
         return {"success": False, "error": str(e)}
 
     if not _mcp_is_root(user) and user.namespace != namespace:
-        return {"success": True, "namespace": namespace, "count": 0, "anomalies": []}
-
-    # KRONOS is genuinely Postgres-only (see module docstring) — the pool is
-    # its own owner, not a bypassed ABC.
-    # F-06 slice 2 classification (c): permanently Postgres-only; retained.
-    backend = _active_backend()
-    if _backend_is_postgres(backend):
-        pool = _lc._pool
-        if pool is None:
-            # Postgres deployment with the pool transiently unavailable
-            # (startup race or mid-flight teardown): keep the original
-            # error, which is actionable as an outage.
-            return {"success": False, "error": "Database unavailable"}
-        settings = get_settings().kronos
-        anomalies = await detect_recall_anomalies(
-            pool,
-            namespace,
-            lookback_hours=settings.default_lookback_hours,
-            sensitivity=settings.default_sensitivity,
-        )
         return {
             "success": True,
             "namespace": namespace,
-            "count": len(anomalies),
-            "anomalies": [asdict(item) for item in anomalies],
+            "count": 0,
+            "anomalies": [],
+            "truncated": False,
+            "source": "events",
         }
-    return _kronos_unsupported("kronos_anomalies", backend)
+
+    backend = _active_backend()
+    settings = get_settings().kronos
+    try:
+        series = await read_recall_series(
+            backend,
+            namespace=namespace,
+            window=default_recall_series_window(
+                lookback_hours=settings.default_lookback_hours,
+                drift_baseline_days=settings.default_baseline_days,
+            ),
+        )
+    except KronosBackendUnavailable:
+        return _kronos_unsupported("kronos_anomalies", backend)
+    result = detect_recall_anomaly_series(
+        series,
+        namespace=namespace,
+        lookback_hours=settings.default_lookback_hours,
+        sensitivity=settings.default_sensitivity,
+    )
+    return {
+        "success": True,
+        "namespace": namespace,
+        "count": len(result.anomalies),
+        "truncated": result.truncated,
+        "source": result.source,
+        "anomalies": [asdict(item) for item in result.anomalies],
+    }
 
 
 async def tool_kronos_forecast(
@@ -121,19 +139,30 @@ async def tool_kronos_forecast(
             "predicted_p95_per_hour": 0.0,
             "ci_lower": 0.0,
             "ci_upper": 0.0,
+            "truncated": False,
+            "source": "events",
         }
 
-    # KRONOS is genuinely Postgres-only (see module docstring) — the pool is
-    # its own owner, not a bypassed ABC.
-    # F-06 slice 2 classification (c): permanently Postgres-only; retained.
     backend = _active_backend()
-    if _backend_is_postgres(backend):
-        pool = _lc._pool
-        if pool is None:
-            return {"success": False, "error": "Database unavailable"}
-        result = await forecast_recall_load(pool, namespace, hours_ahead=hours_ahead)
-        return {"success": True, **asdict(result)}
-    return _kronos_unsupported("kronos_forecast", backend)
+    try:
+        # The forecast buckets HOURLY_FORECAST_WINDOW_HOURS (seven days) and
+        # drops every row outside it, so the read is sized to that stretch
+        # rather than to the configured drift baseline. Reading the baseline's
+        # 31 days would spend the row cap on history the forecast discards,
+        # and a capped read reports `truncated` — refusing a forecast the
+        # seven days it actually needed would have served.
+        series = await read_recall_series(backend, namespace=namespace, window=forecast_recall_series_window())
+    except KronosBackendUnavailable:
+        return _kronos_unsupported("kronos_forecast", backend)
+    result = forecast_recall_load_series(series, namespace=namespace, hours_ahead=hours_ahead)
+    return {
+        "success": True,
+        **asdict(result.forecast),
+        "truncated": result.truncated,
+        "source": result.source,
+        "available": result.available,
+        "reason": result.reason,
+    }
 
 
 def _active_backend():
@@ -148,27 +177,13 @@ def _active_backend():
     return _lc._persistence_backend
 
 
-def _backend_is_postgres(backend: Any) -> bool:
-    """True when the backend is the Postgres facade (pool state is transient).
-
-    ``isinstance`` — not a class-name check — so a wrapper, subclass, or
-    test double that extends ``PostgresBackend`` classifies the same way
-    the real facade does.
-    """
-    if backend is None:
-        return False
-    from mnemos.persistence.postgres import PostgresBackend
-
-    return isinstance(backend, PostgresBackend)
-
-
 def _kronos_unsupported(tool_name: str, backend: Any = None) -> dict[str, Any]:
-    """Null-valued, reason-bearing error for non-Postgres deployments.
+    """Null-valued, reason-bearing error for backends that do not serve KRONOS.
 
-    The KRONOS domain SQL is Postgres-specific; reporting
-    ``{"success": True, "count": 0, ...}`` here would fabricate an "all
-    quiet" answer the backend cannot actually supply. A backend that cannot
-    supply a value reports null with a reason, never a fabricated default.
+    Reporting ``{"success": True, "count": 0, ...}`` here would fabricate an
+    "all quiet" answer the backend cannot actually supply. A backend that
+    cannot supply a value reports null with a reason, never a fabricated
+    default.
     """
     if backend is None:
         # No backend at all (startup race / edge profile): still report the
@@ -179,9 +194,9 @@ def _kronos_unsupported(tool_name: str, backend: Any = None) -> dict[str, Any]:
     return {
         "success": False,
         "error": (
-            f"{tool_name} requires the Postgres backend; "
-            f"this deployment is configured with {backend_name}. "
-            f"KRONOS recall analysis is Postgres-only."
+            f"{tool_name} requires a backend that serves the KRONOS recall series "
+            f"(SQLite, Postgres, MySQL, MariaDB, Oracle or Db2 through the recall-series repository); "
+            f"this deployment is configured with {backend_name}."
         ),
     }
 

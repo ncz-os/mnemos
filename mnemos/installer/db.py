@@ -72,8 +72,9 @@ def _psql_superuser(sql: str, dbname: str = "postgres", timeout: int = 30) -> tu
             "psql",
             "-d",
             dbname,
-            "-c",
-            sql,
+            "-X",
+            "-f",
+            "-",
             "--no-password",
             "-A",
             "-t",
@@ -81,6 +82,7 @@ def _psql_superuser(sql: str, dbname: str = "postgres", timeout: int = 30) -> tu
             "ON_ERROR_STOP=1",
         ],
         timeout=timeout,
+        input=sql,
     )
 
 
@@ -256,8 +258,8 @@ def setup_database(config: Config, info) -> bool:
         return False
 
     try:
-        _validate_identifier(config.db_user, "db_user")
-        _validate_identifier(config.db_name, "db_name")
+        role = f'"{_validate_identifier(config.db_user, "db_user")}"'
+        database = f'"{_validate_identifier(config.db_name, "db_name")}"'
     except ValueError as exc:
         print(f"[db] ERROR: {exc}", file=sys.stderr)
         return False
@@ -291,25 +293,25 @@ def setup_database(config: Config, info) -> bool:
     create_user_sql = (
         f"DO $$ BEGIN "
         f"  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '{config.db_user}') THEN "
-        f"    CREATE USER {config.db_user} WITH PASSWORD '{escaped_pw}'; "
+        f"    CREATE USER {role} WITH PASSWORD '{escaped_pw}'; "
         f"  ELSE "
-        f"    ALTER ROLE {config.db_user} LOGIN PASSWORD '{escaped_pw}'; "
+        f"    ALTER ROLE {role} LOGIN PASSWORD '{escaped_pw}'; "
         f"  END IF; "
         f"END $$;"
     )
-    rc, out, err = _psql_superuser(create_user_sql)
+    rc, _, _ = _psql_superuser(create_user_sql)
     if rc != 0:
-        print(f"[db] ERROR creating user: {err}", file=sys.stderr)
+        print("[db] ERROR creating user", file=sys.stderr)
         return False
     print(f"[db] User '{config.db_user}' ready.")
 
     if config.db_user != "mnemos":
-        rc, _, err = _psql_superuser(f"GRANT mnemos TO {config.db_user}")
+        rc, _, err = _psql_superuser(f"GRANT mnemos TO {role}")
         if rc != 0:
             print(f"[db] ERROR granting mnemos role membership: {err}", file=sys.stderr)
             return False
     if config.db_user != "mnemos_user":
-        rc, _, err = _psql_superuser(f"GRANT mnemos_user TO {config.db_user}")
+        rc, _, err = _psql_superuser(f"GRANT mnemos_user TO {role}")
         if rc != 0:
             print(f"[db] ERROR granting mnemos_user role membership: {err}", file=sys.stderr)
             return False
@@ -317,7 +319,7 @@ def setup_database(config: Config, info) -> bool:
     # 2. Create database (idempotent)
     rc, out, _ = _psql_superuser(f"SELECT 1 FROM pg_database WHERE datname='{config.db_name}'")
     if out.strip() != "1":
-        rc, out, err = _psql_superuser(f"CREATE DATABASE {config.db_name} OWNER {config.db_user}")
+        rc, out, err = _psql_superuser(f"CREATE DATABASE {database} OWNER {role}")
         if rc != 0:
             print(f"[db] ERROR creating database: {err}", file=sys.stderr)
             return False
@@ -327,7 +329,7 @@ def setup_database(config: Config, info) -> bool:
 
     # 3. Grant privileges
     rc, _, err = _psql_superuser(
-        f"GRANT ALL PRIVILEGES ON DATABASE {config.db_name} TO {config.db_user}",
+        f"GRANT ALL PRIVILEGES ON DATABASE {database} TO {role}",
         dbname="postgres",
     )
     if rc != 0:
@@ -356,7 +358,7 @@ def setup_database(config: Config, info) -> bool:
 
     # 6. Grant schema privileges to app user
     rc, _, err = _psql_superuser(
-        f"GRANT ALL ON SCHEMA public TO {config.db_user}",
+        f"GRANT ALL ON SCHEMA public TO {role}",
         dbname=config.db_name,
     )
     if rc != 0:
@@ -430,8 +432,70 @@ _MIGRATION_GROUP_BY_NAME: dict[str, str] = {
     "migrations_v4_2_persephone.sql": "persephone",
     "migrations_v5_0_2_artemis_dedup.sql": "artemis",
     "migrations_v4_2_pantheon_routing_audit.sql": "pantheon",
+    "0001_core_schema.sql": "core",
+    "0002_graeae.sql": "core",
+    "0003_api_keys.sql": "core",
+    "0004_oauth_providers.sql": "core",
+    "0005_oauth_identities.sql": "core",
+    "0006_oauth_sessions.sql": "core",
+    "0007_groups.sql": "core",
+    "0008_user_groups.sql": "core",
+    "0009_morpheus_runs.sql": "morpheus",
+    "0010_hive_mind.sql": "hive",
+    "0010_morpheus_extract_run_memories.sql": "morpheus",
+    "0011_hive_mind_extended_columns.sql": "hive",
+    "0011_mcp_audit_log.sql": "core",
+    "0012_pantheon_routing_audit.sql": "pantheon",
+    "0013_nats_dispatch_log.sql": "nats",
+    "0014_entities.sql": "core",
+    "0015_journal.sql": "core",
+    "0016_memory_archive.sql": "persephone",
+    "0017_memory_compression_queue.sql": "compression",
+    "0018_session_memory_injections.sql": "core",
+    "0019_deletion_requests.sql": "core",
+    "0020_compression_quality_log.sql": "compression",
     "0021_hive_agents.sql": "hive",
+    "0022_hive_jobs.sql": "hive",
+    "0023_hive_messages.sql": "hive",
+    "0024_hive_events.sql": "hive",
+    "0025_hive_cache.sql": "hive",
+    "0026_hive_worker_kind_stats.sql": "hive",
+    "0027_hive_scheduled_jobs.sql": "hive",
+    "0028_federation_peers_copy_embeddings.sql": "federation",
+    "0029_memory_audit_chain.sql": "core",
+    "0030_memory_audit_roots.sql": "core",
+    "0031_memory_category_decay.sql": "core",
     "0036_hive_agents_subscription_pools.sql": "hive",
+    "0040_memory_compression_queue_parity.sql": "compression",
+    "0041_knemon_tier_assignments.sql": "core",
+    "0042_knemon_baseline_tables.sql": "core",
+    "0044_model_registry_pricing.sql": "core",
+    "0045_consolidated_into.sql": "core",
+    "0046_graeae_soft_delete_ownership.sql": "core",
+    "0047_sessions_chat_columns.sql": "core",
+    "0049_model_registry_sync_log.sql": "core",
+    "0050_lifecycle_workers.sql": "persephone",
+    "0051_lifecycle_schema_parity.sql": "core",
+    "0052_graeae_audit_chain_algo.sql": "core",
+    "0053_mcp_oauth.sql": "core",
+    "0061c_morpheus_runs_parity.sql": "morpheus",
+    "0061d_morpheus_phase_parity.sql": "morpheus",
+    "0062_federation_journal.sql": "federation",
+    "0063_version_recreation.sql": "core",
+    "0064_federation_journal_dialects.sql": "federation",
+    "0066_webhook_repository_parity.sql": "webhooks",
+    "0067_federation_sync_counters.sql": "federation",
+    "0068_federation_journal_narrow_trigger.sql": "federation",
+    "0069_federation_sync_skipped_deleted.sql": "federation",
+    "0070_memory_metadata_eq_index.sql": "core",
+    "0071_federation_replica_health.sql": "federation",
+    "0072_federation_journal_metadata_only.sql": "federation",
+    "0073_model_registry_repository_phase2.sql": "core",
+    "0074_model_registry_phase2_schema_repair.sql": "core",
+    "0080_pinakes_source_metadata.sql": "core",
+    "0081_federation_peer_power_managed.sql": "federation",
+    "0083_morpheus_run_leases.sql": "morpheus",
+    "0085_memory_audit_actor.sql": "core",
 }
 
 
@@ -485,7 +549,7 @@ def selected_migration_groups(config: Config) -> set[str]:
     groups = {"core"}
     if components & {"server", "nats", "full"}:
         groups.update({"webhooks", "federation", "nats"})
-    if components & {"server", "persephone", "ml", "full"}:
+    if components & {"server", "nats", "persephone", "ml", "full"}:
         groups.add("persephone")
     if components & {"ml", "morpheus", "apollo", "artemis", "full"}:
         groups.update({"compression", "morpheus"})
@@ -501,11 +565,8 @@ def selected_migration_groups(config: Config) -> set[str]:
 def run_migrations(config: Config) -> bool:
     """Run SQL migration files in order. Idempotent.
 
-    Keep this list as the canonical migration order. Every new
-    migration must be appended to the end, not inserted in the middle.
-    Order is load-bearing —
-    v2 migrations expect v1 tables, v3.1 expects v3, v3.1.2
-    expects v3.1.
+    Use runtime order. The Compose bootstrap list and numbered migration
+    groups below also serve as a required-file manifest for packaged installs.
     """
     # Round-50 finding 2: validate db_name as a bare identifier BEFORE
     # any psql invocation. Without this, libpq treats values like
@@ -570,89 +631,15 @@ def run_migrations(config: Config) -> bool:
     migration_groups = selected_migration_groups(config)
     selected_components = selected_migration_components(config)
 
-    migration_files = [
-        repo_path / "mnemos" / "db_migrations" / "migrations.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v1_multiuser.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v2_versioning.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v2_sessions.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_model_registry.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_dag.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_graeae_unified.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_webhooks.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_oauth.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_federation.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_ownership.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_1_compression.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_1_versioning_fix.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_1_2_kg_tenancy.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_1_2_audit_log_columns.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_2_user_namespace.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_2_entities_namespace.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_2_2_version_snapshot_new_values.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_3_morpheus.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_3_morpheus_namespace.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_3_recall_tracking.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_charon_trigger_guard.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_4_federation_compat.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_trigger_same_memory_parent.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_rls_group_select_unix_bits.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_webhook_retry_terminal_state.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_webhook_attempt_lease.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_webhook_writer_revision.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_webhook_status_updated_at.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_webhook_superseded_marker.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_webhook_attempt_unique.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_webhook_succeeded_unique.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_webhook_succeeded_terminal_trigger.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_entities_namespace_unique.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_state_journal_namespace.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_session_compression_ratio_drop.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_session_compression_legacy_drop.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v3_5_sessions_consultations_namespace.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v4_2_users_username.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v4_2_compression_candidates_nullable_tokens.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v4_2_state_value_text.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v4_2_document_import_chunk_idempotency.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v4_2_deletion_requests.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v4_2_deletion_requests_blank_namespace_cleanup.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v4_2_deletion_requests_soft_delete_columns.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v4_2_deletion_requests_sweep_verifying.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v4_2_compression_dag.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v4_2_morpheus_consolidate.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v4_2_morpheus_extract.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v4_2_persephone.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v4_2_pantheon_routing_audit.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v5_0_consolidated_at.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v5_0_morpheus_extract_run_memories.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v5_0_2_artemis_dedup.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v5_0_3_timestamp_tz_upgrade.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v5_1_0_deletion_log.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v5_2_0_nats_outbox_idempotency.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v5_2_2_fts_gin_index.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v5_3_3_deletion_log_export_index.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v5_3_4_mcp_audit_log.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v5_3_5_model_registry_capabilities_gin.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v5_4_0_mcp_oauth.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations_v5_4_1_morpheus_extract_failures.sql",
-        # hive_agents must be CREATEd before 0036 ALTERs it (hive/full deploys).
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0021_hive_agents.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0032_usage_ledger.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0033_subscription_plans.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0034_usage_ledger_session_tracking.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0035_subscription_plans_date_aware.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0036_hive_agents_subscription_pools.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0037_deepseek_direct_provider_seed.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0038_oauth_sessions_consultations.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0039_knemon_dispatch_rule_refresh.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0039_subscription_plan_current_limits.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0043_memory_acl.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0048_memory_versions_visibility.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0054_memory_tags.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0065_api_keys_key_prefix.sql",
-        repo_path / "mnemos" / "db_migrations" / "migrations" / "0067_memory_index_hygiene.sql",
-    ]
+    from mnemos.db_migrations import postgres_bootstrap_paths
+    from mnemos.persistence.schema import postgres_migration_paths
 
+    numbered_dir = repo_path / "mnemos" / "db_migrations" / "migrations"
+    required = set(postgres_bootstrap_paths())
+    required.update(numbered_dir / name for name in _MIGRATION_GROUP_BY_NAME if name[0].isdigit())
+    migration_files = postgres_migration_paths()
     if selected_components:
+        required = set(scoped_migration_files(list(required), migration_groups))
         unscoped_count = len(migration_files)
         migration_files = scoped_migration_files(migration_files, migration_groups)
         print(f"[db] Selected migration groups: {', '.join(sorted(migration_groups))}")
@@ -660,6 +647,12 @@ def run_migrations(config: Config) -> bool:
             f"[db] Applying {len(migration_files)} of {unscoped_count} "
             "ordered migrations for selected components/profile."
         )
+
+    selected = set(migration_files)
+    for path in sorted(required | selected):
+        if path not in selected or not path.is_file():
+            print(f"[db] ERROR: Missing required migration {path.name}", file=sys.stderr)
+            return False
 
     print("[db] Running migrations...")
 
@@ -671,10 +664,6 @@ def run_migrations(config: Config) -> bool:
     # ON_ERROR_STOP=1 inside psql, the first error returns False
     # immediately — no partial-apply window.
     for mig_path in migration_files:
-        if not mig_path.exists():
-            print(f"[db] Skipping {mig_path.name} (not found)")
-            continue
-
         print(f"[db] Applying {mig_path.name}...", end=" ")
         rc, out, err = _psql_superuser_file(str(mig_path), config.db_name)
         if rc != 0:

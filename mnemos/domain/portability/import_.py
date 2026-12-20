@@ -13,6 +13,11 @@ from mnemos.core.persisted_text_classification import (
 )
 from mnemos.core.security import is_root
 from mnemos.domain.deletion_fence import assert_no_active_deletion_for_scopes
+from mnemos.domain.memory_origin import (
+    OriginValidationError,
+    origin_metadata_update,
+    validate_origin,
+)
 from mnemos.persistence.base import (
     AuditPersistence,
     Transaction,
@@ -20,7 +25,7 @@ from mnemos.persistence.base import (
 )
 
 from .allowlist import _build_referenced_memory_allowlist
-from .ids import _derive_caller_scoped_id
+from .ids import _derive_caller_scoped_id, _row_owner_ns
 from .phases import (
     _import_compression_manifest,
     _import_kg_triples,
@@ -212,37 +217,24 @@ async def import_memories(
 ) -> ImportStats:
     _validate_import_request(envelope, preserve_owner, user)
     stats = _new_stats()
+    if envelope.kg_triples:
+        await assert_no_active_deletion_for_scopes(
+            backend,
+            (
+                _row_owner_ns(
+                    entry,
+                    caller_user_id=user.user_id,
+                    caller_namespace=user.namespace,
+                    preserve_owner=preserve_owner,
+                )
+                for entry in envelope.kg_triples
+            ),
+            skip={(user.user_id, user.namespace)} if is_root(user) and preserve_owner else (),
+            tx=tx,
+        )
 
-    # CF-09 GDPR fence (MN-05): an import is a write path like any other, but
-    # it inserted straight through a scope whose deletion request is inside
-    # its 30-day grace window. The rows it lands carry ``deleted_at IS NULL``,
-    # so the next sweep cannot see them and the hard-delete phase (which only
-    # removes rows already carrying ``deleted_at IS NOT NULL``) skips them --
-    # they survive while the request and the audit log record the scope as
-    # ``hard_deleted``. Probe every DISTINCT target scope up front:
-    #
-    #   * non-root (or no preserve_owner): one scope, the caller's own;
-    #   * root + preserve_owner: each record's own (owner_id, namespace), since
-    #     a restore writes rows into OTHER tenants' scopes.
-    #
-    # Up front, not per record, for two reasons: a 10k-record envelope must
-    # not become 10k probes, and a partial import that silently skipped the
-    # fenced scopes would report success while writing only half the envelope.
-    # The refusal is the same 409 the single create returns. Root's documented
-    # tombstone-injection bypass stays, but only for the ROOT CALLER'S OWN
-    # scope -- a root restore into another tenant's mid-deletion scope is a
-    # repopulation the fence must still stop.
-    # NOTE: this function runs INSIDE the caller's open transaction (the route
-    # opens ``backend.transactional()`` and passes ``tx``), so the fence cannot
-    # be probed from here -- ``active_deletion_for_scope`` opens a transaction
-    # of its own and the second handle deadlocks on SQLite. The probe lives in
-    # ``preflight_import_scope_fence`` and the route calls it BEFORE opening
-    # the transaction, so a refusal never leaves an open one behind.
-
-    # The caller owns the outer transaction (the route opens
-    # backend.transactional()), so the whole import still commits or rolls
-    # back atomically -- the difference is that the scope is now explicit at
-    # the call site instead of being opened here on a driver connection.
+    # The caller owns the transaction and rolls back the whole import if a
+    # sidecar scope is fenced. Memory records also have their route preflight.
     if envelope.memory_versions:
         await backend.memories.set_suppress_version_snapshot(tx)
 
@@ -250,11 +242,29 @@ async def import_memories(
     rejected_persisted_ids: set = set()
     id_remap: dict[str, str] = {}
     non_root_id_rewrite = not (preserve_owner and is_root(user))
+    seen_record_ids: set = set()
 
     for record in envelope.records:
         if record.kind != "memory":
             stats.unsupported_kinds[record.kind] = stats.unsupported_kinds.get(record.kind, 0) + 1
             continue
+
+        # A second record carrying an id this envelope already used cannot
+        # become a second row. Refuse the duplicate loudly on every engine,
+        # before any insert is attempted. The refusal must NOT touch the
+        # first record's allowlist entry or its dependents: on the
+        # root/preserve_owner path the allowlist is keyed by the persisted
+        # id, which equals this record id, so adding the id to
+        # rejected_persisted_ids would pop the FIRST (successfully
+        # imported) record's allowlist entry and its kg_triples /
+        # memory_versions sidecars would then be refused as cross-tenant
+        # attachments. The duplicate is counted in stats and skipped, and
+        # nothing else about the first record is disturbed.
+        if record.id in seen_record_ids:
+            stats.failed += 1
+            stats.errors.append(f"{record.id}: duplicate record id within the envelope; skipped")
+            continue
+        seen_record_ids.add(record.id)
 
         if record.payload_version != MEMORY_PAYLOAD_VERSION:
             stats.skipped += 1
@@ -308,6 +318,31 @@ async def import_memories(
             rejected_persisted_ids.add(record.id)
             continue
         metadata = dict(metadata)
+        # Validate and merge origin from payload.origin, which wins over metadata.origin.
+        payload_origin = p.get("origin")
+        if payload_origin is not None:
+            try:
+                validated_origin = validate_origin(payload_origin)
+            except OriginValidationError as exc:
+                stats.failed += 1
+                stats.errors.append(f"{record.id}: origin validation failed: {exc}")
+                rejected_persisted_ids.add(record.id)
+                continue
+            # payload.origin wins; store canonical form.
+            metadata = origin_metadata_update(metadata, validated_origin)
+        else:
+            # No payload.origin: keep existing metadata.origin if present, but validate it.
+            # If metadata carries an origin, ensure it is valid; otherwise leave unchanged.
+            if "origin" in metadata:
+                try:
+                    validated_origin = validate_origin(metadata.get("origin"))
+                except OriginValidationError as exc:
+                    stats.failed += 1
+                    stats.errors.append(f"{record.id}: metadata.origin validation failed: {exc}")
+                    rejected_persisted_ids.add(record.id)
+                    continue
+                # Store canonical form.
+                metadata = origin_metadata_update(metadata, validated_origin)
         # MPF v0.2 record-level fields (provenance, valid_time_*,
         # transaction_time) are sibling-of-payload per the v0.2 spec
         # but the memories schema has no first-class columns for

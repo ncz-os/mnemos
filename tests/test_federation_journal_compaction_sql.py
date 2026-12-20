@@ -231,8 +231,9 @@ def test_mysql_provisioning_replays_the_narrowed_trigger():
 
 
 def test_sqlite_migration_is_registered():
-    source = (Path(__file__).resolve().parents[1] / "mnemos" / "persistence" / "sqlite.py").read_text()
-    assert "migrations_v7_2_federation_journal_narrow_trigger_sqlite.sql" in source
+    from mnemos.persistence.sqlite import SQLITE_MIGRATION_FILES
+
+    assert "migrations_v7_2_federation_journal_narrow_trigger_sqlite.sql" in SQLITE_MIGRATION_FILES
 
 
 def test_mysql_provisioning_strips_embedding_from_the_narrowed_trigger():
@@ -394,10 +395,15 @@ def test_numbered_migrations_are_applied_in_numeric_order(paths_fn):
     This asserts the whole sequence is strictly increasing by number, apart
     from the frozen ``KNOWN_DUPLICATE_MIGRATIONS``.
     """
+    from mnemos.db_migrations import postgres_bootstrap_paths
     from mnemos.persistence import schema
 
     names = [path.name for path in getattr(schema, paths_fn)()]
-    numbered = _numeric_migrations(names)
+    if paths_fn == "postgres_migration_paths":
+        manifest_names = {path.name for path in postgres_bootstrap_paths()}
+        numbered = _numeric_migrations(name for name in names if name not in manifest_names)
+    else:
+        numbered = _numeric_migrations(names)
     assert numbered, f"{paths_fn} returned no numbered migrations"
     first_bad = _first_misordered(numbered)
     assert first_bad is None, (

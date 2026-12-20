@@ -41,7 +41,33 @@ args = ["serve", "mcp-stdio"]
 [mcp_servers.mnemos.env]
 MNEMOS_BASE = "http://<mnemos-host>:5002"
 MNEMOS_API_KEY = "$MNEMOS_TOKEN"
+MNEMOS_AGENT_IDENTITY_ENABLED = "true"
 ```
+
+### Signed agent stdio
+
+The stdio bridge can sign its REST requests with an enrolled agent key. Set
+`MNEMOS_AGENT_IDENTITY_ENABLED=true` in both the stdio bridge process
+environment and the MNEMOS server environment, and enroll
+the public key through the admin API using a bearer-authenticated root
+account. On the machine running Codex, add the identity id and private key
+file to the existing MCP server environment:
+
+```toml
+[mcp_servers.mnemos.env]
+MNEMOS_AGENT_IDENTITY_ENABLED = "true"
+MNEMOS_AGENT_ID = "agent-codex-01"
+MNEMOS_AGENT_KEY_FILE = "/secure/path/agent-ed25519.key"
+MNEMOS_AGENT_AUDIENCE = "your-mnemos-deployment"
+```
+
+Merge these settings into the existing table rather than declaring it a
+second time. The key file must be owned by the Codex user and readable only
+by that owner. Set the same `MNEMOS_AGENT_AUDIENCE` on the server, and limit
+the identity to the minimum scopes it needs. The bridge checks its local
+`MNEMOS_AGENT_IDENTITY_ENABLED` setting before signing; without it, the
+configured agent variables are ignored and the bridge uses its configured
+bearer credential. See the [operator setup](../INSTALL.md#optional-signed-agent-identities).
 
 Some pre-release Codex builds used the older table name
 `[mcp.servers.mnemos]`. If your local `codex --version` is older than

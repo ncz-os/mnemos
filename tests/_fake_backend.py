@@ -173,6 +173,32 @@ class _FakeMemoryRepo:
         )
         return self._resolve("consolidate_duplicate_memories", len(duplicate_ids))
 
+    async def mutate_exact_duplicates(
+        self,
+        tx,
+        *,
+        canonical_id,
+        duplicate_ids,
+        owner_id,
+        namespace,
+        content_hash,
+        consolidate=False,
+    ):
+        self.calls.append(
+            (
+                "mutate_exact_duplicates",
+                {
+                    "canonical_id": canonical_id,
+                    "duplicate_ids": list(duplicate_ids),
+                    "owner_id": owner_id,
+                    "namespace": namespace,
+                    "content_hash": content_hash,
+                    "consolidate": consolidate,
+                },
+            )
+        )
+        return self._resolve("mutate_exact_duplicates", [])
+
     async def delete_memory(
         self,
         tx,
@@ -558,6 +584,15 @@ class FakeBackend:
         self.consultations_audit = _FakeRepo()
         self.federation = _FakeRepo()
         self.state_kv = _FakeRepo()
+        # Real adapter, not a fake: handler tests exercise the actual
+        # AdminLifecycleRepository against the transaction's connection
+        # double, so parameter binding and SQL are the production code
+        # paths rather than a stub that could drift from them.
+        from mnemos.persistence.admin_lifecycle import (
+            AdminLifecycleRepository as _AdminLifecycleRepo,
+        )
+
+        self.admin_lifecycle = _AdminLifecycleRepo()
         self.commits = 0
         self.rollbacks = 0
 
@@ -931,6 +966,87 @@ class _PoolBackedMemoryRepo:
             row["consolidated_into"] = canonical_id
             row["deleted_at"] = datetime(2026, 5, 3, 12, 0, 0)
             changed += 1
+        return changed
+
+    def _exact_group_rows(self, *, canonical_id, duplicate_ids, owner_id, namespace, content_hash):
+        """Rows the locked exact-group validation admits as changed targets.
+
+        Returns ``None`` when the canonical row is not eligible, matching
+        ``mnemos.persistence.exact_groups.mutate_exact_duplicates``.
+        """
+
+        def eligible(row):
+            return (
+                row is not None
+                and row.get("owner_id") == owner_id
+                and row.get("namespace") == namespace
+                and row.get("content_hash") == content_hash
+                and all(row.get(key) is None for key in ("deleted_at", "archived_at", "consolidated_into"))
+            )
+
+        canonical = self._pool.state["memories"].get(canonical_id)
+        if not eligible(canonical):
+            return None
+
+        def normalize(value):
+            return (value or "").replace("\r\n", "\n").replace("\r", "\n")
+
+        changed = []
+        for duplicate_id in sorted(set(duplicate_ids) - {canonical_id}):
+            row = self._pool.state["memories"].get(duplicate_id)
+            if not eligible(row) or normalize(row.get("content")) != normalize(canonical.get("content")):
+                continue
+            changed.append(row)
+        return changed
+
+    async def mutate_exact_duplicates(
+        self,
+        tx,
+        *,
+        canonical_id,
+        duplicate_ids,
+        owner_id,
+        namespace,
+        content_hash,
+        consolidate=False,
+    ):
+        """Validate+soft-delete an exact group, mirroring
+        ``mnemos.persistence.exact_groups`` on the fake pool state.
+
+        The ABC default is a concrete shared implementation, so a
+        duck-typed repository that omits it would silently fall through
+        ``__getattr__`` to an ``AsyncMock`` returning nothing. Implement it
+        against the fake state instead so apply-mode CLI paths record the
+        rows they actually changed.
+        """
+        self.calls.append(
+            (
+                "mutate_exact_duplicates",
+                {
+                    "canonical_id": canonical_id,
+                    "duplicate_ids": list(duplicate_ids),
+                    "owner_id": owner_id,
+                    "namespace": namespace,
+                    "content_hash": content_hash,
+                    "consolidate": consolidate,
+                },
+            )
+        )
+        changed = self._exact_group_rows(
+            canonical_id=canonical_id,
+            duplicate_ids=duplicate_ids,
+            owner_id=owner_id,
+            namespace=namespace,
+            content_hash=content_hash,
+        )
+        if changed is None:
+            return None
+        stamp = datetime(2026, 5, 3, 12, 0, 0)
+        for row in changed:
+            row["deleted_at"] = stamp
+            row["updated"] = stamp
+            if consolidate:
+                row["consolidated_into"] = canonical_id
         return changed
 
     async def gather_stats(self, tx):

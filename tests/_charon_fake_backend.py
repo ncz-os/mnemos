@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 
 class _FakeMemoryRepository:
@@ -573,6 +574,7 @@ class ConnBackedBackend:
     def __init__(self, conn):
         self.conn = conn
         self.memories = _ConnMemories(conn)
+        self.deletion_fence = SimpleNamespace(active_for_scope=AsyncMock(return_value=None))
         self.kg_triples = _ConnKG(conn)
         self.memory_versions = _ConnVersions(conn)
         self.memory_branches = _ConnBranches(conn)

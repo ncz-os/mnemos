@@ -4,9 +4,18 @@ import asyncio
 import json
 import math
 import re
+import unicodedata
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, StrictInt, field_validator
+from pydantic import BaseModel, Field, StrictInt, ValidationError, field_validator
+
+from mnemos.domain.memory_origin import (
+    ORIGIN_REF_MAX_LENGTH,
+    ORIGIN_TITLE_MAX_LENGTH,
+    extract_origin,
+    reject_malformed_reserved_origin,
+    validate_origin,
+)
 
 
 ConsultationMode = Literal["auto", "local", "external", "all", "single", "debate", "majority"]
@@ -55,6 +64,114 @@ def _normalize_memory_tags(value: Optional[List[str]]) -> Optional[List[str]]:
             normalized.append(tag)
             seen.add(tag)
     return normalized
+
+
+class MemoryOrigin(BaseModel):
+    """Where a memory's content came from (V8-O01, optional).
+
+    The provenance companion to the ``source_*`` attribution columns:
+    ``source_*`` records WHO wrote the memory, ``origin`` records WHERE
+    the content came from. Stored under the reserved metadata key
+    ``origin`` (no schema change; engine-neutral on all six backends).
+    Validated by the shared :func:`mnemos.domain.memory_origin.
+    validate_origin` helper — this model mirrors its bounds so the
+    OpenAPI schema advertises them and FastAPI answers a malformed
+    block with a 422 before any handler runs.
+    """
+
+    kind: Literal["url", "document", "tool", "conversation", "manual"] = Field(
+        description="What kind of source produced the content."
+    )
+    ref: str = Field(
+        max_length=ORIGIN_REF_MAX_LENGTH,
+        description=(
+            "Reference that locates the source (URL, document id, tool "
+            "call id, conversation id, ...). Control characters are rejected."
+        ),
+    )
+    title: Optional[str] = Field(
+        default=None,
+        max_length=ORIGIN_TITLE_MAX_LENGTH,
+        description="Optional human-readable title for the source.",
+    )
+    retrieved_at: Optional[str] = Field(
+        default=None,
+        description="Optional ISO 8601 timestamp of when the source was retrieved.",
+    )
+    content_hash: Optional[str] = Field(
+        default=None,
+        description=("Optional sha256 hex digest (64 hex characters, normalized to lowercase) of the source bytes."),
+    )
+
+    @field_validator("ref")
+    @classmethod
+    def _reject_control_chars_in_ref(cls, value: str) -> str:
+        # Reject strings that cannot encode as UTF-8 (e.g., lone surrogates)
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("origin.ref must be valid UTF-8")
+        if any(unicodedata.category(ch) == "Cc" for ch in value):
+            raise ValueError("origin.ref must not contain control characters")
+        return value
+
+    @field_validator("title")
+    @classmethod
+    def _reject_control_chars_in_title(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None:
+            # Reject strings that cannot encode as UTF-8 (e.g., lone surrogates)
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("origin.title must be valid UTF-8")
+            if any(unicodedata.category(ch) == "Cc" for ch in value):
+                raise ValueError("origin.title must not contain control characters")
+        return value
+
+    @field_validator("retrieved_at")
+    @classmethod
+    def _validate_retrieved_at_iso(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        try:
+            # Run the shared write validator so the request model and every
+            # storage surface enforce the same full date-time + timezone rule.
+            # Keeping REST validation tied to this helper prevents a looser
+            # request-layer parser from accepting date-only or naive values,
+            # and returns the canonical UTC form at the model boundary.
+            from mnemos.domain.memory_origin import (
+                OriginValidationError,
+                validate_origin,
+            )
+
+            block = validate_origin({"kind": "manual", "ref": "x", "retrieved_at": value})
+            return block["retrieved_at"]
+        except (OriginValidationError, ValueError) as exc:
+            raise ValueError("origin.retrieved_at must be a full ISO 8601 date-time with timezone") from exc
+
+    @field_validator("content_hash")
+    @classmethod
+    def _validate_content_hash_shape(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        # Uppercase input is normalized to the canonical lowercase form.
+        candidate = value.lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", candidate):
+            raise ValueError("origin.content_hash must be a sha256 hex digest (64 hex characters)")
+        return candidate
+
+    def to_stored_block(self) -> dict[str, Any]:
+        """The canonical stored block, re-validated through the shared helper.
+
+        Mirrors the field set of :func:`mnemos.domain.memory_origin.validate_origin`
+        so the block that reaches storage is always validator-shaped. The
+        shared validator only returns ``None`` for absent input, so a
+        constructed model (which requires ``kind`` and ``ref``) always
+        validates; a ``None`` here would mean the model itself was built
+        outside its own constraints, and the ``or {}`` keeps the stored
+        block a dict rather than propagating that as a null.
+        """
+        return validate_origin(self.model_dump(exclude_none=True)) or {}
 
 
 class ConsultationRequest(BaseModel):
@@ -154,6 +271,11 @@ class MemoryItem(BaseModel):
     source_provider: Optional[str] = None
     source_session: Optional[str] = None
     source_agent: Optional[str] = None
+    # V8-O01: where the content came from — the reserved metadata key
+    # ``origin`` surfaced as its own field on get/list/search results.
+    # None when the row carries no origin. See
+    # ``mnemos.domain.memory_origin``.
+    origin: Optional[MemoryOrigin] = None
     archived_at: Optional[str] = None
     archived: bool = False
     # v6.1 F-1 copy_embeddings payload — base64-encoded float32 bytes +
@@ -858,6 +980,11 @@ def row_to_memory(
         source_provider=row.get("source_provider"),
         source_session=row.get("source_session"),
         source_agent=row.get("source_agent"),
+        # V8-O01: surface the reserved metadata key ``origin`` as its own
+        # field. A legacy or foreign block that is not the validated shape
+        # stays in ``metadata`` verbatim and never becomes a malformed
+        # object here (extract_origin returns None for it).
+        origin=_origin_from_stored_metadata(raw_meta),
         archived_at=_isoformat_value(row.get("archived_at")),
         archived=row.get("archived_at") is not None,
         score=normalize_similarity(row),
@@ -869,6 +996,26 @@ def row_to_memory(
         # None (unknown) rather than guessing "pending" for embedded rows.
         embedding_status=_row_embedding_status(row),
     )
+
+
+def _origin_from_stored_metadata(metadata: Any) -> Optional["MemoryOrigin"]:
+    """Build the ``origin`` field from a row's stored metadata block.
+
+    Engine-neutral: reads the reserved ``origin`` metadata key through the
+    shared validator. Returns ``None`` when the row carries no origin or
+    the stored block is not the validated shape — a malformed block is
+    left inside ``metadata`` rather than surfaced as a broken object.
+    A defensive ``ValidationError`` guard keeps a block that somehow
+    passes the shared validator but fails the model's own checks from
+    ever crashing a read response.
+    """
+    block = extract_origin(metadata)
+    if block is None:
+        return None
+    try:
+        return MemoryOrigin(**block)
+    except ValidationError:
+        return None
 
 
 def _row_embedding_status(row) -> Optional[str]:
@@ -894,6 +1041,27 @@ class MemoryListResponse(BaseModel):
     # by lexical (FTS/ILIKE) search instead. Callers that need vector results
     # should retry on the primary named by /health's primary_hint.
     embedding_degraded: Optional[bool] = None
+    # Q03 (2026-12-11): True when a semantic search request was served by
+    # the lexical (FTS) fallback AFTER the semantic result set was emptied
+    # by the relevance floor (min_score) and/or the out-of-distribution
+    # gate. The hits are lexical matches, not vector matches, and carry no
+    # vector ``score``. None on every other path (additive field; callers
+    # that do not read it see no change). Additive and documented here and
+    # in docs/SPECIFICATION.md §5.1.
+    semantic_fallback_served: Optional[bool] = None
+    # V8-O03: signed recall receipt, present only when the search request
+    # set ``receipt=true``. Names the returned ids, in order, with a
+    # SHA-256 of each returned ``content``; signed with the audit root key
+    # and verifiable against ``GET /v1/audit/pubkey``. The payload is
+    # carried as a plain object so a client can re-canonicalize exactly
+    # what was signed. See docs/RECALL_RECEIPTS.md.
+    receipt: Optional[Dict[str, Any]] = None
+    # V8-O03: the normalized request the receipt binds (namespace scope,
+    # category filter, tag filter, clamped limit, effective retrieval
+    # mode). Present only alongside ``receipt``; lets a client forward
+    # these exact values to the verify endpoint or the CLI without
+    # reconstructing them.
+    request: Optional[Dict[str, Any]] = None
 
 
 class MemoryListRequest(BaseModel):
@@ -945,6 +1113,11 @@ class MemorySearchRequest(BaseModel):
     # content for legitimate operational/runbook recall by a trusted caller.
     operational: Optional[bool] = False
     include_archived: Optional[bool] = False
+    # V8-O03: ask for a signed recall receipt over this search's result
+    # set. Default off. Needs the audit chain and its root key; when the
+    # receipt cannot be signed the request is refused with 503 rather than
+    # answered without the receipt it asked for.
+    receipt: Optional[bool] = False
     # Supersession current-state mode. Default OFF for back-compat: historical
     # superseded/consolidated rows remain visible unless callers opt in.
     exclude_superseded: Optional[bool] = False
@@ -1006,6 +1179,11 @@ class MemoryCreateRequest(BaseModel):
     subcategory: Optional[str] = None
     tags: Optional[List[str]] = Field(None, max_length=MAX_TAGS_PER_REQUEST)
     metadata: Optional[Dict[str, Any]] = None
+    # V8-O01: where the content came from. Optional and bounded; stored
+    # under the reserved metadata key ``origin`` (no schema change). The
+    # generic ``metadata`` field may not carry ``origin`` directly — a
+    # block there with a different shape is rejected at parse time.
+    origin: Optional[MemoryOrigin] = None
     verbatim_content: Optional[str] = None
     permission_mode: Optional[StrictInt] = None
     # v1 provenance + ownership (optional admin overrides; default to caller context)
@@ -1022,6 +1200,12 @@ class MemoryCreateRequest(BaseModel):
     def _validate_tags(cls, value):
         return _normalize_memory_tags(value)
 
+    @field_validator("metadata")
+    @classmethod
+    def _reject_reserved_origin_in_metadata(cls, value):
+        reject_malformed_reserved_origin(value)
+        return value
+
 
 class MemoryUpdateRequest(BaseModel):
     content: Optional[str] = None
@@ -1031,6 +1215,10 @@ class MemoryUpdateRequest(BaseModel):
     # leaves tags unchanged, matching the existing optional PATCH convention.
     tags: Optional[List[str]] = Field(None, max_length=MAX_TAGS_PER_REQUEST)
     metadata: Optional[Dict[str, Any]] = None
+    # V8-O01: where the content came from (same contract as create).
+    # Omitted/None leaves the stored origin untouched; a malformed block
+    # is rejected here rather than persisted or silently dropped.
+    origin: Optional[MemoryOrigin] = None
     # #178: removed `quality_rating` — was declared but never
     # consumed by the update_memory route handler, so clients
     # passing it expected updates that silently never happened.
@@ -1044,6 +1232,12 @@ class MemoryUpdateRequest(BaseModel):
     @classmethod
     def _validate_tags(cls, value):
         return _normalize_memory_tags(value)
+
+    @field_validator("metadata")
+    @classmethod
+    def _reject_reserved_origin_in_metadata(cls, value):
+        reject_malformed_reserved_origin(value)
+        return value
 
 
 class BulkCreateRequest(BaseModel):
@@ -1423,6 +1617,11 @@ class WebhookCreateResponse(BaseModel):
 class WebhookListResponse(BaseModel):
     count: int
     webhooks: List[WebhookItem]
+    # Opaque keyset cursor for the next page of the subscription
+    # listing.  ``None`` when the listing is exhausted (or when the
+    # page was smaller than the requested bound).  Clients pass the
+    # value back verbatim as the ``cursor`` query parameter.
+    next_cursor: Optional[str] = None
 
 
 class WebhookDelivery(BaseModel):
@@ -1586,6 +1785,18 @@ class FederationPeerCreateRequest(BaseModel):
             "version skew across a federation."
         ),
     )
+    # Sleeping-peer runtime (docs/federation-sleeping-peers.md): the
+    # operator's per-peer flag (migration 0081). It changes dashboard
+    # wording and log level only — never transport or timing. Defaults to
+    # false, which is the previous behaviour for every caller that does
+    # not set it.
+    power_managed: bool = Field(
+        False,
+        description=(
+            "True when this peer is suspended by a power keeper when idle. "
+            "MNEMOS never wakes it and does not treat 'asleep' as a fault."
+        ),
+    )
 
 
 class FederationPeerUpdateRequest(BaseModel):
@@ -1597,6 +1808,15 @@ class FederationPeerUpdateRequest(BaseModel):
     sync_interval_secs: Optional[int] = Field(None, ge=30)
     # #168: same Literal[...] tightening on the update path.
     compat_mode: Optional[Literal["strict", "permissive"]] = None
+    # Sleeping-peer runtime: mark/unmark the peer power-managed. An absent
+    # field stays untouched; only an explicit value changes the flag.
+    power_managed: Optional[bool] = Field(
+        None,
+        description=(
+            "Set or clear the power-managed flag (peer may be suspended when "
+            "idle). Wording/level only; never transport or timing."
+        ),
+    )
 
 
 class FederationPeer(BaseModel):
@@ -1654,6 +1874,30 @@ class FederationPeer(BaseModel):
             "Human-readable reason the last sync did or did not copy vectors, e.g. "
             "'copy_embeddings disabled: embed_model/embed_dim mismatch (...)'."
         ),
+    )
+    # Sleeping-peer runtime (docs/federation-sleeping-peers.md). Some fleet
+    # hosts are suspended by a power keeper when idle; MNEMOS never wakes them
+    # and does not treat "asleep" as a fault. ``power_managed`` is the
+    # operator's per-peer flag (migration 0081); it changes wording and log
+    # level only, never transport or timing.
+    power_managed: bool = Field(
+        False,
+        description="True when the operator marked this peer power-managed (may be suspended when idle).",
+    )
+    status: str = Field(
+        "healthy",
+        description=(
+            "One-word peer status: 'sleeping' for a power-managed peer that is out of "
+            "reach, 'degraded' when a fault is recorded, otherwise 'healthy'."
+        ),
+    )
+    last_unreachable_at: Optional[str] = Field(
+        None,
+        description="When this peer last failed to answer at all. Not a fault sample.",
+    )
+    last_unreachable_reason: Optional[str] = Field(
+        None,
+        description="Why this peer last failed to answer at all. Not a fault sample.",
     )
     created: str
     updated: str
@@ -1724,6 +1968,11 @@ class FederationStatusResponse(BaseModel):
     count: int
     enabled_count: int
     error_count: int
+    # Sleeping peers (docs/federation-sleeping-peers.md): how many peers are
+    # power-managed and out of reach. Kept separate from ``error_count`` on
+    # purpose — an unreachable peer is not a fault, so a host that sleeps
+    # every night must not inflate the number an alert rule fires on.
+    sleeping_count: int = 0
     peers: List[FederationPeer]
 
 

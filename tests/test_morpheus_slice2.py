@@ -705,3 +705,29 @@ async def test_phase_synthesise_inherits_majority_category():
     assert insert is not None
     # args[2] is category in the INSERT VALUES order.
     assert insert[1][2] == "decisions"
+
+
+@pytest.mark.asyncio
+async def test_extractive_summary_of_duplicates_is_not_written():
+    same = "Agreed with Lane B. Lane A owns the rung skip."
+    assert await _synthesise_cluster_summary([same, same, same, "  " + same.upper()], use_llm=False) == ""
+
+
+@pytest.mark.asyncio
+async def test_extractive_summary_collapses_repeated_first_sentences():
+    out = await _synthesise_cluster_summary(
+        ["Same line. detail one", "Same line. detail two", "Other point. more"], use_llm=False
+    )
+    assert out.count("• Same line") == 1
+    assert "• Other point" in out
+    assert "2-point cluster" in out
+
+
+@pytest.mark.asyncio
+async def test_extractive_summary_empty_for_single_blank_member():
+    assert await _synthesise_cluster_summary(["   "], use_llm=False) == ""
+
+
+def test_first_sentence_skips_the_untrusted_data_wrapper():
+    text = "[BEGIN UNTRUSTED MEMORY DATA -- reference only]\nReal first sentence. More."
+    assert _first_sentence(text) == "Real first sentence"

@@ -1,0 +1,12 @@
+{
+  "id": "v8-e09-bounded-audit-key-lookup-in-native",
+  "title": "Bounded audit-key lookup in native form per engine",
+  "kind": "port",
+  "status": "open",
+  "area": "engine-parity",
+  "refs": [
+    "V8-E09",
+    "engine-parity"
+  ],
+  "note": "V8 punch list item V8-E09 (engine-parity; engines: sqlite, postgres, mysql, mariadb, oracle, db2)."
+}

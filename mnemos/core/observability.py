@@ -36,7 +36,7 @@ import re
 import time
 import uuid
 from contextvars import ContextVar
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from fastapi import APIRouter
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -233,6 +233,154 @@ if _PROMETHEUS_AVAILABLE:
 else:  # pragma: no cover
     HTTP_REQUESTS_TOTAL = None
     HTTP_REQUEST_DURATION_SECONDS = None
+
+
+# ─── Federation per-peer telemetry ─────────────────────────────────────────
+#
+# The per-peer federation gauges have ONE owner: this module. Two callers
+# publish into it — the sync engine right after a sync pass persists a
+# peer's new state (mnemos.domain.federation), and the API's /status route
+# (mnemos.api.routes.federation). When the API route owned the gauges, a
+# scrape only reflected the newest sync after somebody happened to GET
+# /status; from here a scrape reflects it as soon as the sync persisted it.
+#
+# Labels are the peer NAME (the operator-facing identity, and what appears
+# in alerts and dashboards). A series for a peer that is no longer
+# configured is dropped by the publish path, so the label cardinality stays
+# bounded by the number of configured peers instead of growing with every
+# peer name the process ever saw.
+try:
+    from prometheus_client import Gauge as _Gauge
+
+    FEDERATION_PEER_GAUGES = {
+        "lag_seconds": _Gauge(
+            "mnemos_federation_peer_lag_seconds",
+            "Age of the newest remote event this replica has applied, in seconds.",
+            ["peer"],
+        ),
+        "consecutive_failures": _Gauge(
+            "mnemos_federation_peer_consecutive_failures_total",
+            "Consecutive failed sync passes for this peer (0 after a success).",
+            ["peer"],
+        ),
+        "rows_last_sync": _Gauge(
+            "mnemos_federation_peer_rows_last_sync",
+            "Rows moved by this peer's last successful sync pass.",
+            ["peer"],
+        ),
+        "embedding_status": _Gauge(
+            "mnemos_federation_peer_embedding_copy_enabled",
+            "1 when vectors may be copied from this peer, 0 when disabled.",
+            ["peer"],
+        ),
+    }
+    FEDERATION_PEER_METRICS_AVAILABLE = True
+except Exception:  # pragma: no cover - prometheus_client is soft-optional
+    FEDERATION_PEER_GAUGES = {}
+    FEDERATION_PEER_METRICS_AVAILABLE = False
+
+
+# Peers this process has published a series for. Used to drop the series of
+# a peer that is no longer configured.
+# Gauges are process-local; multi-process metric sharing is not supported.
+_FEDERATION_PUBLISHED_PEERS: set[str] = set()
+
+
+def _peer_field(peer: Any, key: str, default: Any = None) -> Any:
+    """Read one peer attribute from a row, a record or a model.
+
+    Peers reach this module in three shapes: a mapping (SQLite/Oracle rows),
+    a driver record (asyncpg) and a pydantic model (the API's projection),
+    so the lookup is deliberately shape-agnostic.
+    """
+    getter = getattr(peer, "get", None)
+    if callable(getter):
+        try:
+            value = getter(key, default)
+        except TypeError:  # pragma: no cover - exotic mapping signature
+            try:
+                value = getter(key)
+            except Exception:
+                value = default
+        except Exception:
+            value = default
+    else:
+        value = getattr(peer, key, default)
+    return default if value is None else value
+
+
+def federation_peer_metric_values(peer: Any) -> dict:
+    """Project one peer onto the per-peer metric fields.
+
+    The same projection feeds the gauges and any caller that wants the
+    numbers without a model; keeping it in one place stops the gauge and
+    the JSON from drifting apart.
+
+    True only for a *healthy* embedding status: no sample at all ("never
+    checked", "cannot verify") is copied nowhere, and an explicit
+    "disabled" reason is a refusal. Anything else means the fingerprints
+    matched.
+    """
+    embedding_status = _peer_field(peer, "embedding_status")
+    return {
+        "last_cursor_ts": _peer_field(peer, "last_cursor_ts"),
+        "lag_seconds": _peer_field(peer, "lag_seconds"),
+        "last_error": _peer_field(peer, "last_error"),
+        "consecutive_failures": int(_peer_field(peer, "consecutive_failures", 0) or 0),
+        "rows_last_sync": _peer_field(peer, "rows_last_sync"),
+        "embedding_status": embedding_status,
+        "embedding_copy_enabled": bool(
+            embedding_status and not str(embedding_status).startswith("copy_embeddings disabled")
+        ),
+    }
+
+
+def publish_federation_peer_metrics(values_by_peer, *, prune_missing: bool = False) -> None:
+    """Publish the per-peer gauges from ``federation_peer_metric_values`` output.
+
+    ``values_by_peer`` is an iterable of ``(peer_name, values)`` pairs. With
+    ``prune_missing`` the series of every peer that is not in the input is
+    dropped — that is how a deleted peer stops being reported.
+    """
+    names = set()
+    for peer_name, values in values_by_peer:
+        names.add(peer_name)
+        for key, gauge in FEDERATION_PEER_GAUGES.items():
+            value = values.get(key)
+            if key == "embedding_status":
+                if values.get("embedding_status") is None:
+                    # Remove stale series when value goes to null
+                    try:
+                        gauge.remove(peer_name)
+                    except Exception:
+                        pass
+                    continue
+                value = 1.0 if values.get("embedding_copy_enabled") else 0.0
+            elif value is None:
+                # Value went to null: remove the labelled series instead of
+                # leaving a stale sample in place.
+                try:
+                    gauge.remove(peer_name)
+                except Exception:
+                    pass
+                continue
+            elif isinstance(value, bool):
+                value = 1.0 if value else 0.0
+            gauge.labels(peer=peer_name).set(float(value))
+        _FEDERATION_PUBLISHED_PEERS.add(peer_name)
+    if prune_missing:
+        remove_federation_peer_metrics(_FEDERATION_PUBLISHED_PEERS - names)
+
+
+def remove_federation_peer_metrics(peer_names) -> None:
+    """Drop the labelled series of the named peers."""
+    for peer_name in list(peer_names):
+        for gauge in FEDERATION_PEER_GAUGES.values():
+            try:
+                gauge.remove(peer_name)
+            except Exception:  # pragma: no cover - series may not exist
+                pass
+        _FEDERATION_PUBLISHED_PEERS.discard(peer_name)
 
 
 def _route_template(request: Request) -> str:

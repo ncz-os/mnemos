@@ -9,7 +9,7 @@ from types import ModuleType
 from typing import Any
 
 from mnemos.core.config import hot_rs_enabled
-from mnemos.core.native_accel import load_hot_rs
+from mnemos.core.native_accel import load_hot_rs, log_hot_rs_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +82,12 @@ class HotSearchMixin:
                         distances[index] = 1.0 - float(similarity)
                     return distances
             except Exception:
-                pass
+                log_hot_rs_fallback(
+                    logger,
+                    "MySQL/MariaDB cosine search",
+                    "cosine batch similarity",
+                    hot_rs,
+                )
 
         for index, embedding in zip(valid_indices, embeddings):
             try:

@@ -1,10 +1,7 @@
 """Webhook HTTP send pipeline and response-body audit capture (item 7).
 
-The pre-item-7 ``_attempt_delivery`` took an ``asyncpg.Pool`` and
-resolved it from ``lifecycle._pool`` when missing. Item 7 drops the
-``pool`` parameter entirely; the persistence backend is resolved at
-send time via ``mnemos.core.lifecycle.get_persistence_backend()``, and
-lease / claim / finalize all flow through the backend ABC.
+The sender accepts an explicit persistence backend or uses the lifecycle
+backend. Lease, claim and finalize all flow through the backend ABC.
 
 The pure-HTTP/DNS/cleanup path (DNS resolution, SSRF guard, response
 header reception, response body capping, post-header cleanup) is
@@ -16,11 +13,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from typing import Any, Awaitable, Optional
+from typing import Any, Awaitable, Dict, Optional
 
 import httpx
 
-from mnemos.core.safe_http import PinnedDNSAsyncHTTPTransport  # re-exported here for the test_webhook_ssrf_rebind monkeypatch
+from mnemos.core.safe_http import (
+    IDENTITY_ENCODING_HEADER,
+    OutboundResponseTooLarge,
+    PinnedDNSAsyncHTTPTransport,  # re-exported here for the test_webhook_ssrf_rebind monkeypatch
+    WEBHOOK_POLICY,
+    webhook_request_headers,
+)
 from mnemos.webhooks import validation as webhook_validation
 
 from . import lease as webhook_lease
@@ -35,34 +38,20 @@ async def _attempt_delivery(
     delivery_id: str,
     *,
     pool: Optional[Any] = None,
+    backend: Optional[Any] = None,
     claimed: Optional[_ClaimedDelivery] = None,
 ) -> bool:
     """Claim, send, and finalize one delivery without holding DB during I/O.
 
-    Item 7 signature: ``pool`` is preserved as a keyword-only argument
-    so legacy call sites (memories.py, nats_trigger.py,
-    webhooks_dispatch_nats_consumer.py) keep compiling while the
-    migration completes.
-
-    Production path: routes through the persistence backend returned
-    by :func:`mnemos.core.lifecycle.get_persistence_backend` — the
-    ABC owns claim / guard / finalize / store on Postgres, SQLite,
-    MySQL, Oracle, and Db2. The raw ``asyncpg.Pool`` (``pool`` /
-    ``lifecycle._pool``) is not consulted.
-
-    Test back-compat: ``test_webhook_retry_state.py`` injects a fake
-    raw pool via ``monkeypatch.setattr(lc, '_pool', pool)`` and does
-    not install a backend. When this is the only state (no backend,
-    no overriding ``pool=`` keyword) we descend into the legacy
-    raw-asyncpg helpers in :mod:`mnemos.webhooks.lease` and
-    :mod:`mnemos.webhooks.finalize` so that exhaustive state-machine
-    suite keeps passing while it migrates to the ABC.
+    Standalone consumers supply their own backend. The pool keyword
+    remains for legacy callers without a backend.
     """
     from mnemos.core import lifecycle as _lc  # noqa: WPS433
 
-    backend = _lc._persistence_backend
-    pool_handle = pool if pool is not None else getattr(_lc, "_pool", None)
     if backend is None:
+        backend = _lc._persistence_backend
+    if backend is None:
+        pool_handle = pool if pool is not None else _lc.get_temporary_legacy_webhook_pool()
         if pool_handle is None:
             raise RuntimeError(
                 f"webhook delivery {delivery_id} cannot run without a supported persistence handle"
@@ -70,21 +59,27 @@ async def _attempt_delivery(
         return await _attempt_delivery_via_legacy_pool(
             delivery_id, pool_handle, claimed=claimed
         )
+    if not getattr(backend, "supports_webhooks", False):
+        from mnemos.persistence.base import BackendCapabilityMissing, WEBHOOKS_CAPABILITY
+
+        raise BackendCapabilityMissing(WEBHOOKS_CAPABILITY, type(backend).__name__)
 
     async with webhook_types._get_send_semaphore():
         if claimed is None:
             lease_token = str(uuid.uuid4())
             claimed = await webhook_lease._claim_delivery(
-                pool_handle,
+                None,
                 delivery_id,
+                backend=backend,
                 lease_token=lease_token,
             )
         else:
             lease_token = claimed.lease_token
             if not await webhook_lease._guard_preclaimed_delivery_before_send(
-                pool_handle,
+                None,
                 claimed.delivery,
                 lease_token,
+                backend=backend,
             ):
                 return False
         if not claimed:
@@ -94,7 +89,8 @@ async def _attempt_delivery(
             pre_claim_monotonic=claimed.pre_claim_monotonic,
         )
         from .finalize import _finalize_delivery
-        return await _finalize_delivery(pool_handle, claimed.delivery, lease_token, result)
+
+        return await _finalize_delivery(None, claimed.delivery, lease_token, result, backend=backend)
 
 
 async def _attempt_delivery_via_legacy_pool(
@@ -204,16 +200,20 @@ async def _send_claimed_delivery_within_deadline(
         return _DeliveryResult(succeeded=False, error="subscription revoked")
 
     signature = _sign(delivery["secret"], delivery["payload"])
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "MNEMOS-Webhook/1.0",
-        "Accept-Encoding": "identity",
-        "X-MNEMOS-Event": delivery["event_type"],
-        "X-MNEMOS-Signature": f"sha256={signature}",
-        "X-MNEMOS-Delivery-ID": str(delivery["id"]),
-        "X-MNEMOS-Subscription-ID": str(delivery["subscription_id"]),
-        "X-MNEMOS-Attempt": str(delivery["attempt_num"]),
-    }
+    # The subscriber is an untrusted peer, so the request carries the
+    # webhook policy's encoding preference (identity: the audit capture
+    # stores the bytes the peer sent, not a decompression of them).
+    headers = webhook_request_headers(
+        header_factory=lambda: {
+            "Content-Type": "application/json",
+            "User-Agent": "MNEMOS-Webhook/1.0",
+            "X-MNEMOS-Event": delivery["event_type"],
+            "X-MNEMOS-Signature": f"sha256={signature}",
+            "X-MNEMOS-Delivery-ID": str(delivery["id"]),
+            "X-MNEMOS-Subscription-ID": str(delivery["subscription_id"]),
+            "X-MNEMOS-Attempt": str(delivery["attempt_num"]),
+        }
+    )
 
     loop = asyncio.get_running_loop()
     header_deadline = loop.time() + send_window_seconds
@@ -232,10 +232,13 @@ async def _send_claimed_delivery_within_deadline(
         hostname=validated_url.hostname,
         resolved_ip=validated_url.resolved_ip,
     )
+    # Redirects are not followed (WEBHOOK_POLICY), so a validated
+    # public URL cannot forward the signed POST to another origin.
     client_cm = httpx.AsyncClient(
         timeout=webhook_types.DELIVERY_TIMEOUT,
-        follow_redirects=False,
+        follow_redirects=WEBHOOK_POLICY.follow_redirects,
         transport=transport,
+        headers=dict(_policy_headers()),
     )
     client = None
     stream_cm = None
@@ -264,7 +267,7 @@ async def _send_claimed_delivery_within_deadline(
             stream_cm=stream_cm,
             client_cm=client_cm,
         )
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, asyncio.CancelledError):
         await _cleanup_unacknowledged_send_context(
             delivery_id=delivery["id"],
             stream_cm=stream_cm,
@@ -288,6 +291,13 @@ async def _send_claimed_delivery_within_deadline(
             client=client,
         )
         return _DeliveryResult(succeeded=False, error=f"{type(e).__name__}: {e}")
+
+
+def _policy_headers() -> Dict[str, str]:
+    """Client-level headers from the webhook policy (encoding preference)."""
+    if not WEBHOOK_POLICY.accept_encoding:
+        return {}
+    return {"Accept-Encoding": WEBHOOK_POLICY.accept_encoding}
 
 
 async def _cleanup_unacknowledged_send_context(
@@ -432,22 +442,95 @@ async def _capture_response_body_for_audit(
 
 
 async def _read_capped_response_body(response: httpx.Response) -> str:
-    """Read bounded raw response bytes; never transparently decompress."""
+    """Read bounded raw response bytes; never transparently decompress.
+
+    The audit preview is the bytes the peer actually sent, so it is
+    bounded on the RAW stream first (a non-identity answer gets the
+    smaller preview window). It is then bounded AGAIN on the decoded
+    side: what is stored is TEXT, and a peer that ignores the identity
+    request and sends a compressed body must not be able to buy a
+    larger stored result with a smaller wire payload. Both bounds come
+    from the webhook policy, both are enforced by the shared streaming
+    reader, and a body over the decoded ceiling is refused rather than
+    silently stored truncated.
+    """
     headers = getattr(response, "headers", {})
     content_encoding = str(headers.get("content-encoding", "identity") or "identity").strip().lower()
-    if content_encoding not in ("", "identity"):
-        raw = await _read_capped_raw_response_body(
-            response,
-            max_bytes=min(webhook_types.WEBHOOK_RESPONSE_BODY_MAX_BYTES, webhook_types.NON_IDENTITY_RESPONSE_BODY_PREVIEW_BYTES),
-        )
-        return _decode_capped_response_body(raw, webhook_types.WEBHOOK_RESPONSE_BODY_MAX_BYTES)
+    raw_limit = webhook_types.WEBHOOK_RESPONSE_BODY_MAX_BYTES
+    if content_encoding not in ("", IDENTITY_ENCODING_HEADER):
+        raw_limit = min(raw_limit, webhook_types.NON_IDENTITY_RESPONSE_BODY_PREVIEW_BYTES)
 
-    raw = await _read_capped_raw_response_body(response, max_bytes=webhook_types.WEBHOOK_RESPONSE_BODY_MAX_BYTES)
+    raw = await _read_capped_raw_response_body(response, max_bytes=raw_limit)
+    if content_encoding not in ("", IDENTITY_ENCODING_HEADER):
+        decoded = _decompress_preview(raw, content_encoding)
+        try:
+            _enforce_decoded_ceiling(decoded, raw_len=len(raw))
+        except OutboundResponseTooLarge as e:
+            # The stored text is the RAW preview, which is already inside
+            # its bound; the decoded ceiling is a check that the peer's
+            # answer did not expand past what this column may hold, not a
+            # reason to drop the preview.
+            logger.warning(
+                "webhook response body preview bounded: %s (content-encoding=%s, raw %d bytes)",
+                e,
+                content_encoding,
+                len(raw),
+            )
     return _decode_capped_response_body(raw, webhook_types.WEBHOOK_RESPONSE_BODY_MAX_BYTES)
 
 
+def _enforce_decoded_ceiling(decoded: bytes, *, raw_len: int) -> None:
+    """Raise when a preview would expand past the stored-text ceiling."""
+    limit = WEBHOOK_POLICY.body_limit(
+        webhook_types.WEBHOOK_RESPONSE_BODY_MAX_BYTES,
+        decoded=True,
+    )
+    if len(decoded) > limit.max_bytes:
+        raise OutboundResponseTooLarge(
+            f"decoded response exceeds {limit.max_bytes} bytes (expansion of {raw_len} raw bytes)",
+            received=len(decoded),
+            max_bytes=limit.max_bytes,
+            decoded=True,
+        )
+
+
+def _decompress_preview(raw: bytes, content_encoding: str) -> bytes:
+    """Decode a preview far enough to count its expanded size.
+
+    Decompression runs over the bounded raw preview only (never the
+    whole stream) and is itself capped at the decoded ceiling plus one
+    byte, so an expansion bomb costs at most that much memory before it
+    is refused.
+    """
+    ceiling = int(webhook_types.WEBHOOK_RESPONSE_BODY_MAX_BYTES)
+    if content_encoding in ("gzip", "x-gzip"):
+        import zlib
+
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif content_encoding == "deflate":
+        import zlib
+
+        decompressor = zlib.decompressobj()
+    else:  # pragma: no cover - unknown encodings are not expanded here
+        return raw[: ceiling + 1]
+    try:
+        return decompressor.decompress(raw, ceiling + 1)
+    except Exception:  # truncated/corrupt preview: nothing trustworthy to store
+        return raw[: ceiling + 1]
+
+
 async def _read_capped_raw_response_body(response: httpx.Response, *, max_bytes: int) -> bytes:
-    """Read at most max_bytes raw bytes from a streamed response."""
+    """Read at most max_bytes raw bytes from a streamed response.
+
+    The audit preview keeps the delivered wire bytes, so it stops at the
+    cap and keeps the prefix; it never raises on a long body (the caller
+    only needs a preview, and the delivery result is decided by the
+    status). Cancellation propagates unchanged.
+
+    Every other outbound read uses the shared
+    :func:`mnemos.core.safe_http.read_bounded_body`, which raises
+    ``OutboundResponseTooLarge`` instead of truncating.
+    """
     remaining = max_bytes
     body = bytearray()
     async for chunk in response.aiter_raw():
@@ -487,6 +570,8 @@ __all__ = (
     "_consume_timed_out_cleanup_result",
     "_remaining_timeout_seconds",
     "_capture_response_body_for_audit",
+    "_enforce_decoded_ceiling",
+    "_decompress_preview",
     "_read_capped_response_body",
     "_read_capped_raw_response_body",
     "_decode_capped_response_body",

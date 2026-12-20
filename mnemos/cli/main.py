@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import sys
+import uuid
 from contextlib import contextmanager
 from enum import Enum
 from importlib import import_module
@@ -176,6 +177,9 @@ artemis_app = typer.Typer(help="ARTEMIS corpus maintenance commands.", no_args_i
 morpheus_app = typer.Typer(help="MORPHEUS run maintenance commands.", no_args_is_help=True)
 db_app = typer.Typer(help="Database maintenance commands.", no_args_is_help=True)
 federation_app = typer.Typer(help="Federation parity and reconcile commands.", no_args_is_help=True)
+audit_app = typer.Typer(help="Audit chain and provenance checks.", no_args_is_help=True)
+agent_pack_app = typer.Typer(help="Export, verify, and import PINAKES agent packs.", no_args_is_help=True)
+intake_app = typer.Typer(help="Manage registered source intake.", no_args_is_help=True)
 
 
 DOC_IMPORT_EXTENSIONS = {
@@ -325,6 +329,63 @@ def _echo_json_response(response: httpx.Response) -> None:
         typer.echo(response.text)
         return
     typer.echo(json.dumps(payload, indent=2, sort_keys=True))
+
+
+def _intake_request(method: str, path: str, body: dict[str, Any] | None = None) -> None:
+    base, headers = _api_env(require_key=True)
+    with httpx.Client(timeout=30.0) as client:
+        response = client.request(method, base + "/v1/intake" + path, headers=headers, json=body)
+    _echo_json_response(response)
+
+
+@intake_app.command("list")
+def intake_list() -> None:
+    _intake_request("GET", "/sources")
+
+
+@intake_app.command("status")
+def intake_status() -> None:
+    _intake_request("GET", "/status")
+
+
+@intake_app.command("pull")
+def intake_pull(source_id: str = typer.Argument(...)) -> None:
+    _intake_request("POST", f"/sources/{source_id}/pull", {})
+
+
+@intake_app.command("register")
+def intake_register(
+    connector: str = typer.Option(..., "--connector"),
+    config: str = typer.Option(..., "--config"),
+    source_id: str = typer.Option("", "--source-id"),
+    namespace: str | None = typer.Option(None, "--namespace"),
+) -> None:
+    try:
+        parsed = json.loads(config)
+    except ValueError as exc:
+        raise typer.BadParameter("--config must be valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise typer.BadParameter("--config must be a JSON object")
+    _intake_request(
+        "POST",
+        "/sources",
+        {"source_id": source_id or str(uuid.uuid4()), "connector": connector, "config": parsed, "namespace": namespace},
+    )
+
+
+@intake_app.command("enable")
+def intake_enable(source_id: str = typer.Argument(...)) -> None:
+    _intake_request("POST", f"/sources/{source_id}/enable", {})
+
+
+@intake_app.command("disable")
+def intake_disable(source_id: str = typer.Argument(...)) -> None:
+    _intake_request("POST", f"/sources/{source_id}/disable", {})
+
+
+@intake_app.command("delete")
+def intake_delete(source_id: str = typer.Argument(...)) -> None:
+    _intake_request("DELETE", f"/sources/{source_id}")
 
 
 def _schedule_dedup_side_effects(payload: dict[str, Any]) -> None:
@@ -564,9 +625,9 @@ def _parse_export_format(format_name: str) -> ExportFormat:
         raise typer.Exit(2) from exc
 
 
-def _parse_import_source(source_name: Optional[str], source: Path) -> ImportSource:
+def _parse_import_source(source_name: Optional[str], source: str) -> ImportSource:
     if source_name is None:
-        return _infer_import_source(source)
+        return _infer_import_source(Path(source))
     try:
         return ImportSource(source_name.lower())
     except ValueError as exc:
@@ -621,7 +682,7 @@ def _refuse_unauthenticated_network_bind(host: str, what: str) -> None:
     network_guard.record_validated_bind(host)
 
 
-def _adapter_source_args(import_from: ImportSource, source: Path) -> list[str]:
+def _adapter_source_args(import_from: ImportSource, source: str) -> list[str]:
     source_text = str(source)
 
     if import_from == ImportSource.mem0:
@@ -635,7 +696,7 @@ def _adapter_source_args(import_from: ImportSource, source: Path) -> list[str]:
         return ["--mode", "sqlite", "--db", source_text]
 
     if import_from == ImportSource.graphiti:
-        if source.exists() and source.is_dir():
+        if Path(source).is_dir():
             return ["--backend", "kuzu", "--kuzu-db", source_text]
         return ["--neo4j", source_text]
 
@@ -723,6 +784,61 @@ def worker_deletion_requests(
 def worker_persephone() -> None:
     """Run the PERSEPHONE archival worker."""
     _run_async_module_main("mnemos.workers.persephone_archival_worker")
+
+
+@worker_app.command("audit-sealer")
+def worker_audit_sealer(
+    window_seconds: int | None = typer.Option(
+        None,
+        "--window-seconds",
+        help="Only seal entries signed at least this many seconds ago (default: MNEMOS_AUDIT_SEALER_* setting, else 60).",
+        is_flag=False,
+    ),
+    batch_size: int | None = typer.Option(
+        None,
+        "--batch-size",
+        help="Maximum entries sealed per window (default: MNEMOS_AUDIT_SEALER_* setting, else 1000).",
+        is_flag=False,
+    ),
+    poll_interval: int | None = typer.Option(
+        None,
+        "--poll-interval",
+        help="Seconds between seal attempts (default: MNEMOS_AUDIT_SEALER_* setting, else 60).",
+        is_flag=False,
+    ),
+) -> None:
+    """Run the audit-chain sealer as a standalone service.
+
+    Seals signed audit entries into Merkle windows so
+    ``GET /v1/audit/inclusion_proof`` can prove them. No-op when
+    ``MNEMOS_AUDIT_CHAIN`` is not ``on``; requires
+    ``MNEMOS_AUDIT_ROOT_PRIVKEY``. Run at most one sealer per SQLite
+    database (the service fences that with an advisory lock).
+    """
+    for name, value in (
+        ("--window-seconds", window_seconds),
+        ("--batch-size", batch_size),
+        ("--poll-interval", poll_interval),
+    ):
+        if value is not None and value <= 0:
+            typer.echo(f"ERROR: {name} must be positive.", err=True)
+            raise typer.Exit(2)
+
+    from mnemos.workers import audit_sealer
+
+    try:
+        asyncio.run(
+            audit_sealer.main(
+                window_seconds=window_seconds,
+                batch_size=batch_size,
+                poll_interval=poll_interval,
+            )
+        )
+    except KeyboardInterrupt:
+        typer.echo("Audit sealer stopped.")
+    except RuntimeError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(1) from exc
 
 
 @artemis_app.command("hash-backfill")
@@ -936,7 +1052,7 @@ def export_memories(
 
 @app.command("import")
 def import_memories(
-    source: Path = typer.Argument(..., help="Source file, directory, endpoint, or foreign-system locator."),
+    source: str = typer.Argument(..., help="Source file, directory, endpoint, or foreign-system locator."),
     import_from: Optional[str] = typer.Option(None, "--from", help="Source system.", is_flag=False),
     owner_id: Optional[str] = typer.Option(
         None,
@@ -970,7 +1086,7 @@ def import_memories(
 
     if selected_source == ImportSource.mpf:
         argv = ["json", "--file", str(source)]
-        if source.suffix.lower() == ".jsonl":
+        if Path(source).suffix.lower() == ".jsonl":
             argv.append("--jsonl")
         if preserve_owner:
             argv.append("--preserve-metadata")
@@ -984,7 +1100,7 @@ def import_memories(
         return
 
     if selected_source == ImportSource.docling:
-        argv = ["--source" if source.exists() and source.is_dir() else "--file", str(source)]
+        argv = ["--source" if Path(source).is_dir() else "--file", str(source)]
         if owner_id:
             argv.extend(["--owner-id", owner_id])
         if namespace:
@@ -1004,6 +1120,52 @@ def import_memories(
 def validate_mpf(envelope_path: Path = typer.Argument(..., help="MPF envelope path.")) -> None:
     """Validate an MPF envelope."""
     _run_module_main("mnemos.tools.mpf_validate", ["--file", str(envelope_path)])
+
+
+@app.command("pinakes-compile")
+def pinakes_compile(
+    namespace: str = typer.Option(..., "--namespace", help="PINAKES corpus namespace to write records into."),
+    memory_id: list[str] = typer.Option(..., "--memory-id", help="Source memory id (repeat for several)."),
+) -> None:
+    """Compile raw memories into cited PINAKES records with the configured model (root key, off by default)."""
+    base, headers = _api_env(require_key=True)
+    try:
+        response = httpx.post(
+            f"{base}/v1/pinakes/compile",
+            headers=headers,
+            json={"namespace": namespace, "memory_ids": list(memory_id)},
+            timeout=600,
+        )
+    except httpx.RequestError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    _echo_json_response(response)
+
+
+@agent_pack_app.command("export")
+def agent_pack_export(
+    namespace: str = typer.Option(..., "--namespace", help="PINAKES corpus namespace."),
+    out: Path = typer.Option(..., "--out", help="Output directory."),
+    tier: Optional[int] = typer.Option(None, "--tier", min=0, max=2),
+    state: Optional[str] = typer.Option(None, "--state"),
+    limit: int = typer.Option(1000, "--limit", min=1, max=10000),
+) -> None:
+    argv = ["export", "--namespace", namespace, "--out", str(out), "--limit", str(limit)]
+    if tier is not None:
+        argv.extend(["--tier", str(tier)])
+    if state:
+        argv.extend(["--state", state])
+    _run_module_main("mnemos.tools.agent_pack", argv)
+
+
+@agent_pack_app.command("verify")
+def agent_pack_verify(directory: Path = typer.Argument(..., help="Pack directory.")) -> None:
+    _run_module_main("mnemos.tools.agent_pack", ["verify", str(directory)])
+
+
+@agent_pack_app.command("import")
+def agent_pack_import(source: Path = typer.Option(..., "--in", help="Envelope file or pack directory.")) -> None:
+    _run_module_main("mnemos.tools.agent_pack", ["import", "--in", str(source)])
 
 
 @app.command()
@@ -1098,6 +1260,63 @@ def db_ensure_schema() -> None:
     typer.echo(f"Schema ensured for {backend_name}.")
 
 
+@db_app.command("migration-report")
+def db_migration_report() -> None:
+    """Print a read-only SQLite migration plan and known status."""
+    from mnemos.db_migrations.report import migration_report
+    from mnemos.persistence.sqlite import SQLITE_MIGRATION_FILES
+
+    report = migration_report("sqlite", SQLITE_MIGRATION_FILES)
+    typer.echo(json.dumps(report, indent=2))
+
+
+@db_app.command("repack")
+def db_repack(
+    table: list[str] = typer.Option(
+        [],
+        "--table",
+        help="Table to rewrite (repeatable). Default: memories, memory_versions, kg_triples.",
+    ),
+    allow_exclusive_lock: bool = typer.Option(
+        False,
+        "--allow-exclusive-lock",
+        help="On PostgreSQL before 19, run VACUUM (FULL), which blocks the table while it runs.",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", help="Ask the server for per-table detail."),
+) -> None:
+    """Rewrite bloated tables (PostgreSQL only).
+
+    PostgreSQL 19 runs REPACK (CONCURRENTLY), which keeps the table usable. Earlier servers have no
+    concurrent form, so the command refuses unless --allow-exclusive-lock is given.
+    """
+
+    async def _run() -> list[tuple[str, str]]:
+        backend, close_backend = await _open_cli_persistence_backend()
+        try:
+            repack = getattr(backend, "repack_tables", None)
+            if not callable(repack):
+                raise RuntimeError("mnemos db repack requires the PostgreSQL backend")
+            return await repack(
+                table or None,
+                concurrently=True,
+                allow_exclusive_lock=allow_exclusive_lock,
+                verbose=verbose,
+            )
+        finally:
+            if close_backend:
+                await backend.close()
+
+    try:
+        ran = asyncio.run(_run())
+    except Exception as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+    for name, statement in ran:
+        typer.echo(f"{name}: {statement}")
+    typer.echo(f"Rewrote {len(ran)} table(s).")
+
+
 @db_app.command("compact-federation-journal")
 def db_compact_federation_journal(
     older_than_days: int = typer.Option(
@@ -1106,22 +1325,55 @@ def db_compact_federation_journal(
         help="Only events older than this many days are eligible.",
         is_flag=False,
     ),
+    batch: int = typer.Option(
+        500,
+        "--batch",
+        help="Events removed per transaction. Bounds the locks of one commit.",
+        min=1,
+    ),
+    drain: bool = typer.Option(
+        False,
+        "--all",
+        help=("Repeat bounded transactions until no eligible event remains instead of stopping after one batch."),
+    ),
+    max_batches: Optional[int] = typer.Option(
+        None,
+        "--max-batches",
+        help="With --all, stop after this many transactions (bounded one run).",
+        min=1,
+    ),
 ) -> None:
     """Drop superseded federation journal events (F-4).
 
     Keeps one event per memory -- the one the feed resolves to -- and removes
     the older ones that every consumer cursor has already passed. Gated by
     ``MNEMOS_FEDERATION_JOURNAL_COMPACTION`` (default on).
+
+    One command is ONE bounded transaction by default: at most ``--batch``
+    events are removed, so a large backlog never turns into one long
+    transaction holding locks over the whole outbox. Run it again, or pass
+    ``--all`` to drain the backlog in consecutive bounded transactions (each
+    one committed separately; an interruption keeps every remaining event
+    eligible for the next run).
     """
     if older_than_days <= 0:
         typer.echo("ERROR: --older-than-days must be positive.", err=True)
+        raise typer.Exit(2)
+    if max_batches is not None and not drain:
+        typer.echo("ERROR: --max-batches requires --all.", err=True)
         raise typer.Exit(2)
 
     async def _run() -> int:
         backend, close_backend = await _open_cli_persistence_backend()
         try:
+            if drain:
+                return await backend.federation.compact_journal_all(
+                    older_than_days=older_than_days,
+                    batch=batch,
+                    max_batches=max_batches,
+                )
             async with backend.transactional() as tx:
-                return await backend.federation.compact_journal(tx, older_than_days=older_than_days)
+                return await backend.federation.compact_journal(tx, older_than_days=older_than_days, batch=batch)
         finally:
             if close_backend:
                 await backend.close()
@@ -1338,12 +1590,103 @@ def federation_repair(
     _echo_json_response(response)
 
 
+@audit_app.command("verify-receipt")
+def audit_verify_receipt(
+    path: str = typer.Argument(
+        ...,
+        help="JSON file holding a search response (with its `receipt`) or a bare receipt",
+    ),
+) -> None:
+    """Check a signed recall receipt against the server's audit root key.
+
+    Given a whole search response, the returned memories are checked
+    against the receipt as well. Exits 1 when the receipt is not valid.
+    """
+    base, headers = _api_env(require_key=True)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"ERROR: cannot read {path}: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    body: dict[str, Any]
+    if isinstance(document, dict) and isinstance(document.get("receipt"), dict):
+        body = {"receipt": document["receipt"]}
+        memories = document.get("memories")
+        if isinstance(memories, list):
+            body["results"] = [
+                {"id": item.get("id"), "content": item.get("content")} for item in memories if isinstance(item, dict)
+            ]
+        # When the saved response still carries the request that produced
+        # it, check the receipt's request binding too.
+        search_request = document.get("request")
+        if isinstance(search_request, dict):
+            request_body = {
+                name: search_request.get(name)
+                for name in ("namespace", "category", "tags", "limit", "mode")
+                if name in search_request
+            }
+            # A partial request is fine: the verifier fills missing keys
+            # with the receipt defaults. Only skip when nothing usable.
+            if request_body:
+                body["request"] = request_body
+    elif isinstance(document, dict):
+        body = {"receipt": document}
+    else:
+        typer.echo(f"ERROR: {path} does not hold a JSON object", err=True)
+        raise typer.Exit(2)
+    try:
+        response = httpx.post(f"{base}/v1/audit/receipt/verify", headers=headers, json=body, timeout=60)
+    except httpx.RequestError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    _echo_json_response(response)
+    try:
+        valid = bool(response.json().get("valid"))
+    except (ValueError, AttributeError):
+        valid = False
+    if not valid:
+        raise typer.Exit(1)
+
+
+@audit_app.command("verify-lineage")
+def audit_verify_lineage(
+    memory_id: str = typer.Argument(..., help="Memory id to verify"),
+    entries: bool = typer.Option(True, "--entries/--no-entries", help="Include the per-entry chain listing"),
+) -> None:
+    """Verify one memory's lineage: chain, Merkle proof, signed origin, versions.
+
+    Prints the structured report. Exits 1 when the lineage does not verify.
+    """
+    base, headers = _api_env(require_key=True)
+    try:
+        response = httpx.get(
+            f"{base}/v1/audit/lineage",
+            headers=headers,
+            params={"memory_id_str": memory_id, "entries": "true" if entries else "false"},
+            timeout=120,
+        )
+    except httpx.RequestError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    _echo_json_response(response)
+    try:
+        verified = bool(response.json().get("verified"))
+    except (ValueError, AttributeError):
+        verified = False
+    if not verified:
+        raise typer.Exit(1)
+
+
+app.add_typer(audit_app, name="audit")
 app.add_typer(federation_app, name="federation")
 app.add_typer(serve_app, name="serve")
 app.add_typer(worker_app, name="worker")
 app.add_typer(artemis_app, name="artemis")
 app.add_typer(morpheus_app, name="morpheus")
 app.add_typer(db_app, name="db")
+app.add_typer(agent_pack_app, name="agent-pack")
+app.add_typer(intake_app, name="intake")
 
 
 if __name__ == "__main__":

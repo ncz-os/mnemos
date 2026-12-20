@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from mnemos.api.routes.acl import router as acl_router
 from mnemos.api.routes.admin import router as admin_router
+from mnemos.api.routes.admin_agents import router as admin_agents_router
 from mnemos.api.routes.admin_decay import router as admin_decay_router
 from mnemos.api.routes.audit import router as audit_router
 from mnemos.api.routes.mcp_audit import router as mcp_audit_router
@@ -28,6 +29,7 @@ from mnemos.api.routes.morpheus import router as morpheus_router
 from mnemos.api.routes.narrate import router as narrate_router
 from mnemos.api.routes.oauth import router as oauth_router
 from mnemos.api.routes.openai_compat import router as openai_compat_router
+from mnemos.api.routes.pinakes import router as pinakes_router
 from mnemos.api.routes.portability import router as portability_router
 from mnemos.api.routes.sessions import router as sessions_router
 from mnemos.api.routes.state import router as state_router
@@ -35,6 +37,7 @@ from mnemos.api.routes.tunnels import router as tunnels_router
 from mnemos.api.routes.versions import router as versions_router
 from mnemos.api.routes.webhooks import router as webhooks_router
 from mnemos.api.routes.document_import import router as document_import_router
+from mnemos.api.routes.intake import router as intake_router
 from mnemos.api.lifecycle_hooks import register_lifespan_hooks
 from mnemos.core.config import get_settings, session_secret_required
 from mnemos.core.extras import EXTERNAL_EXTRA_DISTS, is_extra_installed
@@ -111,7 +114,7 @@ class _BodySizeLimitASGI:
         self.max_bytes = max_bytes
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
+        if scope["type"] != "http" or scope["method"] not in ("POST", "PATCH", "PUT", "DELETE"):
             await self.app(scope, receive, send)
             return
 
@@ -124,12 +127,29 @@ class _BodySizeLimitASGI:
             await self._send_413(send)
             return
 
-        # Validate the bounded body before invoking any parser or response writer.
+        # Methods that carry (or may carry) a body are validated up front: the
+        # body is buffered (bounded) and replayed to the app so no parser or
+        # response writer is invoked for an oversized request. Body-less
+        # requests (e.g. GET, HEAD, OPTIONS) never reach this code — they are
+        # passed straight through above — so receive() is never called for
+        # them and streaming bodies are not fully drained before the app runs.
         buffered = bytearray()
         received = 0
         while True:
             message = await receive()
             if message["type"] != "http.request":
+                # A non-request message arrived where a body message was
+                # expected (typically http.disconnect mid-upload). Returning
+                # silently here would exit with no http.response.start at
+                # all, leaving the client with a bare closed connection and
+                # no status to act on. Answer with an explicit 400 instead.
+                logger.debug(
+                    "body-limit: unexpected %s message during body validation (%s %s)",
+                    message["type"],
+                    scope.get("method"),
+                    scope.get("path"),
+                )
+                await self._send_400(send)
                 return
             received += len(message.get("body", b""))
             if received > self.max_bytes:
@@ -151,6 +171,27 @@ class _BodySizeLimitASGI:
             return {"type": "http.request", "body": body, "more_body": False}
 
         await self.app(scope, replay, send)
+
+    async def _send_400(self, send):
+        body = b'{"detail":"Request body interrupted"}'
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 400,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    # content-length counts BYTES, so it is taken from the
+                    # encoded body rather than from a character count.
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send(
+            {
+                "type": "http.response.body",
+                "body": body,
+            }
+        )
 
     async def _send_413(self, send):
         msg = f'{{"detail":"Request body exceeds {self.max_bytes // 1024 // 1024} MB limit"}}'
@@ -477,6 +518,7 @@ app.include_router(webhooks_router)  # v3.0.0: Outbound webhook subscriptions
 app.include_router(oauth_router)  # v3.0.0: OAuth/OIDC browser login
 app.include_router(federation_router)  # v3.0.0: Cross-instance memory federation
 app.include_router(memories_router)
+app.include_router(pinakes_router)  # V8-P04: tiered, token-budgeted compiled-record read
 app.include_router(acl_router)  # multiuser ACL: per-principal memory grants (capability-gated)
 app.include_router(audit_router)  # v6.2 M-2.2.1: audit chain pubkey + proof
 app.include_router(admin_decay_router)  # v6.2 M-2.2.4: category-decay admin
@@ -489,6 +531,7 @@ app.include_router(kg_router)
 app.include_router(portability_router)
 app.include_router(ingest_router)
 app.include_router(admin_router)
+app.include_router(admin_agents_router)
 app.include_router(mcp_audit_router)  # Phase-D MCP audit (#146)
 app.include_router(tunnels_router)  # /admin/tunnels/*: public tunnel bridge (root + MNEMOS_TUNNELS_ENABLED)
 app.include_router(kronos_router)
@@ -499,6 +542,7 @@ app.include_router(entities_router)
 app.include_router(morpheus_router)  # v3.3 MORPHEUS dream-state subsystem
 
 app.include_router(document_import_router)
+app.include_router(intake_router)
 
 if __name__ == "__main__":
     import uvicorn

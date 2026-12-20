@@ -126,7 +126,7 @@ async def consumer_loop(
     historical single-replica shape.
     """
     connect = connect or _connect_peer
-    backoff = ReconnectBackoff(base_seconds=1.0, cap_seconds=retry_seconds)
+    backoff = ReconnectBackoff(base_seconds=min(1.0, retry_seconds), cap_seconds=retry_seconds)
 
     while True:
         nc = None
@@ -146,7 +146,8 @@ async def consumer_loop(
                 ",".join(peer.subjects),
                 queue_group or "(single-replica)",
             )
-            subscriptions = [await _subscribe(js, peer, subject, queue_group=queue_group) for subject in peer.subjects]
+            for subject in peer.subjects:
+                subscriptions.append(await _subscribe(js, peer, subject, queue_group=queue_group))
             # Reset AFTER all subscriptions succeed. A broker that
             # accepts the connection but fails JetStream subscribe
             # (stream drift, consumer-group recovery) would otherwise

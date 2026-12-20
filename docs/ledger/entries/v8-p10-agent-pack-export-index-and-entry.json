@@ -1,0 +1,12 @@
+{
+  "id": "v8-p10-agent-pack-export-index-and-entry",
+  "title": "Agent-pack export (index and entry points for file-aware agents)",
+  "kind": "feature",
+  "status": "open",
+  "area": "pinakes",
+  "refs": [
+    "V8-P10",
+    "pinakes"
+  ],
+  "note": "V8 punch list item V8-P10 (pinakes; engines: sqlite, postgres, mysql, mariadb, oracle, db2). See PINAKES 6.3,."
+}

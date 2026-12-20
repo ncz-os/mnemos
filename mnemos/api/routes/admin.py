@@ -25,11 +25,7 @@ from mnemos.api.persistence_helpers import (
 from mnemos.core.config import get_settings
 from mnemos.core.extras import is_extra_installed, missing_extra_detail
 from mnemos.core.security import is_root
-from mnemos.domain.admin_lifecycle_repo import (
-    AdminLifecycleRepository,
-    DeletionRequestActiveDuplicateError,
-    DeletionRequestOverlapError,
-)
+from mnemos.persistence.admin_lifecycle import AdminLifecycleRepository
 from mnemos.domain.models import (
     ApiKeyCreateRequest,
     ApiKeyResponse,
@@ -61,7 +57,11 @@ _OAUTH_PROVIDER_UPDATE_COLUMNS = frozenset(
         "enabled",
     }
 )
-_admin_lifecycle_repo = AdminLifecycleRepository()
+# Module-level reference to the lifecycle repository contract. The concrete
+# instance each request uses comes from ``backend.admin_lifecycle`` so the
+# storage work runs on that backend's transaction; this object exists so the
+# contract's exception types and import surface stay discoverable from here.
+_admin_lifecycle_repo: AdminLifecycleRepository = AdminLifecycleRepository()
 
 
 # ── Users ─────────────────────────────────────────────────────────────────────
@@ -806,7 +806,7 @@ async def persephone_sweep(
     archive_after_days = request.archive_after_days or settings.archive_after_days
     batch_size = request.batch_size or settings.batch_size
     async with backend.transactional() as tx:
-        archived = await _admin_lifecycle_repo.sweep_for_archival(
+        archived = await backend.admin_lifecycle.sweep_for_archival(
             tx,
             namespace=namespace,
             archive_after_days=archive_after_days,
@@ -836,7 +836,7 @@ async def persephone_archive_memory(
 
     try:
         async with backend.transactional() as tx:
-            await _admin_lifecycle_repo.archive_memory(tx, memory_id, user.user_id)
+            await backend.admin_lifecycle.archive_memory(tx, memory_id, user.user_id)
     except AuditChainContinuityError as exc:
         raise HTTPException(status_code=503, detail="required audit write unavailable") from exc
     except ValueError as exc:
@@ -856,7 +856,7 @@ async def persephone_restore_memory(
     backend = backend_or_503()
 
     async with backend.transactional() as tx:
-        row = await _admin_lifecycle_repo.fetch_memory_archive_state(tx, memory_id)
+        row = await backend.admin_lifecycle.fetch_memory_archive_state(tx, memory_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Memory not found")
         if row["archived_at"] is None:
@@ -867,7 +867,7 @@ async def persephone_restore_memory(
                 detail="restore requires root or memory owner in the same namespace",
             )
         try:
-            await _admin_lifecycle_repo.restore_memory(
+            await backend.admin_lifecycle.restore_memory(
                 tx,
                 memory_id,
                 user.user_id,
@@ -893,7 +893,7 @@ async def persephone_status(
     _require_persephone_installed()
     backend = backend_or_503()
     async with backend.transactional() as tx:
-        archived_count, last_run_at, oldest_unrecalled = await _admin_lifecycle_repo.fetch_persephone_status(
+        archived_count, last_run_at, oldest_unrecalled = await backend.admin_lifecycle.fetch_persephone_status(
             tx,
             namespace=namespace,
         )
@@ -907,6 +907,35 @@ async def persephone_status(
 
 
 # ── GRAEAE provider manifest ──────────────────────────────────────────────────
+
+
+async def _graeae_registry_records(backend) -> dict[str, list]:
+    """Read the provider candidate records the GRAEAE reload consumes.
+
+    The registry read goes through the ``ModelRegistryRepository`` ABC on
+    the caller's transaction, so this route never reaches a raw driver
+    pool: it hands the engine a mapping of provider -> ordered
+    ``ModelRecord`` list and lets the engine pick + probe.
+
+    A backend without a model-registry surface (``ModelRegistryNotSupported``)
+    or one that cannot expose the repository yields ``{}`` — the reload
+    then keeps the currently configured models, exactly as an empty
+    registry did before.
+    """
+    from mnemos.core.provider_registry import GRAEAE_REGISTRY_MAP
+    from mnemos.persistence.base import ModelFilter, ModelRegistryNotSupported
+
+    records: dict[str, list] = {}
+    try:
+        async with backend.transactional(readonly=True) as tx:
+            registry = backend.model_registry
+            for name, mapping in GRAEAE_REGISTRY_MAP.items():
+                models = await registry.list_models(tx, ModelFilter(provider=mapping["registry_provider"]))
+                if models:
+                    records[name] = list(models)
+    except (NotImplementedError, ModelRegistryNotSupported, KeyError, AttributeError):
+        return {}
+    return records
 
 
 @router.post("/graeae/reload-providers")
@@ -923,7 +952,8 @@ async def reload_graeae_providers(_: UserContext = Depends(require_root)):
     from mnemos.domain.graeae.engine import get_graeae_engine
 
     engine = get_graeae_engine()
-    changes = await _admin_lifecycle_repo.reload_graeae_providers(backend, engine)
+    records = await _graeae_registry_records(backend)
+    changes = await backend.admin_lifecycle.reload_graeae_providers(engine, records=records)
     return {
         "changes": changes,
         "providers": {n: {"model": cfg["model"], "weight": cfg["weight"]} for n, cfg in engine.providers.items()},
@@ -1018,7 +1048,7 @@ async def list_deletion_log(
             detail="from must be earlier than or equal to to",
         )
     async with backend.transactional() as tx:
-        rows, total = await _admin_lifecycle_repo.fetch_deletion_log(
+        rows, total = await backend.admin_lifecycle.fetch_deletion_log(
             tx,
             from_ts=from_ts,
             to_ts=to_ts,
@@ -1133,16 +1163,21 @@ async def create_deletion_request(
     target_user_id, target_namespace = _normalize_deletion_target(request.target_user_id, request.target_namespace)
     notes = (request.notes or "").strip() or None
 
+    # The adapter names its own overlap/duplicate exception types; the
+    # route resolves them through the contract so it never imports a
+    # private adapter error module.
+    overlap_error, duplicate_error = backend.admin_lifecycle.overlap_classes() or ((), ())
+
     try:
         async with backend.transactional() as tx:
-            row = await _admin_lifecycle_repo.create_deletion_request(
+            row = await backend.admin_lifecycle.create_deletion_request(
                 tx,
                 target_user_id=target_user_id,
                 target_namespace=target_namespace,
                 requested_by=user.user_id,
                 notes=notes,
             )
-    except DeletionRequestOverlapError as exc:
+    except overlap_error as exc:
         overlap = exc.row
         raise HTTPException(
             status_code=409,
@@ -1155,7 +1190,7 @@ async def create_deletion_request(
                 f"new one."
             ),
         ) from exc
-    except DeletionRequestActiveDuplicateError as exc:
+    except duplicate_error as exc:
         raise HTTPException(
             status_code=409,
             detail=(
@@ -1194,7 +1229,7 @@ async def list_deletion_requests(
             detail="limit must be between 1 and 1000",
         )
     async with backend.transactional() as tx:
-        rows = await _admin_lifecycle_repo.list_deletion_requests(
+        rows = await backend.admin_lifecycle.list_deletion_requests(
             tx,
             status=status,
             target_user_id=target_user_id,
@@ -1214,7 +1249,7 @@ async def get_deletion_request(
 ):
     backend = backend_or_503()
     async with backend.transactional() as tx:
-        row = await _admin_lifecycle_repo.get_deletion_request(tx, request_id)
+        row = await backend.admin_lifecycle.get_deletion_request(tx, request_id)
     if row is None:
         raise HTTPException(
             status_code=404,
@@ -1244,11 +1279,11 @@ async def confirm_deletion_request(
     require_write_allowed()
     backend = backend_or_503()
     async with backend.transactional() as tx:
-        row = await _admin_lifecycle_repo.confirm_deletion_request(tx, request_id)
+        row = await backend.admin_lifecycle.confirm_deletion_request(tx, request_id)
     if row is None:
         # Either not found or in a non-confirmable state.
         async with backend.transactional() as tx:
-            existing = await _admin_lifecycle_repo.fetch_deletion_request_status(
+            existing = await backend.admin_lifecycle.fetch_deletion_request_status(
                 tx,
                 request_id,
             )
@@ -1291,10 +1326,10 @@ async def cancel_deletion_request(
     require_write_allowed()
     backend = backend_or_503()
     async with backend.transactional() as tx:
-        row = await _admin_lifecycle_repo.cancel_deletion_request(tx, request_id)
+        row = await backend.admin_lifecycle.cancel_deletion_request(tx, request_id)
     if row is None:
         async with backend.transactional() as tx:
-            existing = await _admin_lifecycle_repo.fetch_deletion_request_status(
+            existing = await backend.admin_lifecycle.fetch_deletion_request_status(
                 tx,
                 request_id,
             )
@@ -1336,7 +1371,7 @@ async def restore_deletion_request(
 
     restored_target: tuple[str, str | None] | None = None
     async with backend.transactional() as tx:
-        existing = await _admin_lifecycle_repo.lock_deletion_request(tx, request_id)
+        existing = await backend.admin_lifecycle.lock_deletion_request(tx, request_id)
         if existing is None:
             raise HTTPException(
                 status_code=404,
@@ -1366,11 +1401,22 @@ async def restore_deletion_request(
             )
 
         restored_target = (existing["target_user_id"], existing["target_namespace"])
-        row = await _admin_lifecycle_repo.restore_soft_deleted_request(
+        row = await backend.admin_lifecycle.restore_soft_deleted_request(
             tx,
             request_id=request_id,
             existing=existing,
         )
+        if row is None:
+            # The request left ``soft_deleted`` between the lock and the
+            # guarded transition, so the scope was never restored. Report a
+            # conflict instead of treating it as a successful restore.
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"deletion request {request_id} is no longer in state "
+                    "'soft_deleted' and cannot be restored"
+                ),
+            )
 
     if restored_target is not None:
         await invalidate_deletion_scope_caches(*restored_target)
@@ -1406,7 +1452,7 @@ async def force_purge_deletion_request(
 
     purged_target: tuple[str, str | None] | None = None
     async with backend.transactional() as tx:
-        existing = await _admin_lifecycle_repo.lock_deletion_request(tx, request_id)
+        existing = await backend.admin_lifecycle.lock_deletion_request(tx, request_id)
         if existing is None:
             raise HTTPException(
                 status_code=404,
@@ -1423,7 +1469,7 @@ async def force_purge_deletion_request(
             )
 
         purged_target = (existing["target_user_id"], existing["target_namespace"])
-        row = await _admin_lifecycle_repo.force_purge_soft_deleted_request(
+        row = await backend.admin_lifecycle.force_purge_soft_deleted_request(
             tx,
             request_id=request_id,
             existing=existing,

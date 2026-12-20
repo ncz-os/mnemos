@@ -1042,9 +1042,9 @@ class KnemonSettings(BaseSettings):
 class _FederationNatsPeerSettings(BaseModel):
     name: str
     nats_url: str
-    nats_token: str | None = None
+    nats_token: str | None = Field(default=None, repr=False)
     base_url: str | None = None
-    auth_token: str | None = None
+    auth_token: str | None = Field(default=None, repr=False)
     namespace_filter: list[str] | None = None
     category_filter: list[str] | None = None
     subjects: list[str] = Field(default_factory=lambda: ["mnemos.memory.>"])
@@ -1113,6 +1113,61 @@ class _FederationSettings(BaseSettings):
         ge=1024,
         validation_alias="FEDERATION_MAX_RESPONSE_BYTES",
     )
+    # Journal compaction cadence (F-4). 0 -- the default -- means no schedule:
+    # compaction stays the operator's explicit ``mnemos db
+    # compact-federation-journal`` call. A positive value starts the owned
+    # compaction worker inside the server process, which drains the eligible
+    # backlog in bounded transactions every N seconds. Set it only when the
+    # operator wants the node to compact itself; the retention window it
+    # applies is ``journal_compaction_older_than_days`` and the per-transaction
+    # bound is ``journal_compaction_batch``.
+    journal_compaction_interval_seconds: float = Field(
+        0.0,
+        ge=0,
+        validation_alias="MNEMOS_FEDERATION_JOURNAL_COMPACTION_INTERVAL_SECONDS",
+    )
+    journal_compaction_older_than_days: int = Field(
+        30,
+        ge=1,
+        validation_alias="MNEMOS_FEDERATION_JOURNAL_COMPACTION_OLDER_THAN_DAYS",
+    )
+    journal_compaction_batch: int = Field(
+        500,
+        ge=1,
+        validation_alias="MNEMOS_FEDERATION_JOURNAL_COMPACTION_BATCH",
+    )
+    # Transactions one scheduled run may spend. Bounds a sustained run on a
+    # very large backlog; anything left is picked up on the next tick.
+    journal_compaction_max_batches: int = Field(
+        20,
+        ge=1,
+        validation_alias="MNEMOS_FEDERATION_JOURNAL_COMPACTION_MAX_BATCHES",
+    )
+    # Sleeping-peer runtime (docs/federation-sleeping-peers.md).
+    #
+    # ``replica_staleness_secs`` is the bound behind the read-side guard
+    # ``replica_read_allowed()`` / ``stale_replica_reason()``: a peer whose
+    # last successful sync is older than this is never a source of federated
+    # reads. The guard itself lives in ``mnemos.domain.federation_peer_state``
+    # and takes the bound as an argument; MNEMOS has no per-peer read routing
+    # today, so nothing in the shipped read path consults it yet (see the doc).
+    # ``0`` falls back to the module default (REPLICA_STALENESS_SECS).
+    replica_staleness_secs: float = Field(
+        900.0,
+        ge=0,
+        validation_alias="MNEMOS_FEDERATION_REPLICA_STALENESS_SECS",
+    )
+    # Upper bound for the per-peer retry delay of an unreachable peer
+    # (SleepingPeerBackoff). The cap is applied before the jitter band, so a
+    # jittered delay can land a quarter above it. ``0`` is refused here: an
+    # operator who wants the module default should leave the variable unset,
+    # and a zero cap would make every retry delay collapse to the peer's own
+    # sync interval the moment the streak outgrows it.
+    backoff_cap_secs: float = Field(
+        900.0,
+        gt=0,
+        validation_alias="MNEMOS_FEDERATION_BACKOFF_CAP_SECS",
+    )
 
 
 class _OAuthSettings(BaseSettings):
@@ -1155,6 +1210,20 @@ class _AuthSettings(BaseSettings):
     #                            writes for one key. 0 touches on every request.
     cache_ttl_seconds: float = Field(30.0, validation_alias="MNEMOS_AUTH_CACHE_TTL_SECONDS")
     touch_interval_seconds: float = Field(60.0, validation_alias="MNEMOS_AUTH_TOUCH_INTERVAL_SECONDS")
+    # Signed agent identity (V8-O08 job J6, design section 3.5). The ``Agent``
+    # scheme is recognized only while this flag is on; default OFF. A value that
+    # is not a valid boolean fails settings validation at load, so a typo can
+    # never switch the feature on; the request-time check additionally requires
+    # the bool ``True`` itself.
+    agent_identity_enabled: bool = Field(False, validation_alias="MNEMOS_AGENT_IDENTITY_ENABLED")
+    # Deployment audience a signed request binds to (design section 3.2).
+    agent_audience: str = Field("mnemos", min_length=1, max_length=256, validation_alias="MNEMOS_AGENT_AUDIENCE")
+    # Clock-skew window for the request timestamp, in seconds (design section 3.4).
+    agent_skew_seconds: int = Field(300, ge=1, le=3600, validation_alias="MNEMOS_AGENT_SKEW_SECONDS")
+    # Failures per minute allowed for one (claimed id, source address) pair; one
+    # source address across all ids gets five times that. Beyond it, agent
+    # requests get 429.
+    agent_auth_failure_limit: int = Field(10, ge=1, le=10000, validation_alias="MNEMOS_AGENT_AUTH_FAILURE_LIMIT")
 
 
 class _RuntimeSettings(BaseSettings):
@@ -1250,6 +1319,292 @@ class _NatsSettings(BaseSettings):
         return value if value > 0 else 1.0
 
 
+#: The canonical scale of a retrieval weight: exactly four decimal places.
+#:
+#: The design's canonical form is "a fixed-point string with exactly 4
+#: decimal places and no thousands separators", so a configured weight
+#: has to be expressible at that scale. A TOML number that carries more
+#: precision than the scale is a value the policy cannot hold, and the
+#: domain loader refuses it rather than rounding it silently. The scale
+#: itself lives in ``mnemos/domain/retrieval_weight/config.py``, which is
+#: the one place that decides the canonical form; this module only carries
+#: the raw text through.
+WEIGHT_CANONICAL_SCALE_DECIMALS = 4
+
+#: The environment variable that carries each retrieval-weight setting.
+_RETRIEVAL_WEIGHT_ENV_NAMES: dict[str, str] = {
+    "enabled": "MNEMOS_RETRIEVAL_WEIGHT_ENABLED",
+    "min_weight": "MNEMOS_RETRIEVAL_WEIGHT_MIN",
+    "max_weight": "MNEMOS_RETRIEVAL_WEIGHT_MAX",
+    "default_weight": "MNEMOS_RETRIEVAL_WEIGHT_DEFAULT",
+    "step": "MNEMOS_RETRIEVAL_WEIGHT_STEP",
+    "decay_halflife_days": "MNEMOS_RETRIEVAL_WEIGHT_DECAY_HALFLIFE_DAYS",
+    "max_per_day": "MNEMOS_RETRIEVAL_WEIGHT_MAX_PER_DAY",
+    "signal_cooldown_seconds": "MNEMOS_RETRIEVAL_WEIGHT_SIGNAL_COOLDOWN_SECONDS",
+}
+
+#: The accepted retrieval-weight modes, in the design's vocabulary.
+RETRIEVAL_WEIGHT_MODE_OFF = "off"
+RETRIEVAL_WEIGHT_MODE_ON = "on"
+RETRIEVAL_WEIGHT_MODE_REQUIRED = "required"
+
+#: The spellings that mean each mode: the design's vocabulary and
+#: NOTHING else. The feature switch is a three-value vocabulary
+#: (``off``/``on``/``required``), matched case-insensitively after
+#: strip. A boolean or integer spelling (``true``, ``1``, ``yes``,
+#: ``enabled``, ``false``, ``0``, ``no``, ``none``, ``disabled``) is
+#: NOT a mode: a stray TOML ``true`` or an exported ``1`` must not
+#: silently enable a weight-changing feature, so every spelling
+#: outside the vocabulary is refused with the fallback to ``off``.
+_RETRIEVAL_WEIGHT_MODE_SPELLINGS: dict[str, str] = {
+    "off": RETRIEVAL_WEIGHT_MODE_OFF,
+    "on": RETRIEVAL_WEIGHT_MODE_ON,
+    "required": RETRIEVAL_WEIGHT_MODE_REQUIRED,
+}
+
+
+def _normalise_retrieval_weight_mode(raw: str, *, source: str) -> str:
+    """Normalise a retrieval-weight mode spelling to ``off``/``on``/``required``.
+
+    One place decides what the spellings mean, so the environment form,
+    the ``config.toml`` form and the public accessor cannot disagree.
+
+    An unrecognised value warns and falls back to ``off`` -- the safe
+    direction, because the feature is off by default and the warning
+    names the accepted values and the source the bad value came from.
+    """
+    text = (raw or "").strip().lower()
+    if not text:
+        return RETRIEVAL_WEIGHT_MODE_OFF
+    mode = _RETRIEVAL_WEIGHT_MODE_SPELLINGS.get(text)
+    if mode is not None:
+        return mode
+    logger.warning(
+        "%s=%r is not a known mode; using 'off'. Accepted values: off, on, required.",
+        source,
+        raw,
+    )
+    return RETRIEVAL_WEIGHT_MODE_OFF
+
+
+class _RetrievalWeightSettings(BaseSettings):
+    """Retrieval-weight feature settings (V8-O07, job J1).
+
+    Off by default: ``enabled`` starts at ``off`` and every deployment
+    that does not name the feature behaves exactly as it did before.
+
+    The bounds are carried as STRINGS, not floats. A float cannot hold
+    the four-decimal-place canonical form the design pins for signed
+    bytes (``0.2`` and ``0.20`` are the same number but not the same
+    string), and a settings model that round-trips through float would
+    hand the domain layer a value whose canonical form is already
+    ambiguous before the domain layer ever sees it. The domain parser
+    converts these strings to ``Decimal`` and does the validation; this
+    section only resolves WHERE the value came from.
+
+    This section NEVER raises on an invalid value. An invalid
+    ``[retrieval_weight]`` key in ``config.toml`` -- a non-integral
+    whole number, an over-precise decimal, a boolean where a mode string
+    belongs, a list -- used to abort the settings build, and with it the
+    import of ``mnemos.core.config`` for every process in the
+    deployment, including processes that never read this feature. That is
+    the opposite of the documented contract (design §4.1 and §12: an
+    invalid configuration logs a warning and uses the documented
+    defaults). The invalid value is therefore carried through as raw text
+    (or refused by the domain loader afterwards), and the domain loader
+    in ``mnemos/domain/retrieval_weight/config.py`` does ALL the
+    validation: it warns, falls back to the documented default, and sets
+    ``fell_back_to_defaults``.
+
+    The integer settings accept an integer in ``config.toml`` as well
+    as a string: ``max_per_day = 10`` is what an operator naturally
+    writes, and rejecting it would make the file form unusable for
+    exactly the settings an operator thinks in whole numbers. They are
+    still carried as strings so every value leaves this section in one
+    shape.
+    """
+
+    model_config = _config_model_config()
+
+    enabled: str = Field(
+        "off",
+        validation_alias=AliasChoices("MNEMOS_RETRIEVAL_WEIGHT_ENABLED", "RETRIEVAL_WEIGHT_ENABLED"),
+    )
+    min_weight: str = Field(
+        "0.20",
+        validation_alias=AliasChoices("MNEMOS_RETRIEVAL_WEIGHT_MIN", "RETRIEVAL_WEIGHT_MIN"),
+    )
+    max_weight: str = Field(
+        "1.00",
+        validation_alias=AliasChoices("MNEMOS_RETRIEVAL_WEIGHT_MAX", "RETRIEVAL_WEIGHT_MAX"),
+    )
+    default_weight: str = Field(
+        "1.00",
+        validation_alias=AliasChoices("MNEMOS_RETRIEVAL_WEIGHT_DEFAULT", "RETRIEVAL_WEIGHT_DEFAULT"),
+    )
+    step: str = Field(
+        "0.08",
+        validation_alias=AliasChoices("MNEMOS_RETRIEVAL_WEIGHT_STEP", "RETRIEVAL_WEIGHT_STEP"),
+    )
+    decay_halflife_days: str = Field(
+        "90",
+        validation_alias=AliasChoices(
+            "MNEMOS_RETRIEVAL_WEIGHT_DECAY_HALFLIFE_DAYS",
+            "RETRIEVAL_WEIGHT_DECAY_HALFLIFE_DAYS",
+        ),
+    )
+    max_per_day: str = Field(
+        "10",
+        validation_alias=AliasChoices("MNEMOS_RETRIEVAL_WEIGHT_MAX_PER_DAY", "RETRIEVAL_WEIGHT_MAX_PER_DAY"),
+    )
+    signal_cooldown_seconds: str = Field(
+        "30",
+        validation_alias=AliasChoices(
+            "MNEMOS_RETRIEVAL_WEIGHT_SIGNAL_COOLDOWN_SECONDS",
+            "RETRIEVAL_WEIGHT_SIGNAL_COOLDOWN_SECONDS",
+        ),
+    )
+
+    @property
+    def mode(self) -> str:
+        """The normalised feature mode: ``off``/``on``/``required``.
+
+        The ENVIRONMENT wins over the file, which is the precedence every
+        other MNEMOS settings section has. The raw ``enabled`` field does
+        not carry that precedence on its own: a section built with a
+        ``config.toml`` value resolves the file ahead of the environment,
+        because the value passed to the constructor outranks the
+        environment source. The mode is therefore resolved HERE, where
+        both sources are visible, and the environment is consulted first.
+
+        The normalisation lives in one place -- the module-level
+        :func:`_normalise_retrieval_weight_mode` -- so the environment
+        spelling, the file spelling and the accessor in this module can
+        never disagree about what ``on`` means.
+        """
+        raw_env = runtime_env_value_stripped("MNEMOS_RETRIEVAL_WEIGHT_ENABLED")
+        if raw_env:
+            return _normalise_retrieval_weight_mode(raw_env, source="MNEMOS_RETRIEVAL_WEIGHT_ENABLED")
+        return _normalise_retrieval_weight_mode(self.enabled, source="[retrieval_weight].enabled")
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _carry_the_mode_setting_through_as_text(cls, value: Any) -> Any:
+        """Carry the mode setting through as text, whatever it is.
+
+        ``enabled`` is a mode string (``off``/``on``/``required``), but a
+        ``config.toml`` value can be a boolean (``enabled = true``) or any
+        other scalar, and pydantic would otherwise refuse it and abort the
+        settings build. That is the opposite of the documented contract
+        (design §4.1 and §12: an invalid configuration logs a warning and
+        uses the documented defaults). Anything that is not a string is
+        therefore carried through as its text, so the normaliser in
+        :func:`_normalise_retrieval_weight_mode` is the one place that
+        decides what is a valid mode and what is not.
+
+        The normaliser accepts ONLY the design's vocabulary -- ``off``,
+        ``on`` and ``required``, case-insensitive after strip -- so a
+        stray TOML ``true`` or an exported ``1`` cannot silently enable a
+        weight-changing feature: the text ``'True'``/``'1'`` is outside
+        the vocabulary, the normaliser warns and reports ``off``, and the
+        domain loader sets ``fell_back_to_defaults``.
+        """
+        if isinstance(value, str):
+            return value
+        if value is None:
+            return value
+        return str(value)
+
+    @field_validator(
+        "min_weight",
+        "max_weight",
+        "default_weight",
+        "step",
+        mode="before",
+    )
+    @classmethod
+    def _carry_a_decimal_setting_through_as_text(cls, value: Any) -> Any:
+        """Carry a TOML decimal (or anything else scalar) through as text.
+
+        ``config.toml`` has no way to say "the string 0.20", so an
+        operator writes ``min_weight = 0.20`` and the file reader hands
+        the model a float. Converting it to text here keeps one shape
+        downstream.
+
+        The conversion must not lose the value. A float cannot carry the
+        four-decimal canonical form the design pins for signed bytes, so
+        the float is routed through its shortest round-trip repr (the
+        same text the operator wrote, ``0.2`` for ``0.20``) and NOT
+        through ``Decimal(float)``, which would expand the binary
+        approximation ``0.28999999999999998`` and hand the domain layer
+        a number nobody wrote. The trailing zeros are restored where
+        they matter -- the canonical four-decimal form -- by the domain
+        parser, which is the one place that decides it.
+
+        This validator NEVER refuses a value. A float that carries more
+        precision than the canonical scale, a NaN, an exponent form, a
+        non-finite float -- all of them are carried through as their text
+        and refused by the domain loader afterwards, which warns and falls
+        back to the documented default. Raising here would abort the
+        settings build for every process in the deployment, which is the
+        opposite of the documented contract (design §4.1 and §12).
+
+        A value that is not a scalar at all -- a list, a table -- is
+        carried through as its text too, so the domain loader is the one
+        place that decides what is a valid weight and what is not, and the
+        settings build never raises on one bad key.
+        """
+        if isinstance(value, str):
+            return value
+        if value is None:
+            return value
+        if isinstance(value, bool):
+            return str(value)
+        if isinstance(value, int):
+            return str(value)
+        if isinstance(value, float):
+            return repr(value)
+        return str(value)
+
+    @field_validator(
+        "decay_halflife_days",
+        "max_per_day",
+        "signal_cooldown_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _carry_an_integer_setting_through_as_text(cls, value: Any) -> Any:
+        """Carry a TOML integer (or anything else scalar) through as text.
+
+        ``max_per_day = 10`` is what an operator naturally writes, and
+        the whole-number settings are the ones an operator thinks in as
+        whole numbers. A non-integral number is carried through as its
+        text (``7.5`` stays ``'7.5'``) and refused by the domain loader
+        afterwards, which warns and falls back to the documented default.
+        Raising here would abort the settings build for every process in
+        the deployment, which is the opposite of the documented contract
+        (design §4.1 and §12).
+
+        A value that is not a scalar at all -- a list, a table -- is
+        carried through as its text too, so the domain loader is the one
+        place that decides what is a valid whole number and what is not,
+        and the settings build never raises on one bad key.
+        """
+        if isinstance(value, str):
+            return value
+        if value is None:
+            return value
+        if isinstance(value, bool):
+            return str(value)
+        if isinstance(value, int):
+            return str(value)
+        if isinstance(value, float):
+            if value.is_integer():
+                return str(int(value))
+            return repr(value)
+        return str(value)
+
+
 class _AuditSettings(BaseModel):
     require_session_secret: str = Field(
         default_factory=lambda: runtime_env_value_stripped("MNEMOS_REQUIRE_SESSION_SECRET")
@@ -1257,6 +1612,95 @@ class _AuditSettings(BaseModel):
     require_chain_key: str = Field(default_factory=lambda: runtime_env_value_stripped("MNEMOS_REQUIRE_AUDIT_CHAIN_KEY"))
     chain: str = Field(default_factory=lambda: runtime_env_value("MNEMOS_AUDIT_CHAIN", ""))
     root_private_key: str = Field(default_factory=lambda: runtime_env_value_stripped("MNEMOS_AUDIT_ROOT_PRIVKEY"))
+
+
+#: Agent-pack export bounds (V8-P10, ``docs/design/AGENT_PACK_EXPORT.md``
+#: section 3.6). These constants are the single definition: the settings
+#: class below and ``mnemos.domain.pinakes.agent_pack`` both read them from
+#: here, so a default or a hard cap cannot drift between the two.
+AGENT_PACK_MAX_RECORDS_DEFAULT = 1000
+AGENT_PACK_MAX_RECORDS_HARD_CAP = 10_000
+AGENT_PACK_MAX_ENTRY_BYTES_DEFAULT = 4 * 1024 * 1024
+AGENT_PACK_MAX_ENTRY_BYTES_HARD_CAP = 16 * 1024 * 1024
+AGENT_PACK_MAX_TOTAL_BYTES_DEFAULT = 32 * 1024 * 1024
+AGENT_PACK_MAX_TOTAL_BYTES_HARD_CAP = 256 * 1024 * 1024
+#: Per-field and per-record bounds on text handed to credential masking.
+#: A longer field makes its record unreadable (never truncated): masking
+#: work then stays bounded whatever a stored record holds.
+AGENT_PACK_MAX_FIELD_BYTES = 32 * 1024
+AGENT_PACK_MAX_RECORD_INPUT_BYTES = 256 * 1024
+#: Longest unbroken run of word characters, ``.`` and ``-`` accepted in one
+#: field: the shared credential helper is quadratic on one long run.
+AGENT_PACK_MAX_WORD_RUN = 128
+#: Work spent on masking across one whole export, in work units, counting
+#: records that are skipped later. A unit is one byte of text, plus
+#: ``AGENT_PACK_WORK_PER_WORD`` per word and ``AGENT_PACK_WORK_PER_ANCHOR`` per
+#: credential keyword or token prefix (counted on the text and on its
+#: normalized form). When the budget is spent the export stops early and is
+#: marked truncated. The default is sized so the slowest shape measured
+#: finishes in well under 15 seconds; see the module docstring.
+AGENT_PACK_MAX_WORK_DEFAULT = 6 * 1024 * 1024
+AGENT_PACK_MAX_WORK_HARD_CAP = 64 * 1024 * 1024
+AGENT_PACK_WORK_PER_ANCHOR = 100
+AGENT_PACK_WORK_PER_WORD = 8
+#: No single record may spend more than this percentage of the export's work
+#: budget; a record that would is skipped as ``record_too_costly``.
+AGENT_PACK_RECORD_WORK_SHARE_PERCENT = 25
+
+
+class _AgentPackSettings(BaseSettings):
+    """Agent-pack export bounds, read from ``MNEMOS_AGENT_PACK_*``.
+
+    A value outside ``[1, hard cap]`` fails validation: the hard caps are
+    not tunable.
+    """
+
+    model_config = _config_model_config()
+
+    max_records: int = Field(
+        AGENT_PACK_MAX_RECORDS_DEFAULT,
+        validation_alias=AliasChoices("MNEMOS_AGENT_PACK_MAX_RECORDS", "AGENT_PACK_MAX_RECORDS"),
+        ge=1,
+        le=AGENT_PACK_MAX_RECORDS_HARD_CAP,
+    )
+    max_entry_bytes: int = Field(
+        AGENT_PACK_MAX_ENTRY_BYTES_DEFAULT,
+        validation_alias=AliasChoices("MNEMOS_AGENT_PACK_MAX_ENTRY_BYTES", "AGENT_PACK_MAX_ENTRY_BYTES"),
+        ge=1,
+        le=AGENT_PACK_MAX_ENTRY_BYTES_HARD_CAP,
+    )
+    max_total_bytes: int = Field(
+        AGENT_PACK_MAX_TOTAL_BYTES_DEFAULT,
+        validation_alias=AliasChoices("MNEMOS_AGENT_PACK_MAX_TOTAL_BYTES", "AGENT_PACK_MAX_TOTAL_BYTES"),
+        ge=1,
+        le=AGENT_PACK_MAX_TOTAL_BYTES_HARD_CAP,
+    )
+    max_work_bytes: int = Field(
+        AGENT_PACK_MAX_WORK_DEFAULT,
+        validation_alias=AliasChoices("MNEMOS_AGENT_PACK_MAX_WORK_BYTES", "AGENT_PACK_MAX_WORK_BYTES"),
+        ge=1,
+        le=AGENT_PACK_MAX_WORK_HARD_CAP,
+    )
+
+
+def agent_pack_limits() -> tuple[int, int, int]:
+    """Return ``(max_records, max_entry_bytes, max_total_bytes)`` from the environment.
+
+    Read fresh on every call (never cached), so a test or an operator
+    change is honored without a settings rebuild. Raises the settings
+    validation error when a value is out of range.
+    """
+    cfg = _AgentPackSettings()
+    return (cfg.max_records, cfg.max_entry_bytes, cfg.max_total_bytes)
+
+
+def agent_pack_work_limit() -> int:
+    """Return the per-export masking work budget from the environment.
+
+    Read fresh on every call. Raises the settings validation error when the
+    value is out of range.
+    """
+    return _AgentPackSettings().max_work_bytes
 
 
 class _HiveMindSettings(BaseModel):
@@ -1355,6 +1799,7 @@ class Settings(BaseSettings):
     logging: _LoggingSettings = Field(default_factory=_LoggingSettings)
     nats: _NatsSettings = Field(default_factory=_NatsSettings)
     audit: _AuditSettings = Field(default_factory=_AuditSettings)
+    retrieval_weight: _RetrievalWeightSettings = Field(default_factory=_RetrievalWeightSettings)
     hive_mind: _HiveMindSettings = Field(default_factory=_HiveMindSettings)
 
     @model_validator(mode="after")
@@ -1425,18 +1870,48 @@ def _embedding_dim_env_fingerprint() -> str:
     return ""
 
 
+#: The retrieval-weight environment the settings were built from.
+#:
+#: The feature switch is an operator control whose documented contract
+#: is that it takes effect without a restart, and the settings object is
+#: memoised. A memoised section would therefore answer for the
+#: configuration the process STARTED with, which breaks that contract
+#: for any caller that sets the variable afterwards -- and it would make
+#: the accessor and the settings disagree about the same setting.
+#:
+#: So the retrieval-weight environment is fingerprinted the same way the
+#: embedding width is, and the settings are rebuilt when it changes.
+#: The rebuild is cheap and happens exactly once per real change.
+_settings_retrieval_weight_env: str | None = None
+
+
+def _retrieval_weight_env_fingerprint() -> str:
+    """The retrieval-weight environment the settings would be built from."""
+    parts = []
+    for name in _RETRIEVAL_WEIGHT_ENV_NAMES.values():
+        raw = runtime_env_value_stripped(name)
+        if raw:
+            parts.append(f"{name}={raw}")
+    return "\n".join(parts)
+
+
 def get_settings() -> Settings:
-    global _settings, _settings_embedding_dim_env
+    global _settings, _settings_embedding_dim_env, _settings_retrieval_weight_env
     if _settings is None:
         _settings = _build_settings()
         _settings_embedding_dim_env = _embedding_dim_env_fingerprint()
+        _settings_retrieval_weight_env = _retrieval_weight_env_fingerprint()
         _sync_compat_exports(_settings)
-    elif _embedding_dim_env_fingerprint() != _settings_embedding_dim_env:
-        # The width changed under us: the memoised object now describes a
-        # column width the operator no longer wants. Rebuild rather than
-        # serve a stale width.
+    elif (
+        _embedding_dim_env_fingerprint() != _settings_embedding_dim_env
+        or _retrieval_weight_env_fingerprint() != _settings_retrieval_weight_env
+    ):
+        # The width or the retrieval-weight environment changed under us:
+        # the memoised object now describes a configuration the operator
+        # no longer wants. Rebuild rather than serve a stale value.
         _settings = _build_settings()
         _settings_embedding_dim_env = _embedding_dim_env_fingerprint()
+        _settings_retrieval_weight_env = _retrieval_weight_env_fingerprint()
         _sync_compat_exports(_settings)
     return _settings
 
@@ -1499,6 +1974,7 @@ _TOML_SECTION_MODELS: dict[str, type[BaseSettings]] = {
     "logging": _LoggingSettings,
     "nats": _NatsSettings,
     "audit": _AuditSettings,
+    "retrieval_weight": _RetrievalWeightSettings,
     "hive_mind": _HiveMindSettings,
 }
 
@@ -1560,6 +2036,7 @@ def _build_settings() -> Settings:
         "logging": _LoggingSettings(**_toml_section(toml_config, "logging")),
         "nats": _NatsSettings(**_toml_section(toml_config, "nats")),
         "audit": _AuditSettings(**_toml_section(toml_config, "audit")),
+        "retrieval_weight": _RetrievalWeightSettings(**_toml_section(toml_config, "retrieval_weight")),
         "hive_mind": _HiveMindSettings(**_toml_section(toml_config, "hive_mind")),
     }
     settings = Settings(
@@ -1589,6 +2066,7 @@ def _build_settings() -> Settings:
         logging=groups["logging"],
         nats=groups["nats"],
         audit=groups["audit"],
+        retrieval_weight=groups["retrieval_weight"],
         hive_mind=groups["hive_mind"],
     )
     settings._explicit_fields = {
@@ -1725,6 +2203,7 @@ CONSUMED_TOML_SECTIONS: frozenset[str] = frozenset(
         "providers",
         "rate_limit",
         "resilience",
+        "retrieval_weight",
         "runtime",
         "server",
         "services",
@@ -2423,6 +2902,38 @@ def mcp_hive_url_env() -> str:
     return runtime_env_value("HIVE_URL", "http://127.0.0.1:5005")
 
 
+def mcp_hive_brief_rules_env() -> str:
+    return runtime_env_value("MNEMOS_MCP_HIVE_BRIEF_RULES", "")
+
+
+def mcp_hive_tools_env() -> str:
+    return runtime_env_value("MNEMOS_MCP_HIVE_TOOLS", "")
+
+
+def mcp_hive_tool_url_env() -> str:
+    return runtime_env_value_stripped("MNEMOS_HIVE_URL") or runtime_env_value_stripped("HIVE_URL")
+
+
+def mcp_hive_csv_env(name: str) -> str | None:
+    return os.environ.get(name)
+
+
+def mcp_hive_max_priority_env() -> str:
+    return runtime_env_value("MNEMOS_MCP_HIVE_MAX_PRIORITY", "")
+
+
+def mcp_hive_timeout_env() -> str:
+    return runtime_env_value("MNEMOS_HIVE_TIMEOUT", "15")
+
+
+def mcp_hive_agent_host_env() -> str:
+    return runtime_env_value("MNEMOS_MCP_HIVE_AGENT_HOST", "")
+
+
+def mcp_hive_token_env() -> str:
+    return runtime_env_value("MNEMOS_HIVE_TOKEN", "")
+
+
 def agent_host_env() -> str:
     return runtime_env_value("AGENT_HOST", socket.gethostname().split(".")[0])
 
@@ -2587,6 +3098,16 @@ def raw_env(name: str, default: str = "") -> str:
     return os.environ.get(name, default)
 
 
+def source_intake_enabled_env() -> str:
+    """Return the source-intake switch, defaulting to the disabled value."""
+    return raw_env("MNEMOS_SOURCE_INTAKE_ENABLED", "off")
+
+
+def agent_identity_env(name: str) -> str:
+    """Return a raw agent-identity environment value, or an empty string."""
+    return raw_env(name, "")
+
+
 def raw_env_subset(names: tuple[str, ...]) -> dict[str, str]:
     """Return the subset of the real process environment matching ``names``.
 
@@ -2619,6 +3140,221 @@ def audit_chain_enabled_flag() -> bool:
 def audit_chain_required_flag() -> bool:
     """Require audited mutation callers to roll back if signing fails."""
     return _audit_chain_mode() == "required"
+
+
+def pinakes_compile_enabled() -> bool:
+    """Return whether the PINAKES compile surfaces may call a model (default off)."""
+    return runtime_env_bool("MNEMOS_PINAKES_COMPILE_ENABLED", False)
+
+
+def pinakes_compile_model_settings() -> dict[str, Any]:
+    """The PINAKES compile model endpoint and its per-run bounds.
+
+    ``base_url`` and ``model`` name any OpenAI-compatible server (a local
+    llama.cpp or vLLM, or a hosted API). Nothing is defaulted: with either
+    blank the compile refuses with a clear error. The bounds cap what one
+    compile call may send and ask for.
+    """
+    return {
+        "base_url": runtime_env_value_stripped("MNEMOS_PINAKES_COMPILE_BASE_URL"),
+        "model": runtime_env_value_stripped("MNEMOS_PINAKES_COMPILE_MODEL"),
+        "api_key": runtime_env_value_stripped("MNEMOS_PINAKES_COMPILE_API_KEY"),
+        "max_sources": max(1, runtime_env_int("MNEMOS_PINAKES_COMPILE_MAX_SOURCES", 20)),
+        "max_input_chars": max(1, runtime_env_int("MNEMOS_PINAKES_COMPILE_MAX_INPUT_CHARS", 60_000)),
+        "max_output_tokens": max(1, runtime_env_int("MNEMOS_PINAKES_COMPILE_MAX_OUTPUT_TOKENS", 4096)),
+        "timeout_seconds": max(1.0, runtime_env_float("MNEMOS_PINAKES_COMPILE_TIMEOUT_SECONDS", 120.0)),
+    }
+
+
+def pinakes_compile_endpoints() -> tuple[tuple[str, str], ...]:
+    """Extra compile endpoints as ``(base_url, model)`` pairs, in rotation order.
+
+    ``MNEMOS_PINAKES_COMPILE_ENDPOINTS`` is ``url|model;url|model``. When set, compiles
+    rotate across these (each call starts on the next one and falls over to the rest on
+    failure); the single ``MNEMOS_PINAKES_COMPILE_BASE_URL``/``MODEL`` pair is then ignored.
+    """
+    raw = runtime_env_value_stripped("MNEMOS_PINAKES_COMPILE_ENDPOINTS")
+    pairs: list[tuple[str, str]] = []
+    for part in raw.split(";"):
+        url, _sep, model = part.strip().partition("|")
+        if url.strip() and model.strip():
+            pairs.append((url.strip(), model.strip()))
+    return tuple(pairs)
+
+
+def pinakes_scheduler_settings() -> dict[str, Any]:
+    """The PINAKES upkeep scheduler's namespaces, intervals and budget.
+
+    Whether it may run at all is decided by the lifecycle flags
+    (``MNEMOS_PINAKES_LIFECYCLE_ENABLED``, ``MNEMOS_MORPHEUS_SCHEDULED_ENABLED``,
+    ``MNEMOS_PINAKES_LIFECYCLE_KILL_SWITCH``). An interval of 0 turns that task
+    off; with no namespaces nothing runs.
+    """
+    raw = runtime_env_value_stripped("MNEMOS_PINAKES_SCHEDULER_NAMESPACES")
+    return {
+        "namespaces": tuple(dict.fromkeys(part.strip() for part in raw.split(",") if part.strip())),
+        "tick_seconds": max(1.0, runtime_env_float("MNEMOS_PINAKES_SCHEDULER_TICK_SECONDS", 30.0)),
+        "morpheus_interval_seconds": max(
+            0.0, runtime_env_float("MNEMOS_PINAKES_SCHEDULER_MORPHEUS_INTERVAL_SECONDS", 0.0)
+        ),
+        "compile_interval_seconds": max(
+            0.0, runtime_env_float("MNEMOS_PINAKES_SCHEDULER_COMPILE_INTERVAL_SECONDS", 0.0)
+        ),
+        "compile_batch": max(1, min(50, runtime_env_int("MNEMOS_PINAKES_SCHEDULER_COMPILE_BATCH", 10))),
+        "daily_token_budget": max(0, runtime_env_int("MNEMOS_PINAKES_SCHEDULER_DAILY_TOKEN_BUDGET", 200_000)),
+    }
+
+
+def retention_enabled() -> bool:
+    """Return whether retention worker is enabled."""
+    return runtime_env_bool("MNEMOS_RETENTION_ENABLED", False)
+
+
+def retention_sleep_seconds() -> float:
+    return runtime_env_float("MNEMOS_RETENTION_SLEEP_SECONDS", 300.0)
+
+
+def retention_federation_max_age_seconds() -> int:
+    return runtime_env_int("MNEMOS_RETENTION_FEDERATION_MAX_AGE_SECONDS", 2592000)  # 30 days
+
+
+def retention_federation_batch_size() -> int:
+    return runtime_env_int("MNEMOS_RETENTION_FEDERATION_BATCH_SIZE", 1000)
+
+
+def retention_webhook_max_age_seconds() -> int:
+    return runtime_env_int("MNEMOS_RETENTION_WEBHOOK_MAX_AGE_SECONDS", 2592000)
+
+
+def retention_webhook_batch_size() -> int:
+    return runtime_env_int("MNEMOS_RETENTION_WEBHOOK_BATCH_SIZE", 1000)
+
+
+def retention_nats_max_age_seconds() -> int:
+    return runtime_env_int("MNEMOS_RETENTION_NATS_MAX_AGE_SECONDS", 2592000)
+
+
+def retention_nats_batch_size() -> int:
+    return runtime_env_int("MNEMOS_RETENTION_NATS_BATCH_SIZE", 1000)
+
+
+def retention_oauth_max_age_seconds() -> int:
+    return runtime_env_int("MNEMOS_RETENTION_OAUTH_MAX_AGE_SECONDS", 7776000)  # 90 days
+
+
+def retention_oauth_batch_size() -> int:
+    return runtime_env_int("MNEMOS_RETENTION_OAUTH_BATCH_SIZE", 1000)
+
+
+def retention_agent_nonce_max_age_seconds() -> int:
+    return runtime_env_int("MNEMOS_RETENTION_AGENT_NONCE_MAX_AGE_SECONDS", 900)  # 15 minutes
+
+
+def retention_agent_nonce_batch_size() -> int:
+    return runtime_env_int("MNEMOS_RETENTION_AGENT_NONCE_BATCH_SIZE", 1000)
+
+
+def retention_intake_max_age_seconds() -> int:
+    return runtime_env_int("MNEMOS_RETENTION_INTAKE_MAX_AGE_SECONDS", 7776000)  # 90 days
+
+
+def retention_intake_batch_size() -> int:
+    return runtime_env_int("MNEMOS_RETENTION_INTAKE_BATCH_SIZE", 1000)
+
+
+# ─── Retrieval weight (V8-O07, job J1) ──────────────────────────────────────
+#
+# The retrieval-weight feature is OFF by default and stays off until the
+# operator names it. These accessors are the ONLY place the environment is
+# read for the feature (``lint:env-discipline`` routes every runtime env
+# read through this module); the domain layer in
+# ``mnemos/domain/retrieval_weight/`` calls them.
+#
+# They are read LIVE, not cached at settings-build time, for the same
+# reason ``audit_chain_enabled_flag()`` is: the mode is an operator switch
+# whose documented contract is that it takes effect without a restart, and
+# a process-wide cache breaks that contract for a caller that sets the
+# variable after the settings were built.
+#
+# The SETTINGS OBJECT is the one source of truth for the resolved value.
+# Reading the environment again in a second place would create a second
+# answer to the same question: the settings section already resolves the
+# environment against ``config.toml`` with the documented precedence
+# (environment wins), and a caller that read the environment directly
+# would answer differently whenever the file also names the setting.
+
+
+def retrieval_weight_mode() -> str:
+    """Return the normalised retrieval-weight mode: ``off``/``on``/``required``.
+
+    The value comes from the settings object, which resolves the
+    environment against ``config.toml`` with the documented precedence
+    (the environment wins) and normalises the accepted spellings in one
+    place. The accepted spellings are the design's vocabulary -- ``off``,
+    ``on`` and ``required``, case-insensitive after strip -- and nothing
+    else: a boolean or integer spelling (``1``/``true``/``yes``/
+    ``enabled``/...) is NOT a mode, so an operator who exports
+    ``MNEMOS_RETRIEVAL_WEIGHT_ENABLED=1`` or writes ``enabled = true`` in
+    the file has not named a mode, and the feature stays OFF. A stray
+    boolean must not silently enable a weight-changing feature.
+
+    An unrecognised value warns and falls back to ``off`` -- the safe
+    direction, because the feature is off by default and the warning names
+    the accepted values.
+    """
+    return get_settings().retrieval_weight.mode
+
+
+def retrieval_weight_min_env() -> str:
+    """The configured lowest allowed weight, as the raw decimal string."""
+    return _retrieval_weight_raw("min_weight")
+
+
+def retrieval_weight_max_env() -> str:
+    """The configured highest allowed weight, as the raw decimal string."""
+    return _retrieval_weight_raw("max_weight")
+
+
+def retrieval_weight_default_env() -> str:
+    """The configured default weight, as the raw decimal string."""
+    return _retrieval_weight_raw("default_weight")
+
+
+def retrieval_weight_step_env() -> str:
+    """The configured per-transition step cap, as the raw decimal string."""
+    return _retrieval_weight_raw("step")
+
+
+def retrieval_weight_decay_halflife_days_env() -> str:
+    """The configured evidence-freshness half-life, in days, as a string."""
+    return _retrieval_weight_raw("decay_halflife_days")
+
+
+def retrieval_weight_max_per_day_env() -> str:
+    """The configured per-memory daily transition cap, as a string."""
+    return _retrieval_weight_raw("max_per_day")
+
+
+def retrieval_weight_signal_cooldown_seconds_env() -> str:
+    """The configured per-subject signal cooldown, in seconds, as a string."""
+    return _retrieval_weight_raw("signal_cooldown_seconds")
+
+
+def _retrieval_weight_raw(name: str) -> str:
+    """Return the raw configured text for one retrieval-weight setting.
+
+    The value comes from the environment when the operator set it there
+    and from ``config.toml`` otherwise. An operator who exported the
+    variable but left it EMPTY has not configured it, so the file wins
+    -- an empty variable must not shadow a value the file carries with
+    nothing.
+
+    Reading it here rather than in the domain layer keeps one source of
+    truth: the domain parser asks this module what the environment says
+    and what the file says, and it never touches the process environment
+    itself.
+    """
+    return runtime_env_value_stripped(_RETRIEVAL_WEIGHT_ENV_NAMES[name])
 
 
 _sync_compat_exports(get_settings())

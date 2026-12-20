@@ -9,8 +9,10 @@ and a failed probe reopens with a fresh cooldown.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 
+import httpx
 import pytest
 
 from mnemos.domain.search.reranker import Reranker
@@ -24,26 +26,35 @@ class FakeClock:
         return self.now
 
 
-class FakeResponse:
-    def __init__(self, status_code: int = 200) -> None:
-        self.status_code = status_code
+def _make_response(status_code: int = 200) -> httpx.Response:
+    """A real streamed response: the clients read bodies through the bounded reader."""
+    body = json.dumps({"results": [{"index": 0, "relevance_score": 0.87}]}).encode()
+    return httpx.Response(status_code, stream=httpx.ByteStream(body))
 
-    def json(self) -> dict[str, object]:
-        return {"results": [{"index": 0, "relevance_score": 0.87}]}
+
+class _Streamed:
+    def __init__(self, client: "FakeClient") -> None:
+        self._client = client
+
+    async def __aenter__(self) -> httpx.Response:
+        self._client.calls += 1
+        self._client.started.set()
+        await self._client.release.wait()
+        return self._client.response_factory()
+
+    async def __aexit__(self, *_exc: object) -> bool:
+        return False
 
 
 class FakeClient:
-    def __init__(self, response: FakeResponse) -> None:
-        self.response = response
+    def __init__(self, response_factory) -> None:
+        self.response_factory = response_factory
         self.calls = 0
         self.started = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def post(self, *_args: object, **_kwargs: object) -> FakeResponse:
-        self.calls += 1
-        self.started.set()
-        await self.release.wait()
-        return self.response
+    def stream(self, *_args: object, **_kwargs: object) -> _Streamed:
+        return _Streamed(self)
 
 
 @pytest.fixture
@@ -57,7 +68,7 @@ def breaker(monkeypatch: pytest.MonkeyPatch) -> tuple[Reranker, FakeClock]:
 @pytest.mark.asyncio
 async def test_only_one_concurrent_caller_probes_half_open(breaker: tuple[Reranker, FakeClock]) -> None:
     reranker, clock = breaker
-    client = FakeClient(FakeResponse())
+    client = FakeClient(_make_response)
     reranker._client = client
     reranker._record_failure()
     reranker._record_failure()
@@ -99,7 +110,7 @@ def test_probe_failure_reopens_immediately_with_fresh_cooldown(
 @pytest.mark.asyncio
 async def test_probe_success_closes_breaker(breaker: tuple[Reranker, FakeClock]) -> None:
     reranker, clock = breaker
-    client = FakeClient(FakeResponse())
+    client = FakeClient(_make_response)
     client.release.set()
     reranker._client = client
     reranker._record_failure()

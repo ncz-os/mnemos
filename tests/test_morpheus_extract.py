@@ -11,6 +11,10 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta
 
+from types import SimpleNamespace
+
+from unittest.mock import AsyncMock
+
 import pytest
 
 from mnemos.core import config as core_config
@@ -420,13 +424,13 @@ class _Backend:
 
     def __init__(self, conn: _Conn):
         self._conn = conn
+        self.deletion_fence = SimpleNamespace(active_for_scope=AsyncMock(return_value=None))
         self.morpheus = _Morpheus(conn)
 
     def transactional(self):
-
         class _Ctx:
             async def __aenter__(self_inner):
-                return None
+                return object()
 
             async def __aexit__(self_inner, *_exc):
                 return False
@@ -756,10 +760,11 @@ async def test_extract_verify_filters_below_min_confidence(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_malformed_verifier_response_leaves_memory_retryable(monkeypatch):
+@pytest.mark.parametrize("response", ["not-json", json.dumps([{"index": False, "confidence": 1.0}])])
+async def test_malformed_verifier_response_leaves_memory_retryable(monkeypatch, response):
     async def fake_muse(_prompt: str, *, task_type: str, **_kwargs) -> str:
         if task_type == "kg_extraction_verification":
-            return "not-json"
+            return response
         return json.dumps([{"subject": "Alice", "predicate": "owns", "object": "Helios", "confidence": 0.9}])
 
     monkeypatch.setattr(runner, "_call_morpheus_muse", fake_muse)

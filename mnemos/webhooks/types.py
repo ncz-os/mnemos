@@ -18,6 +18,10 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     pass
 
 from mnemos.core.config import get_settings
+from mnemos.core.webhook_constants import (
+    NEW_CODE_WRITER_REVISION as NEW_CODE_WRITER_REVISION,
+    TERMINAL_DELIVERY_STATUSES as TERMINAL_DELIVERY_STATUSES,
+)
 
 BACKOFF_SCHEDULE = [60, 300, 1800, 7200]
 MAX_ATTEMPTS = len(BACKOFF_SCHEDULE)  # = 4
@@ -30,17 +34,12 @@ WEBHOOK_RESPONSE_BODY_MAX_BYTES = _WEBHOOK_SETTINGS.response_body_max_bytes
 WEBHOOK_RESPONSE_BODY_CAPTURE_TIMEOUT_SECONDS = 5.0
 WEBHOOK_POST_HEADER_CLEANUP_TIMEOUT_SECONDS = _WEBHOOK_SETTINGS.post_header_cleanup_timeout_seconds
 WEBHOOK_MAX_CONCURRENT_SENDS = _WEBHOOK_SETTINGS.max_concurrent_sends
-from mnemos.core.webhook_constants import NEW_CODE_WRITER_REVISION as NEW_CODE_WRITER_REVISION  # re-export
 NON_IDENTITY_RESPONSE_BODY_PREVIEW_BYTES = 256
 MIN_SEND_WINDOW_SECONDS = 1.0
 RECOVERY_POLL_INTERVAL = 30.0          # seconds between recovery-worker passes
 REPAIR_BURST_SECONDS = _WEBHOOK_SETTINGS.repair_burst_seconds
 REPAIR_BURST_INTERVAL = _WEBHOOK_SETTINGS.repair_burst_interval
 REPAIR_PERIODIC_INTERVAL = _WEBHOOK_SETTINGS.repair_periodic_interval
-TERMINAL_DELIVERY_STATUSES = frozenset((
-    "succeeded",
-    "abandoned",
-))
 LIVE_DELIVERY_STATUSES = frozenset(("pending", "retrying"))
 _send_semaphore: asyncio.Semaphore | None = None
 

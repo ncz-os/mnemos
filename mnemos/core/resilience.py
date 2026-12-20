@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""GRAEAE resilience primitives with in-process and Redis-backed backends."""
+"""GRAEAE resilience primitives with in-process, Redis, and NATS backends."""
 
 import asyncio
 import collections
@@ -699,6 +699,32 @@ return 1
 """
 
 
+class _SharedInitialization:
+    """Share one attempt on the owning loop and retry on demand after a cooldown."""
+
+    def __init__(self, loop: _NatsLoopThread, factory: Any) -> None:
+        self._loop = loop
+        self._factory = factory
+        self._retry_at: float | None = None
+        self._future = loop.submit(self._initialize())
+
+    async def _initialize(self) -> Any:
+        result = None
+        try:
+            result = await self._factory()
+            return result
+        finally:
+            if result is None:
+                self._retry_at = time.monotonic() + 1.0
+
+    async def get(self) -> Any:
+        # All callers run on the owning loop. Replace the future before yielding.
+        if self._future.done() and self._retry_at is not None and time.monotonic() >= self._retry_at:
+            self._retry_at = None
+            self._future = self._loop.submit(self._initialize())
+        return await asyncio.shield(asyncio.wrap_future(self._future))
+
+
 class _RedisPoolBase:
     """Own a Redis asyncio client on a dedicated loop for sync/async callers."""
 
@@ -707,7 +733,7 @@ class _RedisPoolBase:
         self._injected_client = redis_client
         self._allow_fallback = allow_fallback
         self._loop = _NatsLoopThread(name="mnemos-redis-resilience")
-        self._client_future = self._loop.submit(self._connect())
+        self._client = _SharedInitialization(self._loop, self._connect)
 
     async def _connect(self) -> Any:
         if self._injected_client is not None:
@@ -715,13 +741,17 @@ class _RedisPoolBase:
         import redis.asyncio as redis
 
         client = redis.from_url(self._storage_uri, decode_responses=True)
-        await client.ping()
+        try:
+            await client.ping()
+        except BaseException:
+            await client.aclose()
+            raise
         self._loop.add_connection(client)
         return client
 
     async def _run(self, coro_factory: Any) -> Any:
         async def operation() -> Any:
-            client = await asyncio.wrap_future(self._client_future)
+            client = await self._client.get()
             return await coro_factory(client)
 
         return await asyncio.wrap_future(self._loop.submit(operation()))
@@ -814,6 +844,35 @@ class RedisCircuitBreakerPool(_RedisPoolBase):
         }
 
 
+class _RateStatus:
+    """Count admissions by this pool over the last minute."""
+
+    def __init__(self) -> None:
+        self._timestamps: dict[str, collections.deque[float]] = defaultdict(collections.deque)
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _expire(stamps: collections.deque[float], now: float) -> None:
+        while stamps and stamps[0] <= now - 60:
+            stamps.popleft()
+
+    def record(self, provider: str, allowed: bool) -> bool:
+        with self._lock:
+            now = time.monotonic()
+            stamps = self._timestamps[provider]
+            self._expire(stamps, now)
+            if allowed:
+                stamps.append(now)
+        return allowed
+
+    def status(self) -> dict[str, int]:
+        with self._lock:
+            now = time.monotonic()
+            for stamps in self._timestamps.values():
+                self._expire(stamps, now)
+            return {provider: len(stamps) for provider, stamps in self._timestamps.items()}
+
+
 class RedisRateLimiterPool(_RedisPoolBase):
     """Atomic fixed-window Redis provider rate limiter."""
 
@@ -830,26 +889,26 @@ class RedisRateLimiterPool(_RedisPoolBase):
         self.key_prefix = key_prefix
         self._overrides = overrides or {}
         self._fallback = InProcessRateLimiterPool(self._overrides)
-        self._seen: dict[str, int] = defaultdict(int)
+        self._status = _RateStatus()
 
     def _limit(self, provider: str) -> int:
         return self._overrides.get(provider, _PROVIDER_RPM.get(provider, _DEFAULT_RPM))
 
     async def is_allowed(self, provider: str) -> bool:
-        self._seen[provider] += 1
         window = int(time.time() // 60)
         key = f"{self.key_prefix}{provider}:{window}"
         try:
             result = await self._run(lambda client: client.eval(_REDIS_RATE_SCRIPT, 1, key, self._limit(provider), 60))
-            return bool(int(result))
+            allowed = bool(int(result))
         except Exception as exc:
             logger.error("[RL] %s: Redis unavailable: %s", provider, exc, exc_info=True)
-            return self._fallback.is_allowed(provider) if self._allow_fallback else False
+            allowed = self._fallback.is_allowed(provider) if self._allow_fallback else False
+        return self._status.record(provider, allowed)
 
     acquire = is_allowed
 
     def status(self) -> dict[str, int]:
-        return dict(self._seen)
+        return self._status.status()
 
 
 class RedisConcurrencyLimiterPool(_RedisPoolBase):
@@ -871,6 +930,7 @@ class RedisConcurrencyLimiterPool(_RedisPoolBase):
         self._lease_seconds = lease_seconds
         self._fallback = InProcessConcurrencyLimiterPool(self._overrides)
         self._tokens: dict[str, list[str]] = defaultdict(list)
+        self._reserved: collections.Counter[str] = collections.Counter()
         self._heartbeats: dict[str, asyncio.Task[None]] = {}
 
     async def _acquire_token(self, provider: str) -> str | None:
@@ -978,7 +1038,7 @@ class RedisConcurrencyLimiterPool(_RedisPoolBase):
                 token = "local:" + uuid.uuid4().hex
         acquired = token is not None
         if token is not None:
-            self._tokens[provider].append(token)
+            self._reserved[provider] += 1
             if not local:
                 heartbeat = asyncio.create_task(self._heartbeat(provider, token))
                 self._heartbeats[token] = heartbeat
@@ -993,10 +1053,7 @@ class RedisConcurrencyLimiterPool(_RedisPoolBase):
                     pass
                 self._heartbeats.pop(token, None)
             if token is not None:
-                try:
-                    self._tokens[provider].remove(token)
-                except ValueError:
-                    pass
+                self._reserved[provider] -= 1
                 if local:
                     self._fallback.release(provider)
                 else:
@@ -1012,8 +1069,11 @@ class RedisConcurrencyLimiterPool(_RedisPoolBase):
 
     def status(self) -> dict[str, dict[str, int]]:
         return {
-            provider: {"in_flight": len(tokens), "max": self._limit(provider)}
-            for provider, tokens in self._tokens.items()
+            provider: {
+                "in_flight": len(self._tokens.get(provider, ())) + self._reserved[provider],
+                "max": self._limit(provider),
+            }
+            for provider in self._tokens.keys() | self._reserved.keys()
         }
 
 
@@ -1305,8 +1365,8 @@ class NatsRateLimiter:
     Only admitted requests are stored, which bounds the value to the configured
     RPM while preserving exact sliding-window semantics.
 
-    When NATS KV is unavailable, the limiter follows NatsCircuitBreaker's
-    degradation policy and uses a bounded in-process limiter.
+    When NATS KV is unavailable, use a bounded per-process limiter if
+    fallback is enabled. Otherwise deny admission.
     """
 
     def __init__(
@@ -1317,20 +1377,24 @@ class NatsRateLimiter:
         *,
         bucket: str = _NATS_RATE_LIMITER_BUCKET,
         settings: Any | None = None,
+        allow_fallback: bool = True,
     ):
         self.key_prefix = key_prefix
         self.rpm = rpm
         self.bucket = bucket
         self._settings = settings
+        self._allow_fallback = allow_fallback
         self._loop = _NatsLoopThread(name="mnemos-nats-rl")
-        self._kv_future = self._loop.submit(self._ensure_kv(kv_or_js))
-        self._seen: dict[str, int] = defaultdict(int)
+        self._source = kv_or_js
+        self._initialization = _SharedInitialization(self._loop, self._ensure_kv)
+        self._status = _RateStatus()
         self._lock = threading.Lock()
         self._local_fallback = InProcessRateLimiterPool(overrides={})
 
-    async def _ensure_kv(self, source: Any | None) -> Any | None:
-        if source is None:
-            source = await self._connect_jetstream()
+    async def _ensure_kv(self) -> Any | None:
+        if self._source is None:
+            self._source = await self._connect_jetstream()
+        source = self._source
         if source is None:
             return None
         if all(hasattr(source, name) for name in ("get", "put")):
@@ -1385,7 +1449,7 @@ class NatsRateLimiter:
 
     async def _kv(self) -> Any | None:
         try:
-            return await asyncio.wrap_future(self._kv_future)
+            return await self._initialization.get()
         except Exception:
             return None
 
@@ -1398,7 +1462,7 @@ class NatsRateLimiter:
             return await asyncio.wait_for(asyncio.wrap_future(future), timeout=_NATS_SYNC_TIMEOUT_SECONDS)
         except (TimeoutError, asyncio.TimeoutError):
             future.cancel()
-            logger.warning("NATS rate-limiter operation timed out; using local fallback")
+            logger.warning("NATS rate-limiter operation timed out")
             return fallback
 
     def _fallback_allowed(self, provider: str, rpm: int) -> bool:
@@ -1413,16 +1477,14 @@ class NatsRateLimiter:
         return await self._acquire_for_limit(provider, self.rpm)
 
     async def _acquire_for_limit(self, provider: str, rpm: int) -> bool:
-        with self._lock:
-            self._seen[provider] += 1
         try:
             result = await self._run_bounded(self._acquire_shared(provider, rpm), fallback=None)
         except Exception as exc:
-            logger.warning("[RL] %s: NATS operation failed; using in-process limit: %s", provider, exc)
+            logger.warning("[RL] %s: NATS operation failed: %s", provider, exc)
             result = None
         if result is None:
-            return self._fallback_allowed(provider, rpm)
-        return bool(result)
+            result = self._allow_fallback and self._fallback_allowed(provider, rpm)
+        return self._status.record(provider, bool(result))
 
     async def _acquire_shared(self, provider: str, rpm: int) -> bool | None:
         kv = await self._kv()
@@ -1484,7 +1546,7 @@ class NatsRateLimiter:
         return False
 
     def status(self) -> dict[str, int]:
-        return dict(self._seen)
+        return self._status.status()
 
     def close(self) -> None:
         self._loop.close()
@@ -1505,6 +1567,7 @@ class NatsRateLimiterPool:
         *,
         bucket: str = _NATS_RATE_LIMITER_BUCKET,
         settings: Any | None = None,
+        allow_fallback: bool = True,
     ):
         self._limiter = NatsRateLimiter(
             kv_or_js,
@@ -1512,6 +1575,7 @@ class NatsRateLimiterPool:
             _DEFAULT_RPM,
             bucket=bucket,
             settings=settings,
+            allow_fallback=allow_fallback,
         )
         self._providers: set[str] = set()
         self._providers_lock = threading.Lock()
@@ -1533,7 +1597,7 @@ class NatsRateLimiterPool:
         return await self.is_allowed(provider)
 
     def status(self) -> dict[str, int]:
-        return dict(self._limiter._seen)
+        return self._limiter.status()
 
     def close(self) -> None:
         self._limiter.close()
@@ -1629,8 +1693,8 @@ class NatsConcurrencyLimiter:
     aggregate counter whose bucket TTL is refreshed by any live caller, a dead
     caller's individual lease expires even while peer leases are renewed.
 
-    When NATS KV is unavailable, the limiter follows NatsCircuitBreaker's
-    degradation policy and uses a bounded in-process limiter.
+    When NATS KV is unavailable, use bounded per-process capacity if
+    fallback is enabled. Otherwise deny admission.
     """
 
     def __init__(
@@ -1642,6 +1706,7 @@ class NatsConcurrencyLimiter:
         lease_seconds: int = _NATS_CONCURRENCY_LEASE_TTL_SECONDS,
         bucket: str = _NATS_CONCURRENCY_LIMITER_BUCKET,
         settings: Any | None = None,
+        allow_fallback: bool = True,
     ):
         self.key_prefix = key_prefix
         self.max_concurrent = max_concurrent
@@ -1649,8 +1714,10 @@ class NatsConcurrencyLimiter:
         self._heartbeat_seconds = max(0.1, self.lease_seconds / 3)
         self.bucket = bucket
         self._settings = settings
+        self._allow_fallback = allow_fallback
         self._loop = _NatsLoopThread(name="mnemos-nats-conc")
-        self._kv_future = self._loop.submit(self._ensure_kv(kv_or_js))
+        self._source = kv_or_js
+        self._initialization = _SharedInitialization(self._loop, self._ensure_kv)
         self._lock = threading.Lock()
         self._in_flight: dict[str, int] = defaultdict(int)
         self._local_tokens: set[str] = set()
@@ -1659,9 +1726,10 @@ class NatsConcurrencyLimiter:
         self._heartbeats: dict[str, Any] = {}
         self._token_limits: dict[str, tuple[str, int]] = {}
 
-    async def _ensure_kv(self, source: Any | None) -> Any | None:
-        if source is None:
-            source = await self._connect_jetstream()
+    async def _ensure_kv(self) -> Any | None:
+        if self._source is None:
+            self._source = await self._connect_jetstream()
+        source = self._source
         if source is None:
             return None
         if all(hasattr(source, name) for name in ("get", "put")):
@@ -1716,7 +1784,7 @@ class NatsConcurrencyLimiter:
 
     async def _kv(self) -> Any | None:
         try:
-            return await asyncio.wrap_future(self._kv_future)
+            return await self._initialization.get()
         except Exception:
             return None
 
@@ -1729,7 +1797,7 @@ class NatsConcurrencyLimiter:
             return await asyncio.wait_for(asyncio.wrap_future(future), timeout=_NATS_SYNC_TIMEOUT_SECONDS)
         except (TimeoutError, asyncio.TimeoutError):
             future.cancel()
-            logger.warning("NATS concurrency-limiter operation timed out; using local fallback")
+            logger.warning("NATS concurrency-limiter operation timed out")
             return fallback
 
     def _active_leases(self, payload: dict[str, Any], now: float, max_concurrent: int) -> dict[str, float]:
@@ -1771,10 +1839,12 @@ class NatsConcurrencyLimiter:
         try:
             result = await self._run_bounded(self._acquire_shared(provider, token, effective_max))
         except Exception as exc:
-            logger.warning("[CONC] %s: NATS operation failed; using in-process limit: %s", provider, exc)
+            logger.warning("[CONC] %s: NATS operation failed: %s", provider, exc)
             result = _NATS_BACKEND_UNAVAILABLE
 
         if result is _NATS_BACKEND_UNAVAILABLE:
+            if not self._allow_fallback:
+                return None
             with self._lock:
                 if self._local_in_flight[provider] >= effective_max:
                     logger.info(
@@ -1792,7 +1862,24 @@ class NatsConcurrencyLimiter:
             return None
         with self._lock:
             self._in_flight[provider] += 1
-        self._start_heartbeat(provider, token, effective_max)
+        try:
+            self._start_heartbeat(provider, token, effective_max)
+        except Exception as exc:
+            logger.warning("[CONC] %s: NATS heartbeat start failed: %s", provider, exc)
+            with self._lock:
+                self._in_flight[provider] = max(0, self._in_flight.get(provider, 0) - 1)
+            try:
+                await self._run_bounded(
+                    self._release_shared(provider, token, effective_max),
+                    fallback=None,
+                )
+            except Exception:
+                logger.error(
+                    "[CONC] %s: release after failed heartbeat start failed; lease will expire",
+                    provider,
+                    exc_info=True,
+                )
+            return None
         return token
 
     async def _acquire_shared(self, provider: str, token: str, max_concurrent: int) -> str | None | object:
@@ -1921,14 +2008,12 @@ class NatsConcurrencyLimiter:
             local_token = token in self._local_tokens
             if local_token:
                 self._local_tokens.remove(token)
-        if local_token:
-            with self._lock:
                 self._local_in_flight[provider] = max(
                     0,
                     self._local_in_flight.get(provider, 0) - 1,
                 )
                 self._in_flight[provider] = max(0, self._in_flight.get(provider, 0) - 1)
-            return
+                return
         if shared_limit is None:
             return
         with self._lock:
@@ -2001,6 +2086,7 @@ class NatsConcurrencyLimiterPool:
         lease_seconds: int = _NATS_CONCURRENCY_LEASE_TTL_SECONDS,
         bucket: str = _NATS_CONCURRENCY_LIMITER_BUCKET,
         settings: Any | None = None,
+        allow_fallback: bool = True,
     ):
         self._limiter = NatsConcurrencyLimiter(
             kv_or_js,
@@ -2009,6 +2095,7 @@ class NatsConcurrencyLimiterPool:
             lease_seconds=lease_seconds,
             bucket=bucket,
             settings=settings,
+            allow_fallback=allow_fallback,
         )
         self._providers: set[str] = set()
         self._providers_lock = threading.Lock()
@@ -2063,22 +2150,11 @@ class NatsConcurrencyLimiterPool:
     async def reserve(self, provider: str):
         self._remember(provider)
         token = await self._limiter.acquire(provider, self._max_concurrent(provider))
-        acquired = token is not None
-        if token is not None:
-            with self._token_lock:
-                self._tokens.setdefault(provider, []).append(token)
         try:
-            yield acquired
+            yield token is not None
         finally:
             if token is not None:
-                with self._token_lock:
-                    try:
-                        self._tokens.get(provider, []).remove(token)
-                        owned = True
-                    except ValueError:
-                        owned = False
-                if owned:
-                    await self._limiter.release(provider, token)
+                await self._limiter.release(provider, token)
 
     def status(self) -> dict[str, dict[str, int]]:
         with self._providers_lock:
@@ -2172,6 +2248,7 @@ def make_rate_limiter_pool(
             prefix,
             overrides=overrides,
             settings=settings,
+            allow_fallback=_allow_in_process_fallback(settings),
         )
     _warn_fallback(settings, "NATS not configured and no Redis resilience backend configured")
     return InProcessRateLimiterPool(overrides=overrides)
@@ -2200,6 +2277,7 @@ def make_concurrency_limiter(
             overrides=overrides,
             lease_seconds=int(getattr(settings.resilience, "concurrency_lease_seconds", 300)),
             settings=settings,
+            allow_fallback=_allow_in_process_fallback(settings),
         )
     _warn_fallback(settings, "NATS not configured and no Redis resilience backend configured")
     return InProcessConcurrencyLimiterPool(overrides=overrides)

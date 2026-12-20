@@ -4,7 +4,10 @@
 -- measured cause breakdown. Column-scoped like 0068's, extended with the two
 -- bookkeeping columns (mysql/0072 explains why the scoping matters).
 
-ALTER TABLE federation_changes ADD COLUMN event_kind VARCHAR(16) DEFAULT 'content';
+-- Explicit collation matches every other utf8mb4 text column; without it
+-- the column inherits the database default and joins against
+-- table-default columns fail.
+ALTER TABLE federation_changes ADD COLUMN event_kind VARCHAR(16) COLLATE utf8mb4_unicode_ci DEFAULT 'content';
 
 CREATE INDEX idx_fed_changes_memory_event ON federation_changes(memory_id, event_id);
 

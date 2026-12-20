@@ -17,6 +17,7 @@ home; the worker imports them from here.
 
 from __future__ import annotations
 
+import re
 import logging
 from typing import Any
 
@@ -455,8 +456,323 @@ async def soft_delete_target(
         )
     counts: dict[str, int] = {}
     for label, _table, sql in (*_OWNER_NAMESPACE_SOFT_DELETE_SQL, *_SOFT_DELETE_SQL):
-        result = await conn.execute(sql, target_user_id, target_namespace)
+        result = await conn.execute(sql, *bind_args(sql, target_user_id, target_namespace))
         counts[label] = _parse_update_count(result)
     if invalidate_cache:
         await invalidate_deletion_scope_caches(target_user_id, target_namespace)
+    return counts
+
+
+# Hard-delete order is intentional for FK safety. Child tables go first
+# (memory_versions, memory_branches, session_messages,
+# session_memory_injections, graeae_audit_log), then parent tables
+# (memories, sessions, graeae_consultations), then the remaining
+# owner/namespace-scoped tables. The worker also SET LOCALs
+# mnemos.suppress_version_snapshot before the DELETEs so the memory
+# versioning trigger does not synthesize a fresh delete-version row
+# during GDPR erasure.
+_PLACEHOLDER_RE = re.compile(r"\$(\d+)")
+
+
+def bind_args(sql: str, *values: Any) -> tuple[Any, ...]:
+    """Return only the leading values this statement has placeholders for.
+
+    The sweep statements share one argument list, but the identity-table
+    statements reference only ``$1``. The driver rejects a call that passes
+    more values than the statement declares, so trim to the highest
+    placeholder the SQL text actually uses.
+    """
+    used = max((int(n) for n in _PLACEHOLDER_RE.findall(sql)), default=0)
+    return tuple(values[:used])
+
+
+_HARD_DELETE_SQL: tuple[tuple[str, str, str], ...] = (
+    (
+        "memory_versions",
+        "memory_versions",
+        """
+        DELETE FROM memory_versions
+         WHERE owner_id = $1
+           AND ($2::text IS NULL OR namespace = $2::text)
+           AND deleted_at IS NOT NULL
+        """,
+    ),
+    (
+        "memory_branches",
+        "memory_branches",
+        """
+        WITH target_memories AS (
+            SELECT id
+              FROM memories
+             WHERE owner_id = $1
+               AND ($2::text IS NULL OR namespace = $2::text)
+        )
+        DELETE FROM memory_branches mb
+         USING target_memories tm
+         WHERE mb.memory_id = tm.id
+           AND mb.deleted_at IS NOT NULL
+        """,
+    ),
+    (
+        "session_messages",
+        "session_messages",
+        """
+        WITH target_sessions AS (
+            SELECT id
+              FROM sessions
+             WHERE user_id = $1
+               AND ($2::text IS NULL OR namespace = $2::text)
+        )
+        DELETE FROM session_messages sm
+         USING target_sessions ts
+         WHERE sm.session_id = ts.id
+           AND sm.deleted_at IS NOT NULL
+        """,
+    ),
+    (
+        "session_memory_injections",
+        "session_memory_injections",
+        """
+        WITH target_sessions AS (
+            SELECT id
+              FROM sessions
+             WHERE user_id = $1
+               AND ($2::text IS NULL OR namespace = $2::text)
+        )
+        DELETE FROM session_memory_injections smi
+         USING target_sessions ts
+         WHERE smi.session_id = ts.id
+           AND smi.deleted_at IS NOT NULL
+        """,
+    ),
+    (
+        "graeae_audit_log",
+        "graeae_audit_log",
+        """
+        WITH target_consultations AS (
+            SELECT id
+              FROM graeae_consultations
+             WHERE owner_id = $1
+               AND ($2::text IS NULL OR namespace = $2::text)
+        )
+        DELETE FROM graeae_audit_log al
+         USING target_consultations tc
+         WHERE al.consultation_id = tc.id
+           AND al.deleted_at IS NOT NULL
+        """,
+    ),
+    (
+        "memory_archive",
+        "memory_archive",
+        """
+        WITH target_memories AS (
+            SELECT id
+              FROM memories
+             WHERE owner_id = $1
+               AND ($2::text IS NULL OR namespace = $2::text)
+               AND deleted_at IS NOT NULL
+        )
+        DELETE FROM memory_archive ma
+         USING target_memories tm
+         WHERE ma.id = tm.id
+        """,
+    ),
+    (
+        "memories",
+        "memories",
+        """
+        DELETE FROM memories
+         WHERE owner_id = $1
+           AND ($2::text IS NULL OR namespace = $2::text)
+           AND deleted_at IS NOT NULL
+        """,
+    ),
+    (
+        "sessions",
+        "sessions",
+        """
+        DELETE FROM sessions
+         WHERE user_id = $1
+           AND ($2::text IS NULL OR namespace = $2::text)
+           AND deleted_at IS NOT NULL
+        """,
+    ),
+    (
+        "graeae_consultations",
+        "graeae_consultations",
+        """
+        DELETE FROM graeae_consultations
+         WHERE owner_id = $1
+           AND ($2::text IS NULL OR namespace = $2::text)
+           AND deleted_at IS NOT NULL
+        """,
+    ),
+    (
+        "kg_triples",
+        "kg_triples",
+        """
+        DELETE FROM kg_triples
+         WHERE owner_id = $1
+           AND ($2::text IS NULL OR namespace = $2::text)
+           AND deleted_at IS NOT NULL
+        """,
+    ),
+    (
+        "journal",
+        "journal",
+        """
+        DELETE FROM journal
+         WHERE owner_id = $1
+           AND ($2::text IS NULL OR namespace = $2::text)
+           AND deleted_at IS NOT NULL
+        """,
+    ),
+    (
+        "entities",
+        "entities",
+        """
+        DELETE FROM entities
+         WHERE owner_id = $1
+           AND ($2::text IS NULL OR namespace = $2::text)
+           AND deleted_at IS NOT NULL
+        """,
+    ),
+    (
+        "state",
+        "state",
+        """
+        DELETE FROM state
+         WHERE owner_id = $1
+           AND ($2::text IS NULL OR namespace = $2::text)
+           AND deleted_at IS NOT NULL
+        """,
+    ),
+    # Identity / credential tables. These do NOT carry an ``owner_id`` /
+    # ``namespace`` / ``deleted_at`` triple like the memory graph does, so the
+    # WHERE clauses differ. The whole point of GDPR erasure is that subject-
+    # owned identity data (email, raw OAuth claims, IP addresses, user
+    # agents, active credentials) must not outlive the request -- leaving
+    # these rows means a hard-deleted user could still authenticate, get
+    # contacted by their old email, or have their raw claims recovered
+    # later. api_keys is revoked AND deleted (so any in-flight auth check
+    # that raced past this DELETE still sees ``revoked = TRUE``).
+    (
+        "api_keys",
+        "api_keys",
+        """
+        UPDATE api_keys
+           SET revoked = TRUE,
+               last_used = NULL
+         WHERE user_id = $1
+        """,
+    ),
+    (
+        "oauth_sessions",
+        "oauth_sessions",
+        """
+        DELETE FROM oauth_sessions
+         WHERE user_id = $1
+        """,
+    ),
+    (
+        "oauth_identities",
+        "oauth_identities",
+        """
+        DELETE FROM oauth_identities
+         WHERE user_id = $1
+        """,
+    ),
+    (
+        "user_groups",
+        "user_groups",
+        """
+        DELETE FROM user_groups
+         WHERE user_id = $1
+        """,
+    ),
+    # The user row itself is only removed on an all-namespace deletion. For
+    # a per-namespace deletion the same logical user may own data in other
+    # namespaces, so removing the row would orphan those references and
+    # break auth for the surviving namespaces.
+    (
+        "users",
+        "users",
+        """
+        DELETE FROM users
+         WHERE id = $1
+           AND $2::text IS NULL
+        """,
+    ),
+)
+
+
+_RESTORE_OWNER_NAMESPACE_SQL: tuple[tuple[str, str, str], ...] = tuple(
+    (
+        label,
+        table,
+        sql.replace("SET deleted_at = NOW()", "SET deleted_at = NULL")
+        .replace("AND deleted_at IS NULL", "AND deleted_at = $3::timestamptz")
+        .replace("AND mb.deleted_at IS NULL", "AND mb.deleted_at = $3::timestamptz")
+        .replace("AND sm.deleted_at IS NULL", "AND sm.deleted_at = $3::timestamptz")
+        .replace("AND smi.deleted_at IS NULL", "AND smi.deleted_at = $3::timestamptz")
+        .replace("AND al.deleted_at IS NULL", "AND al.deleted_at = $3::timestamptz"),
+    )
+    for label, table, sql in (*_OWNER_NAMESPACE_SOFT_DELETE_SQL, *_SOFT_DELETE_SQL)
+)
+
+
+async def restore_soft_deleted_target_pg(
+    conn: Any,
+    target_user_id: str,
+    target_namespace: str | None,
+    soft_deleted_at: Any,
+) -> dict[str, int]:
+    """Postgres-conn restore used by the admin lifecycle pg branch.
+
+    Same statements as the deletion worker's restore path
+    (``SET deleted_at = NULL`` scoped to the sweep timestamp); the audit
+    sweep is handled by the caller through ``worker_lifecycle._audit_scope``.
+    """
+    counts: dict[str, int] = {}
+    for label, _table, sql in _RESTORE_OWNER_NAMESPACE_SQL:
+        result = await conn.execute(sql, *bind_args(sql, target_user_id, target_namespace, soft_deleted_at))
+        counts[label] = _parse_update_count(result)
+    return counts
+
+
+async def hard_delete_target_pg(
+    conn: Any,
+    target_user_id: str,
+    target_namespace: str | None,
+    *,
+    requested_by: str,
+    requested_at: Any = None,
+    request_kind: str = "tombstone_collected",
+    reason: str | None = None,
+    source: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, int]:
+    """Postgres-conn hard delete used by the admin lifecycle pg branch.
+
+    Same statement order as the deletion worker (child tables first for
+    FK safety, ``SET LOCAL`` guard first so the versioning trigger does
+    not synthesize rows during erasure). Cache invalidation stays with
+    the caller.
+    """
+    from mnemos.persistence.deletion_log import log_target_memory_deletions
+
+    counts: dict[str, int] = {}
+    await conn.execute("SET LOCAL mnemos.suppress_version_snapshot = '1'")
+    await log_target_memory_deletions(
+        conn,
+        target_user_id,
+        target_namespace,
+        requested_by=requested_by,
+        requested_at=requested_at,
+        request_kind=request_kind,
+        reason=reason,
+        source=source,
+    )
+    for label, _table, sql in _HARD_DELETE_SQL:
+        result = await conn.execute(sql, *bind_args(sql, target_user_id, target_namespace))
+        counts[label] = _parse_update_count(result)
     return counts

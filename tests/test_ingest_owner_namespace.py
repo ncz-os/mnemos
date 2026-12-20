@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
 
 import pytest
 
-from tests.test_namespace_isolation import PG_URL, NamespaceHarness
+from tests.namespace_helpers import PG_URL, NamespaceHarness
 
 pytestmark = [
     pytest.mark.integration,
@@ -26,8 +25,7 @@ async def _cleanup(pg_app: NamespaceHarness) -> None:
         )
         await conn.execute("DELETE FROM webhook_subscriptions WHERE owner_id LIKE $1", f"{pg_app.prefix}%")
         await conn.execute(
-            "DELETE FROM memory_branches WHERE memory_id IN "
-            "(SELECT id FROM memories WHERE owner_id LIKE $1)",
+            "DELETE FROM memory_branches WHERE memory_id IN (SELECT id FROM memories WHERE owner_id LIKE $1)",
             f"{pg_app.prefix}%",
         )
         await conn.execute("DELETE FROM memory_versions WHERE owner_id LIKE $1", f"{pg_app.prefix}%")
@@ -177,10 +175,11 @@ async def test_ingest_session_rejects_invalid_permission_mode(pg_app: NamespaceH
 
 async def test_ingest_session_rolls_back_webhook_when_memory_insert_fails(pg_app: NamespaceHarness, monkeypatch):
     import mnemos.core.lifecycle as lc
-    from mnemos.api.routes import ingest
+    from mnemos.api.routes import ingest as ingest_routes
 
     monkeypatch.setattr(lc, "_schedule_delivery_attempt", lambda coro: coro.close())
-    monkeypatch.setattr(ingest.uuid, "uuid4", lambda: SimpleNamespace(hex="sameid000000000000000000000000"))
+
+    monkeypatch.setattr(ingest_routes, "new_memory_id", lambda: "sameid000000000000000000000000")
 
     try:
         async with pg_app.pool.acquire() as conn:

@@ -83,13 +83,35 @@ async def forecast_recall_load(
 
     rows = await _fetch_hourly_recall_counts(pool, namespace)
     history = _hourly_counts_from_rows(rows, window_hours=24 * 7)
-    # NG2-MN-015: ``history[-1]`` is the hour in progress, not a finished
-    # hour, so it holds at most a fraction of an hour's recalls (8 at minute
-    # 5 of a 100/hour hour). Smoothing over it, and differencing it against
-    # the smoothed series, biased the forecast rate down by ~30%. Fit the
-    # EWMA and the residual spread on the completed hours only, and treat the
-    # in-progress bucket separately as load already observed.
-    elapsed = _elapsed_hour_fraction()
+    return forecast_from_hourly_history(history, namespace=namespace, hours_ahead=hours_ahead)
+
+
+def forecast_from_hourly_history(
+    history: np.ndarray,
+    *,
+    namespace: str,
+    hours_ahead: int,
+    elapsed: float | None = None,
+) -> ForecastResult:
+    """Fit the forecast maths to an hourly history array.
+
+    ``history`` is a fixed-width window whose newest slot is the hour in
+    progress. This function is the single home of the forecast formula: the
+    pool-based :func:`forecast_recall_load` and the engine-neutral series path
+    (:func:`mnemos.domain.kronos.series.forecast_recall_load_series`) both call
+    it, so the two can never drift apart.
+
+    NG2-MN-015: ``history[-1]`` is the hour in progress, not a finished
+    hour, so it holds at most a fraction of an hour's recalls (8 at minute
+    5 of a 100/hour hour). Smoothing over it, and differencing it against
+    the smoothed series, biased the forecast rate down by ~30%. Fit the
+    EWMA and the residual spread on the completed hours only, and treat the
+    in-progress bucket separately as load already observed.
+    """
+    if hours_ahead <= 0:
+        raise ValueError("hours_ahead must be positive")
+    if elapsed is None:
+        elapsed = _elapsed_hour_fraction()
     # ``history`` is a fixed-width window whose newest slot is the hour in
     # progress, so the completed hours are simply everything before it. The
     # size guard keeps the arithmetic total even if that width ever changes.

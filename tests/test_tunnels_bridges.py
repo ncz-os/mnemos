@@ -446,3 +446,33 @@ def test_ngrok_config_lookup_honours_xdg_config_home(monkeypatch, tmp_path):
     assert _ngrok_config_paths()[0] == cfg
     assert NgrokBridge.stored_authtoken_path() == cfg
     assert child_env()["XDG_CONFIG_HOME"] == str(xdg)
+
+
+@pytest.mark.asyncio
+async def test_cancel_stop_reaps_child():
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+
+    async def wait():
+        waiting.set()
+        await release.wait()
+        if not proc.kill.called:
+            raise asyncio.TimeoutError
+        proc.returncode = -9
+
+    bridge = CloudflareBridge()
+    bridge._proc = proc = Mock(returncode=None, wait=AsyncMock(side_effect=wait))
+    bridge._drain_task = drain = asyncio.create_task(asyncio.Event().wait())
+    stopping = asyncio.create_task(bridge.stop())
+    await asyncio.wait_for(waiting.wait(), 1)
+    stopping.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    proc.kill.assert_called_once_with()
+    assert drain.cancelled()
+    assert bridge._proc is bridge._drain_task is None
+    assert not await bridge.stop()

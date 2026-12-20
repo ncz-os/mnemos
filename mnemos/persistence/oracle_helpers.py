@@ -5,6 +5,8 @@ from __future__ import annotations
 import inspect
 from typing import Any
 
+from mnemos.persistence.row_types import normalize_row_value
+
 
 def _conn_from_tx(tx: Any) -> Any:
     """Resolve an oracledb connection from a backend-neutral tx handle."""
@@ -25,14 +27,27 @@ async def _materialize_value(value: Any) -> Any:
     :class:`AsyncLOB` whose ``read()`` is a coroutine. The sync driver
     returns LOB objects whose ``read()`` is synchronous. This helper
     handles both shapes so callers always see a materialized value.
+
+    NUMBER columns come back as :class:`decimal.Decimal` (the driver's
+    default fetch behavior); integral Decimals are normalized to ``int``
+    here so every consumer of a row dict — the API projections, the
+    portability serializers, and the MPF importer — sees the same numeric
+    types the other shipped engines produce. A non-integral Decimal is KEPT
+    as ``Decimal`` (it is NOT converted to ``float``, which would silently
+    lose precision, and never rounded): rounding or a lossy float would
+    rewrite a stored ``50.5`` and defeat the loud refusal the integer-typed
+    consumers apply downstream. No caller of this helper requires a float —
+    the row-dict consumers either serialize the value (where ``Decimal``
+    renders faithfully) or pass it through the integer-typed normalizer,
+    which refuses a non-integral value rather than coercing it.
     """
     read = getattr(value, "read", None)
-    if not callable(read):
-        return value
-    result = read()
-    if inspect.isawaitable(result):
-        return await result
-    return result
+    if callable(read):
+        result = read()
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+    return normalize_row_value(value)
 
 
 async def _row_to_dict(cursor: Any, row: Any) -> dict[str, Any] | None:
