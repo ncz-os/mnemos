@@ -478,7 +478,6 @@ def test_render_is_deterministic_and_groups_by_version(tmp_path: Path) -> None:
     assert first == second
     assert "## Unreleased" in first
     assert "## v7.4.0" in first
-    assert "CROSS.md" in first
     released_block = first.split("## v7.4.0", 1)[1]
     assert "released-item" in released_block
     unreleased_block = first.split("## Unreleased", 1)[1].split("## v7.4.0", 1)[0]

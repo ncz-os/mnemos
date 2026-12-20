@@ -591,7 +591,7 @@ def main():
         print(f"[oracle] FAIL: {e}")
 
     ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    out = Path.home() / "mnemos-bakeoff/docs/proof" / f"bench-v4-defensible-{N_SEED}-{ts}.json"
+    out = Path.home() / "mnemos-bakeoff/bench-results" / f"bench-v4-defensible-{N_SEED}-{ts}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(results, indent=2))
     print(f"\nartifact: {out}")

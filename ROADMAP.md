@@ -36,7 +36,7 @@ What v7.0.0 itself delivered — a consolidation release, not a feature release:
   execution tests remain necessary.
 - **Phase 1 of a real SQLite throughput benchmark.**
   `scripts/bench_sqlite_throughput_phase1.py` with provenance-tagged results
-  under `docs/proof/`. Phase 1 only: corpus 1k/10k, concurrency 1/5/10, local
+  in the internal benchmark archive. Phase 1 only: corpus 1k/10k, concurrency 1/5/10, local
   SQLite. **Phase 2 — 100k/1M corpus, concurrency 25/50/100, packing density —
   has not been performed** and is blocked on an operator hardware-allocation
   decision. The harness measures overlapping tasks queued at one backend lock,

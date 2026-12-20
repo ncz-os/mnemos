@@ -2,7 +2,7 @@
 
 **Status:** design. Candidate, not committed. This document is the specification for a proof of concept only; no product code ships with it. Gating flag: `MNEMOS_RUST_PERSISTENCE_POC` (default `off`).
 
-Punch-list reference: `docs/v8-status/V8-PUNCHLIST.md` row V8-D01 — "Rust persistence PoC (CROSS-T30)", engines sqlite, postgres, mysql, mariadb, oracle, db2, size L.
+Punch-list reference: internal punch list row V8-D01 — "Rust persistence PoC (CROSS-T30)", engines sqlite, postgres, mysql, mariadb, oracle, db2, size L.
 
 Every engine behavior quoted below was read off the Python implementation at the head this document was written against (`mnemos/persistence/sqlite.py`, `postgres.py`, `mysql.py`, `oracle.py`, `db2.py`, `base.py`). Where the doc names a method, file, or SQL form, that is the form the code actually uses.
 
@@ -189,7 +189,7 @@ The PoC does not proceed to MySQL/MariaDB/Oracle/Db2 unless the gate is passed o
 6. **Benchmark harness and local NVMe protocol**
    - Files: `scripts/bench_rust_persistence.py`
    - Engines: sqlite, postgres
-   - Tests: same-file-system, same-data warm-cache comparison on local NVMe; results and protocol recorded under `docs/proof/`. RAM-backed measurements are optional future work and out of scope.
+   - Tests: same-file-system, same-data warm-cache comparison on local NVMe; results and protocol recorded in the internal benchmark archive. RAM-backed measurements are optional future work and out of scope.
 
 7. **Packaging and CI**
    - Files: `pyproject.toml`, `.github/workflows/rust_poc.yml`

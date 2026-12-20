@@ -18,7 +18,7 @@ are documented in [docs/MCP_TOOLS.md](../MCP_TOOLS.md); the roadmap row
 (PINAKES 6.3) and the P6 roadmap slice are in
 [docs/PINAKES.md](../PINAKES.md); the punch-list row V8-P10 is merged.
 
-Punch-list reference: `docs/v8-status/V8-PUNCHLIST.md` row V8-P10 —
+Punch-list reference: internal punch list row V8-P10 —
 "Agent-pack export (index and entry points for file-aware agents)",
 engines sqlite, postgres, mysql, mariadb, oracle, db2, size M. Roadmap
 reference: `docs/PINAKES.md` section 6.3 ("Agent-pack export (index +
@@ -875,7 +875,7 @@ tests that run everywhere.
   cannot change what any read surface serves without the review
   lifecycle running first.
 - **Docs on ship:** `docs/PINAKES.md` roadmap row 6.3 moves 📋 → 🔨 →
-  ✅ as the jobs land; `docs/v8-status/V8-PUNCHLIST.json` status moves
+  ✅ as the jobs land; the internal punch list status moves
   queued → dispatched → merged (the `.md` is regenerated from the
   JSON); `docs/MCP_TOOLS.md` gains the two tools; a CHANGELOG line
   accompanies each shipped slice.
@@ -964,7 +964,7 @@ follow-up-job decision before the related slice ships:
   job decomposition).
 - `docs/BACKEND_PARITY.md` — the `compiled_records` row (all six
   engines advertise the surface this feature consumes).
-- `docs/v8-status/V8-PUNCHLIST.md` — row V8-P10 (merged).
+- Internal punch list — row V8-P10 (merged).
 - `docs/ledger/entries/v8-p10-agent-pack-export-index-and-entry.json` —
   the ledger entry this design answers.
 
@@ -1021,7 +1021,7 @@ reason on stderr), `docs/MCP_TOOLS.md` consistency with the tool
 registry.
 
 **J5 — docs and changelog** (`docs/PINAKES.md` row 6.3;
-`docs/v8-status/V8-PUNCHLIST.json` + regenerated `.md`; `CHANGELOG.md`;
+the internal punch list; `CHANGELOG.md`;
 cross-links from this document to the shipped modules). Engines: none.
 Tests: none (documentation); `docs/BACKEND_PARITY.md` is regenerated
 only if J2/J3 turned out to need an ABC method, which this design

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Proof-of-equivalency for MNEMOS -> PostgreSQL (v4 schema, raw SQL).
 
-Writes HMAC artifact to docs/proof/postgres-proof-*.json.
+Writes HMAC artifact to bench-results/postgres-proof-*.json.
 Tests: stats, list, fts, by-id, CRUD, vector, kg, state, transactional.
 """
 

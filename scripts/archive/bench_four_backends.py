@@ -16,7 +16,7 @@ Usage (run on CERBERUS — all 4 backends live there):
     python3 scripts/bench_four_backends.py [--n-records 2000] [--repeat 5]
 
 Output:
-    docs/proof/bench-four-{ts}.json   signed artifact
+    bench-results/bench-four-{ts}.json   signed artifact
     stdout                            summary table
 
 Backends enabled by which DSN env vars are set.

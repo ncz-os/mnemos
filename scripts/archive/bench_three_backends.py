@@ -15,8 +15,8 @@ Env vars:
   MNEMOS_EMBED_BACKEND  openvino|llamacpp (default auto → OV, 4.5 rec/s CPU)
 
 Output:
-  docs/proof/bench-{backend}-{ts}.json  per-backend timed artifact
-  docs/proof/bench-comparison-{ts}.md   summary table
+  bench-results/bench-{backend}-{ts}.json  per-backend timed artifact
+  bench-results/bench-comparison-{ts}.md   summary table
 """
 
 from __future__ import annotations

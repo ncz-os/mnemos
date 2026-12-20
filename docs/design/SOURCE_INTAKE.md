@@ -3,7 +3,7 @@
 Status: design, with the persistence contract (job J1) implemented as an
 in-memory reference; the engines, pipeline and surfaces are specified here
 and decomposed into the implementation jobs in section 18.
-Punch-list reference: `docs/v8-status/V8-PUNCHLIST.md` row V8-P11 —
+Punch-list reference: internal punch list row V8-P11 —
 "Source-intake connectors (pull external docs into raw/)", PINAKES
 feature tree item 4.4 (`docs/PINAKES.md`), area `pinakes`, engines
 sqlite, postgres, mysql, mariadb, oracle, db2, size M. The ledger
@@ -854,7 +854,7 @@ decompose it.
   connector builds on.
 - `mnemos/audit/` — the audit chain the intake decisions land in.
 - `docs/PINAKES.md` — feature tree item 4.4 and the raw-layer model.
-- `docs/v8-status/V8-PUNCHLIST.md` — row V8-P11.
+- Internal punch list — row V8-P11.
 - `docs/design/AGENT_IDENTITY.md` — house style for a design doc of
   this shape (numbered sections, explicit non-goals, engine notes,
   implementation jobs).

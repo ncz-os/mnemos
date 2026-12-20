@@ -2,7 +2,7 @@
 
 Phase 2 extends the phase 1 harness (`scripts/bench_sqlite_throughput_phase1.py`) with
 larger corpora, higher concurrency, and several independent database files in parallel.
-Raw artifacts: `docs/proof/bench-sqlite-phase2-20261212/`.
+Raw artifacts: `bench-sqlite-phase2-20261212/` in the internal benchmark archive.
 
 ## Environment
 

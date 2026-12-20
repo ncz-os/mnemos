@@ -1,6 +1,6 @@
 """Federation-HA proof: PYTHIA-Postgres → PROTEUS-Oracle pull cycle.
 
-Emits a signed JSON artifact under docs/proof/ that captures:
+Emits a signed JSON artifact under bench-results/ that captures:
 - Peer registration on the Oracle side
 - Sync trigger result (pulled / new / updated counts)
 - Federated row count delta (federation_source IS NOT NULL)

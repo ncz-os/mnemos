@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Proof-of-equivalency for MNEMOS -> SQLite backend (12 probes + 1 skipped webhook).
 
-Writes HMAC-signed artifact to docs/proof/sqlite-proof-*.json.
+Writes HMAC-signed artifact to bench-results/sqlite-proof-*.json.
 """
 
 import asyncio

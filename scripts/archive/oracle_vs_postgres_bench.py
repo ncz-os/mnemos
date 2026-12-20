@@ -1,7 +1,7 @@
 """Side-by-side perf comparison: Oracle 23ai (PROTEUS) vs Postgres+pgvector (PYTHIA).
 
 Runs the same workload against both backends and emits a signed JSON
-artifact under ``docs/proof/`` so the numbers are traceable to a
+artifact under ``bench-results/`` so the numbers are traceable to a
 specific Oracle build, Postgres build, dataset size, and git commit.
 
 Workload (per backend, N iterations each):

@@ -6,7 +6,7 @@ command line (or ``DB2_PROOF_DSN`` env var), exercises every relevant
 :class:`Db2Backend` repository surface, captures the SQL fingerprint
 plus each result, and emits a signed JSON artifact::
 
-    docs/proof/db2-proof-YYYYMMDD-HHMMSS.json
+    bench-results/db2-proof-YYYYMMDD-HHMMSS.json
 
 The artifact contains:
 - Db2 version string (``sysproc.env_get_inst_info``)

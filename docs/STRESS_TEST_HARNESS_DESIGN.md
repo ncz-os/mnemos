@@ -1,6 +1,6 @@
 # Scale benchmark requirements
 
-The historical 5,000-record artifact in `docs/proof/` has no source revision
+The historical 5,000-record artifact in the internal benchmark archive has no source revision
 and is not evidence for the current release or a hosted capacity commitment.
 No million-memory or subscriber-packing benchmark has been completed.
 

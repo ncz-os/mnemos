@@ -4,7 +4,7 @@ Status: design. No product code ships with this document; it is the
 specification the implementation jobs decompose into. Gating flag:
 `MNEMOS_AGENT_IDENTITY_ENABLED` (default `off`).
 
-Punch-list reference: `docs/v8-status/V8-PUNCHLIST.md` row V8-O08 —
+Punch-list reference: internal punch list row V8-O08 —
 "Optional signed agent identity (certificate envelope) next to API keys
 and OAuth", engines sqlite, postgres, mysql, mariadb, oracle, db2,
 size L. Revision 2 folds in the review decisions listed in section 8.
@@ -1061,5 +1061,5 @@ federation, caching of public keys (section 3.5).
   primitives reused by the signing scheme.
 - `mnemos/mcp/tools/_runtime.py`, `mnemos/mcp/http.py` — the MCP
   transports that adopt signing.
-- `docs/v8-status/V8-PUNCHLIST.md` — V8-O08 row.
+- Internal punch list — V8-O08 row.
 - `docs/AUDIT_CHAIN.md` — the audit chain this feeds.

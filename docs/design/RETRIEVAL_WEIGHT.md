@@ -4,7 +4,7 @@ Status: design. No product code ships with this document. This is the
 specification for the implementation jobs in section 16. Revision 3
 folds in the review decisions listed in section 20.
 
-Punch-list reference: `docs/v8-status/V8-PUNCHLIST.md`, row V8-O07 —
+Punch-list reference: internal punch list, row V8-O07 —
 "bounded, reversible, signed retrieval-weight transitions (builds on
 category decay and quality rating)". Engines: SQLite, PostgreSQL, MySQL,
 MariaDB, Oracle and Db2. Size: M.
@@ -1540,7 +1540,7 @@ an approved review.
 
 ## 18. References
 
-- `docs/v8-status/V8-PUNCHLIST.md` — V8-O07 row.
+- Internal punch list — V8-O07 row.
 - `docs/BACKEND_PARITY.md` — current backend capability surface.
 - `mnemos/persistence/base.py` — repository ABC and persistence
   contracts.

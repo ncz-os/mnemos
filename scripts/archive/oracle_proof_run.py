@@ -5,7 +5,7 @@ on the command line (or ``ORACLE_PROOF_DSN`` env var), exercises every
 :class:`OracleBackend` repository surface, captures the SQL fingerprint
 plus the result of each call, and emits a signed JSON artifact:
 
-    docs/proof/oracle-proof-YYYYMMDD-HHMMSS.json
+    bench-results/oracle-proof-YYYYMMDD-HHMMSS.json
 
 The artifact contains
 - Oracle version banner (``v$version``)

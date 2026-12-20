@@ -37,17 +37,17 @@ take comma-lists) — that's the natural extension point for Phase 2
 later — but no Phase 2 logic is implemented.
 
 Output:
-- docs/proof/bench-sqlite-phase1-{ts}.json   provenance-tagged artifact
-- docs/proof/bench-sqlite-phase1-{ts}.md     summary table
+- bench-results/bench-sqlite-phase1-{ts}.json   provenance-tagged artifact
+- bench-results/bench-sqlite-phase1-{ts}.md     summary table
 
-Usage (commit artifacts to docs/proof/):
+Usage (commit artifacts to bench-results/):
     python scripts/bench_sqlite_throughput_phase1.py \\
         --corpus-sizes 1000,10000 \\
         --concurrency 1,5,10 \\
-        --output-dir docs/proof
+        --output-dir bench-results
 
 Usage (validate the bench, no artifacts committed — what the automated
-check command uses so a CI pass does not pollute docs/proof/ with a
+check command uses so a CI pass does not pollute bench-results/ with a
 fresh artifact pair on every run):
     python scripts/bench_sqlite_throughput_phase1.py --dry-run
 """
@@ -356,7 +356,7 @@ def _write_json_artifact(payload: dict[str, Any], path: Path) -> None:
     # Stable key ordering + JSON pretty-print, no HMAC here — Phase 1 is a
     # benchmark, not a proof artifact (cf. sqlite_proof_run.py which signs).
     # git SHA + python version + per-cell git provenance are sufficient for
-    # reproducibility audit; the docs/proof/bench-four-*.json convention also
+    # reproducibility audit; the bench-results/bench-four-*.json convention also
     # ships unsigned.
     body = json.dumps(payload, indent=2, sort_keys=True, default=str)
     path.write_text(body + "\n", encoding="utf-8")
@@ -421,9 +421,9 @@ async def _async_main(args: argparse.Namespace) -> int:
         # Validation mode: run the full Phase 1 matrix, write the artifacts
         # to a fresh tempdir, then discard. This is what the automated
         # check command uses so the bench can be validated without
-        # polluting docs/proof/ on every CI pass — committing an artifact
-        # pair to docs/proof/ is an explicit operator action, gated by
-        # passing --output-dir explicitly (the default of "docs/proof" is
+        # polluting bench-results/ on every CI pass — committing an artifact
+        # pair to bench-results/ is an explicit operator action, gated by
+        # passing --output-dir explicitly (the default of "bench-results" is
         # suppressed when --dry-run is set).
         out_dir = Path(tempfile.mkdtemp(prefix="mnemos-bench-sqlite-p1-dryrun-"))
         cleanup_out_dir_on_exit = True
@@ -495,7 +495,7 @@ async def _async_main(args: argparse.Namespace) -> int:
 
     if args.dry_run:
         # Best-effort cleanup. A leftover tempdir is harmless; the point
-        # is that nothing under docs/proof/ is touched in dry-run mode.
+        # is that nothing under bench-results/ is touched in dry-run mode.
         print(f"[bench-sqlite-phase1] dry-run: discarding artifacts under {out_dir}")
         if cleanup_out_dir_on_exit:
             try:
@@ -541,8 +541,8 @@ def main() -> int:
     )
     p.add_argument(
         "--output-dir",
-        default="docs/proof",
-        help="Output directory for the JSON+md artifacts (default docs/proof). "
+        default="bench-results",
+        help="Output directory for the JSON+md artifacts (default bench-results). "
         "Ignored when --dry-run is set; in --dry-run mode artifacts are written "
         "to a fresh tempfile.mkdtemp() and discarded after the run.",
     )
@@ -551,7 +551,7 @@ def main() -> int:
         action="store_true",
         help="Run the full Phase 1 matrix but write artifacts to a tempdir and discard. "
         "This is what the automated check command uses so the bench can be "
-        "validated without polluting docs/proof/ on every CI pass.",
+        "validated without polluting bench-results/ on every CI pass.",
     )
     args = p.parse_args()
 

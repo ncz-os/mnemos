@@ -31,9 +31,7 @@ Fragment fields (all required unless marked):
 ``docs/ledger/frozen/<tag>.json`` is the milestone snapshot written by
 ``freeze``.
 
-This file extends the ``docs/v8-status/`` audit mechanism rather than
-duplicating it: fragments carry the same ids the audits use in ``refs``, and
-the rendered page links to the audits.
+Fragments carry the same ids the internal status audits use in ``refs``.
 
 Subcommands:
 
@@ -655,8 +653,6 @@ def render_markdown(repo: Path, entries: list[dict] | None = None, ref: str | No
     lines.append("`python3 scripts/ledger.py render` at release freeze, alongside")
     lines.append("`python3 scripts/ledger.py freeze <tag>`. The commit column is ref-relative, so the page")
     lines.append("is regenerated when the ledger is pinned rather than drift-checked in CI.")
-    lines.append("")
-    lines.append("Per-area status audits: [CROSS](v8-status/CROSS.md) (`docs/v8-status/CROSS.md`).")
     lines.append("")
     lines.append("## Status")
     lines.append("")

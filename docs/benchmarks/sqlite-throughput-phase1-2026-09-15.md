@@ -1,7 +1,7 @@
 # MNEMOS SQLite Persistence Throughput — Phase 1
 
 Refreshed 2026-09-16 from clean source `7aa4d225a05be34d434c66ca675601ce0e6d6fc2`. The canonical
-artifact is `docs/proof/bench-sqlite-phase1-20260916T041833Z.{json,md}`.
+artifact is `bench-sqlite-phase1-20260916T041833Z.{json,md}` in the internal benchmark archive.
 The earlier 2026-09-15 artifacts remain available in git history.
 
 ## Scope
@@ -55,7 +55,7 @@ python scripts/bench_sqlite_throughput_phase1.py --dry-run
 ```
 
 To refresh the single canonical pair, run with `--output-dir` pointing to a staging
-directory, then replace the existing `docs/proof/bench-sqlite-phase1-*` pair and
+directory, then replace the existing `bench-sqlite-phase1-*` pair in the archive and
 update this reference and `benchmarks/README.md`. Preserve source commit, platform,
 and raw measurements; do not infer scale from this small matrix.
 

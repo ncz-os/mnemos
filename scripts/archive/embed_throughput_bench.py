@@ -3,7 +3,7 @@
 Compares latency and throughput of embedding endpoints across hosts.
 Target hosts are supplied via the EMBED_BENCH_EXTRA environment variable
 (comma-separated; ``URL`` or ``URL|model``). Emits an HMAC-signed JSON
-artifact under docs/proof/.
+artifact under bench-results/.
 """
 
 from __future__ import annotations
