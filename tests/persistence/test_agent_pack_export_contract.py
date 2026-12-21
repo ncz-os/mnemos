@@ -463,13 +463,22 @@ async def test_vault_namespace_corpus_exports_nothing_even_for_root(exports: Exp
     )
     await _reset_vault_row(exports.backend)
     try:
-        await _seed(vault_handle, _slug("vaulted-one"))
+        # The repository refuses writes into the vault namespace, so the row
+        # is written under the ordinary namespace and retagged directly: the
+        # export read path must still gate it out, even for root.
+        await _seed(exports, _slug("vaulted-one"))
+        await _sql(
+            exports.backend,
+            "UPDATE pinakes_records SET namespace = ? WHERE namespace = ? AND slug = ?",
+            (VAULT_NAMESPACE, exports.namespace, _slug("vaulted-one")),
+        )
         root = UserContext("root", [], "root", vault_ns, True)
         pack, accounting = await vault_handle.export(user=root, tier=2)
         assert [entry.slug for entry in pack.manifest.entries] == []
         assert dict(pack.skipped).get("vault_namespace", 0) >= 1
     finally:
         await _reset_vault_row(exports.backend)
+        await _reset_namespace(exports.backend)
 
 
 @pytest.mark.asyncio
@@ -566,17 +575,14 @@ async def test_private_document_allow_deny_skip(exports: ExportHandle) -> None:
 @_conforming()
 async def test_vaulted_source_skips_the_record(exports: ExportHandle) -> None:
     await _seed(exports, _slug("good"))
-    await _seed(
-        exports,
-        _slug("vaulted-source"),
-        sources=[
-            {
-                "source_memory_id": "mem-0",
-                "source_version": 1,
-                "content_hash": "87cdbfb8a5537eb6ad102d29d93c6967acdfb7c0752d4a6ed369618d07eac223",
-                "vault_state": "sealed",
-            }
-        ],
+    # The repository refuses provenance whose vault_state is not open/clean,
+    # so the row is written eligible and the source state is retagged
+    # directly: the export gate must still skip the record.
+    await _seed(exports, _slug("vaulted-source"))
+    await _sql(
+        exports.backend,
+        "UPDATE pinakes_record_sources SET vault_state = ? WHERE namespace = ? AND slug = ?",
+        ("sealed", exports.namespace, _slug("vaulted-source")),
     )
     pack, _ = await exports.export(tier=2)
     assert [entry.slug for entry in pack.manifest.entries] == [_slug("good")]

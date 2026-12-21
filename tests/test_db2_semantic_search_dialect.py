@@ -743,6 +743,9 @@ async def test_db2_backend_open_probe_warns_when_registry_not_yes(caplog) -> Non
         def cursor(self):
             return _Db2AsyncCursor(_FakeSyncCursor())
 
+        async def commit(self):
+            return None
+
         async def close(self):
             return None
 
@@ -802,6 +805,9 @@ async def test_db2_backend_open_probe_yes_clears_warning(caplog) -> None:
     class _FakeConn:
         def cursor(self):
             return _Db2AsyncCursor(_FakeSyncCursor())
+
+        async def commit(self):
+            return None
 
         async def close(self):
             return None

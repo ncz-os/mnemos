@@ -41,7 +41,12 @@ def _user(user_id: str = "alice", namespace: str = "ns") -> UserContext:
 
 
 class _FailingConn:
-    """Async context-manager + execute that always raises."""
+    """Async context-manager + execute that raises on the durable write.
+
+    The deletion-fence probe runs first on the same connection: its scope
+    lock (``pg_advisory_xact_lock_shared``) and its ``deletion_requests``
+    read succeed here so the failure lands on the write itself.
+    """
 
     async def __aenter__(self):
         return self
@@ -49,7 +54,9 @@ class _FailingConn:
     async def __aexit__(self, *_a):
         return False
 
-    async def execute(self, *_args: Any, **_kwargs: Any) -> None:
+    async def execute(self, *args: Any, **_kwargs: Any) -> None:
+        if args and "pg_advisory_xact_lock_shared" in args[0]:
+            return None
         raise RuntimeError("simulated DB write failure")
 
     async def fetchrow(self, sql: str, *_args: Any, **_kwargs: Any) -> None:
@@ -67,6 +74,14 @@ class _FailingPool:
 
 
 class _RecordingConn:
+    """Records the durability write statements, not the deletion-fence probe.
+
+    ``active_deletion`` is not in flight, so the fence's scope lock and
+    ``deletion_requests`` read run through ``execute``/``fetchrow`` like the
+    production path; they are probes, not writes, and are kept out of
+    ``execute_calls``.
+    """
+
     def __init__(self) -> None:
         self.execute_calls: list[tuple] = []
 
@@ -77,6 +92,8 @@ class _RecordingConn:
         return False
 
     async def execute(self, *args: Any, **_kwargs: Any) -> None:
+        if args and "pg_advisory_xact_lock_shared" in args[0]:
+            return None
         self.execute_calls.append(args)
 
     async def fetchrow(self, *args: Any, **_kwargs: Any) -> Any:

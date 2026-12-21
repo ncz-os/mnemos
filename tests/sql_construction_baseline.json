@@ -3591,7 +3591,7 @@
       }
     },
     "mnemos/persistence/pinakes_lock.py": {
-      "461": {
+      "464": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: seconds"
       }

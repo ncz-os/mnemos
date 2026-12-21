@@ -37,6 +37,7 @@ EXPECTED_USER_TOOLS = [
     # PINAKES compiled records (V8-P04): the tiered, token-budgeted read of
     # the compiled-record layer.
     "read_records",
+    "compile_records",
     "export_agent_pack",
     "import_agent_pack",
     # PINAKES source trust (roadmap P5): the tier and provenance recorded for

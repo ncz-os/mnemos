@@ -909,6 +909,8 @@ def test_mcp_write_tools_cover_all_mutating_tools():
         "log_memory",
         "graeae_consult",
         "import_agent_pack",
+        # Writes compiled records through the model-backed compile route.
+        "compile_records",
         "intake_register_source",
         "intake_unregister_source",
         "intake_pull_source",

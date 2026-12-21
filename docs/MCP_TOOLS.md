@@ -75,12 +75,12 @@ commit rows and diffs them in process.
 
 ## Tool groups
 
-The full registry is 45 tools. Six appear only when the matching optional
+The full registry is 46 tools. Six appear only when the matching optional
 extra is installed (`pantheon` for the two `pantheon_*` tools, `graeae` for
 the two `graeae_*` tools, `kronos` for the two `kronos_*` tools);
 `_filter_unavailable_tools` in `mnemos/mcp/tools/__init__.py` removes them
 from the registry at startup when the extra is absent, so a deployment
-exposes 39–45 tools.
+exposes 40–46 tools.
 
 | Group | Module | Tools |
 |---|---|---|

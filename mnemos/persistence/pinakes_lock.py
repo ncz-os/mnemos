@@ -136,12 +136,15 @@ async def _execute(conn: Any, sql: str, params: tuple[Any, ...] = (), *, dialect
     if _is_asyncpg_conn(conn):
         return await conn.execute(sql, *params)
     if hasattr(conn, "execute"):
-        return await conn.execute(sql, params)
+        # A synchronous DB-API connection (sqlite3) returns a cursor object
+        # directly; an async connection returns an awaitable. ``_call``
+        # resolves both shapes so the engine-neutral helpers work on either.
+        return await _call(conn.execute, sql, params)
     cursor = conn.cursor()
     if inspect.isawaitable(cursor):
         cursor = await cursor
     try:
-        await cursor.execute(sql, params)
+        await _call(cursor.execute, sql, params)
         return cursor
     finally:
         close = getattr(cursor, "close", None)
@@ -166,9 +169,9 @@ async def _execute_rowcount(conn: Any, sql: str, params: tuple[Any, ...] = (), *
         cursor = conn.cursor()
         if inspect.isawaitable(cursor):
             cursor = await cursor
-        await cursor.execute(sql, params)
+        await _call(cursor.execute, sql, params)
     else:
-        cursor = await conn.execute(sql, params)
+        cursor = await _call(conn.execute, sql, params)
     try:
         return max(0, int(getattr(cursor, "rowcount", 0) or 0))
     finally:
@@ -201,7 +204,7 @@ async def _fetchone(conn: Any, sql: str, params: tuple[Any, ...] = (), *, dialec
         return _row_mapping(row, None)
     cursor = await _execute(conn, sql, params, dialect=dialect)
     try:
-        row = await cursor.fetchone()
+        row = await _call(cursor.fetchone)
         return _row_mapping(row, cursor)
     finally:
         close = getattr(cursor, "close", None)
