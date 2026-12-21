@@ -9,6 +9,7 @@ Start with [installation](INSTALL.md) or [production deployment](DEPLOY_PRODUCTI
 - [SQLite setup and storage behavior](SQLITE_PROFILE.md)
 - [Document conversion](DOCLING.md)
 - [Remote client access](REMOTE_ACCESS.md)
+- [Configuration reference (every setting, generated)](CONFIGURATION.md)
 - [Client connection guide](connectors/README.md)
 - [Connect Aider](connectors/aider.md)
 - [Connect ChatGPT in developer mode](connectors/chatgpt-pro-developer-mode.md)

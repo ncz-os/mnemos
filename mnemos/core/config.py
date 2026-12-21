@@ -97,7 +97,7 @@ def _default_embedding_dim() -> int:
 
     F-6. The default used to be a hard-coded 768 while the default HTTP
     embedding model (``bge-m3``) produces 1024 dimensions — the exact pair
-    that produced the PROTEUS field incident, where every write failed the
+    that produced a field incident, where every write failed the
     dimension guard and every search silently fell back to FTS.
 
     The default therefore follows the model: a deployment that names a
@@ -191,7 +191,7 @@ class _DatabaseSettings(BaseSettings):
             "Vector dimension for the embedding column / sqlite-vec virtual table. "
             "The default FOLLOWS the embedding model: the fleet standard "
             "(bge-m3) is 1024-dimensional, and shipping a 768-wide default "
-            "against it is the pair that produced the PROTEUS field incident "
+            "against it is the pair that produced a field incident "
             "(24,986 NULL embeddings in a vector(768) column). Override to "
             "match a different embedding model: e.g. 768 for nomic-embed-text "
             "or bge-base-en-v1.5, 512 for bge-small-zh-v1.5 (used on the Cix "
@@ -2780,7 +2780,7 @@ def federation_replica_fence_enabled() -> bool:
     PERSEPHONE archival sweep, ARTEMIS content-hash dedup, MORPHEUS
     consolidation and the local deletion sweeps are all *local heuristics* --
     they must not rewrite a replica, because the source never re-sends a row
-    whose journal sequence the receiver has already fenced. On the PROTEUS
+    whose journal sequence the receiver has already fenced. On a production
     replica that produced rows that answered ``404`` on the by-id path until a
     full re-seed.
 

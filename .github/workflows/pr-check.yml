@@ -80,6 +80,14 @@ jobs:
           .venv/bin/python scripts/check_orphan_modules.py
           .venv/bin/pytest tests/test_check_orphan_modules.py --tb=short -q
 
+      # docs/CONFIGURATION.md is generated from mnemos/core/config.py. Fails
+      # when it is stale, when a settings section has no group, or when
+      # AGENTS.md names a variable the reference does not document.
+      - name: Configuration reference
+        run: |
+          .venv/bin/python scripts/generate_configuration_reference.py --check
+          .venv/bin/pytest tests/test_configuration_docs.py --tb=short -q
+
       - name: Feature ledger check
         run: |
           .venv/bin/python scripts/ledger.py check

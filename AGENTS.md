@@ -244,6 +244,51 @@ confirm with the compile status in [docs/PINAKES.md](docs/PINAKES.md).
 
 ---
 
+## Configuration (ask the operator)
+
+Anything that needs a value only the operator knows is asked, never guessed
+and never filled with an example. The full list of settings, their defaults
+and TOML keys is [docs/CONFIGURATION.md](docs/CONFIGURATION.md). It is
+generated from `mnemos/core/config.py`: after you add or change a setting, run
+`python scripts/generate_configuration_reference.py` and commit the result.
+`tests/test_configuration_docs.py` fails when the file is stale, when a new
+settings section has no group in `docs/configuration_groups.toml`, or when this
+file names a variable the reference does not document.
+
+Ask about these before finishing setup. Each line says what to ask and which
+setting it fills.
+
+- **Backend and database.** Which backend and where it lives:
+  `MNEMOS_DATABASE_DSN` (and `MNEMOS_PERSISTENCE_BACKEND` if it is not implied
+  by the DSN). Secrets go in the environment or an env file, not in the repo.
+- **Profile.** `MNEMOS_PROFILE` (`server`, `edge` or `dev`; `personal` is an
+  old name for `edge`) sets the backend and whether API auth is on by default.
+  Ask which fits the host.
+- **API access.** Whether REST auth is on (`MNEMOS_AUTH_ENABLED`) and, if the
+  operator wants a fixed bearer token for header clients, `MNEMOS_MCP_TOKEN`.
+- **Client connectivity.** See "Client connectivity" above. For remote clients
+  set `MNEMOS_OAUTH_ISSUER` to the public HTTPS origin and
+  `MNEMOS_OAUTH_ADMIN_PASSPHRASE`. OAuth clients enter the passphrase once on
+  the consent page; they never use the bearer token. To serve the MCP endpoint
+  at another path, `MNEMOS_MCP_EXTRA_PATHS`.
+- **Embeddings.** The embedding width must match the model the operator will
+  use: `MNEMOS_EMBEDDING_DIM`. Changing it later means re-embedding.
+- **Compiled records.** See "PINAKES compile model" above.
+- **Document import (Docling).** Ask whether the operator wants documents
+  converted into memories. If yes, install the extra on the host that does the
+  conversion (`pip install 'mnemos-core[docling]'`; large, downloads models on
+  first use) and, if conversions should run in parallel on that host, set
+  `MNEMOS_DOCLING_MAX_CONCURRENCY` (default 1). The container installer reads
+  `MNEMOS_INSTALL_DOCLING`. Details: [docs/DOCLING.md](docs/DOCLING.md).
+- **Reasoning providers.** Which model providers the operator has keys for.
+  Keys come from the operator; never write one into a file in the repo.
+- **Federation and NATS.** Only if the operator runs more than one node:
+  `MNEMOS_FEDERATION_ENABLED`, `MNEMOS_NATS_URL`.
+
+After changing any setting, restart the API and confirm with `mnemos doctor`.
+
+---
+
 ## Verification
 
 ```bash
