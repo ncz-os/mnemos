@@ -1,4 +1,4 @@
-# MNEMOS HA Automation: Patroni + etcd3 + HAProxy
+# NCZ MNEMOS HA Automation: Patroni + etcd3 + HAProxy
 
 Status: design and configuration artifacts. The automation targets a
 PostgreSQL 16 + pgvector primary/standby deployment and is not exercised in CI.

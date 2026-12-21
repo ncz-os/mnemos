@@ -1,4 +1,4 @@
-# MNEMOS Observability — Operator Guide
+# NCZ MNEMOS Observability — Operator Guide
 
 Where to look when something is wrong, and how to set up Prometheus
 + Grafana so the answer is in front of you instead of buried in logs.

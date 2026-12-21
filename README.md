@@ -4,12 +4,12 @@
 > `ghcr.io/ncz-os/mnemos-enterprise` container image.
 
 <p align="center">
-  <img src="docs/images/logo.png" alt="MNEMOS" width="400" />
+  <img src="docs/images/logo.png" alt="NCZ MNEMOS" width="400" />
 </p>
 
-# MNEMOS
+# NCZ MNEMOS
 
-MNEMOS v8.0.2 is a memory service for applications and agents that need
+NCZ MNEMOS v8.0.2 is a memory service for applications and agents that need
 to carry context across sessions. Developers can store notes, search them
 and trace an answer back to its sources through the [API](API_DOCUMENTATION.md)
 or [MCP tools](docs/MCP_TOOLS.md). Operators choose where the data lives,

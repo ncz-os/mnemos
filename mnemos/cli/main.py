@@ -1,4 +1,4 @@
-"""Unified MNEMOS command line interface."""
+"""NCZ MNEMOS command line interface."""
 
 import asyncio
 import inspect
@@ -166,7 +166,7 @@ _EXPORT_TOOL_SUBCOMMANDS: dict[ExportFormat, str] = {
     ExportFormat.mif: "mif",
 }
 
-app = typer.Typer(help="Unified MNEMOS command line interface.", no_args_is_help=True)
+app = typer.Typer(help="NCZ MNEMOS command line interface.", no_args_is_help=True)
 serve_app = typer.Typer(
     help="Run MNEMOS API and MCP servers.",
     invoke_without_command=True,
@@ -208,7 +208,7 @@ def _version_option_callback(value: bool) -> None:
         return
     from mnemos._version import __version__
 
-    typer.echo(__version__)
+    typer.echo(f"NCZ MNEMOS {__version__}")
     raise typer.Exit()
 
 
@@ -219,10 +219,10 @@ def cli(
         "--version",
         callback=_version_option_callback,
         is_eager=True,
-        help="Print the installed MNEMOS version.",
+        help="Print the installed NCZ MNEMOS version.",
     ),
 ) -> None:
-    """Unified MNEMOS command line interface."""
+    """NCZ MNEMOS command line interface."""
 
 
 @contextmanager
@@ -1212,10 +1212,10 @@ def health() -> None:
 
 @app.command()
 def version() -> None:
-    """Print the installed MNEMOS version."""
+    """Print the installed NCZ MNEMOS version."""
     from mnemos._version import __version__
 
-    typer.echo(__version__)
+    typer.echo(f"NCZ MNEMOS {__version__}")
 
 
 @app.command()

@@ -1,4 +1,4 @@
-# MNEMOS Install Guide
+# NCZ MNEMOS Install Guide
 
 Choose the enterprise container or install `mnemos-core` from source with
 pip. CHARON and STYX ship in core. GRAEAE, KNEMON and PANTHEON are

@@ -72,7 +72,7 @@ def test_version_prints_package_version() -> None:
     result = runner.invoke(cli_main.app, ["version"])
 
     assert result.exit_code == 0
-    assert result.output.strip() == __version__
+    assert result.output.strip() == f"NCZ MNEMOS {__version__}"
 
 
 def test_dispatch_table_is_complete() -> None:

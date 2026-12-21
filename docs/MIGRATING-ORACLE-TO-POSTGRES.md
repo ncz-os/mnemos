@@ -1,4 +1,4 @@
-# Migrating a MNEMOS deployment from Oracle to PostgreSQL
+# Migrating a NCZ MNEMOS deployment from Oracle to PostgreSQL
 
 Applies to MNEMOS 7.1.1. PostgreSQL (16, with pgvector) is MNEMOS's first-class open-source backend; this is the
 procedure for moving an existing Oracle-backed deployment onto it with no data loss, and the problems a real

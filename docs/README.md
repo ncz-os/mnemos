@@ -1,6 +1,7 @@
-# MNEMOS documentation
+# NCZ MNEMOS documentation
 
 Start with [installation](INSTALL.md) or [production deployment](DEPLOY_PRODUCTION.md).
+For the product name and its short form, see [Brand](BRAND.md).
 
 ## Install
 
@@ -10,6 +11,7 @@ Start with [installation](INSTALL.md) or [production deployment](DEPLOY_PRODUCTI
 - [Document conversion](DOCLING.md)
 - [Connect an AI client over the internet](CONNECT_AN_AI_CLIENT.md)
 - [Remote client access](REMOTE_ACCESS.md)
+- [Brand and naming](BRAND.md)
 - [Configuration reference (every setting, generated)](CONFIGURATION.md)
 - [Client connection guide](connectors/README.md)
 - [Connect Aider](connectors/aider.md)

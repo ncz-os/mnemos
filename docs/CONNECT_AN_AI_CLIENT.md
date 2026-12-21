@@ -1,4 +1,4 @@
-# Connect an AI client to a remote MNEMOS server
+# Connect an AI client to a remote NCZ MNEMOS server
 
 This is the start-here guide for connecting Claude Code, Claude AI, ChatGPT,
 Cursor or another MCP client to a NCZ MNEMOS server over the internet. It

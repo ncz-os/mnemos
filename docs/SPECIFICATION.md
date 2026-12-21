@@ -1,4 +1,4 @@
-# MNEMOS Specification
+# NCZ MNEMOS Specification
 
 **Version**: v8.0.2 current (major release; continues the v6.0.0
 split-distribution line and supersedes the v5.0.1 / v5.0.0 GA line from

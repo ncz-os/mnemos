@@ -1,4 +1,4 @@
-# MNEMOS Memory Architecture
+# NCZ MNEMOS Memory Architecture
 
 This document describes the memory model that underpins MNEMOS — the
 architectural choices, why they were made, and how the pieces fit

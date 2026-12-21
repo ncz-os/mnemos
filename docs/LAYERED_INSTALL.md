@@ -1,4 +1,4 @@
-# MNEMOS Layered Architecture — Distributions, Images, Backends
+# NCZ MNEMOS Layered Architecture — Distributions, Images, Backends
 
 **Status:** current (split-distribution model). Supersedes the earlier
 monorepo-extras scaffold.

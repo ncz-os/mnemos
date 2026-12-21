@@ -1,4 +1,4 @@
-# MNEMOS → native MIF 1.0 adoption (CHARON)
+# NCZ MNEMOS → native MIF 1.0 adoption (CHARON)
 
 **Status:** in progress — Phase 0+1 landed (this branch). **ADR:** MNEMOS memory
 `mem_1782679514682_85c817` (GRAEAE consult `e3f81616`, 2026-06-28).

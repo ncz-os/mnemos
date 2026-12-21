@@ -1,4 +1,4 @@
-# Hive and MNEMOS
+# Hive and NCZ MNEMOS
 
 Hive is the agent job queue and coordination service in the NCZ-OS project family. It lives in
 [graeae-hive](https://gitlab.com/ncz-os/graeae-hive). It was previously distributed as STIPHOS

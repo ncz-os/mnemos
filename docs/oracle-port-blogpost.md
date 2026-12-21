@@ -1,4 +1,4 @@
-# Porting MNEMOS to Oracle Database 23ai
+# Porting NCZ MNEMOS to Oracle Database 23ai
 
 **Genre:** engineering case study — a point-in-time record of how the Oracle
 backend was built, written during the port in May 2026.

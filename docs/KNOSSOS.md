@@ -1,4 +1,4 @@
-# KNOSSOS — team-grade MemPalace compatibility for MNEMOS
+# KNOSSOS — team-grade MemPalace compatibility for NCZ MNEMOS
 
 Outgrew MemPalace? KNOSSOS is an MCP server that speaks MemPalace's
 tool vocabulary (wings, rooms, drawers, tunnels, diaries) but routes

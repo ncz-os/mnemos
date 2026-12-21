@@ -67,5 +67,5 @@ def test_mnemos_version_subcommand_smoke_does_not_touch_network(monkeypatch: pyt
     result = CliRunner().invoke(get_command(cli_main.app), ["version"])
 
     assert result.exit_code == 0, result.output
-    assert result.output.strip() == __version__
+    assert result.output.strip() == f"NCZ MNEMOS {__version__}"
     assert __version__ in result.output

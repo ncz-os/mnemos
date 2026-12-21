@@ -1,4 +1,4 @@
-# STYX — encrypted per-host backup of MNEMOS data
+# STYX — encrypted per-host backup of NCZ MNEMOS data
 
 STYX is a backup tool that ships with `mnemos-core`. On each host it exports
 that host's own MNEMOS store, encrypts the export, uploads it to a destination

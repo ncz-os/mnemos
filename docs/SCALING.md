@@ -1,4 +1,4 @@
-# MNEMOS Scaling
+# NCZ MNEMOS Scaling
 
 MNEMOS defaults to one Uvicorn worker. The `edge` and `dev` profiles use
 SQLite plus in-process coordination; the `server` profile should use Redis when

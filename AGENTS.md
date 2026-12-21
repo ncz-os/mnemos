@@ -338,6 +338,8 @@ backend is live. Routes for absent subsystems return HTTP 503 with the exact
 
 ## Hard rules
 
+- Use "NCZ MNEMOS" in user-facing text (titles, first mentions, banners). Machine names
+  stay `mnemos`; see `docs/BRAND.md`.
 - `mnemos-core` is the only pip-installable base; `mnemos`/`mnemos-os` are NOT pip packages.
 - Backend = runtime `MNEMOS_DATABASE_DSN`, never a rebuild.
 - `mnemos-enterprise` is the ONLY published container image (operator directive

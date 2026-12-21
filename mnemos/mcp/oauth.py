@@ -683,7 +683,7 @@ def _consent_page(fields: Any, *, error: str | None = None) -> str:
     alert = f"<p role='alert'>{_html(error)}</p>" if error else ""
     submit = "Retry" if error else "Approve"
     return (
-        "<h1>Authorize MNEMOS MCP</h1>" + alert + "<form method='post'>"
+        "<h1>Authorize NCZ MNEMOS MCP</h1>" + alert + "<form method='post'>"
         "<label>Admin passphrase <input name='passphrase' type='password' autofocus></label>"
         + "".join(hidden)
         + f"<button type='submit'>{submit}</button></form>"

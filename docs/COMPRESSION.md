@@ -1,4 +1,4 @@
-# MNEMOS compression — operator-batched doctrine
+# NCZ MNEMOS compression — operator-batched doctrine
 
 Compression is opt-in and operator-batched through the admin endpoints:
 

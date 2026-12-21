@@ -1,4 +1,4 @@
-# MNEMOS MCP tools
+# NCZ MNEMOS MCP tools
 
 MNEMOS exposes its memory, knowledge-graph, versioning, model, consultation,
 deletion-log, and observability surfaces as MCP (Model Context Protocol)

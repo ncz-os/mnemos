@@ -1,4 +1,4 @@
-# Deploy MNEMOS in production
+# Deploy NCZ MNEMOS in production
 
 Use the versioned enterprise image on amd64 or arm64. Db2 requires amd64.
 Pull the exact image before scheduling downtime. A source tag alone does

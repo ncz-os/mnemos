@@ -1,4 +1,4 @@
-# MNEMOS Dream State — Design Scoping
+# NCZ MNEMOS Dream State — Design Scoping
 
 **Status**: Historical design draft. MORPHEUS shipped in v3.3/v3.5.x as an
 operator-triggered, append-only dream-state subsystem; mutation paths and the

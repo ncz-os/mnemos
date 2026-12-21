@@ -462,11 +462,15 @@ def test_latency_microbenchmark_marker_skips_the_classifier():
                 best = min(best, (time.perf_counter() - started) / 3)
             return best * 1000.0
 
-        classify_ms = None
-        started = time.perf_counter()
-        for _ in range(3):
-            sd.classify(text)
-        classify_ms = (time.perf_counter() - started) / 3 * 1000.0
+        # Best of N, like ``measure``: a single cold timing is noisy on a loaded
+        # box and made the comparison below flaky when two pipelines shared a host.
+        classify_best = float("inf")
+        for _ in range(5):
+            started = time.perf_counter()
+            for _ in range(3):
+                sd.classify(text)
+            classify_best = min(classify_best, (time.perf_counter() - started) / 3)
+        classify_ms = classify_best * 1000.0
         before_ms = measure(unmarked)
         after_ms = measure(marked)
         report.append(f"{size} B: classify={classify_ms:.3f} ms recompute={before_ms:.3f} ms marker={after_ms:.4f} ms")

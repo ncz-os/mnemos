@@ -57,6 +57,12 @@ class Harness:
         for name in list(os.environ):
             if name.startswith(_ENV_PREFIXES):
                 mp.delenv(name)
+        # The installer's profile override is written straight into os.environ
+        # (``set_profile_override``). Register it with the monkeypatch first so it
+        # is removed on teardown; otherwise every later test in the same process
+        # runs on the ``server`` profile with authentication on.
+        mp.setenv("MNEMOS_PROFILE_OVERRIDE", "")
+        mp.delenv("MNEMOS_PROFILE_OVERRIDE")
         mp.setenv("HOME", str(self.home))
         mp.setenv("MNEMOS_SQLITE_PATH", str(self.sqlite_path))
         mp.setenv("MNEMOS_DB_PASSWORD", secrets.token_hex(12))
@@ -143,6 +149,22 @@ class Harness:
                 name, _, value = line.partition("=")
                 out[name] = value
         return out
+
+
+@pytest.fixture(autouse=True)
+def _rebuild_settings_after_test():
+    """Rebuild the settings singleton once each test's environment is undone.
+
+    These tests call ``reload_settings()`` (directly and through the installer)
+    while the installer's environment is loaded, which would leave that state in
+    the singleton for every later test in the same process. An autouse fixture is
+    set up before ``monkeypatch``, so this teardown runs after the environment is
+    restored.
+    """
+    yield
+    from mnemos.core import config as core_config
+
+    core_config.reload_settings()
 
 
 @pytest.fixture
@@ -261,7 +283,16 @@ def _make_home_env(h):
 
 @pytest.mark.parametrize(
     "trace",
-    [_make_config, _make_env, _make_unit, _make_db, _make_repo_dotenv, _make_etc_config, _make_home_env, _make_cwd_config],
+    [
+        _make_config,
+        _make_env,
+        _make_unit,
+        _make_db,
+        _make_repo_dotenv,
+        _make_etc_config,
+        _make_home_env,
+        _make_cwd_config,
+    ],
     ids=lambda f: f.__name__,
 )
 @pytest.mark.parametrize("profile", ["server", "edge"])
