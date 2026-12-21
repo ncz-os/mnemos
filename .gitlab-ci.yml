@@ -497,10 +497,15 @@ test:persistence-parity:
   rules:
     - if: $RUN_DB_TESTS == "true"
 
+# Runs on GitLab's shared runners (Docker-in-Docker), like build:docker:
+# the ARGOS shell runner has no Docker daemon.
 test:multi-worker:
   stage: test
-  tags: [argos, ncz-os]
+  image: docker:27
+  services:
+    - docker:27-dind
   variables:
+    DOCKER_TLS_CERTDIR: "/certs"
     COMPOSE_PROJECT_NAME: mnemos-mw-$CI_PIPELINE_ID
     POSTGRES_PASSWORD: mnemos_local
   before_script: []

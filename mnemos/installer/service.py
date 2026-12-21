@@ -191,7 +191,7 @@ def install_systemd(
     host = "0.0.0.0" if config.auth_enabled else "127.0.0.1"
     unit_content = f"""[Unit]
 Description=MNEMOS Memory System API
-Documentation=https://github.com/mnemos-os/mnemos
+Documentation=https://gitlab.com/ncz-os/mnemos
 After=network.target postgresql.service
 Wants=postgresql.service
 

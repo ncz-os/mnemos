@@ -234,7 +234,7 @@ broken flows in the bug tracker before announcing GA.
 AI Studio web has no "register my MCP server" UI today (early 2026).
 The realistic path is the `mnemos-bridge-gemini` v0.2.0 adapter:
 
-- [ ] `pip install mnemos-bridge-gemini` on a dev box.
+- [ ] `pip install "mnemos-bridge-core @ git+https://gitlab.com/ncz-os/mnemos-bridge-core.git@e36337f3cd9c92d0abc3db5d44819372da467da2" "mnemos-bridge-gemini @ git+https://gitlab.com/ncz-os/mnemos-bridge-gemini.git@33a2f9ced05031a4b84a3a1efa941239ba0a4669"` on a dev box.
 - [ ] Run the included example script that builds a `genai.Client.aio`
       session with `await adapter.gemini_tools()`.
 - [ ] Send a tool-using prompt; verify the function_call lands and the
@@ -255,7 +255,7 @@ The realistic path is the `mnemos-bridge-gemini` v0.2.0 adapter:
 
 ### CrewAI single-agent Crew
 
-- [ ] In a Python script: `pip install mnemos-bridge-crewai crewai` then
+- [ ] In a Python script: `pip install crewai "mnemos-bridge-core @ git+https://gitlab.com/ncz-os/mnemos-bridge-core.git@e36337f3cd9c92d0abc3db5d44819372da467da2" "mnemos-bridge-crewai @ git+https://gitlab.com/ncz-os/mnemos-bridge-crewai.git@4ece4c6817ef9765644cf41e5f00e83f787aa2a3"` then
       build a single-agent Crew with `tools=await adapter.crewai_tools()`.
 - [ ] Kick off a task that should trigger a `search_memories` call.
 - [ ] Verify the agent's run log shows the tool was invoked and the

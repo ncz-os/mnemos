@@ -1,0 +1,12 @@
+{
+  "id": "v8-m01-agent-memory-supersession",
+  "title": "Agent memory supersession (mark a memory replaced by a newer one)",
+  "kind": "feature",
+  "status": "open",
+  "area": "memories",
+  "refs": [
+    "memories",
+    "mcp"
+  ],
+  "note": "Design in docs/design/MEMORY_SUPERSESSION.md (engines: postgres, mysql, mariadb, sqlite, oracle, db2)."
+}

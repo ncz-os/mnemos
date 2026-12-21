@@ -40,8 +40,13 @@ Mistral-7B and `--tool-call-parser mistral`.
 Then use the OpenAI SDK pattern and list MNEMOS tools through the bridge
 adapter:
 
+The bridge packages are installed from their GitLab repositories at a
+fixed commit; they are not published on a package index.
+
 ```bash
-python -m pip install openai mnemos-bridge-openai
+python -m pip install openai \
+  "mnemos-bridge-core @ git+https://gitlab.com/ncz-os/mnemos-bridge-core.git@e36337f3cd9c92d0abc3db5d44819372da467da2" \
+  "mnemos-bridge-openai @ git+https://gitlab.com/ncz-os/mnemos-bridge-openai.git@8553acfd4fced1bbf9b91847a6ba1bb39bcf64b4"
 ```
 
 ```python

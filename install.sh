@@ -4,7 +4,7 @@
 # Handles system-level prerequisites, then hands off to python -m mnemos.installer
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/mnemos-os/mnemos/master/install.sh | bash
+#   curl -fsSL https://gitlab.com/ncz-os/mnemos/-/raw/master/install.sh | bash
 #   bash install.sh [--agent|--wizard|--unattended|--upgrade|--check]
 #
 # Supported: Debian/Ubuntu, RHEL/Fedora, macOS (Homebrew)
@@ -15,8 +15,7 @@ set -euo pipefail
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
-MNEMOS_VERSION="3.0.0"
-MNEMOS_REPO="https://github.com/mnemos-os/mnemos"
+MNEMOS_REPO="${MNEMOS_REPO:-https://gitlab.com/ncz-os/mnemos.git}"
 INSTALL_DIR="${MNEMOS_INSTALL_DIR:-/opt/mnemos}"
 INSTALLER_ARGS="${*:-}"
 MIN_PYTHON_MINOR=11
@@ -252,7 +251,7 @@ setup_config_example() {
 # ── Main ─────────────────────────────────────────────────────────────────────
 
 main() {
-    echo -e "\n${BOLD}${CYAN}MNEMOS ${MNEMOS_VERSION} — Bootstrap Installer${RESET}"
+    echo -e "\n${BOLD}${CYAN}MNEMOS — Bootstrap Installer${RESET}"
     echo -e "${CYAN}$(printf '─%.0s' {1..50})${RESET}\n"
 
     # Parse args early — --check and --upgrade don't need system packages.

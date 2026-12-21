@@ -20,11 +20,16 @@ tool-aware local model plus the [`mnemos-bridge-openai`](https://gitlab.com/ncz-
 
 Install Ollama, pull a tool-aware instruct model, then point a Python client at
 Ollama's OpenAI-compatible API. The bridge adapter lists MNEMOS tools from the
-HTTP/SSE endpoint and normalises tool calls for the client.
+HTTP/SSE endpoint and normalizes tool calls for the client.
+
+The bridge packages are installed from their GitLab repositories at a
+fixed commit; they are not published on a package index.
 
 ```bash
 ollama pull qwen2.5:7b-instruct
-python -m pip install openai mnemos-bridge-openai
+python -m pip install openai \
+  "mnemos-bridge-core @ git+https://gitlab.com/ncz-os/mnemos-bridge-core.git@e36337f3cd9c92d0abc3db5d44819372da467da2" \
+  "mnemos-bridge-openai @ git+https://gitlab.com/ncz-os/mnemos-bridge-openai.git@8553acfd4fced1bbf9b91847a6ba1bb39bcf64b4"
 ```
 
 ```python
@@ -67,5 +72,5 @@ authenticated request should open a `text/event-stream` from MNEMOS.
 - Non-tool base models may ignore `tools` even when the HTTP API accepts the
   request.
 - Ollama's tool-call stream format differs from OpenAI's; the
-  `mnemos-bridge-openai` adapter normalises this automatically.
+  `mnemos-bridge-openai` adapter normalizes this automatically.
 - Keep write tools behind explicit approval in any local automation loop.

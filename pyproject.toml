@@ -136,15 +136,23 @@ sqlite = [
 # deployment bundle (edge/server/ml/interop/full) or mix bundles.
 morpheus = ["numpy>=1.24"]
 persephone = ["zstandard>=0.25"]
-pantheon = ["mnemos-pantheon>=0.2,<0.3"]
+# First-party add-ons are not published on PyPI. Each one is pinned to an
+# explicit source (repository + commit) so an install never resolves these
+# names from a package index. Offline/wheelhouse installs name the wheels
+# directly instead (scripts/build_split_wheelhouse.sh).
+pantheon = [
+  "mnemos-pantheon @ git+https://gitlab.com/ncz-os/pantheon.git@5647fac808f9b9e6680e9324714c56e93af7df86",
+  "mnemos-graeae @ git+https://gitlab.com/ncz-os/graeae.git@c253d46da476cff6aa81e074fa2e425f5f46c465",
+  "mnemos-knemon @ git+https://gitlab.com/ncz-os/knemon.git@736744d491680388e6edd828cd8eda528bd10327",
+]
 kronos = ["numpy>=1.24"]
 kronos-gpu = ["cupy>=12"]
 knossos = []
 apollo = []
 artemis = ["networkx>=3.3", "scipy>=1.11"]
 nats = ["nats-py>=2.14.0"]
-hot = ["mnemos-hot>=0.2.0"]
-knemon = ["mnemos-knemon>=0.1,<0.2"]
+hot = ["mnemos_hot @ git+https://gitlab.com/ncz-os/mnemos-hot-rs.git@a4f0dff668d0c287d2e651ed401c39669ef21810"]
+knemon = ["mnemos-knemon @ git+https://gitlab.com/ncz-os/knemon.git@736744d491680388e6edd828cd8eda528bd10327"]
 edge = [
   "aiosqlite>=0.20.0",
   "sqlite-vec>=0.1.6",
@@ -155,12 +163,15 @@ ml = ["mnemos-core[morpheus,kronos,apollo,artemis,hot]"]
 interop = ["mnemos-core[knossos]"]
 # Feature-layer extras. The hive build fabric is a separate ncz-os/hive track
 # and is not an installable mnemos-core split distribution.
-graeae = ["mnemos-graeae>=0.1,<0.2"]
+graeae = [
+  "mnemos-graeae @ git+https://gitlab.com/ncz-os/graeae.git@c253d46da476cff6aa81e074fa2e425f5f46c465",
+  "mnemos-knemon @ git+https://gitlab.com/ncz-os/knemon.git@736744d491680388e6edd828cd8eda528bd10327",
+]
 full = [
   "mnemos-core[morpheus,persephone,kronos,knossos,apollo,artemis,nats,hot,edge]",
-  "mnemos-pantheon>=0.2,<0.3",
-  "mnemos-knemon>=0.1,<0.2",
-  "mnemos-graeae>=0.1,<0.2",
+  "mnemos-pantheon @ git+https://gitlab.com/ncz-os/pantheon.git@5647fac808f9b9e6680e9324714c56e93af7df86",
+  "mnemos-knemon @ git+https://gitlab.com/ncz-os/knemon.git@736744d491680388e6edd828cd8eda528bd10327",
+  "mnemos-graeae @ git+https://gitlab.com/ncz-os/graeae.git@c253d46da476cff6aa81e074fa2e425f5f46c465",
 ]
 # Enterprise backend drivers (feat/oracle-port branch). oracledb uses thin
 # mode by default — no Oracle Instant Client required. ibm_db pulls the
