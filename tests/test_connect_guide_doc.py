@@ -119,3 +119,13 @@ def test_guide_uses_placeholder_hosts_only():
     text = _text()
     assert "mnemos.example.com" in text
     assert re.search(r"https?://[a-z0-9-]+\.mnemos\.", text) is None
+
+
+def test_agents_md_points_agents_at_the_connect_flow():
+    """AGENTS.md must send an agent to the guide and the two commands, in order."""
+    text = (REPO / "AGENTS.md").read_text(encoding="utf-8")
+    assert "### Connecting a remote client" in text
+    assert "docs/CONNECT_AN_AI_CLIENT.md" in text
+    assert text.index("mnemos remote status") < text.index("mnemos remote connect-info")
+    assert "PartOf=mnemos-api.service" in text
+    assert "never use the" in text and "static bearer token" in text

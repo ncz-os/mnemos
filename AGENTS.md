@@ -216,6 +216,39 @@ one. Two modes, not mutually exclusive:
 Ask which mode(s) the operator wants, then follow only the relevant guide —
 don't stand up a public tunnel for an operator who only wanted local stdio.
 
+### Connecting a remote client
+
+Follow [docs/CONNECT_AN_AI_CLIENT.md](docs/CONNECT_AN_AI_CLIENT.md) end to end
+and do not improvise the steps; it is the entry point for remote setup. The
+short version, in order:
+
+1. Expose the MCP edge (port 5004) through a tunnel or reverse proxy. If the
+   tunnel is a systemd unit, give it `PartOf=mnemos-api.service`, not
+   `BindsTo=`, or it stays down after the server restarts.
+2. Set `MNEMOS_OAUTH_ISSUER` to the public HTTPS origin and
+   `MNEMOS_OAUTH_ADMIN_PASSPHRASE`, then restart the API.
+3. Run `mnemos remote status`. It must exit 0 before you tell the operator
+   anything works. Each failing check prints its fix. Add `--json` to parse it.
+4. Run `mnemos remote connect-info <client>` (`claude-code`, `claude-ai`,
+   `chatgpt`, `cursor` or `generic`) and give the operator the printed steps.
+   Do not write the steps from memory.
+
+Which credential goes where, because mixing them up is the common failure:
+
+- OAuth clients (Claude Code, claude.ai, ChatGPT, Cursor over HTTP) sign in
+  once on the consent page with the **admin passphrase**. They never use the
+  static bearer token, and the consent page rejects it with a message saying so.
+- Clients that send a fixed `Authorization: Bearer` header use the static
+  token, `MNEMOS_MCP_TOKEN`.
+- Never print either value to the operator's screen or log. `mnemos remote
+  status` reports only whether each is configured.
+
+If the connector URL returns 404, check the exact path: it is
+`<public URL>/mcp` unless the operator set `MNEMOS_MCP_EXTRA_PATHS`. Remote
+approval without typing a passphrase into a browser is a proposal only, see
+[docs/design/REMOTE_APPROVAL.md](docs/design/REMOTE_APPROVAL.md); it is not
+implemented.
+
 ---
 
 ## PINAKES compile model (ask the operator)
