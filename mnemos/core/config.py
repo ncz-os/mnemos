@@ -559,6 +559,8 @@ class _MCPSettings(BaseSettings):
     # ``mcp_extra_paths_env``: each entry must start with '/', reserved prefixes
     # (/oauth, /.well-known, /sse, /health*) are logged and ignored.
     extra_paths: str = Field("", validation_alias="MNEMOS_MCP_EXTRA_PATHS")
+    # Port `mnemos remote status` probes on loopback for the MCP edge.
+    port: int = Field(5004, validation_alias="MNEMOS_MCP_PORT")
     bind: str = Field("127.0.0.1", validation_alias="MNEMOS_MCP_BIND")
     # /admin/tunnels/* spawns `cloudflared`/`ngrok` and publishes a local
     # MNEMOS port to the public internet. Root auth alone is not a
@@ -1187,6 +1189,9 @@ class _OAuthSettings(BaseSettings):
     registration_secret: str = Field("", validation_alias="MNEMOS_OAUTH_REGISTRATION_SECRET")
     admin_passphrase: str = Field("", validation_alias="MNEMOS_OAUTH_ADMIN_PASSPHRASE")
     issuer: str = Field("", validation_alias="MNEMOS_OAUTH_ISSUER")
+    # Fallback public URL for `mnemos remote status` when issuer is unset.
+    # Issuer wins: the discovery documents are built from `issuer`.
+    public_url: str = Field("", validation_alias="MNEMOS_PUBLIC_URL")
     database_url: str = Field("", validation_alias="MNEMOS_OAUTH_DATABASE_URL")
 
 
@@ -3056,7 +3061,7 @@ _MCP_EXTRA_PATH_RESERVED_PREFIXES = ("/oauth", "/.well-known", "/sse")
 _MCP_EXTRA_PATH_RESERVED_STEM = "/health"
 
 
-def mcp_extra_paths_env(logger=None) -> tuple[str, ...]:
+def mcp_extra_paths_env(logger=None, raw: str | None = None) -> tuple[str, ...]:
     """Return the validated ``MNEMOS_MCP_EXTRA_PATHS`` path aliases.
 
     Comma-separated list of extra paths at which the streamable MCP handler is
@@ -3066,9 +3071,12 @@ def mcp_extra_paths_env(logger=None) -> tuple[str, ...]:
     ``/mcp`` or another entry. Invalid entries are logged and ignored rather
     than failing startup: one typo in an optional alias list must not take the
     MCP edge down. ``logger`` is the caller's logger, passed in so this module
-    stays import-light.
+    stays import-light. ``raw`` is the value to validate when the caller has
+    its own environment mapping (``mnemos remote status``); by default the
+    process environment is read.
     """
-    raw = runtime_env_value("MNEMOS_MCP_EXTRA_PATHS", "")
+    if raw is None:
+        raw = runtime_env_value("MNEMOS_MCP_EXTRA_PATHS", "")
     if not raw.strip():
         return ()
     paths: list[str] = []

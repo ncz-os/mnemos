@@ -8,6 +8,7 @@ Start with [installation](INSTALL.md) or [production deployment](DEPLOY_PRODUCTI
 - [Packages, image layers and database drivers](LAYERED_INSTALL.md)
 - [SQLite setup and storage behavior](SQLITE_PROFILE.md)
 - [Document conversion](DOCLING.md)
+- [Connect an AI client over the internet](CONNECT_AN_AI_CLIENT.md)
 - [Remote client access](REMOTE_ACCESS.md)
 - [Configuration reference (every setting, generated)](CONFIGURATION.md)
 - [Client connection guide](connectors/README.md)

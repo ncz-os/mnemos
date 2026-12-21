@@ -99,6 +99,7 @@ passphrase; fixed-header clients use a bearer token. See
 | `MNEMOS_OAUTH_REGISTRATION_SECRET` | empty | `[oauth] registration_secret` |  |
 | `MNEMOS_OAUTH_ADMIN_PASSPHRASE` | empty | `[oauth] admin_passphrase` | What an OAuth client enters once on the consent page. It is not the bearer token. |
 | `MNEMOS_OAUTH_ISSUER` | empty | `[oauth] issuer` | The public HTTPS origin of the MCP edge, with no path. |
+| `MNEMOS_PUBLIC_URL` | empty | `[oauth] public_url` | Fallback public URL for `mnemos remote status` when issuer is unset. Issuer wins: the discovery documents are built from `issuer`. |
 | `MNEMOS_OAUTH_DATABASE_URL` | empty | `[oauth] database_url` |  |
 
 ### `mcp`
@@ -109,6 +110,7 @@ passphrase; fixed-header clients use a bearer token. See
 | `MNEMOS_MCP_TOKENS` | empty | `[mcp] tokens` |  |
 | `MNEMOS_MCP_AUTH_ENABLED` | `false` | `[mcp] auth_enabled` | Bearer auth on the MCP HTTP/SSE edge (``mnemos serve mcp-http``). Explicit MNEMOS_MCP_AUTH_ENABLED wins. Unset, it follows the resolved REST auth setting (``auth.enabled``: MNEMOS_AUTH_ENABLED, else the profile default -- ``server`` on, ``edge``/``personal``/``dev`` off), so one rule governs both surfaces. See ``_apply_mcp_auth_default``. False means no token is required or read: trusted networks only. |
 | `MNEMOS_MCP_EXTRA_PATHS` | empty | `[mcp] extra_paths` | Extra comma-separated path aliases at which the streamable MCP handler is also mounted (the canonical route is /mcp). Validated by ``mcp_extra_paths_env``: each entry must start with '/', reserved prefixes (/oauth, /.well-known, /sse, /health*) are logged and ignored. |
+| `MNEMOS_MCP_PORT` | `5004` | `[mcp] port` | Port `mnemos remote status` probes on loopback for the MCP edge. |
 | `MNEMOS_MCP_BIND` | `127.0.0.1` | `[mcp] bind` |  |
 | `MNEMOS_TUNNELS_ENABLED` | `false` | `[mcp] tunnels_enabled` | /admin/tunnels/* spawns `cloudflared`/`ngrok` and publishes a local MNEMOS port to the public internet. Root auth alone is not a sufficient gate for that: it turns any leaked root API key into remote exposure of the whole instance, with no console access needed. Default OFF so exposure is always a deliberate host-level decision by whoever runs the daemon, not an API call. |
 

@@ -1,5 +1,9 @@
 # Remote access — internet-facing clients and remote agents
 
+> **Start here:** [Connect an AI client](CONNECT_AN_AI_CLIENT.md) is the
+> step-by-step guide from nothing to a connected client. This page is the
+> reference it builds on.
+
 This page is the single entry point for reaching MNEMOS from outside the local
 network: OAuth/OIDC login, MCP OAuth for connectors, tunnel services
 (ngrok, Cloudflare Tunnel, Tailscale Funnel, generic reverse proxy), VPN /

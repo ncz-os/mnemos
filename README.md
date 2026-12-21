@@ -46,6 +46,11 @@ Install MNEMOS for me.
    them. Tell me where. Never print them in chat or logs.
 ```
 
+To connect an AI client to a MNEMOS server over the internet, follow
+[Connect an AI client](docs/CONNECT_AN_AI_CLIENT.md): expose the MCP edge
+through a tunnel, set the issuer and admin passphrase, run
+`mnemos remote status`, then connect the client.
+
 ## Start locally
 
 Choose one installation path. The container includes the add-ons and uses

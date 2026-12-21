@@ -180,6 +180,10 @@ federation_app = typer.Typer(help="Federation parity and reconcile commands.", n
 audit_app = typer.Typer(help="Audit chain and provenance checks.", no_args_is_help=True)
 agent_pack_app = typer.Typer(help="Export, verify, and import PINAKES agent packs.", no_args_is_help=True)
 intake_app = typer.Typer(help="Manage registered source intake.", no_args_is_help=True)
+remote_app = typer.Typer(
+    help="Check a remote AI-client connection and print copy-ready client steps.",
+    no_args_is_help=True,
+)
 
 
 DOC_IMPORT_EXTENSIONS = {
@@ -1228,6 +1232,67 @@ def doctor() -> None:
     raise typer.Exit(code=cli_doctor())
 
 
+@remote_app.command("status")
+def remote_status(
+    as_json: bool = typer.Option(False, "--json", help="Print the report as machine-readable JSON."),
+) -> None:
+    """Read-only check of the local MCP edge and the configured public URL.
+
+    Probes the local MCP edge on loopback and the configured public URL
+    (MNEMOS_OAUTH_ISSUER, or MNEMOS_PUBLIC_URL when the issuer is unset).
+    Exits 0 only when every check is ok.
+    """
+    from mnemos.core import remote_connect
+
+    report = remote_connect.collect_status()
+    if as_json:
+        typer.echo(json.dumps(report.as_dict(), indent=2))
+    else:
+        typer.echo(remote_connect.render_status(report))
+    if not report.ok:
+        raise typer.Exit(1)
+
+
+@remote_app.command("connect-info")
+def remote_connect_info(
+    client: str = typer.Argument(
+        ...,
+        help="Client to print steps for: claude-code, claude-ai, chatgpt, cursor or generic.",
+    ),
+    public_url: Optional[str] = typer.Option(
+        None,
+        "--public-url",
+        help="Public URL to use instead of MNEMOS_OAUTH_ISSUER / MNEMOS_PUBLIC_URL.",
+    ),
+) -> None:
+    """Print copy-ready connection steps for one AI client."""
+    from mnemos.core import remote_connect
+    from mnemos.core.config import runtime_env_snapshot
+
+    env = runtime_env_snapshot()
+    if public_url:
+        env[remote_connect.ENV_PUBLIC_URL] = public_url
+    resolved, _source = remote_connect.configured_public_url(env)
+    if not resolved:
+        typer.echo(
+            "ERROR: no public URL configured. Set MNEMOS_OAUTH_ISSUER (preferred) "
+            "or MNEMOS_PUBLIC_URL to the tunnel's public HTTPS URL, or pass "
+            "--public-url, then retry.",
+            err=True,
+        )
+        raise typer.Exit(2)
+    try:
+        text = remote_connect.connect_info(
+            client,
+            public_url=resolved,
+            extra_paths=remote_connect.extra_mcp_paths(env),
+        )
+    except ValueError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    typer.echo(text)
+
+
 @db_app.command("ensure-schema")
 def db_ensure_schema() -> None:
     """Create or upgrade the configured persistence schema."""
@@ -1687,6 +1752,7 @@ app.add_typer(morpheus_app, name="morpheus")
 app.add_typer(db_app, name="db")
 app.add_typer(agent_pack_app, name="agent-pack")
 app.add_typer(intake_app, name="intake")
+app.add_typer(remote_app, name="remote")
 
 
 if __name__ == "__main__":

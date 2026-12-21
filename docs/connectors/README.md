@@ -9,6 +9,10 @@
 > release. The `mnemos.mcp` package keeps stdio and HTTP registry parity, but
 > broad remote connector packaging remains experimental.
 
+To connect a client to a MNEMOS server over the internet, start with
+[Connect an AI client](../CONNECT_AN_AI_CLIENT.md). The per-client pages below
+cover local and remote configuration in detail.
+
 For surfaces without native MCP support, the `mnemos-bridge-*` adapter
 packages provide structured Python integration. The connector docs in this directory
 provide the configuration snippets; the bridge packages provide the runtime
