@@ -891,12 +891,14 @@ async def test_invalid_inputs_are_refused(records: RecordsHandle) -> None:
 
 @pytest.mark.asyncio
 @_conforming()
-async def test_vaulted_sources_are_refused_before_create_or_rebuild(records: RecordsHandle) -> None:
-    """The repository enforces the source gate even when callers bypass the compiler."""
+async def test_vault_state_strings_are_recorded_as_is_and_namespace_is_refused(records: RecordsHandle) -> None:
+    """Non-open/clean source states are recorded as-is; writes into VAULT_NAMESPACE stay refused."""
+    from mnemos.core.secret_detection import VAULT_NAMESPACE
+
     for kwargs in (
-        _record_kwargs(namespace="vault"),
-        _record_kwargs(sources=[_source(vault_state="vaulted")]),
-        _record_kwargs(sources=[_source(vault_state="unknown")]),
+        _record_kwargs(namespace=VAULT_NAMESPACE),
+        _record_kwargs(sources=[_source(vault_state={"state": "sealed"})]),
+        _record_kwargs(sources=[_source(vault_state=7)]),
     ):
         with pytest.raises(ValueError, match="not eligible for compilation"):
             async with records.transaction() as tx:
@@ -905,19 +907,49 @@ async def test_vaulted_sources_are_refused_before_create_or_rebuild(records: Rec
     async with records.transaction() as tx:
         original = await records.repo.replace_record(tx, **_record_kwargs())
         claims = await records.repo.list_claims(tx, namespace=_NAMESPACE, slug=original["slug"])
-        sources = await records.repo.list_record_sources(tx, namespace=_NAMESPACE, slug=original["slug"])
 
     with pytest.raises(ValueError, match="not eligible for compilation"):
         async with records.transaction() as tx:
             await records.repo.replace_record(
                 tx,
-                **_record_kwargs(expected_revision=original["revision"], sources=[_source(vault_state="vaulted")]),
+                **_record_kwargs(
+                    expected_revision=original["revision"],
+                    sources=[_source(vault_state={"sealed": 1})],
+                ),
             )
 
+    # A string vault_state other than open/clean is recorded as-is (only a
+    # non-string value is refused); the export and live-read source gates
+    # are what skip such a record.
     async with records.transaction() as tx:
-        assert await records.repo.get_record(tx, namespace=_NAMESPACE, slug=original["slug"]) == original
+        await records.repo.replace_record(
+            tx,
+            **_record_kwargs(
+                expected_revision=original["revision"],
+                sources=[_source(vault_state="sealed")],
+            ),
+        )
+    async with records.transaction() as tx:
+        sealed = await records.repo.get_record(tx, namespace=_NAMESPACE, slug=original["slug"])
+        stored = await records.repo.list_record_sources(tx, namespace=_NAMESPACE, slug=original["slug"])
+    assert sealed["revision"] == original["revision"] + 1
+    assert [row["vault_state"] for row in stored] == ["sealed"]
+
+    async with records.transaction() as tx:
+        assert await records.repo.get_record(tx, namespace=_NAMESPACE, slug=original["slug"]) == sealed
         assert await records.repo.list_claims(tx, namespace=_NAMESPACE, slug=original["slug"]) == claims
-        assert await records.repo.list_record_sources(tx, namespace=_NAMESPACE, slug=original["slug"]) == sources
+        assert await records.repo.list_record_sources(tx, namespace=_NAMESPACE, slug=original["slug"]) == stored
+
+    with pytest.raises(ValueError, match="vault namespace is not eligible"):
+        async with records.transaction() as tx:
+            await records.repo.replace_record(
+                tx,
+                **_record_kwargs(
+                    namespace=VAULT_NAMESPACE,
+                    slug="vault-guides/onboarding",
+                    expected_revision=1,
+                ),
+            )
 
 
 # ── validity window and listing ───────────────────────────────────────────────

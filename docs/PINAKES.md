@@ -207,9 +207,10 @@ PINAKES — LLM Wiki Substrate
 - **Merged provenance carries permission and vault_state.** The merge path
   writes per-source `permission` and `vault_state` through
   `merged.provenance` into the written rows. The compile path writes these
-  fields through `SourceSnapshot.to_source_row`. The repository refuses writes
-  to the vault namespace and writes whose source state is outside `open` or
-  `clean`, so the recorded access state is preserved for eligible sources.
+  fields through `SourceSnapshot.to_source_row`. Writes into the vault
+  namespace (`VAULT_NAMESPACE`) are still refused. A string `vault_state`
+  outside `open` or `clean` is recorded as-is; export redacts such records
+  (`source_vaulted`) and the live tiered read does not serve them.
 
   A refused merge writes nothing. The compile step keeps no audit row of its
   own — the merge's audit is `MergePlan.merged_from`, the input slugs in merge

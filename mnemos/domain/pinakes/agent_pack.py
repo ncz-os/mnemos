@@ -132,7 +132,11 @@ from mnemos.core.config import (
 from mnemos.core.secret_detection import VAULT_NAMESPACE, redact_content
 from mnemos.core.security import is_root, should_frame_data
 from mnemos.domain.pinakes import normalize_slug
-from mnemos.domain.pinakes.tiered_read import SERVABLE_STATES, resolve_read_scope
+from mnemos.domain.pinakes.tiered_read import (
+    OPEN_VAULT_STATES,
+    SERVABLE_STATES,
+    resolve_read_scope,
+)
 
 # -- Constants ---------------------------------------------------------------
 
@@ -227,9 +231,11 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 #: nothing past the namespace the export already fenced.
 _NAMESPACE_SCOPES = frozenset({"namespace", "public"})
 
-#: Source ``vault_state`` values that pass the source gate. Anything else,
-#: including a value this module does not know, skips the record.
-_OPEN_VAULT_STATES = frozenset({"open", "clean"})
+#: Source ``vault_state`` values that pass the source gate. Defined once in
+#: :mod:`mnemos.domain.pinakes.tiered_read` (``OPEN_VAULT_STATES``) so the
+#: live tiered read and this export cannot drift; anything else, including a
+#: value neither module knows, skips the record.
+_OPEN_VAULT_STATES = OPEN_VAULT_STATES
 
 
 # -- Typed errors --------------------------------------------------------------

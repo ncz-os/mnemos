@@ -28,13 +28,17 @@ implementation:
    the highest tier that fits is the tier served;
 5. an empty corpus is an empty result, never an error;
 6. unservable lifecycle states are skipped, not cut;
-7. ``limit`` bounds the record window and the read says so with ``truncated``;
-8. invalid inputs (budget bounds, tier, state, limit) are refused before any
+7. a record whose provenance carries a sealed (or otherwise non-open/clean)
+   source is stored, reads back from the repository, and is not served by a
+   tiered read — the same gate the export applies as ``source_vaulted`` —
+   while an open-provenance record still is;
+8. ``limit`` bounds the record window and the read says so with ``truncated``;
+9. invalid inputs (budget bounds, tier, state, limit) are refused before any
    read;
-9. the read goes through ``require_pinakes_records``: a backend that does not
-   advertise the capability answers the capability error, not an
-   ``AttributeError``;
-10. the namespace fence is the existing read paths' fence: a non-root
+10. the read goes through ``require_pinakes_records``: a backend that does not
+    advertise the capability answers the capability error, not an
+    ``AttributeError``;
+11. the namespace fence is the existing read paths' fence: a non-root
     principal may name only its own namespace, root may name any, and a
     caller with no principal names none.
 
@@ -285,8 +289,19 @@ async def _reset_namespace(backend: Any, namespace: str) -> None:
     await purge_pinakes_namespace(_sql, backend, suite_prefix=f"{_NS_PREFIX}-", namespace=namespace)
 
 
-async def _seed(handle: ReadHandle, slug: str, *, state: str = COMPILED_RECORD_DEFAULT_STATE, **overrides: Any) -> None:
-    """Write one record (header + claims + provenance) through the ABC."""
+async def _seed(
+    handle: ReadHandle,
+    slug: str,
+    *,
+    state: str = COMPILED_RECORD_DEFAULT_STATE,
+    vault_state: str = "open",
+    **overrides: Any,
+) -> None:
+    """Write one record (header + claims + provenance) through the ABC.
+
+    ``vault_state`` names the provenance row's recorded source access state;
+    it is passed through to the repository unchanged.
+    """
     namespace = handle.namespace
     subject = overrides.pop("subject", f"Subject {slug}")
     gist = overrides.pop("gist", f"One-line gist for {slug}.")
@@ -319,7 +334,7 @@ async def _seed(handle: ReadHandle, slug: str, *, state: str = COMPILED_RECORD_D
                     "source_version": 3,
                     "content_hash": "c" * 64,
                     "permission": {"scope": "private", "principals": ["u1"]},
-                    "vault_state": "open",
+                    "vault_state": vault_state,
                 }
             ],
             **overrides,
@@ -576,6 +591,35 @@ async def test_unservable_states_are_skipped_not_cut(records: ReadHandle) -> Non
     assert [item["slug"] for item in narrowed["items"]] == [_slug("fresh")]
 
 
+# ── 6b. source vault state ────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@_conforming()
+async def test_sealed_source_is_stored_and_never_served(records: ReadHandle) -> None:
+    """A sealed provenance source stays in storage but is not served live.
+
+    The repository records a string ``vault_state`` as-is, so the record is
+    stored and reads back from the compiled-record ABC; the tiered read
+    skips it exactly the way the export skips it (``source_vaulted``),
+    while an open-provenance record in the same namespace is still served.
+    """
+    await _seed(records, _slug("open-source"), vault_state="open")
+    await _seed(records, _slug("sealed-source"), vault_state="sealed")
+
+    async with records.transaction() as tx:
+        sealed_row = await records.repo.get_record(tx, namespace=records.namespace, slug=_slug("sealed-source"))
+        sources = await records.repo.list_record_sources(tx, namespace=records.namespace, slug=_slug("sealed-source"))
+    assert sealed_row is not None
+    assert [source["vault_state"] for source in sources] == ["sealed"]
+
+    result = await records.read(budget=MAX_TOKEN_BUDGET)
+    assert [item["slug"] for item in result["items"]] == [_slug("open-source")]
+    # Skipped by the source gate, never cut: a cut names an item the budget
+    # dropped, not one the vault state excluded.
+    assert result["cut"] == []
+
+
 # ── 7. the record window is a bound ───────────────────────────────────────────
 
 
@@ -712,9 +756,9 @@ def test_missing_live_dsn_engines_skip_with_reason() -> None:
     """
     for name, envs in DSN_ENVS.items():
         env = envs[0]
-        assert env.startswith("MNEMOS_TEST_") and env.endswith(
-            "_DSN"
-        ), f"{name} reads {env!r}, which is not a MNEMOS_TEST_*_DSN variable"
+        assert env.startswith("MNEMOS_TEST_") and env.endswith("_DSN"), (
+            f"{name} reads {env!r}, which is not a MNEMOS_TEST_*_DSN variable"
+        )
     live = set(_live_engines())
     assert "sqlite" in live
     for name, env in DSN_ENVS.items():

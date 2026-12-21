@@ -39,6 +39,11 @@ Visibility and namespace rules are the existing read paths' rules
 (:func:`resolve_read_scope`): a non-root principal may read only its own
 namespace, a root principal may read any, and a caller with no principal
 names none — the verb refuses rather than widening the read.
+
+Provenance is gated the same way the export gate gates it: a record whose
+provenance carries a source with a ``vault_state`` other than ``open`` or
+``clean`` (:data:`OPEN_VAULT_STATES`) is not served by a tiered read either,
+matching the export ``source_vaulted`` redaction.
 """
 
 from __future__ import annotations
@@ -72,6 +77,13 @@ MAX_RECORDS_PER_READ = 200
 #: "do not serve" marker, so neither is served by this read; a caller that
 #: wants one names it through ``state`` on the storage layer directly.
 SERVABLE_STATES: frozenset[str] = frozenset({"compiled", "verified", "published"})
+
+#: The source ``vault_state`` values that pass the provenance gate. Anything
+#: else — ``sealed``, ``quarantined``, a value this module does not know, or a
+#: value that is not text — keeps the record out of a served read. This is the
+#: one definition of the set (``mnemos.domain.pinakes.agent_pack`` imports it),
+#: so a record redacted on export can never be served live instead.
+OPEN_VAULT_STATES: frozenset[str] = frozenset({"open", "clean"})
 
 #: Cut reason codes. ``budget`` is the only one this read produces today;
 #: the field exists so a future reason (a stale record, a refused claim)
@@ -107,14 +119,14 @@ def resolve_read_scope(namespace: str | None, user: UserContext | None) -> str:
             )
         if user.role != "root" and resolved != user.namespace:
             raise PermissionError(
-                "namespace is outside the caller's scope: only " f"{user.namespace!r} is readable on this principal"
+                f"namespace is outside the caller's scope: only {user.namespace!r} is readable on this principal"
             )
         return resolved
     if user is not None:
         own = user.namespace
         if isinstance(own, str) and own.strip():
             return own.strip()
-    raise PermissionError("a corpus namespace is required: this caller has no namespace of " "its own to read")
+    raise PermissionError("a corpus namespace is required: this caller has no namespace of its own to read")
 
 
 def _bound_budget(budget: object) -> int:
@@ -308,6 +320,36 @@ def _state_served(row: Mapping[str, Any]) -> bool:
     return state.strip().lower() in SERVABLE_STATES
 
 
+def is_source_served(source: Mapping[str, Any] | None) -> bool:
+    """True when one provenance row carries an open source vault state.
+
+    A provenance row with no ``vault_state`` recorded is open. Any other
+    value — ``sealed``, ``quarantined``, an unknown string, or a value that
+    is not text — fails closed, the same way the export source gate reads it
+    (``mnemos.domain.pinakes.agent_pack._gate_sources``), so a record whose
+    provenance is not open is skipped by the live tiered read and by export
+    identically rather than served by one and redacted by the other.
+    """
+    if source is None:
+        return True
+    vault_state = source.get("vault_state")
+    if vault_state is None:
+        return True
+    if not isinstance(vault_state, str) or vault_state.strip().lower() not in OPEN_VAULT_STATES:
+        return False
+    return True
+
+
+def sources_served(sources: Sequence[Mapping[str, Any]] | None) -> bool:
+    """True when every provenance row of a record passes the source vault gate.
+
+    The one predicate both the live tiered read and the export source gate
+    consult, so the two can never drift: an open/clean record is served by
+    both, a sealed one by neither.
+    """
+    return all(is_source_served(source) for source in (sources or ()))
+
+
 def _result(
     namespace: str,
     budget: int,
@@ -396,6 +438,11 @@ async def read_compiled_records(
     ``tokens_used`` against ``budget``, the ``items`` at that tier, the
     ``cut`` list naming what the budget dropped, and the ``truncated``
     flag when the record window stopped before the corpus.
+
+    Lifecycle state is not the only exclusion: a record whose provenance
+    carries a source with a vault state other than open/clean is skipped as
+    well (:func:`sources_served`), the same gate the export applies before
+    it redacts such a record as ``source_vaulted``.
     """
     from mnemos.persistence.base import require_pinakes_records
 
@@ -432,6 +479,13 @@ async def read_compiled_records(
             slug = str(row.get("slug") or "")
             claims = await records_repo.list_claims(tx, namespace=namespace, slug=slug)
             sources = await records_repo.list_record_sources(tx, namespace=namespace, slug=slug)
+            if not sources_served(sources):
+                # A record whose provenance carries a vault state other than
+                # open/clean is skipped here as well: the export source gate
+                # redacts it as ``source_vaulted``, so serving it live would
+                # leak exactly what that redaction protects. Skipped, never
+                # cut — a cut names an item the budget dropped.
+                continue
             prepared.append(_prepare(row, claims, sources))
 
     if not prepared:
@@ -452,8 +506,11 @@ __all__ = [
     "DEFAULT_TOKEN_BUDGET",
     "MAX_RECORDS_PER_READ",
     "MAX_TOKEN_BUDGET",
+    "OPEN_VAULT_STATES",
     "READ_TIERS",
     "SERVABLE_STATES",
+    "is_source_served",
     "read_compiled_records",
     "resolve_read_scope",
+    "sources_served",
 ]

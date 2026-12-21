@@ -377,15 +377,18 @@ def _validate_source(index: int, source: Mapping[str, Any], seen: set[str]) -> s
 
     Raised before any write statement: a duplicate ``source_memory_id``
     would double-count the citation in the reverse index, so the caller
-    folds duplicates instead of writing them.
+    folds duplicates instead of writing them. A ``vault_state`` recorded
+    as something other than ``open`` or ``clean`` stays storable: the
+    export-time source gate redacts such records (``source_vaulted``).
     """
     source_memory_id = source.get("source_memory_id")
     if not isinstance(source_memory_id, str) or not source_memory_id:
         raise ValueError(f"source entry at index {index} carries no source_memory_id")
     vault_state = source.get("vault_state")
-    if vault_state is not None and (
-        not isinstance(vault_state, str) or vault_state.strip().lower() not in {"open", "clean"}
-    ):
+    if vault_state is not None and not isinstance(vault_state, str):
+        # Only non-string values are refused: a structured state can never
+        # match any open/clean value on read. String values (open, clean,
+        # sealed, ...) are recorded as-is.
         raise ValueError(f"source entry at index {index} is not eligible for compilation")
     if source_memory_id in seen:
         # Two provenance rows for one source would double-count the

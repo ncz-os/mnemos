@@ -7199,8 +7199,10 @@ class CompiledRecordRepository(ABC):
         ``source_memory_id``) before the first write statement, so a
         refused compile leaves the previously stored record — header,
         claims and provenance — untouched instead of a half-written one.
-        The vault namespace and any source whose ``vault_state`` is not
-        ``open`` or ``clean`` (when present) are refused on this write path.
+        A source's ``vault_state`` is recorded as-is when present (only a
+        non-string value is refused); the export-time source gate redacts
+        records whose provenance is not ``open`` or ``clean``. Writes into
+        ``VAULT_NAMESPACE`` are refused before the first statement.
         ``expected_revision`` is
         the compare-and-set fence: ``None`` asserts no record exists yet (a
         record that already exists raises :class:`StaleContentHash`), and

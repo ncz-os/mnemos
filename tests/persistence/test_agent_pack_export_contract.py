@@ -575,9 +575,9 @@ async def test_private_document_allow_deny_skip(exports: ExportHandle) -> None:
 @_conforming()
 async def test_vaulted_source_skips_the_record(exports: ExportHandle) -> None:
     await _seed(exports, _slug("good"))
-    # The repository refuses provenance whose vault_state is not open/clean,
-    # so the row is written eligible and the source state is retagged
-    # directly: the export gate must still skip the record.
+    # A non-open/clean vault_state is stored as-is by the repository, so
+    # the row is written eligible and the source state is retagged
+    # directly: the export must record it as-is and skip it.
     await _seed(exports, _slug("vaulted-source"))
     await _sql(
         exports.backend,

@@ -434,7 +434,9 @@ async def test_an_observation_in_the_newest_hour_is_not_dropped(sqlite_backend):
         sqlite_backend,
         memory_id="newest-hour",
         namespace="root",
-        recalled_at=hour + timedelta(minutes=1),
+        # The hour boundary, never later than now: a fixed offset into the
+        # hour lies in the future when the test runs inside that offset.
+        recalled_at=hour,
         count=7,
     )
 
