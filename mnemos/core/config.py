@@ -554,6 +554,11 @@ class _MCPSettings(BaseSettings):
     # so one rule governs both surfaces. See ``_apply_mcp_auth_default``.
     # False means no token is required or read: trusted networks only.
     auth_enabled: bool = Field(False, validation_alias="MNEMOS_MCP_AUTH_ENABLED")
+    # Extra comma-separated path aliases at which the streamable MCP handler is
+    # also mounted (the canonical route is /mcp). Validated by
+    # ``mcp_extra_paths_env``: each entry must start with '/', reserved prefixes
+    # (/oauth, /.well-known, /sse, /health*) are logged and ignored.
+    extra_paths: str = Field("", validation_alias="MNEMOS_MCP_EXTRA_PATHS")
     bind: str = Field("127.0.0.1", validation_alias="MNEMOS_MCP_BIND")
     # /admin/tunnels/* spawns `cloudflared`/`ngrok` and publishes a local
     # MNEMOS port to the public internet. Root auth alone is not a
@@ -3042,6 +3047,63 @@ def mcp_session_idle_seconds_env() -> float:
 def mcp_session_startup_seconds_env() -> float:
     """MCP session startup timeout in seconds (clamped >= 0.01)."""
     return max(0.01, float(runtime_env_value("MNEMOS_MCP_SESSION_STARTUP_SECONDS", "10")))
+
+
+#: Path prefixes an extra streamable-MCP alias may never use: each is owned by
+#: another route (``/oauth`` and ``/.well-known`` are the OAuth surface, ``/sse``
+#: is the legacy SSE transport, ``/health`` and ``/healthz`` are probes).
+_MCP_EXTRA_PATH_RESERVED_PREFIXES = ("/oauth", "/.well-known", "/sse")
+_MCP_EXTRA_PATH_RESERVED_STEM = "/health"
+
+
+def mcp_extra_paths_env(logger=None) -> tuple[str, ...]:
+    """Return the validated ``MNEMOS_MCP_EXTRA_PATHS`` path aliases.
+
+    Comma-separated list of extra paths at which the streamable MCP handler is
+    also mounted (default empty: only ``/mcp``). Each entry must start with
+    ``/``, must not collide with a reserved route prefix (``/oauth``,
+    ``/.well-known``, ``/sse``, ``/health*``) and must not be a duplicate of
+    ``/mcp`` or another entry. Invalid entries are logged and ignored rather
+    than failing startup: one typo in an optional alias list must not take the
+    MCP edge down. ``logger`` is the caller's logger, passed in so this module
+    stays import-light.
+    """
+    raw = runtime_env_value("MNEMOS_MCP_EXTRA_PATHS", "")
+    if not raw.strip():
+        return ()
+    paths: list[str] = []
+    for entry in raw.split(","):
+        path = entry.strip()
+        if not path:
+            continue
+        if not path.startswith("/"):
+            if logger is not None:
+                logger.warning("MNEMOS_MCP_EXTRA_PATHS: ignoring %r (must start with '/')", path)
+            continue
+        if path == "/":
+            if logger is not None:
+                logger.warning("MNEMOS_MCP_EXTRA_PATHS: ignoring %r (must not be the root path)", path)
+            continue
+        if path == "/mcp" or path in paths:
+            if logger is not None:
+                logger.warning("MNEMOS_MCP_EXTRA_PATHS: ignoring duplicate entry %r", path)
+            continue
+        if "?" in path or "#" in path:
+            if logger is not None:
+                logger.warning("MNEMOS_MCP_EXTRA_PATHS: ignoring %r (must be a path, not a URL)", path)
+            continue
+        if path.startswith(_MCP_EXTRA_PATH_RESERVED_STEM) or any(
+            path == prefix or path.startswith(prefix + "/") for prefix in _MCP_EXTRA_PATH_RESERVED_PREFIXES
+        ):
+            if logger is not None:
+                logger.warning("MNEMOS_MCP_EXTRA_PATHS: ignoring reserved path %r", path)
+            continue
+        if any(ch.isspace() for ch in path):
+            if logger is not None:
+                logger.warning("MNEMOS_MCP_EXTRA_PATHS: ignoring %r (contains whitespace)", path)
+            continue
+        paths.append(path)
+    return tuple(paths)
 
 
 #: The replica-mode switch vocabulary (``mnemos.core.replica_mode``).

@@ -67,6 +67,7 @@ from starlette.routing import BaseRoute, Match, Mount, NoMatchFound, Route
 
 from mnemos.core.config import (
     get_settings,
+    mcp_extra_paths_env,
     mcp_max_initial_body_bytes_env,
     mcp_max_principal_sessions_env,
     mcp_max_sessions_env,
@@ -439,6 +440,18 @@ class _RawASGIRoute(BaseRoute):
 
     async def handle(self, scope, receive, send) -> None:
         await self.app(scope, receive, send)
+
+
+#: Path the streamable MCP transport is canonically mounted at.
+STREAMABLE_MCP_PATH = "/mcp"
+
+#: Prefix of the RFC 9728 protected-resource metadata document. The discovery
+#: document for a resource at path ``P`` is served at ``<prefix>/P``.
+PROTECTED_RESOURCE_PATH_PREFIX = "/.well-known/oauth-protected-resource"
+
+#: Extra streamable-MCP path aliases, validated out of ``MNEMOS_MCP_EXTRA_PATHS``.
+#: Read once at import (the routes are built from it); empty by default.
+MCP_EXTRA_PATHS: tuple[str, ...] = mcp_extra_paths_env(logger)
 
 
 @dataclass
@@ -2259,11 +2272,13 @@ starlette_app = Starlette(
         Route("/healthz", endpoint=healthz),
         Route("/.well-known/oauth-authorization-server", endpoint=metadata_authorization),
         Route("/.well-known/oauth-protected-resource", endpoint=metadata_resource),
+        Route(f"{PROTECTED_RESOURCE_PATH_PREFIX}/{{suffix:path}}", endpoint=metadata_resource),
         Route("/oauth/authorize", endpoint=authorize_route, methods=["GET"]),
         Route("/oauth/authorize", endpoint=authorize_post_route, methods=["POST"]),
         Route("/oauth/token", endpoint=token_route, methods=["POST"]),
         Route("/oauth/register", endpoint=register_route, methods=["POST"]),
-        _RawASGIRoute("/mcp", streamable_mcp, {"POST", "GET", "DELETE"}),
+        _RawASGIRoute(STREAMABLE_MCP_PATH, streamable_mcp, {"POST", "GET", "DELETE"}),
+        *[_RawASGIRoute(path, streamable_mcp, {"POST", "GET", "DELETE"}) for path in MCP_EXTRA_PATHS],
         _RawASGIRoute("/sse", handle_sse_asgi, {"GET"}),
         Route(NATS_SSE_PATH, endpoint=handle_nats_event_stream),
         Mount("/messages/", app=handle_post_message),

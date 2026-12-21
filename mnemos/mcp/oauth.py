@@ -15,6 +15,7 @@ import hmac
 import json
 import secrets
 import time
+from collections.abc import Mapping
 from math import ceil
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -487,12 +488,7 @@ class OAuthService:
                 {"error": "invalid_request", "error_description": "unknown client or redirect_uri"}, status_code=400
             )
         # Render the approval page; the browser submits via POST.
-        return HTMLResponse(
-            "<h1>Authorize MNEMOS MCP</h1><form method='post'>"
-            "<label>Admin passphrase <input name='passphrase' type='password' autofocus></label>"
-            + "".join(f"<input type='hidden' name='{_html(k)}' value='{_html(v)}'>" for k, v in q.multi_items())
-            + "<button type='submit'>Approve</button></form>"
-        )
+        return HTMLResponse(_consent_page(q.multi_items()))
 
     async def authorize_post(self, request: Request):
         """Step 2 of the flow: validate the form-posted passphrase and
@@ -520,7 +516,11 @@ class OAuthService:
                 status_code=400,
             )
         if supplied is None or not hmac.compare_digest(str(supplied), self.admin_passphrase):
-            return HTMLResponse("authorization denied", status_code=403)
+            # Re-render the consent page instead of a bare 403 body: operators
+            # pasted the bearer token here and could not tell what was wrong.
+            # The hidden fields come back unchanged so a retry does not need
+            # the client to restart, and the submitted value is never echoed.
+            return HTMLResponse(_consent_page(data.items(), error=_CONSENT_PASSPHRASE_REJECTED), status_code=403)
         client_id = data.get("client_id", "")
         redirect_uri = data.get("redirect_uri", "")
         challenge = data.get("code_challenge", "")
@@ -648,6 +648,48 @@ def _html(value: str) -> str:
     )
 
 
+#: Consent-page message when the submitted value is not the admin passphrase.
+#: Operators pasted a bearer token into this field; the message names the
+#: field's real value and says an access token is not it.
+_CONSENT_PASSPHRASE_REJECTED = "Passphrase not accepted. This is the OAuth admin passphrase, not an access token."
+
+#: Consent form fields carried through a retry. ``passphrase`` is never among
+#: them: the operator re-enters it, and the submitted value is never echoed.
+_CONSENT_HIDDEN_FIELDS = ("client_id", "redirect_uri", "code_challenge", "state", "scope", "resource")
+
+#: Every field the consent form needs to POST back. Anything else on the
+#: request is dropped rather than reflected into the page.
+_CONSENT_KEPT_FIELDS = frozenset(_CONSENT_HIDDEN_FIELDS) | {
+    "response_type",
+    "code_challenge_method",
+}
+
+
+def _consent_page(fields: Any, *, error: str | None = None) -> str:
+    """Render the consent form, optionally with a failure message.
+
+    ``fields`` is an iterable of ``(name, value)`` pairs (``QueryParams`` or
+    ``FormData`` ``.items()``). Every kept field that is not ``passphrase`` is
+    rendered as a hidden input so a retry posts back the same authorization
+    request. Field values are HTML-escaped; the message is fixed text.
+    """
+    pairs = fields.items() if isinstance(fields, Mapping) else fields
+    hidden: list[str] = []
+    for key, value in pairs:
+        name = str(key)
+        if name not in _CONSENT_KEPT_FIELDS:
+            continue
+        hidden.append(f"<input type='hidden' name='{_html(name)}' value='{_html(str(value))}'>")
+    alert = f"<p role='alert'>{_html(error)}</p>" if error else ""
+    submit = "Retry" if error else "Approve"
+    return (
+        "<h1>Authorize MNEMOS MCP</h1>" + alert + "<form method='post'>"
+        "<label>Admin passphrase <input name='passphrase' type='password' autofocus></label>"
+        + "".join(hidden)
+        + f"<button type='submit'>{submit}</button></form>"
+    )
+
+
 _service: OAuthService | None = None
 
 
@@ -706,11 +748,42 @@ async def metadata_authorization(_request: Request):
     )
 
 
-async def metadata_resource(_request: Request):
+def _known_mcp_resource_paths() -> frozenset[str]:
+    """The MCP paths a discovery suffix may name: ``/mcp`` plus any alias.
+
+    ``mnemos/mcp/http.py`` reads ``MNEMOS_MCP_EXTRA_PATHS`` at import time and
+    owns the alias set; this module imports it lazily so the two modules stay
+    free of an import cycle, and treats an unavailable module as "no extras".
+    """
+    try:
+        from mnemos.mcp import http as mcp_http
+
+        extra = tuple(getattr(mcp_http, "MCP_EXTRA_PATHS", ()))
+    except ImportError:  # pragma: no cover - oauth module usable standalone
+        extra = ()
+    return frozenset({"/mcp", "/sse", *extra})
+
+
+async def metadata_resource(request: Request):
+    """RFC 9728 protected-resource metadata.
+
+    Serves the unsuffixed document and the path-suffixed form the client
+    derives from its MCP URL (``/.well-known/oauth-protected-resource/<P>``).
+    ``resource`` stays the issuer origin unless the suffix names a served MCP
+    path (``/mcp``, ``/sse``, or a configured ``MNEMOS_MCP_EXTRA_PATHS``
+    alias), in which case it is that resource URL.
+    """
     service = get_oauth_service()
+    origin = service.base_url.rstrip("/")
+    suffix = request.path_params.get("suffix", "")
+    resource = origin
+    if suffix:
+        candidate = "/" + suffix.lstrip("/")
+        if candidate in _known_mcp_resource_paths():
+            resource = origin + candidate
     return JSONResponse(
         {
-            "resource": service.base_url.rstrip("/"),
+            "resource": resource,
             "authorization_servers": [service.base_url],
             "bearer_methods_supported": ["header"],
             "scopes_supported": ["mcp"],

@@ -80,6 +80,22 @@ split between two listeners is needed.
 The connectors page (`docs/connectors/chatgpt-pro-developer-mode.md`) walks
 through registering the connector URL, redirect URIs, and client settings.
 
+**Which credential goes where.** OAuth clients (ChatGPT, Claude, Codex
+connectors) never use the static bearer token. They sign in once on the consent
+page with the **admin passphrase** (`MNEMOS_OAUTH_ADMIN_PASSPHRASE`) and the
+server then issues them their own access token. The static `MNEMOS_MCP_TOKEN`
+is only for clients that send a fixed `Authorization: Bearer` header. Pasting
+the bearer token into the consent page is rejected, and the page says so.
+
+**Serving the MCP endpoint at another path.** The connector URL is your public
+URL plus the MCP path, `/mcp` by default. To publish it under a different path
+(for example a shorter one in a tunnel's route list), set
+`MNEMOS_MCP_EXTRA_PATHS` to a comma-separated list such as `/connect`. Each
+entry must start with `/` and must not begin with `/oauth`, `/.well-known`,
+`/sse` or `/health`; invalid entries are logged and ignored. The same handler
+answers at `/mcp` and at every alias, and discovery works at the aliased path.
+The default is empty.
+
 ---
 
 ## Tunnels
@@ -104,6 +120,38 @@ connector's MCP and OAuth endpoints are served:
 
 Tailscale Funnel is listed in the connector docs as another tunnel option for
 exposing a local port.
+
+### Keep the tunnel up when the server restarts
+
+If the tunnel runs as a systemd service, tie it to the server with
+`PartOf=mnemos-api.service` and **not** `BindsTo=`. `BindsTo=` stops the tunnel
+whenever `mnemos-api` stops, and `Restart=always` does not bring a unit back
+that was stopped as a dependency, so after an upgrade or restart the connector
+stays down until someone starts the tunnel by hand. `PartOf=` propagates
+restarts and stops without that trap. Example (replace the hostname with your
+reserved tunnel domain):
+
+```ini
+# /etc/systemd/system/mnemos-tunnel.service
+[Unit]
+Description=Public tunnel for the NCZ MNEMOS MCP edge
+After=network-online.target mnemos-api.service
+Wants=network-online.target
+PartOf=mnemos-api.service
+
+[Service]
+ExecStart=/usr/local/bin/ngrok http 5004 --url=https://mnemos.example.com
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+After changing a unit, run `systemctl daemon-reload` and
+`systemctl restart mnemos-tunnel`. Check the tunnel before debugging
+authentication: if `curl https://mnemos.example.com/healthz` fails, the problem
+is the tunnel, not OAuth.
 
 ---
 
@@ -265,6 +313,10 @@ the hostname or certificate changes.
 | Discovery endpoint returns wrong URL | The server is behind a proxy but `MNEMOS_OAUTH_ISSUER` still points to a local URL such as `http://localhost:5004`. Set it to the public HTTPS URL. |
 | `401` / `403` on MCP endpoint | `MNEMOS_MCP_AUTH_ENABLED` is `true` but the connector has no valid token, or the token is stale. Re-authorize the connector to get a fresh token. |
 | Tunnel drops connections | The tunnel process died or the free-tier URL expired. Restart the tunnel and update `MNEMOS_OAUTH_ISSUER`. |
+| `404` on `/.well-known/oauth-protected-resource/<path>` | The server predates path-suffixed discovery. Upgrade; the same document is then served at the suffixed path that clients derive from the connector URL. |
+| Consent page says "Passphrase not accepted" | The value entered is not `MNEMOS_OAUTH_ADMIN_PASSPHRASE`. An access token or the static bearer token is not the passphrase. Enter the passphrase and press Retry; the authorization request is kept. |
+| Connector URL gives `404` | The URL path is not served. Use `<public URL>/mcp`, or the alias you configured in `MNEMOS_MCP_EXTRA_PATHS`. |
+| Connector worked, then stopped after a restart | The tunnel unit stopped with the server. Use `PartOf=mnemos-api.service`, not `BindsTo=` (see "Keep the tunnel up when the server restarts"). |
 | Server unreachable over VPN | The VPN tunnel is not up, or the server is bound to loopback only. Check `curl http://localhost:5004/healthz` on the server host (the MCP edge; `http://localhost:5002/health` for the REST API). |
 
 ---

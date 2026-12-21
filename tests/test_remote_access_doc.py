@@ -98,3 +98,28 @@ def test_rotation_distinguishes_redirect_uris_from_resource_url():
         "do not normally change" in text
     ), "rotation guidance must separate resource URL from client redirect_uris"
     assert "redirect_uri_mismatch" in text
+
+
+def test_tunnel_unit_follows_the_server_with_partof_not_bindsto():
+    """A tunnel bound with ``BindsTo=`` stays down after a server restart."""
+    text = _text()
+    assert "PartOf=mnemos-api.service" in text
+    unit = text.split("# /etc/systemd/system/mnemos-tunnel.service", 1)[1].split("```", 1)[0]
+    assert "BindsTo=" not in unit
+    assert "PartOf=mnemos-api.service" in unit
+
+
+def test_credentials_are_not_conflated():
+    """OAuth clients use the admin passphrase; the static token is for header clients."""
+    text = _text()
+    assert "Which credential goes where" in text
+    assert "MNEMOS_OAUTH_ADMIN_PASSPHRASE" in text
+    assert "never use the static bearer token" in text
+
+
+def test_the_documented_path_alias_variable_exists_in_code():
+    """Every environment variable the guide names for the MCP path alias is real."""
+    assert "MNEMOS_MCP_EXTRA_PATHS" in _text()
+    config = (REPO / "mnemos" / "core" / "config.py").read_text(encoding="utf-8")
+    assert "MNEMOS_MCP_EXTRA_PATHS" in config
+
