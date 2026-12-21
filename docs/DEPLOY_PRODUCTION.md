@@ -5,7 +5,7 @@ Pull the exact image before scheduling downtime. A source tag alone does
 not guarantee that an image was published.
 
 ```sh
-image=ghcr.io/ncz-os/mnemos-enterprise:8.0.2
+image=ghcr.io/ncz-os/mnemos-enterprise:8.0.3
 docker pull "$image"
 ```
 

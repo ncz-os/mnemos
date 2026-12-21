@@ -93,7 +93,7 @@ Add to your `docker-compose.override.yml` (<pg-host> prod example):
 ```yaml
 services:
   mnemos-mcp-http:
-    image: ghcr.io/ncz-os/mnemos-enterprise:8.0.2
+    image: ghcr.io/ncz-os/mnemos-enterprise:8.0.3
     depends_on:
       - mnemos
     restart: unless-stopped

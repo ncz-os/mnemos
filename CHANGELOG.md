@@ -2,6 +2,16 @@
 
 All notable changes to MNEMOS are documented here.
 
+## 8.0.3 — 2026-12-21
+
+- **Connecting a client.** The remote connector now works on the first try. Protected-resource metadata is served at the path-suffixed URL clients derive from the connector URL, the consent page keeps the authorization request and says "Passphrase not accepted. This is the OAuth admin passphrase, not an access token." when the passphrase is wrong, and `MNEMOS_MCP_EXTRA_PATHS` serves the MCP endpoint at extra paths. Invalid entries are logged and ignored.
+- **Guided setup.** `mnemos remote status` checks the local MCP edge and the configured public URL (health, discovery documents, issuer consistency, credential setup) and prints a fix for each failure; `--json` for machines, exit 0 only when every check passes. `mnemos remote connect-info <client>` prints copy-ready steps for Claude Code, claude.ai, ChatGPT, Cursor and generic clients. New settings: `MNEMOS_PUBLIC_URL`, `MNEMOS_MCP_PORT`.
+- **Docs.** New `docs/CONNECT_AN_AI_CLIENT.md` step-by-step guide, `docs/design/REMOTE_APPROVAL.md` (pairing-code proposal) and `docs/BRAND.md`. `docs/CONFIGURATION.md` is now generated from the typed settings (`scripts/generate_configuration_reference.py`) and a test fails when it is stale. `AGENTS.md` gains Configuration and Connecting sections so an installing agent knows what to ask the operator.
+- **MCP.** `compile_records` is registered as an MCP tool.
+- **Naming.** User-facing text says NCZ MNEMOS (README, CLI banner and `mnemos --version` output, OAuth consent heading, package description). Machine names are unchanged.
+- **CI.** The composition job runs as four shards, the image builds on GitLab's shared runners, and two flaky tests are fixed: an installer test leaked a profile override that hung a later SSE test, and the classify latency benchmark now uses best-of-five timing.
+- **Behavior note.** `mnemos --version` and `mnemos version` now print `NCZ MNEMOS <version>` instead of the bare version number.
+
 ## 8.0.2 — 2026-12-20
 
 - **Release image.** 8.0.1 built an image but its security gate refused it: the bundled cloudflared and rclone binaries were built with a Go standard library that has fixable High findings, and the gate crashed while reporting expired accepted risks. cloudflared is now 2026.12.2 and rclone 1.76.1. The remaining findings are in the latest upstream ngrok and rclone builds, which no newer release fixes; they are accepted until 2026-12-27 and re-checked on every release. 8.0.1 published no image and should not be used.

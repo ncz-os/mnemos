@@ -90,7 +90,7 @@ Drop to 10s only if you're actively debugging a latency spike.
 
 ## 3. The shipped metrics
 
-As of v8.0.2 the stable metric surface is:
+As of v8.0.3 the stable metric surface is:
 
 ### 3.1 HTTP request rate
 
@@ -425,4 +425,4 @@ across the scrape window in Prometheus.
 
 ---
 
-*v1.0 — 2026-05-08. Tracks MNEMOS server v8.0.2*
+*v1.0 — 2026-05-08. Tracks MNEMOS server v8.0.3*
