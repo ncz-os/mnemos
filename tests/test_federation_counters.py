@@ -84,8 +84,16 @@ async def _peer_row(backend, peer_id):
 
 
 async def _sync_log(backend, peer_id):
+    """Sync-log rows for ``peer_id``, oldest first.
+
+    ``fetch_sync_log`` orders by ``started_at`` DESC and SQLite stamps that
+    column with one-second resolution, so two syncs driven back to back can
+    tie or land in different seconds. Order on the run instead: the
+    bootstrap sync (no cursor yet) comes first, the resumed sync after it.
+    """
     async with backend.transactional() as tx:
-        return await backend.federation.fetch_sync_log(tx, peer_id, 50)
+        rows = await backend.federation.fetch_sync_log(tx, peer_id, 50)
+    return sorted(rows, key=lambda row: (row["cursor_before"] is not None, str(row["started_at"])))
 
 
 def _wire_row(remote_id, *, content="facts", sequence=1, updated="2020-01-01T00:00:00Z"):
