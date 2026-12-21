@@ -433,3 +433,16 @@ def test_connect_info_cli_accepts_explicit_public_url(monkeypatch):
     )
     assert result.exit_code == 0, result.output
     assert PUBLIC + "/mcp" in result.output
+
+
+def test_codex_steps_use_codex_mcp_add_and_login():
+    text = rc.connect_info("codex", public_url=PUBLIC)
+    assert f"codex mcp add mnemos --url {PUBLIC}/mcp" in text
+    assert "codex mcp login mnemos" in text
+    assert "static bearer token" in text
+
+
+def test_connect_info_ends_with_a_memory_prompt_pointer():
+    text = rc.connect_info("codex", public_url=PUBLIC)
+    assert "Make it remember" in text
+    assert "integrations/codex/install.sh" in text

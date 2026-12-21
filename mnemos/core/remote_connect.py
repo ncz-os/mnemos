@@ -51,7 +51,17 @@ WARN = "warn"
 FAIL = "fail"
 
 #: Client identifiers accepted by :func:`connect_info`.
-CLIENTS = ("claude-code", "claude-ai", "chatgpt", "cursor", "generic")
+CLIENTS = ("claude-code", "claude-ai", "chatgpt", "codex", "cursor", "generic")
+
+#: Connecting gives an agent the tools; these point at what makes it use them.
+MEMORY_HINTS = {
+    "claude-code": "Run integrations/claude-code/install.sh to add the memory hooks.",
+    "claude-ai": "Paste integrations/chatgpt/custom-instructions.md into a Project's instructions.",
+    "chatgpt": "Paste integrations/chatgpt/custom-instructions.md into Custom instructions, a Project, or a Custom GPT.",
+    "codex": "Run integrations/codex/install.sh, trust the hooks with /hooks, and append integrations/codex/AGENTS.md.snippet to AGENTS.md.",
+    "cursor": "Add integrations/generic-mcp/AGENTS.md.snippet to your Cursor rules.",
+    "generic": "Add integrations/generic-mcp/AGENTS.md.snippet to the agent's standing instructions.",
+}
 
 
 @dataclass
@@ -611,7 +621,8 @@ def render_status(report: StatusReport) -> str:
 def connect_info(client: str, public_url: str = "", extra_paths: Sequence[str] = ()) -> str:
     """Return copy-ready connection steps for *client*.
 
-    Every OAuth flow (``claude-code`` over HTTP, ``claude-ai``, ``chatgpt``)
+    Every OAuth flow (``claude-code`` over HTTP, ``claude-ai``, ``chatgpt``,
+    ``codex``)
     uses the admin passphrase on the consent page and never the static
     bearer token. Header-token clients (``cursor``, ``generic``) use the
     static bearer token in an ``Authorization`` header.
@@ -679,6 +690,22 @@ def connect_info(client: str, public_url: str = "", extra_paths: Sequence[str] =
                 "If the connector still fails, see docs/REMOTE_ACCESS.md for the full walkthrough.",
             ]
         )
+    elif client_norm == "codex":
+        lines.extend(
+            [
+                f"Codex -> {url}",
+                "",
+                "1. Register the remote MCP server (OAuth 2.1):",
+                "",
+                f"   codex mcp add mnemos --url {url}",
+                "",
+                "2. Sign in: run `codex mcp login mnemos`. Codex opens the browser consent",
+                "   page. Enter the OAuth admin passphrase (MNEMOS_OAUTH_ADMIN_PASSPHRASE).",
+                "   Do not paste the static bearer token; it is not accepted there.",
+                "",
+                "3. Verify: run `codex mcp list` and confirm the server is listed.",
+            ]
+        )
     elif client_norm == "cursor":
         lines.extend(
             [
@@ -721,6 +748,13 @@ def connect_info(client: str, public_url: str = "", extra_paths: Sequence[str] =
             ]
         )
 
+    lines.extend(
+        [
+            "",
+            "Make it remember: connecting gives the agent the tools, instructions make it use them.",
+            f"  {MEMORY_HINTS[client_norm]}",
+        ]
+    )
     if aliases:
         lines.extend(["", "Additional paths configured via MNEMOS_MCP_EXTRA_PATHS:"])
         lines.extend(f"  {alias}" for alias in aliases)

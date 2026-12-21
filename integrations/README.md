@@ -16,6 +16,9 @@ infrastructure; localhost is not a meaningful fallback.
 | Bundle | Discovery | Access | Enforcement |
 |--------|-----------|--------|-------------|
 | `claude-code/` | skill via `.mcp.json` | MCP | **Hooks** — SessionStart/UserPromptSubmit inject memories before the model speaks (strongest: pre-inference) |
+| `codex/` | `~/.codex/config.toml` or `codex mcp add` | MCP | **Hooks** (SessionStart, UserPromptSubmit via `~/.codex/hooks.json`, trusted once with `/hooks`) plus `AGENTS.md.snippet` |
+| `chatgpt/` | custom connector (Developer Mode) | MCP over HTTPS | **Instructions** pasted into Custom instructions, a Project, or a Custom GPT (ChatGPT has no hooks) |
+| `generic-mcp/` | `mcp.stdio.json`, `mcp.remote-http.json` or `mcp.toml` | MCP | `AGENTS.md.snippet` for any agent or app that reads standing instructions |
 | `openclaw/` | `.agents/skills/mnemos-memory/SKILL.md` | MCP | `AGENTS.md.snippet` appended to repo root AGENTS.md (progressive-disclosure directive) |
 | `zeroclaw/` | `.claude/skills/mnemos-memory/SKILL.md` | `.mcp.json` | `AGENTS.md.snippet` appended to repo root AGENTS.md |
 | `hermes/` | `optional-skills/memory/mnemos/SKILL.md` | `~/.hermes/config.yaml` (`hermes mcp add`) | `hermes skills enable mnemos --global` (no required-skill tier exists) |

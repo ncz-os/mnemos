@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "mnemos": {
+      "url": "https://<your-public-host>/mcp",
+      "headers": {
+        "Authorization": "Bearer <MNEMOS_MCP_TOKEN>"
+      }
+    }
+  }
+}

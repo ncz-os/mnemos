@@ -1,0 +1,30 @@
+# MNEMOS hook configuration for Codex
+#
+# Copy to ~/.codex/mnemos-hooks.config (install.sh does this once and never
+# overwrites it). The hook commands source this file before running, so you do
+# not need to export anything in your shell.
+#
+# MNEMOS is network infrastructure, so there is no localhost default. Set
+# MNEMOS_BASE explicitly. The hooks do nothing when it is unset.
+
+# ── Required ─────────────────────────────────────────────────────────────────
+
+# MNEMOS REST endpoint (the API port, 5002 by default).
+export MNEMOS_BASE="http://<your-mnemos-host>:5002"
+
+# ── Optional ─────────────────────────────────────────────────────────────────
+
+# Bearer API key when the server has authentication on.
+# export MNEMOS_API_KEY=""
+
+# Max memories injected when a session starts (default: 5)
+# export MNEMOS_CONTEXT_LIMIT=5
+
+# Max search results injected with each prompt (default: 3)
+# export MNEMOS_SEARCH_LIMIT=3
+
+# Skip retrieval for prompts shorter than N characters (default: 20)
+# export MNEMOS_SEARCH_MIN_CHARS=20
+
+# Hook log file
+# export MNEMOS_HOOK_LOG=/tmp/mnemos-hooks.log

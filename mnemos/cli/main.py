@@ -1257,7 +1257,7 @@ def remote_status(
 def remote_connect_info(
     client: str = typer.Argument(
         ...,
-        help="Client to print steps for: claude-code, claude-ai, chatgpt, cursor or generic.",
+        help="Client to print steps for: claude-code, claude-ai, chatgpt, codex, cursor or generic.",
     ),
     public_url: Optional[str] = typer.Option(
         None,

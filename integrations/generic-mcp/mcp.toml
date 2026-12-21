@@ -1,0 +1,14 @@
+# For clients that use TOML (for example Codex, ~/.codex/config.toml).
+
+# Local: the client starts the bridge itself.
+[mcp_servers.mnemos]
+command = "mnemos"
+args = ["serve", "mcp-stdio"]
+
+[mcp_servers.mnemos.env]
+MNEMOS_BASE = "http://<your-mnemos-host>:5002"
+MNEMOS_API_KEY = "<your-api-key-if-auth-is-on>"
+
+# Remote: use this instead of the block above.
+# [mcp_servers.mnemos]
+# url = "https://<your-public-host>/mcp"

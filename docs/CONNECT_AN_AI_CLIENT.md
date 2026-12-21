@@ -167,12 +167,18 @@ Add `--json` for a machine-readable report.
 
 ## 4. Connect each client
 
+Connecting only gives an agent the tools. To make it search memory before it
+works and save what it learns, also install the memory prompts for that client:
+see [integrations/README.md](../integrations/README.md) (Claude Code and Codex
+hooks, ChatGPT instructions, a generic MCP config and instructions block).
+
 For copy-ready steps, run:
 
 ```bash
 mnemos remote connect-info claude-code
 mnemos remote connect-info claude-ai
 mnemos remote connect-info chatgpt
+mnemos remote connect-info codex
 mnemos remote connect-info cursor
 mnemos remote connect-info generic
 ```
@@ -187,10 +193,11 @@ steps for a placeholder host.
 | Claude Code | `https://mnemos.example.com/mcp` | OAuth: admin passphrase at consent |
 | Claude AI | `https://mnemos.example.com/mcp` | OAuth: admin passphrase at consent |
 | ChatGPT | `https://mnemos.example.com/mcp` | OAuth: admin passphrase at consent |
+| Codex | `https://mnemos.example.com/mcp` | OAuth: admin passphrase at consent |
 | Cursor | `https://mnemos.example.com/mcp` | Static bearer token in a header |
 | Generic | `https://mnemos.example.com/mcp` | OAuth passphrase, or static bearer token |
 
-OAuth clients (Claude Code, Claude AI, ChatGPT) sign in on the consent page
+OAuth clients (Claude Code, Claude AI, ChatGPT, Codex) sign in on the consent page
 with the admin passphrase and never use the static bearer token. Header-token
 clients (Cursor) use the static bearer token in an `Authorization` header.
 

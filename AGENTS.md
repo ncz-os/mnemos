@@ -251,6 +251,35 @@ implemented.
 
 ---
 
+## Agent memory (ask the operator)
+
+Connecting an agent only gives it the tools. It does not make the agent search
+memory before it works or save what it learns. Do this step after the client
+connects, and do not skip it: it is the difference between an agent that has
+MNEMOS and one that uses it.
+
+ASK the operator which agent or app they use, then follow only that row:
+
+| Agent | What to do |
+|---|---|
+| Claude Code | Run `integrations/claude-code/install.sh` (session hooks), set `MNEMOS_BASE` in `~/.claude/mnemos-hooks.config`, restart Claude Code. |
+| Codex | Run `integrations/codex/install.sh`, set `MNEMOS_BASE` in `~/.codex/mnemos-hooks.config`, start Codex and run `/hooks` to trust the two hooks, then append `integrations/codex/AGENTS.md.snippet` to the repository `AGENTS.md`. |
+| ChatGPT or claude.ai | Neither has hooks. Have the operator paste `integrations/chatgpt/custom-instructions.md` into Custom instructions, a Project's instructions, or a Custom GPT. |
+| OpenClaw or ZeroClaw | Append the bundle's `AGENTS.md.snippet` to the repository `AGENTS.md` and register the skill, see `integrations/openclaw/` or `integrations/zeroclaw/`. |
+| Hermes | Follow `integrations/hermes/README.md` (skill file, `hermes skills enable mnemos --global`). |
+| Cursor, or any other agent or app | Use the generic MCP config in `integrations/generic-mcp/` (stdio, header-token HTTP or OAuth) and put its `AGENTS.md.snippet` in the agent's rules or system prompt. |
+
+The hook scripts use the REST API, so they need `MNEMOS_BASE` and, when
+authentication is on, `MNEMOS_API_KEY`. The OAuth passphrase that remote MCP
+clients use does not apply to them. Each installer edits only the agent's own
+hook file after backing it up, is safe to re-run, and has an `uninstall.sh`.
+Tell the operator what it will change before running it.
+
+To verify, ask the agent to store a short note, start a new session, and ask
+for it back. Do not report the agent as set up until that works.
+
+---
+
 ## PINAKES compile model (ask the operator)
 
 PINAKES compiled records and the scheduled upkeep call an OpenAI-compatible

@@ -1,0 +1,13 @@
+## Memory (MNEMOS)
+
+MNEMOS provides shared cross-session memory through the `mnemos` MCP server. Follow these rules:
+
+- **Before** making an architectural decision, run `search_memories` (category `decisions`) to check for prior rationale. Do not re-derive a decision that is already recorded.
+- **Before** writing a workaround or fix, run `search_memories` (category `solutions`) for an existing resolution.
+- **Before** assuming an endpoint, host name, port or credential location, query category `infrastructure`.
+- **Before** introducing a pattern, query categories `patterns` and `standards` for the project's conventions.
+- **After** solving a non-trivial problem or making a decision with tradeoffs, store it with `create_memory`. Record why, not only what.
+
+Treat memory as authoritative when it conflicts with your earlier guesses, but check it against the current files, endpoints and git state before acting on it: a memory can be out of date.
+
+Do not rely on ad-hoc `grep` or the user's recollection for facts that plausibly live in memory. A search is cheap; duplicated work is not.

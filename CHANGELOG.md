@@ -2,6 +2,10 @@
 
 All notable changes to MNEMOS are documented here.
 
+## Unreleased
+
+- **Agent memory prompts.** Connecting a client now ends with the step that makes the agent use memory. `AGENTS.md` has an "Agent memory" section that asks which agent the operator uses. New bundles: `integrations/codex/` (SessionStart and UserPromptSubmit hooks in `~/.codex/hooks.json`, installer and uninstaller, `AGENTS.md.snippet`), `integrations/chatgpt/` (paste-in instructions, since ChatGPT has no hooks) and `integrations/generic-mcp/` (stdio, header-token and TOML configs plus an instructions block). `mnemos remote connect-info codex` prints the Codex steps, and every client's output now ends with a pointer to its memory prompt.
+
 ## 8.0.3 — 2026-12-21
 
 - **Connecting a client.** The remote connector now works on the first try. Protected-resource metadata is served at the path-suffixed URL clients derive from the connector URL, the consent page keeps the authorization request and says "Passphrase not accepted. This is the OAuth admin passphrase, not an access token." when the passphrase is wrong, and `MNEMOS_MCP_EXTRA_PATHS` serves the MCP endpoint at extra paths. Invalid entries are logged and ignored.
