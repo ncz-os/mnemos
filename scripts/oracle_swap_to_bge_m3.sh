@@ -2,7 +2,7 @@
 # run on PYTHIA
 set -e
 echo "=== Oracle: drop+add embedding VECTOR(1024) ==="
-docker exec -i pythia-oracle sqlplus -s mnemos/mnemos_dev@//localhost:1521/ORCLPDB1 <<'SQL'
+docker exec -i pythia-oracle sqlplus -s "mnemos/${ORACLE_PASSWORD:?set ORACLE_PASSWORD}@//localhost:1521/ORCLPDB1" <<'SQL'
 ALTER TABLE memories DROP COLUMN embedding;
 ALTER TABLE memories ADD embedding VECTOR(1024, FLOAT32);
 COMMIT;

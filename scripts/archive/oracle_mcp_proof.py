@@ -15,7 +15,10 @@ from mcp.client.sse import sse_client
 
 URL = os.environ.get("MCP_URL", "http://192.0.2.25:5004/sse")
 TOK = os.environ.get("MCP_TOK", "")
-HMAC_KEY = os.environ.get("ORACLE_PROOF_HMAC_KEY", "mnemos-oracle-proof-v1")
+HMAC_KEY = os.environ.get("ORACLE_PROOF_HMAC_KEY")
+if not HMAC_KEY or HMAC_KEY == "mnemos-oracle-proof-v1":
+    print("ERROR: ORACLE_PROOF_HMAC_KEY env var required (fail-closed).", file=sys.stderr)
+    sys.exit(1)
 REPO = Path(__file__).resolve().parent.parent.joinpath("Projects/mnemos-prod-working")
 
 

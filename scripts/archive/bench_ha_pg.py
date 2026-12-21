@@ -7,8 +7,8 @@ throughput and latency benefit of offloading reads to the replica.
 
 Usage::
 
-    PG_PRIMARY_DSN="postgresql://mnemos_user:mnemos_local@localhost:5433/mnemos" \
-    PG_STANDBY_DSN="postgresql://mnemos_user:mnemos_local@localhost:5434/mnemos" \
+    PG_PRIMARY_DSN="postgresql://mnemos_user:<password>@localhost:5433/mnemos" \
+    PG_STANDBY_DSN="postgresql://mnemos_user:<password>@localhost:5434/mnemos" \
     BENCH_HMAC_KEY="mnemos-bench-v2" \
     .venv/bin/python scripts/bench_ha_pg.py \
       --embed-url http://localhost:11434 \
@@ -188,13 +188,27 @@ def _report(label: str, primary_lats: list[float], standby_lats: list[float]) ->
 
 async def _main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--primary-dsn", default=os.environ.get("PG_PRIMARY_DSN", "postgresql://mnemos_user:mnemos_local@localhost:5433/mnemos"))
-    ap.add_argument("--standby-dsn", default=os.environ.get("PG_STANDBY_DSN", "postgresql://mnemos_user:mnemos_local@localhost:5434/mnemos"))
+    ap.add_argument(
+        "--primary-dsn",
+        default=os.environ.get("PG_PRIMARY_DSN", ""),
+        required="PG_PRIMARY_DSN" not in os.environ,
+    )
+    ap.add_argument(
+        "--standby-dsn",
+        default=os.environ.get("PG_STANDBY_DSN", ""),
+        required="PG_STANDBY_DSN" not in os.environ,
+    )
     ap.add_argument("--embed-url", default=os.environ.get("EMBED_URL", "http://localhost:11434"))
     ap.add_argument("--n-records", type=int, default=2000)
     ap.add_argument("--repeat", type=int, default=50)
     ap.add_argument("--pool-size", type=int, default=256)
     args = ap.parse_args()
+    for flag, env, value in (
+        ("--primary-dsn", "PG_PRIMARY_DSN", args.primary_dsn),
+        ("--standby-dsn", "PG_STANDBY_DSN", args.standby_dsn),
+    ):
+        if not (value or "").strip():
+            ap.error(f"{flag} (or {env}) is required")
 
     await _build_pool(args.embed_url, args.pool_size)
 

@@ -541,9 +541,12 @@ def main():
         }
     }
 
-    pg_dsn = os.environ.get("PG_DSN", "postgresql://mnemos:mnemos_dev@127.0.0.1:5432/mnemos")
-    db2_dsn = os.environ.get("DB2_DSN", "db2://db2inst1:mnemos_dev@127.0.0.1:50001/MNEMOS")
-    oracle_dsn = os.environ.get("ORACLE_DSN", "oracle://MNEMOS:mnemos_dev@127.0.0.1:1522/ORCLPDB1")
+    pg_dsn = os.environ.get("PG_DSN", "")
+    db2_dsn = os.environ.get("DB2_DSN", "")
+    oracle_dsn = os.environ.get("ORACLE_DSN", "")
+    missing = [env for env, dsn in (("PG_DSN", pg_dsn), ("DB2_DSN", db2_dsn), ("ORACLE_DSN", oracle_dsn)) if not dsn]
+    if missing:
+        raise SystemExit(f"{', '.join(missing)} not set; export the DSN(s) this benchmark should run against")
 
     # Phase 1: PG bench with index — also compute exact baseline via PG with no index
     print("\n=== PG HNSW bench ===")

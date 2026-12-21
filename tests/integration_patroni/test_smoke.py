@@ -16,10 +16,9 @@ async def test_pythia_patroni_leader_and_sql_round_trip() -> None:
     import httpx
 
     patroni_url = os.getenv("MNEMOS_PATRONI_PYTHIA_REST_URL", "http://192.0.2.67:8008")
-    sql_dsn = os.getenv(
-        "MNEMOS_PATRONI_SQL_DSN",
-        "postgresql://mnemos_user:mnemos_local@192.0.2.67:5000/mnemos",
-    )
+    sql_dsn = os.getenv("MNEMOS_PATRONI_SQL_DSN")
+    if not sql_dsn:
+        pytest.skip("MNEMOS_PATRONI_SQL_DSN not set; Patroni SQL smoke skipped")
 
     async with httpx.AsyncClient(timeout=5.0) as client:
         response = await client.get(f"{patroni_url.rstrip('/')}/primary")

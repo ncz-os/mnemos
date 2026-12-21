@@ -20,7 +20,7 @@ Directive 7 — Iterate-in-place:
 Usage::
 
     .venv/bin/python scripts/knemon_phase3_tier_split_executable.py \\
-        --dsn oracle://mnemos:mnemos_dev@192.0.2.25:1521/ORCLPDB1
+        --dsn oracle://mnemos:<password>@192.0.2.25:1521/ORCLPDB1
 
 Or set ORACLE_PROOF_DSN in the environment.
 """
@@ -37,10 +37,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-DEFAULT_DSN = os.environ.get(
-    "ORACLE_PROOF_DSN",
-    "oracle://mnemos:mnemos_dev@192.0.2.25:1521/ORCLPDB1",
-)
+DEFAULT_DSN = os.environ.get("ORACLE_PROOF_DSN", "")
 
 # ── Tier boundaries (directive 7 initial split) ──────────────────────────
 THROUGHPUT_THRESHOLD = 1000.0   # events/day: > 1000 = high (B), <= 1000 = low (C)
@@ -413,8 +410,14 @@ def _apply_migration(cur: Any, sql: str) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dsn", default=DEFAULT_DSN)
+    ap.add_argument(
+        "--dsn",
+        default=DEFAULT_DSN,
+        help="Oracle DSN (or set ORACLE_PROOF_DSN)",
+    )
     args = ap.parse_args()
+    if not args.dsn:
+        ap.error("--dsn (or ORACLE_PROOF_DSN) is required")
     print(f"[phase3] Connecting to Oracle via {args.dsn.split('@')[-1] if '@' in args.dsn else args.dsn}")
     return asyncio.run(_run(args.dsn))
 

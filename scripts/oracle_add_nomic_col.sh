@@ -1,6 +1,6 @@
 #!/bin/bash
 set -e
-docker exec -i pythia-oracle sqlplus -s mnemos/mnemos_dev@//localhost:1521/ORCLPDB1 <<'SQL'
+docker exec -i pythia-oracle sqlplus -s "mnemos/${ORACLE_PASSWORD:?set ORACLE_PASSWORD}@//localhost:1521/ORCLPDB1" <<'SQL'
 ALTER TABLE memories ADD embedding_nomic VECTOR(768, FLOAT32);
 COMMIT;
 SELECT column_name, data_type, data_length

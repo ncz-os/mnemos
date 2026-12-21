@@ -42,7 +42,7 @@ def _str(v):
 
 DEFAULT_DSN = "192.0.2.25:1521/ORCLPDB1"
 DEFAULT_USER = "MNEMOS"
-DEFAULT_PWD = "mnemos_dev"
+DEFAULT_PWD = os.environ.get("ORACLE_PASSWORD", "")
 HMAC_KEY = os.environ.get("MNEMOS_PROOF_HMAC_KEY")
 if not HMAC_KEY or HMAC_KEY == "mnemos-oracle-proof-v1":
     print("ERROR: MNEMOS_PROOF_HMAC_KEY env var required (fail-closed).", file=sys.stderr)
@@ -59,7 +59,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dsn", default=DEFAULT_DSN)
     ap.add_argument("--user", default=DEFAULT_USER)
-    ap.add_argument("--password", default=DEFAULT_PWD)
+    ap.add_argument(
+        "--password",
+        default=DEFAULT_PWD,
+        required=not DEFAULT_PWD,
+        help="Oracle password (or set ORACLE_PASSWORD)",
+    )
     args = ap.parse_args()
 
     started = datetime.now(timezone.utc).isoformat()

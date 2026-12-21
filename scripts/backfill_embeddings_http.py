@@ -6,9 +6,9 @@ Pulls rows where embedding IS NULL, in batches of BATCH_SIZE,
 posts batched content to the embed server, UPSERTs the vector column.
 
 Backend-aware: reads MNEMOS_DATABASE_DSN and dispatches on the scheme.
-  • oracle://user:pass@host:port/service   -> python-oracledb, VECTOR bind
-  • db2://user:pass@host:port/database      -> ibm_db_dbi, VECTOR(?, dim, FLOAT32)
-  • postgresql://user:pass@host:port/db     -> asyncpg, pgvector '[..]'::vector
+  • oracle://user:<password>@host:port/service   -> python-oracledb, VECTOR bind
+  • db2://user:<password>@host:port/database      -> ibm_db_dbi, VECTOR(?, dim, FLOAT32)
+  • postgresql://user:<password>@host:port/db     -> asyncpg, pgvector '[..]'::vector
 (backfill_embeddings.py is the in-process embedder path; this script is the HTTP-endpoint path for every
 backend, which an Oracle -> postgres migration needs to regenerate embeddings.)
 
@@ -27,7 +27,7 @@ from urllib.parse import unquote, urlparse
 import httpx
 
 # ── Config ────────────────────────────────────────────────────────────────
-DSN = os.environ.get("MNEMOS_DATABASE_DSN", "oracle://mnemos:mnemos_dev@127.0.0.1:1521/ORCLPDB1")
+DSN = os.environ.get("MNEMOS_DATABASE_DSN", "")
 # No default: the previous default pointed at a host that no longer
 # exists, so the default is now empty. Point MNEMOS_EMBED_HTTP_URL at a
 # trusted llama.cpp /v1/embeddings endpoint you configure.
@@ -130,7 +130,7 @@ class _Db2Backend:
     scheme = "db2"
 
     def __init__(self, dsn: str):
-        # db2://user:pass@host:port/database  → ibm_db_dbi conn-string kwargs.
+        # db2://user:<password>@host:port/database  → ibm_db_dbi conn-string kwargs.
         rest = dsn.split("://", 1)[1] if "://" in dsn else dsn
         parsed = urlparse(f"db2://{rest}")
         self.database = (parsed.path or "/").lstrip("/") or "MNEMOS"
@@ -323,6 +323,15 @@ async def main():
     # configured. See _validate_embed_url() for why the empty-URL case is a
     # hard error rather than a "try and see" POST.
     embed_url = _validate_embed_url(EMBED_URL)
+    if not (DSN or "").strip():
+        print(
+            "[backfill] ERROR: no database DSN configured. Set "
+            "MNEMOS_DATABASE_DSN to an oracle://, db2:// or postgresql:// "
+            "DSN; there is no default, so this must be set explicitly.",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise SystemExit(2)
     backend = _make_backend(DSN)
     print(
         f"[backfill] backend={backend.scheme} EMBED_URL={embed_url} MODEL={EMBED_MODEL} BATCH={BATCH_SIZE}",

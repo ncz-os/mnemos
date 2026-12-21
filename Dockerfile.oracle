@@ -12,7 +12,7 @@
 #   docker run -d --name mnemos-oracle \
 #     --restart=always \
 #     -p 5002:5002 \
-#     -e MNEMOS_DATABASE_DSN='oracle://mnemos:mnemos_dev@192.0.2.67:1521/ORCLPDB1' \
+#     -e MNEMOS_DATABASE_DSN='oracle://mnemos:<password>@192.0.2.67:1521/ORCLPDB1' \
 #     -e MNEMOS_PERSISTENCE_BACKEND=oracle \
 #     mnemos-os:oracle
 

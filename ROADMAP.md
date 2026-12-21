@@ -11,9 +11,25 @@ list wishlist items, speculative features, or aspirational claims.
 
 ## Current status — v8.0.3
 
-The 8.0 line is current.
+The 8.0 line is current. What it delivered:
 
-What v7.0.0 itself delivered — a consolidation release, not a feature release:
+- **Engine parity.** SQLite, PostgreSQL, MySQL, MariaDB, Oracle and Db2 answer
+  the same repository contract, including the paths that used to run only on
+  PostgreSQL or SQLite.
+- **Provenance.** Optional memory `origin`, signed audit payloads, signed
+  recall receipts, a verifiable lineage for one memory and optional signed
+  agent identity.
+- **PINAKES compiled records.** Compile with any OpenAI-compatible model,
+  endpoint rotation with failover, the review lifecycle (P3), external-source
+  trust (P5) and scheduled upkeep that is off by default.
+- **Portability.** Resumable export snapshots and an agent-pack export and
+  import round trip.
+- **Connecting clients (8.0.3).** `mnemos remote status`, `mnemos remote
+  connect-info` and a step-by-step connection guide.
+
+Per-release detail is in [`CHANGELOG.md`](./CHANGELOG.md).
+
+What v7.0.0 delivered — a consolidation release, not a feature release:
 
 - **A critical-path coverage gate.** `test:audit-coverage-gate` holds
   `mnemos/audit/` at 100% statement and branch coverage. This is scoped to that
@@ -152,14 +168,15 @@ Planned:
   over `/v1/memories?namespace=` and `/v1/kg/triples`, resolved to exactly one
   corpus scope. `answer_question` cites only the page rows it read, and reports
   `found: false` when the corpus does not cover the question.
-- 📋 **P3 — review lifecycle:** enforce hand-edit protection through the
-  existing `content_hash`, then `draft → verified → published` with confidence
-  scores and rejection feedback.
+- ✅ **P3 — review lifecycle:** hand-edit protection through the
+  `content_hash` write fence, and `draft → verified → published` with
+  confidence scores and rejection feedback (`mnemos/domain/pinakes/review.py`).
 - 📋 **P4 — concept layer:** synthesized concept pages above source pages, with
   cross-source dedup and merge — one article per concept — plus incremental
   compile. This is the largest new build.
-- 📋 **P5 — external-source trust:** prompt-injection hardening, source
-  trust-tiering, and a publish gate for externally sourced pages.
+- ✅ **P5 — external-source trust:** source trust tiers and a publish gate
+  for externally sourced pages; corpus text stays framed as reference data
+  (`mnemos/domain/pinakes/trust.py`).
 
 ---
 

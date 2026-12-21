@@ -28,7 +28,7 @@ import oracledb  # noqa: E402
 
 DEFAULT_DSN = "192.0.2.25:1521/ORCLPDB1"
 DEFAULT_USER = "MNEMOS"
-DEFAULT_PWD = "mnemos_dev"
+DEFAULT_PWD = os.environ.get("ORACLE_PASSWORD", "")
 DIM = 384
 N_ROWS = 1000
 K = 10
@@ -143,7 +143,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dsn", default=DEFAULT_DSN)
     ap.add_argument("--user", default=DEFAULT_USER)
-    ap.add_argument("--password", default=DEFAULT_PWD)
+    ap.add_argument(
+        "--password",
+        default=DEFAULT_PWD,
+        required=not DEFAULT_PWD,
+        help="Oracle password (or set ORACLE_PASSWORD)",
+    )
     ap.add_argument("--rows", type=int, default=N_ROWS)
     ap.add_argument("--queries", type=int, default=QUERIES)
     args = ap.parse_args()

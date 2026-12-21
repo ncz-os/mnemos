@@ -16,7 +16,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-DEFAULT_DSN = os.environ.get("ORACLE_PROOF_DSN", "oracle://mnemos:mnemos_dev@192.0.2.25:1521/FREEPDB1")
+DEFAULT_DSN = os.environ.get("ORACLE_PROOF_DSN", "")
 DEFAULT_FILE = REPO_ROOT / "mnemos" / "db_migrations" / "migrations_oracle" / "0001_core_schema.sql"
 
 
@@ -105,7 +105,11 @@ async def _apply(dsn: str, path: Path, embedding_dim: int = 768) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dsn", default=DEFAULT_DSN)
+    ap.add_argument(
+        "--dsn",
+        default=DEFAULT_DSN,
+        help="Oracle DSN (or set ORACLE_PROOF_DSN)",
+    )
     ap.add_argument("--file", default=str(DEFAULT_FILE))
     ap.add_argument(
         "--dim",
@@ -114,6 +118,8 @@ def main() -> int:
         help="Embedding dimension for VECTOR(dim, FLOAT32). Defaults to MNEMOS_EMBEDDING_DIM or 768.",
     )
     args = ap.parse_args()
+    if not args.dsn:
+        ap.error("--dsn (or ORACLE_PROOF_DSN) is required")
     asyncio.run(_apply(args.dsn, Path(args.file), embedding_dim=args.dim))
     return 0
 

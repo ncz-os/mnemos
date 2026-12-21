@@ -26,7 +26,7 @@ Directive 7 — Iterate-in-place:
 Usage::
 
     .venv/bin/python scripts/knemon_phase1_baseline_generate.py \\
-        --dsn oracle://mnemos:mnemos_dev@192.0.2.67:1521/ORCLPDB1
+        --dsn oracle://mnemos:<password>@192.0.2.67:1521/ORCLPDB1
 
 Or set ORACLE_PROOF_DSN in the environment.
 """
@@ -43,10 +43,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-DEFAULT_DSN = os.environ.get(
-    "ORACLE_PROOF_DSN",
-    "oracle://mnemos:mnemos_dev@192.0.2.67:1521/ORCLPDB1",
-)
+DEFAULT_DSN = os.environ.get("ORACLE_PROOF_DSN", "")
 
 WINDOW_START = datetime(2026, 5, 26, 0, 0, 0, tzinfo=timezone.utc)
 WINDOW_END   = datetime(2026, 5, 28, 0, 0, 0, tzinfo=timezone.utc)
@@ -340,6 +337,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dsn", default=DEFAULT_DSN, help="Oracle DSN (or set ORACLE_PROOF_DSN)")
     args = ap.parse_args()
+    if not args.dsn:
+        ap.error("--dsn (or ORACLE_PROOF_DSN) is required")
     print(f"[phase1] KNEMON Phase 1 — 48h ledger baseline generator")
     print(f"[phase1] Connecting to Oracle via {_parsed_dsn(args.dsn)}")
     print(f"[phase1] Window: {WINDOW_START.isoformat()} .. {WINDOW_END.isoformat()}")

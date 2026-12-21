@@ -28,7 +28,10 @@ import httpx
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-HMAC_KEY = os.environ.get("ORACLE_PROOF_HMAC_KEY", "mnemos-oracle-proof-v1")
+HMAC_KEY = os.environ.get("ORACLE_PROOF_HMAC_KEY")
+if not HMAC_KEY or HMAC_KEY == "mnemos-oracle-proof-v1":
+    print("ERROR: ORACLE_PROOF_HMAC_KEY env var required (fail-closed).", file=sys.stderr)
+    sys.exit(1)
 
 
 def _git_head() -> str:

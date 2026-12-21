@@ -5851,7 +5851,7 @@
       }
     },
     "scripts/backfill_embeddings.py": {
-      "105": {
+      "107": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       }

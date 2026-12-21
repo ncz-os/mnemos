@@ -63,11 +63,23 @@ def main() -> int:
     ap.add_argument(
         "--container", default=os.environ.get("ORACLE_CONTAINER", "mnemos-oracle-ee"), help="Docker container name"
     )
-    ap.add_argument("--sys-pwd", default=os.environ.get("ORACLE_SYS_PWD", "mnemos_dev"), help="SYS password")
     ap.add_argument(
-        "--wallet-pwd", default=os.environ.get("MNEMOS_TDE_WALLET_PWD", "Welcome1Wallet!"), help="TDE wallet password"
+        "--sys-pwd",
+        default=os.environ.get("ORACLE_SYS_PWD", ""),
+        required=not os.environ.get("ORACLE_SYS_PWD"),
+        help="SYS password",
+    )
+    ap.add_argument(
+        "--wallet-pwd",
+        default=os.environ.get("MNEMOS_TDE_WALLET_PWD", ""),
+        required=not os.environ.get("MNEMOS_TDE_WALLET_PWD"),
+        help="TDE wallet password",
     )
     args = ap.parse_args()
+    if not args.sys_pwd:
+        ap.error("--sys-pwd (or ORACLE_SYS_PWD) is required")
+    if not args.wallet_pwd:
+        ap.error("--wallet-pwd (or MNEMOS_TDE_WALLET_PWD) is required")
 
     started = datetime.now(timezone.utc).isoformat()
     probes = []

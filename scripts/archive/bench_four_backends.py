@@ -7,10 +7,10 @@ measurement includes the actual production code path, not raw SQL.
 Usage (run on CERBERUS — all 4 backends live there):
 
     # Required env:
-    PG_DSN=postgresql://mnemos_user:mnemos_local@localhost:5433/mnemos
-    ORACLE_DSN=oracle://mnemos:mnemos_dev@127.0.0.1:1522/FREEPDB1
-    DB2_DSN=db2://db2inst1:mnemos_dev@127.0.0.1:50001/mnemos
-    MYSQL_DSN=mysql://mnemos:mnemos_dev@127.0.0.1:3307/mnemos
+    PG_DSN=postgresql://mnemos_user:<password>@localhost:5433/mnemos
+    ORACLE_DSN=oracle://mnemos:<password>@127.0.0.1:1522/FREEPDB1
+    DB2_DSN=db2://db2inst1:<password>@127.0.0.1:50001/mnemos
+    MYSQL_DSN=mysql://mnemos:<password>@127.0.0.1:3307/mnemos
     BENCH_HMAC_KEY=mnemos-bench-v2
 
     python3 scripts/bench_four_backends.py [--n-records 2000] [--repeat 5]
@@ -59,7 +59,7 @@ _EMBED_POOL: list[list[float]] = []
 _EMBED_URL: str = ""
 _EMBED_MODEL: str = "nomic-embed-text"
 
-PG_DSN = os.environ.get("PG_DSN", "postgresql://mnemos_user:mnemos_local@localhost:5433/mnemos")
+PG_DSN = os.environ.get("PG_DSN", "")
 ORACLE_DSN = os.environ.get("ORACLE_DSN", "")
 DB2_DSN = os.environ.get("DB2_DSN", "")
 MYSQL_DSN = os.environ.get("MYSQL_DSN", "")
@@ -596,6 +596,8 @@ async def _main() -> None:
 
     factories = []
     if not args.skip_pg:
+        if not PG_DSN:
+            sys.exit("PG_DSN is not set (PG is the required baseline; set it or pass --skip-pg)")
         factories.append(("pg+pgvector", _make_pg_backend, PG_DSN))
     if ORACLE_DSN:
         factories.append(("oracle-23ai", _make_oracle_backend, ORACLE_DSN))

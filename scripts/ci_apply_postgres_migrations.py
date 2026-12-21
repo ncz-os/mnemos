@@ -68,7 +68,7 @@ def main() -> int:
     parser.add_argument(
         "--dsn",
         required=True,
-        help="Postgres DSN, e.g. postgresql://postgres:test@postgres:5432/mnemos_test",
+        help="Postgres DSN, e.g. postgresql://postgres:<password>@postgres:5432/mnemos_test",
     )
     parser.add_argument(
         "--installer",

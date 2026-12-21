@@ -18,7 +18,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
-DSN = os.environ.get("PG_PROOF_DSN", "postgresql://mnemos:mnemos_dev@192.0.2.25:5434/mnemos")
+DSN = os.environ.get("PG_PROOF_DSN", "")
 HMAC_KEY = os.environ.get("MNEMOS_PROOF_HMAC_KEY")
 if not HMAC_KEY:
     exit("FATAL: MNEMOS_PROOF_HMAC_KEY not set")
@@ -34,6 +34,8 @@ def sha():
 async def run():
     import asyncpg
 
+    if not DSN:
+        sys.exit("PG_PROOF_DSN is not set")
     probes = []
     rid = uuid.uuid4().hex[:12]
     pf = f"p_{rid}"

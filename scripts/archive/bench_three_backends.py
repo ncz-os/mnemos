@@ -56,15 +56,15 @@ CORPUS_PATHS = [
 BACKENDS = {
     "pg": {
         "dsn_env": "PG_PROOF_DSN",
-        "default_dsn": "postgresql://mnemos_user:mnemos_local@localhost:5433/mnemos",
+        "default_dsn": None,
     },
     "oracle": {
         "dsn_env": "ORACLE_DSN",
-        "default_dsn": "oracle://mnemos:mnemos_dev@192.0.2.25:1522/FREEPDB1",
+        "default_dsn": None,
     },
     "db2": {
         "dsn_env": "DB2_DSN",
-        "default_dsn": "db2://mnemos:mnemos_dev@192.0.2.67:50001/mnemos",
+        "default_dsn": None,
     },
 }
 
@@ -343,7 +343,9 @@ async def _main():
     if not hmac_key:
         exit("FATAL: MNEMOS_PROOF_HMAC_KEY not set")
     cfg = BACKENDS[backend]
-    dsn = os.environ.get(cfg["dsn_env"], cfg["default_dsn"])
+    dsn = os.environ.get(cfg["dsn_env"]) or cfg["default_dsn"]
+    if not dsn:
+        exit(f"FATAL: set {cfg['dsn_env']} for backend {backend}")
     corpus = _load_corpus(args.corpus)
     n = min(args.n_records, len(corpus))
     records = corpus[:n]

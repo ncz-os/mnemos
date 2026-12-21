@@ -5,14 +5,15 @@ Writes embedding_nomic VECTOR(768) column.
 
 import asyncio
 import os
+import sys
 import time
 import array
 import re
 import httpx
 
-DSN = os.environ.get("MNEMOS_DATABASE_DSN", "oracle://mnemos:mnemos_dev@127.0.0.1:1521/ORCLPDB1")
-m = re.match(r"oracle://([^:]+):([^@]+)@([^:/]+):(\d+)/(.+)", DSN)
-user, pwd, host, port, svc = m.groups()
+DSN = os.environ.get("MNEMOS_DATABASE_DSN", "")
+_m = re.match(r"oracle://([^:]+):([^@]+)@([^:/]+):(\d+)/(.+)", DSN or "")
+user, pwd, host, port, svc = _m.groups() if _m else ("", "", "", "", "")
 
 URL = os.environ.get("NOMIC_HTTP_URL", "http://192.0.2.61:8091/v1/embeddings")
 MODEL = os.environ.get("NOMIC_HTTP_MODEL", "nomic-embed-text")
@@ -23,6 +24,8 @@ MAX_TEXT_CHARS = 5000  # ~1250 tok safe under nomic n_ctx=2048
 async def main():
     import oracledb
 
+    if not DSN or not all((user, pwd, host, port, svc)):
+        sys.exit("MNEMOS_DATABASE_DSN is not set (or is not an oracle:// DSN)")
     print(f"[nomic-backfill] URL={URL} MODEL={MODEL} BATCH={BATCH_SIZE}", flush=True)
     conn = oracledb.connect(user=user, password=pwd, dsn=f"{host}:{port}/{svc}")
     cur = conn.cursor()

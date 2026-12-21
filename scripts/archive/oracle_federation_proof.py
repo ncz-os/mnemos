@@ -29,8 +29,11 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-ORACLE_DSN = os.environ.get("ORACLE_PROOF_DSN", "oracle://mnemos:mnemos_dev@192.0.2.25:1521/FREEPDB1")
-HMAC_KEY = os.environ.get("ORACLE_PROOF_HMAC_KEY", "mnemos-oracle-proof-v1")
+ORACLE_DSN = os.environ.get("ORACLE_PROOF_DSN", "")
+HMAC_KEY = os.environ.get("ORACLE_PROOF_HMAC_KEY")
+if not HMAC_KEY or HMAC_KEY == "mnemos-oracle-proof-v1":
+    print("ERROR: ORACLE_PROOF_HMAC_KEY env var required (fail-closed).", file=sys.stderr)
+    sys.exit(1)
 
 
 def _git_head() -> str:
@@ -47,6 +50,8 @@ def _now() -> str:
 async def _run() -> dict[str, Any]:
     from mnemos.persistence.oracle import create_oracle_pool
 
+    if not ORACLE_DSN:
+        sys.exit("ORACLE_PROOF_DSN is not set")
     pool = await create_oracle_pool(ORACLE_DSN, min_size=1, max_size=2)
     try:
         async with pool.acquire() as conn:

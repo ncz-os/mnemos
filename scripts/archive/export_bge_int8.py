@@ -19,10 +19,12 @@ from openvino import Core
 MODEL_ID = "BAAI/bge-base-en-v1.5"
 OUT_FP32 = "/opt/mnemos/models/bge-base-fp32"
 OUT_INT8 = "/opt/mnemos/models/bge-base-int8"
-DB_DSN = "postgresql://mnemos_user:mnemos_local@192.0.2.67:5432/mnemos"
+DB_DSN = os.environ.get("PG_PROOF_DSN", "")
 
 
 def fetch_calibration_texts(dsn, n=100):
+    if not dsn:
+        raise SystemExit("PG_PROOF_DSN is not set (needed for the calibration-text query)")
     conn = psycopg2.connect(dsn)
     cur = conn.cursor()
     cur.execute(

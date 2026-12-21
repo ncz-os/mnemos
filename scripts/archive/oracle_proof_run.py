@@ -19,7 +19,7 @@ The artifact contains
 Usage::
 
     .venv/bin/python scripts/oracle_proof_run.py \\
-        --dsn oracle://mnemos:mnemos_dev@192.0.2.25:1521/FREEPDB1
+        --dsn oracle://mnemos:<password>@192.0.2.25:1521/FREEPDB1
 
 The script never wipes existing data — it inserts smoke rows with a
 ``proof-<uuid>`` id prefix and cleans them up before exit. The 8157
@@ -46,10 +46,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-DEFAULT_DSN = os.environ.get(
-    "ORACLE_PROOF_DSN",
-    "oracle://mnemos:mnemos_dev@192.0.2.25:1521/FREEPDB1",
-)
+DEFAULT_DSN = os.environ.get("ORACLE_PROOF_DSN", "")
 DEFAULT_HMAC_KEY = os.environ.get("MNEMOS_PROOF_HMAC_KEY")
 if not DEFAULT_HMAC_KEY or DEFAULT_HMAC_KEY in ("mnemos-oracle-proof-v1", "mnemos-db2-proof/v1"):
     print("ERROR: MNEMOS_PROOF_HMAC_KEY env var required (fail-closed).", file=sys.stderr)
@@ -754,7 +751,11 @@ def _redact_dsn(dsn: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dsn", default=DEFAULT_DSN)
+    ap.add_argument(
+        "--dsn",
+        default=DEFAULT_DSN,
+        help="Oracle DSN (or set ORACLE_PROOF_DSN)",
+    )
     ap.add_argument("--hmac-key", default=DEFAULT_HMAC_KEY)
     ap.add_argument(
         "--out",
@@ -766,6 +767,8 @@ def main() -> int:
         ),
     )
     args = ap.parse_args()
+    if not args.dsn:
+        ap.error("--dsn (or ORACLE_PROOF_DSN) is required")
 
     try:
         artifact = asyncio.run(_run(args.dsn, args.hmac_key))

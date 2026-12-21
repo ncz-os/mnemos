@@ -17,7 +17,7 @@ Usage:
     docker exec mnemos-v3x-podman_mnemos_1 python -m scripts.backfill_embeddings
 
     # Outside the container, with explicit DSN:
-    PG_DSN=postgresql://mnemos_user:mnemos_local@localhost:5433/mnemos \
+    PG_DSN=postgresql://mnemos_user:<password>@localhost:5433/mnemos \
         MNEMOS_EMBED_MODEL_PATH=/path/to/nomic-embed-text-v1.5.Q8_0.gguf \
         python scripts/backfill_embeddings.py
 
@@ -53,7 +53,7 @@ def _dsn_from_env() -> str:
     host = os.environ.get("PG_HOST", "localhost")
     port = os.environ.get("PG_PORT", "5432")
     user = os.environ.get("PG_USER", "mnemos_user")
-    pwd = os.environ.get("PG_PASSWORD", "mnemos_local")
+    pwd = os.environ.get("PG_PASSWORD", "")
     db = os.environ.get("PG_DATABASE", "mnemos")
     return f"postgresql://{user}:{pwd}@{host}:{port}/{db}"
 
@@ -65,6 +65,8 @@ async def main() -> int:
     limit = int(os.environ.get("BACKFILL_LIMIT", "0"))
     dry_run = bool(os.environ.get("BACKFILL_DRY_RUN", ""))
 
+    if not os.environ.get("PG_DSN") and not os.environ.get("PG_PASSWORD"):
+        sys.exit("PG_DSN is not set (and PG_PASSWORD is unset); set one of them")
     dsn = _dsn_from_env()
     log.info("[backfill] connecting to PG (DSN host=%s db=%s)", dsn.split("@")[-1], dsn.rsplit("/", 1)[-1])
     conn = await asyncpg.connect(dsn)

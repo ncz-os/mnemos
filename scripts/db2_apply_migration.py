@@ -8,7 +8,7 @@ on replay; everything else is fatal.
 Usage::
 
     .venv/bin/python scripts/db2_apply_migration.py \\
-        --dsn 'db2://db2inst1:mnemos_dev@192.0.2.67:50000/MNEMOS'
+        --dsn 'db2://db2inst1:<password>@192.0.2.67:50000/MNEMOS'
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-DEFAULT_DSN = os.environ.get("DB2_PROOF_DSN", "db2://db2inst1:mnemos_dev@192.0.2.67:50000/MNEMOS")
+DEFAULT_DSN = os.environ.get("DB2_PROOF_DSN", "")
 DEFAULT_FILE = REPO_ROOT / "mnemos" / "db_migrations" / "migrations_db2" / "0001_core_schema.sql"
 
 # SQLSTATE codes the Db2 migration applier treats as idempotent-replay
@@ -142,7 +142,11 @@ async def _apply(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dsn", default=DEFAULT_DSN)
+    ap.add_argument(
+        "--dsn",
+        default=DEFAULT_DSN,
+        help="Db2 DSN (or set DB2_PROOF_DSN)",
+    )
     ap.add_argument("--file", default=str(DEFAULT_FILE))
     ap.add_argument(
         "--dim", type=int, default=768, help="Embedding dimension for VECTOR(dim, FLOAT32). Defaults to 768."
@@ -166,6 +170,8 @@ def main() -> int:
         help="BUILD_MEM_BUDGET (GB) for CREATE VECTOR INDEX construction. Default 4.",
     )
     args = ap.parse_args()
+    if not args.dsn:
+        ap.error("--dsn (or DB2_PROOF_DSN) is required")
     asyncio.run(
         _apply(
             args.dsn,

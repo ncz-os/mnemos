@@ -44,13 +44,16 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-ORACLE_DSN = os.environ.get("ORACLE_BENCH_DSN", "oracle://mnemos:mnemos_dev@192.0.2.25:1521/FREEPDB1")
+ORACLE_DSN = os.environ.get("ORACLE_BENCH_DSN", "")
 PG_HOST = os.environ.get("PG_BENCH_HOST", "127.0.0.1")
 PG_PORT = int(os.environ.get("PG_BENCH_PORT", "5433"))
 PG_DB = os.environ.get("PG_BENCH_DB", "mnemos")
 PG_USER = os.environ.get("PG_BENCH_USER", "mnemos_user")
-PG_PASSWORD = os.environ.get("PG_BENCH_PASSWORD", "mnemos_secure_password")
-HMAC_KEY = os.environ.get("ORACLE_PROOF_HMAC_KEY", "mnemos-oracle-proof-v1")
+PG_PASSWORD = os.environ.get("PG_BENCH_PASSWORD", "")
+HMAC_KEY = os.environ.get("ORACLE_PROOF_HMAC_KEY")
+if not HMAC_KEY or HMAC_KEY == "mnemos-oracle-proof-v1":
+    print("ERROR: ORACLE_PROOF_HMAC_KEY env var required (fail-closed).", file=sys.stderr)
+    sys.exit(1)
 EMBED_DIM = int(os.environ.get("BENCH_EMBED_DIM", "768"))
 N_ITER = int(os.environ.get("BENCH_N", "50"))
 
@@ -133,6 +136,8 @@ def _random_vec(dim: int) -> list[float]:
 async def _bench_postgres(n: int, query_vec: list[float]) -> dict[str, Any]:
     import asyncpg
 
+    if not PG_PASSWORD:
+        sys.exit("PG_BENCH_PASSWORD is not set")
     conn = await asyncpg.connect(host=PG_HOST, port=PG_PORT, database=PG_DB, user=PG_USER, password=PG_PASSWORD)
     try:
         total = await conn.fetchval("SELECT COUNT(*) FROM memories")
@@ -204,6 +209,8 @@ async def _bench_postgres(n: int, query_vec: list[float]) -> dict[str, Any]:
 async def _bench_oracle(n: int, query_vec: list[float]) -> dict[str, Any]:
     from mnemos.persistence.oracle import create_oracle_pool
 
+    if not ORACLE_DSN:
+        sys.exit("ORACLE_BENCH_DSN is not set")
     pool = await create_oracle_pool(ORACLE_DSN, min_size=1, max_size=2)
     try:
         async with pool.acquire() as conn:

@@ -14,7 +14,7 @@ hosts a Db2 EAP container as of 2026-05-23.
 
 To run:
 
-    export DB2_DSN='db2://db2inst1:mnemos_dev@192.0.2.96:50001/MNEMOS'
+    export DB2_DSN='db2://db2inst1:<password>@192.0.2.96:50001/MNEMOS'
     pytest -q tests/test_db2_live.py
 
 To skip (default CI shape):

@@ -27,12 +27,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-ORACLE_DSN = os.environ.get("ORACLE_BENCH_DSN", "oracle://mnemos:mnemos_dev@192.0.2.25:1521/FREEPDB1")
+ORACLE_DSN = os.environ.get("ORACLE_BENCH_DSN", "")
 PG_HOST = os.environ.get("PG_BENCH_HOST", "127.0.0.1")
 PG_PORT = int(os.environ.get("PG_BENCH_PORT", "5433"))
 PG_DB = os.environ.get("PG_BENCH_DB", "mnemos")
 PG_USER = os.environ.get("PG_BENCH_USER", "mnemos_user")
-PG_PASSWORD = os.environ.get("PG_BENCH_PASSWORD", "mnemos_secure_password")
+PG_PASSWORD = os.environ.get("PG_BENCH_PASSWORD", "")
 
 
 async def main() -> int:
@@ -40,6 +40,10 @@ async def main() -> int:
 
     from mnemos.persistence.oracle import create_oracle_pool
 
+    if not ORACLE_DSN:
+        sys.exit("ORACLE_BENCH_DSN is not set")
+    if not PG_PASSWORD:
+        sys.exit("PG_BENCH_PASSWORD is not set")
     print(f"[sync] connecting PG {PG_HOST}:{PG_PORT}…")
     pg = await asyncpg.connect(host=PG_HOST, port=PG_PORT, database=PG_DB, user=PG_USER, password=PG_PASSWORD)
 

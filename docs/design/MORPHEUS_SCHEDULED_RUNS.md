@@ -10,9 +10,15 @@ turns eligible clusters into cited compiled records. PINAKES staleness handling
 change. Reviewer rejection feedback (V8-P09) is supplied to the next compile
 through the existing revision-scoped compile-context interface.
 
-The repository currently has manual MORPHEUS queue admission and bounded queue
-workers (`mnemos/domain/morpheus/jobs.py`, `runner.py`, and
-`docs/MORPHEUS_JOBS.md`), but no periodic MORPHEUS scheduler. The source intake
+The repository has manual MORPHEUS queue admission and bounded queue workers
+(`mnemos/domain/morpheus/jobs.py`, `runner.py`, and `docs/MORPHEUS_JOBS.md`).
+Since 8.0 it also has a periodic scheduler, `mnemos/workers/pinakes_scheduler.py`:
+its `morpheus-discovery` task admits one queued MORPHEUS run per namespace
+through the normal admission path, and its `compile-new` task compiles memories
+no record cites yet. It is off by default, obeys the lifecycle kill switch and
+a daily token budget, and keeps run history in an in-memory store, so a
+restart forgets when each task last ran. A database-backed store and refresh
+of stale records are the remaining parts of this design. The source intake
 worker (`mnemos/workers/intake.py`) is a scheduling precedent: it has an
 explicit off-by-default environment switch, bounded concurrency, due-time
 selection, and exponential retry spacing. This proposal adds scheduling policy
