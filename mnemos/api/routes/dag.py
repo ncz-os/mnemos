@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 import mnemos.core.lifecycle as _lc
 from mnemos.api.dependencies import UserContext, get_current_user
+from mnemos.api.history_access import record_history_read
 from mnemos.api.persistence_helpers import require_postgres_pool_or_503
 from mnemos.api.routes._postgres_only import _require_postgres_backend
 from mnemos.api.memory_mutations import _schedule_outbox_deliveries
@@ -706,7 +707,7 @@ async def get_commit(
             if not row:
                 raise HTTPException(status_code=404, detail="Commit not found")
 
-            return CommitInfo(
+            info = CommitInfo(
                 commit_hash=row["commit_hash"],
                 version_num=row["version_num"],
                 parent_hash=row["parent_hash"],
@@ -718,6 +719,17 @@ async def get_commit(
                 snapshot_by=row["snapshot_by"],
                 change_type=row["change_type"],
             )
+
+        await record_history_read(
+            _lc._persistence_backend,
+            user,
+            memory_id=memory_id,
+            version_num=info.version_num,
+            commit_hash=info.commit_hash,
+            branch=info.branch,
+            via="rest.commit",
+        )
+        return info
 
     except HTTPException:
         raise

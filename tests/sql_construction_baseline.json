@@ -103,55 +103,55 @@
       }
     },
     "mnemos/api/routes/dag.py": {
-      "108": {
+      "109": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: ns_ph, vis_clause"
       },
-      "325": {
+      "326": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "423": {
+      "424": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "504": {
+      "505": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "519": {
+      "520": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "535": {
+      "536": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "570": {
+      "571": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "684": {
+      "685": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "767": {
+      "779": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "774": {
+      "786": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "811": {
+      "823": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "831": {
+      "843": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "934": {
+      "946": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       }
@@ -233,43 +233,43 @@
       }
     },
     "mnemos/api/routes/versions.py": {
-      "186": {
+      "187": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "220": {
+      "221": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause"
       },
-      "441": {
+      "451": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "456": {
+      "466": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "503": {
+      "513": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "509": {
+      "519": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "600": {
+      "610": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "628": {
+      "638": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "682": {
+      "692": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "720": {
+      "730": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       }

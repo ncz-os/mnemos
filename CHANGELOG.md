@@ -4,7 +4,11 @@ All notable changes to MNEMOS are documented here.
 
 ## Unreleased
 
+## 8.0.5 — 2026-12-21
+
+- **History reads are recorded.** Each `checkout_memory` or `get_memory_version` read, and the matching REST routes, writes a `memory.checkout` journal entry for the caller with the memory, commit, version, the head version at that moment and a `stale` flag (never the content). Read them with `GET /v1/journal?topic=memory.checkout`. Recording is best effort and never fails the read.
 - **Agent memory prompts.** Connecting a client now ends with the step that makes the agent use memory. `AGENTS.md` has an "Agent memory" section that asks which agent the operator uses. New bundles: `integrations/codex/` (SessionStart and UserPromptSubmit hooks in `~/.codex/hooks.json`, installer and uninstaller, `AGENTS.md.snippet`), `integrations/chatgpt/` (paste-in instructions, since ChatGPT has no hooks) and `integrations/generic-mcp/` (stdio, header-token and TOML configs plus an instructions block). `mnemos remote connect-info codex` prints the Codex steps, and every client's output now ends with a pointer to its memory prompt.
+- **Compiled records.** The source's vault state is recorded when a record is written, and tiered reads apply it.
 
 ## 8.0.3 — 2026-12-21
 

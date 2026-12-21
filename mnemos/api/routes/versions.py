@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 import mnemos.core.lifecycle as _lc
 from mnemos.api.dependencies import UserContext, get_current_user
+from mnemos.api.history_access import record_history_read
 from mnemos.api.persistence_helpers import (
     backend_or_503,
     maybe_set_pg_rls,
@@ -350,6 +351,15 @@ async def get_version(
             status_code=404,
             detail=f"Version {version_num} not found for memory {memory_id} on branch '{branch}'",
         )
+    await record_history_read(
+        backend,
+        user,
+        memory_id=memory_id,
+        version_num=version_num,
+        commit_hash=row.get("commit_hash"),
+        branch=branch,
+        via="rest.version",
+    )
     # M2: history reads honour the same redaction/framing gate as the live row.
     return _row_to_version(
         row,

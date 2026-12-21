@@ -584,6 +584,8 @@ Fetch commit content and metadata by hash.
 {"name": "checkout_memory", "arguments": {"memory_id": "mem_123", "commit_hash": "abc1234"}}
 ```
 
+Each successful read is recorded in the caller's journal under the `memory.checkout` topic, with the version read, the head version at that moment and a `stale` flag. `get_memory_version` and the matching REST routes are recorded the same way. List the entries with `GET /v1/journal?topic=memory.checkout`.
+
 ## `list_memory_versions`
 | Parameter | Type | Required | Default |
 |---|---|---|---|

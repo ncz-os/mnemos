@@ -14,6 +14,7 @@ from datetime import date, datetime
 from typing import Any
 
 from mnemos.core.auth_context import UserContext
+from mnemos.api.history_access import record_history_read
 from mnemos.api.read_policy import _should_redact_secrets
 
 from ._runtime import (
@@ -311,7 +312,7 @@ async def tool_checkout_memory(
             if not row:
                 return {"success": False, "error": "Commit not found"}
 
-            return {
+            result = {
                 "success": True,
                 "memory_id": memory_id,
                 "commit": {
@@ -326,6 +327,17 @@ async def tool_checkout_memory(
                 },
                 "content": _redact_history_content(row["content"], user),
             }
+
+        await record_history_read(
+            backend,
+            user,
+            memory_id=memory_id,
+            version_num=result["commit"]["version"],
+            commit_hash=result["commit"]["hash"],
+            branch=result["commit"]["branch"],
+            via="mcp.checkout_memory",
+        )
+        return result
 
     except Exception as e:
         logger.error(f"[MCP] checkout_memory failed: {e}", exc_info=True)
@@ -494,7 +506,7 @@ async def tool_get_memory_version(
             if not row:
                 return {"success": False, "error": "Version not found"}
 
-            return {
+            result = {
                 "success": True,
                 "memory_id": memory_id,
                 "version": {
@@ -508,6 +520,17 @@ async def tool_get_memory_version(
                 },
                 "content": _redact_history_content(row.get("content") or "", user),
             }
+
+        await record_history_read(
+            backend,
+            user,
+            memory_id=memory_id,
+            version_num=version_num,
+            commit_hash=row.get("commit_hash"),
+            branch=branch,
+            via="mcp.get_memory_version",
+        )
+        return result
 
     except Exception as e:
         logger.error(f"[MCP] get_memory_version failed: {e}", exc_info=True)

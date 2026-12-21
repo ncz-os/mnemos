@@ -13,7 +13,7 @@ separate distributions included in the container. See the
 
 | Image | Contains | Arch | Pull |
 |---|---|---|---|
-| `ghcr.io/ncz-os/mnemos-enterprise` | **Everything**: core (including CHARON/STYX) + GRAEAE + PANTHEON + KNEMON in one API process, plus rclone and the Oracle / MySQL / MariaDB / Db2 drivers | `amd64` + `arm64` (Db2 driver on the amd64 layer only) | `docker pull ghcr.io/ncz-os/mnemos-enterprise:8.0.3` |
+| `ghcr.io/ncz-os/mnemos-enterprise` | **Everything**: core (including CHARON/STYX) + GRAEAE + PANTHEON + KNEMON in one API process, plus rclone and the Oracle / MySQL / MariaDB / Db2 drivers | `amd64` + `arm64` (Db2 driver on the amd64 layer only) | `docker pull ghcr.io/ncz-os/mnemos-enterprise:8.0.5` |
 
 The build is still OCI-layered internally -- `Dockerfile.core` and
 `Dockerfile.everything` are separate BuildKit Bake targets built `FROM` one
@@ -34,7 +34,7 @@ removed from the registry; `ghcr.io/ncz-os/mnemos-enterprise` is the only image.
 ```bash
 docker run --rm -p 127.0.0.1:5002:5002 -v mnemos-data:/data \
   -e MNEMOS_DATABASE_DSN=sqlite:////data/mnemos.db \
-  ghcr.io/ncz-os/mnemos-enterprise:8.0.3
+  ghcr.io/ncz-os/mnemos-enterprise:8.0.5
 # → http://localhost:5002/health
 ```
 
@@ -46,12 +46,12 @@ The backend is chosen by `MNEMOS_DATABASE_DSN` at runtime — no rebuild:
 # PostgreSQL + pgvector
 docker run -p 127.0.0.1:5002:5002 \
   -e MNEMOS_DATABASE_DSN='postgres://user:pass@db.example.com:5432/mnemos' \
-  ghcr.io/ncz-os/mnemos-enterprise:8.0.3
+  ghcr.io/ncz-os/mnemos-enterprise:8.0.5
 
 # Oracle Database 26ai (thin mode — no extra driver install needed)
 docker run -p 127.0.0.1:5002:5002 \
   -e MNEMOS_DATABASE_DSN='oracle://MNEMOS:pass@db.example.com:1521/ORCLPDB1' \
-  ghcr.io/ncz-os/mnemos-enterprise:8.0.3
+  ghcr.io/ncz-os/mnemos-enterprise:8.0.5
 
 # IBM Db2 — amd64 layer only (the ibm_db driver has no arm64 wheel)
 docker run -p 127.0.0.1:5002:5002 \
@@ -128,7 +128,7 @@ Use a Python 3.13 or newer virtual environment. Install the base distribution
 from GitLab. Public package names alone cannot install the add-ons.
 
 ```sh
-git clone --branch v8.0.3 https://gitlab.com/ncz-os/mnemos.git
+git clone --branch v8.0.5 https://gitlab.com/ncz-os/mnemos.git
 cd mnemos
 python -m pip install -e '.[sqlite]'
 ```
