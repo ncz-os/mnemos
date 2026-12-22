@@ -26,6 +26,8 @@ from typing import Any, Optional
 import asyncpg
 
 from mnemos.persistence import _epimone_path  # noqa: F401
+from mnemos.persistence.pinakes_source_impact import track_source_mutation
+from mnemos.persistence.supersession import SupersessionMixin
 from mnemos.persistence.agent_identity_sql import (
     IDENTITY_COLUMNS,
     IDENTITY_TABLE,
@@ -78,6 +80,10 @@ from mnemos.persistence.export_snapshot import ExportSnapshotAdapter
 from mnemos.persistence.pinakes_review import PinakesReviewAdapter
 from mnemos.persistence.base import CompiledRecordRepository, ExportSnapshotRepository, PinakesReviewRepository
 from mnemos.persistence.pinakes_records import CompiledRecordAdapter
+from mnemos.persistence.schedule_store import (
+    PostgresScheduleStoreRepository,
+    ScheduleStoreRepository,
+)
 from mnemos.persistence.base import DeletionFenceRepository
 from mnemos.persistence.deletion_fence import DeletionFenceAdapter
 from mnemos.persistence.mcp_oauth import MCPOAuthRepositoryMixin
@@ -784,7 +790,7 @@ def _queue_federation_nats_upsert(tx: PostgresTransaction, row: Row | None) -> N
     tx.add_after_commit(lambda event=event: persistence_nats_events.publish_federation_memory_upsert_event(event))
 
 
-class PostgresMemoryRepository(MemoryRepository):
+class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
     # semantic_search emits ``similarity`` = 1 - (embedding <=> q) (pgvector
     # cosine similarity in [0,1], higher = better).
     SEMANTIC_SCORE_COLUMN = "similarity"
@@ -1583,12 +1589,14 @@ class PostgresMemoryRepository(MemoryRepository):
             # permission document from the real permission columns, and a
             # projection that omits group_id would leave that document
             # undeterminable on this engine.
-            "SELECT content, category, subcategory, "
+            "SELECT content, content_hash, category, subcategory, "
             "metadata, quality_rating, verbatim_content, owner_id, "
             "namespace, permission_mode, group_id, "
             "source_model, source_provider, "
             "source_session, source_agent, "
-            "created, updated "
+            "created, updated, "
+            "(SELECT MAX(v.version_num) FROM memory_versions v "
+            "WHERE v.memory_id = memories.id AND v.branch = 'main' AND v.deleted_at IS NULL) AS pinakes_version "
             "FROM memories WHERE id = $1 AND deleted_at IS NULL",
             memory_id,
         )
@@ -1743,21 +1751,23 @@ class PostgresMemoryRepository(MemoryRepository):
         *,
         visibility: VisibilityFilter,
         include_archived: bool = False,
+        for_update: bool = False,
+        include_deleted: bool = False,
     ) -> Row | None:
         conn = _postgres_tx(tx).conn
+        lock_clause = " FOR UPDATE" if for_update else ""
+        deleted_clause = "" if include_deleted else " AND deleted_at IS NULL"
         archived_clause = "" if include_archived else " AND archived_at IS NULL"
         if visibility.scope == VisibilityScope.ROOT_BYPASS and visibility.namespace is None:
             return await conn.fetchrow(
-                f"SELECT {_MEMORY_COLS} FROM memories WHERE id=$1 AND deleted_at IS NULL{archived_clause}",
+                f"SELECT {_MEMORY_COLS} FROM memories WHERE id=$1{deleted_clause}{archived_clause}{lock_clause}",
                 memory_id,
             )
         vis_clause, vis_params, _ = _render_postgres_visibility(
             visibility,
             start_idx=2,
         )
-        sql = (
-            f"SELECT {_MEMORY_COLS} FROM memories WHERE id=$1 AND deleted_at IS NULL{archived_clause} AND {vis_clause}"
-        )
+        sql = f"SELECT {_MEMORY_COLS} FROM memories WHERE id=$1{deleted_clause}{archived_clause} AND {vis_clause}{lock_clause}"
         return await conn.fetchrow(sql, memory_id, *vis_params)
 
     async def get_memory_by_audit_key(
@@ -1807,6 +1817,7 @@ class PostgresMemoryRepository(MemoryRepository):
                 return found
         return None
 
+    @track_source_mutation("source-change")
     async def update_memory(
         self,
         tx: Transaction,
@@ -1841,6 +1852,7 @@ class PostgresMemoryRepository(MemoryRepository):
                 "group_id",
                 "archived_at",
                 "consolidated_into",
+                "consolidated_at",
                 "namespace",
                 "updated",
             }
@@ -1866,12 +1878,14 @@ class PostgresMemoryRepository(MemoryRepository):
                 f"WHERE id=$1 AND deleted_at IS NULL AND {vis_clause} "
                 f"RETURNING {_MEMORY_COLS}"
             )
-            row = await conn.fetchrow(sql, memory_id, *values, *vis_params)
-            if row is not None:
-                await _queue_federation_nats_upsert_from_db(_postgres_tx(tx), memory_id)
-            return row
-        sql = f"UPDATE memories SET {set_sql} WHERE id=$1 AND deleted_at IS NULL RETURNING {_MEMORY_COLS}"
-        row = await conn.fetchrow(sql, memory_id, *values)
+        else:
+            sql = f"UPDATE memories SET {set_sql} WHERE id=$1 AND deleted_at IS NULL RETURNING {_MEMORY_COLS}"
+        if "consolidated_at" in fields:
+            previous = await conn.fetchval("SELECT current_setting('mnemos.suppress_version_snapshot', true)")
+            await self.set_suppress_version_snapshot(tx)
+        row = await conn.fetchrow(sql, memory_id, *values, *vis_params)
+        if "consolidated_at" in fields:
+            await conn.execute("SELECT set_config('mnemos.suppress_version_snapshot', $1, true)", previous or "")
         if row is not None:
             await _queue_federation_nats_upsert_from_db(_postgres_tx(tx), memory_id)
         return row
@@ -2067,6 +2081,7 @@ class PostgresMemoryRepository(MemoryRepository):
         )
         return _pg_result_count(result)
 
+    @track_source_mutation("soft-delete")
     async def soft_delete_memory(
         self,
         tx: Transaction,
@@ -2096,6 +2111,7 @@ class PostgresMemoryRepository(MemoryRepository):
             memory_id,
         )
 
+    @track_source_mutation("hard-delete")
     async def delete_memory(
         self,
         tx: Transaction,
@@ -4981,6 +4997,135 @@ class PostgresConsultationAuditRepository(ConsultationAuditRepository):
         return None
 
     # ── KNEMON Step 2: pricing ingest from llm_provider_registry.json ──────────
+
+    # ── model-registry writes (daily provider sync) ─────────────────────
+    async def upsert_model(self, tx: Transaction, model: dict[str, Any]) -> bool:
+        """Insert or update one ``model_registry`` row. True when inserted.
+
+        A sync payload that carries no price keeps the stored price.
+        """
+        row = await _postgres_tx(tx).conn.fetchrow(
+            """
+            INSERT INTO model_registry
+                (provider, model_id, display_name, family, context_window,
+                 max_output_tokens, capabilities, input_cost_per_mtok,
+                 output_cost_per_mtok, cache_read_per_mtok,
+                 cache_write_per_mtok, raw)
+            VALUES ($1, $2, $3, $4, $5, $6, $7::text[],
+                    COALESCE($8::numeric, 0), COALESCE($9::numeric, 0),
+                    COALESCE($10::numeric, 0), COALESCE($11::numeric, 0),
+                    $12::jsonb)
+            ON CONFLICT (provider, model_id) DO UPDATE SET
+                display_name = EXCLUDED.display_name,
+                family = EXCLUDED.family,
+                context_window = COALESCE(EXCLUDED.context_window, model_registry.context_window),
+                max_output_tokens = COALESCE(EXCLUDED.max_output_tokens, model_registry.max_output_tokens),
+                capabilities = EXCLUDED.capabilities,
+                input_cost_per_mtok = COALESCE($8::numeric, model_registry.input_cost_per_mtok),
+                output_cost_per_mtok = COALESCE($9::numeric, model_registry.output_cost_per_mtok),
+                cache_read_per_mtok = COALESCE($10::numeric, model_registry.cache_read_per_mtok),
+                cache_write_per_mtok = COALESCE($11::numeric, model_registry.cache_write_per_mtok),
+                raw = EXCLUDED.raw,
+                available = TRUE,
+                deprecated = FALSE,
+                last_seen = NOW(),
+                last_synced = NOW()
+            RETURNING (xmax = 0) AS inserted
+            """,
+            model["provider"],
+            model["model_id"],
+            model.get("display_name") or model["model_id"],
+            model.get("family") or None,
+            model.get("context_window"),
+            model.get("max_output_tokens"),
+            list(model.get("capabilities") or []),
+            model.get("input_cost_per_mtok"),
+            model.get("output_cost_per_mtok"),
+            model.get("cache_read_per_mtok"),
+            model.get("cache_write_per_mtok"),
+            json.dumps(model.get("raw") or {}),
+        )
+        return bool(row["inserted"])
+
+    async def mark_models_unavailable(self, tx: Transaction, provider: str, seen_model_ids: Sequence[str]) -> int:
+        """Mark this provider's models absent from the latest sync. Aliases are kept."""
+        result = await _postgres_tx(tx).conn.execute(
+            """
+            UPDATE model_registry
+               SET available = FALSE, deprecated = TRUE, last_synced = NOW()
+             WHERE provider = $1 AND available AND alias_of IS NULL
+               AND NOT (model_id = ANY($2::text[]))
+            """,
+            provider,
+            list(seen_model_ids),
+        )
+        return _pg_result_count(result)
+
+    async def write_model_sync_log(
+        self,
+        tx: Transaction,
+        *,
+        provider: str,
+        models_found: int,
+        added: int,
+        updated: int,
+        deprecated: int,
+        error: str | None,
+        duration_ms: int,
+    ) -> None:
+        await _postgres_tx(tx).conn.execute(
+            """
+            INSERT INTO model_registry_sync_log
+                (provider, models_found, models_added, models_updated,
+                 models_deprecated, error, duration_ms)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            """,
+            provider,
+            models_found,
+            added,
+            updated,
+            deprecated,
+            str(error)[:4000] if error else None,
+            duration_ms,
+        )
+
+    async def update_arena_score(
+        self,
+        tx: Transaction,
+        *,
+        provider: str,
+        model_id: str,
+        family: str,
+        arena_score: float,
+        arena_rank: int,
+        graeae_weight: float,
+    ) -> int:
+        """Apply an Arena score by exact model id, else by family. Returns rows updated."""
+        conn = _postgres_tx(tx).conn
+        count = _pg_result_count(
+            await conn.execute(
+                "UPDATE model_registry SET arena_score = $1, arena_rank = $2, graeae_weight = $3 "
+                "WHERE provider = $4 AND model_id = $5",
+                arena_score,
+                arena_rank,
+                graeae_weight,
+                provider,
+                model_id,
+            )
+        )
+        if count:
+            return count
+        return _pg_result_count(
+            await conn.execute(
+                "UPDATE model_registry SET arena_score = $1, arena_rank = $2, graeae_weight = $3 "
+                "WHERE provider = $4 AND family = $5",
+                arena_score,
+                arena_rank,
+                graeae_weight,
+                provider,
+                family,
+            )
+        )
 
     async def upsert_model_pricing(
         self,
@@ -9913,6 +10058,7 @@ class PostgresBackend:
     _supports_agent_identities_persistence = True
     _supports_source_intake_persistence = True
     _supports_retrieval_weight_persistence = True
+    _supports_schedule_store_persistence = True
     _supports_acl_persistence = True
 
     supports_listen_notify = True
@@ -9950,6 +10096,8 @@ class PostgresBackend:
         self._kg_triples = PostgresKGRepository()
         self._memory_versions = PostgresVersionRepository()
         self._memory_branches = PostgresBranchRepository()
+        self._memories._supersession_versions = self._memory_versions
+        self._memories._supersession_branches = self._memory_branches
         self._compression = PostgresCompressionRepository()
         self._compression_queue = PostgresCompressionQueueRepository()
         self._morpheus = PostgresMorpheusRepository()
@@ -9962,9 +10110,11 @@ class PostgresBackend:
         self._pinakes_review = PinakesReviewAdapter()
         self._export_snapshots = ExportSnapshotAdapter()
         self._pinakes_records = CompiledRecordAdapter()
+        self._memories._source_records = self._pinakes_records
         self._agent_identities = PostgresAgentIdentityRepository(self._pool)
         self._source_intake = PostgresSourceIntakeRepository(self._pool)
         self._retrieval_weights = PostgresRetrievalWeightRepository(retrieval_weight_default_from(settings))
+        self._schedule_store = PostgresScheduleStoreRepository(self._pool)
         self._model_registry = PostgresModelRegistryRepository()
         self._oauth = PostgresOAuthRepository()
         self._sessions = PostgresSessionsRepository()
@@ -9973,6 +10123,8 @@ class PostgresBackend:
         self._state_kv = PostgresStateRepository()
         self._replica_consistency = PostgresReplicaConsistencyRepository()
         self._audit_chain = PostgresAuditChainRepository()
+        self._pinakes_records._audit_chain = self._audit_chain
+        self._admin_lifecycle._source_records = self._pinakes_records
         self._acl = PostgresAclRepository()
         self._kronos = PostgresKronosRepository()
         self._retention = PostgresRetentionRepository(self)
@@ -10529,6 +10681,12 @@ class PostgresBackend:
     @property
     def retrieval_weights(self) -> RetrievalWeightRepository:
         return self._retrieval_weights
+
+    @property
+    def schedule_store(self) -> ScheduleStoreRepository:
+        """PINAKES scheduler schedule store (run history, token ledger,
+        due-window claims and bounded audit trail)."""
+        return self._schedule_store
 
     @property
     def consultations_audit(self) -> ConsultationAuditRepository:

@@ -411,7 +411,7 @@ async def test_force_purge_records_request_id_in_source():
 
     captured: dict[str, dict] = {}
 
-    async def _fake_hard_delete(tx_arg, request):
+    async def _fake_hard_delete(tx_arg, request, *, records=None):
         captured["request"] = request
         return {"memories": 1}
 

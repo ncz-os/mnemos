@@ -32,7 +32,7 @@
     "mnemos/persistence/db2.py": 104,
     "mnemos/persistence/db2_agent_identity.py": 4,
     "mnemos/persistence/db2_model_registry.py": 26,
-    "mnemos/persistence/db2_pinakes_records.py": 17,
+    "mnemos/persistence/db2_pinakes_records.py": 18,
     "mnemos/persistence/deletion_fence.py": 1,
     "mnemos/persistence/deletion_log.py": 2,
     "mnemos/persistence/exact_groups.py": 3,
@@ -56,20 +56,22 @@
     "mnemos/persistence/oracle_retrieval_weight.py": 7,
     "mnemos/persistence/oracle_webhooks.py": 14,
     "mnemos/persistence/pinakes_lock.py": 1,
-    "mnemos/persistence/pinakes_records.py": 24,
+    "mnemos/persistence/pinakes_records.py": 25,
     "mnemos/persistence/pinakes_review.py": 12,
-    "mnemos/persistence/postgres.py": 196,
+    "mnemos/persistence/postgres.py": 198,
     "mnemos/persistence/postgres_retention.py": 8,
     "mnemos/persistence/recall_observations.py": 1,
     "mnemos/persistence/retention.py": 1,
     "mnemos/persistence/retrieval_weight_sql.py": 8,
+    "mnemos/persistence/schedule_ops.py": 22,
+    "mnemos/persistence/schedule_store.py": 12,
     "mnemos/persistence/schema.py": 2,
     "mnemos/persistence/source_intake_oracle.py": 1,
     "mnemos/persistence/source_intake_sql.py": 20,
     "mnemos/persistence/sqlite.py": 247,
     "mnemos/persistence/sqlite_retention.py": 4,
     "mnemos/persistence/vector_tuning.py": 1,
-    "mnemos/persistence/worker_lifecycle.py": 30,
+    "mnemos/persistence/worker_lifecycle.py": 31,
     "mnemos/tools/adapters/graphiti.py": 1,
     "scripts/backfill_embeddings.py": 1,
     "scripts/backfill_embeddings_http.py": 7,
@@ -199,7 +201,7 @@
       }
     },
     "mnemos/api/routes/memories.py": {
-      "2520": {
+      "2616": {
         "class": "a",
         "reason": "statement is built from fixed fragments joined into a WHERE clause; every runtime value is bound as a numbered parameter"
       }
@@ -639,51 +641,55 @@
       }
     },
     "mnemos/persistence/admin_lifecycle.py": {
-      "188": {
+      "186": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: sql"
       },
-      "189": {
+      "187": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: sql"
       },
-      "243": {
+      "241": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: fence"
       },
-      "246": {
+      "244": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "271": {
+      "269": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: archive_lock"
       },
-      "282": {
+      "280": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "299": {
+      "297": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "312": {
+      "310": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "339": {
+      "335": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "378": {
+      "374": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "409": {
+      "405": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "437": {
+      "431": {
+        "class": "a",
+        "reason": "template has no interpolation holes; statement text is a fixed literal"
+      },
+      "435": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
@@ -695,51 +701,47 @@
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "453": {
-        "class": "a",
-        "reason": "template has no interpolation holes; statement text is a fixed literal"
-      },
-      "507": {
+      "501": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where"
       },
-      "514": {
+      "508": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: order, where"
       },
-      "523": {
+      "517": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: order, where"
       },
-      "580": {
+      "574": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "594": {
+      "588": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "629": {
+      "623": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where"
       },
-      "630": {
+      "624": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where"
       },
-      "642": {
+      "636": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "655": {
+      "649": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "689": {
+      "681": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "726": {
+      "718": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       }
@@ -867,419 +869,419 @@
       }
     },
     "mnemos/persistence/db2.py": {
-      "238": {
+      "239": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "260": {
+      "261": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause"
       },
-      "265": {
+      "266": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, placeholders"
       },
-      "1173": {
+      "1174": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1218": {
+      "1219": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1246": {
+      "1247": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "1316": {
+      "1317": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "1334": {
+      "1335": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1341": {
+      "1342": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: rank_sql"
       },
-      "1403": {
+      "1404": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1452": {
+      "1453": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1539": {
+      "1543": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: dim"
       },
-      "1663": {
+      "1667": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: dim"
       },
-      "1782": {
+      "1793": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "1819": {
+      "1831": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1858": {
+      "1871": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1905": {
+      "1918": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "1919": {
+      "1932": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where_sql"
       },
-      "1927": {
+      "1940": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1977": {
+      "1990": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where_sql"
       },
-      "2007": {
+      "2025": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2055": {
+      "2073": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2096": {
+      "2114": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2102": {
+      "2120": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2172": {
+      "2190": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "2177": {
+      "2195": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2180": {
+      "2198": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2211": {
+      "2229": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2247": {
+      "2265": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2325": {
+      "2343": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2351": {
+      "2369": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2406": {
+      "2424": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2437": {
+      "2455": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2518": {
+      "2536": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2574": {
+      "2592": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2615": {
+      "2633": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2645": {
+      "2663": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2654": {
+      "2672": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2696": {
+      "2714": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2760": {
+      "2778": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2800": {
+      "2818": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2802": {
+      "2820": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2826": {
+      "2844": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: duplicate_guard, fence, placeholders"
       },
-      "2829": {
+      "2847": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3011": {
+      "3029": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3013": {
+      "3031": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: int"
       },
-      "3063": {
+      "3081": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where_sql"
       },
-      "3073": {
+      "3091": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3134": {
+      "3152": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: root_pred"
       },
-      "3138": {
+      "3156": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "3164": {
+      "3182": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, cols, where"
       },
-      "3167": {
+      "3185": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "3322": {
+      "3340": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: root_pred"
       },
-      "3326": {
+      "3344": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "3349": {
+      "3367": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause"
       },
-      "3353": {
+      "3371": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "3383": {
+      "3401": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols"
       },
-      "3409": {
+      "3427": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause"
       },
-      "3413": {
+      "3431": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "3449": {
-        "class": "a",
-        "reason": "template has no interpolation holes; statement text is a fixed literal"
-      },
-      "3454": {
+      "3467": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
       "3472": {
-        "class": "b",
-        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
-      },
-      "3551": {
-        "class": "a",
-        "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
-      },
-      "3575": {
-        "class": "b",
-        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
-      },
-      "3797": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3801": {
+      "3490": {
+        "class": "b",
+        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
+      },
+      "3569": {
+        "class": "a",
+        "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
+      },
+      "3593": {
+        "class": "b",
+        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
+      },
+      "3815": {
+        "class": "a",
+        "reason": "template has no interpolation holes; statement text is a fixed literal"
+      },
+      "3819": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: int"
       },
-      "3898": {
+      "3916": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "4012": {
+      "4030": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4025": {
+      "4043": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4128": {
+      "4146": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4260": {
+      "4278": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4320": {
+      "4338": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4372": {
+      "4390": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4389": {
+      "4407": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4411": {
+      "4429": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4430": {
+      "4448": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4651": {
+      "4669": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4762": {
+      "4780": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4765": {
+      "4783": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4818": {
+      "4836": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4965": {
+      "4983": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: oracle_webhook_delivery_select_clause"
       },
-      "5052": {
+      "5070": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5073": {
+      "5091": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: oracle_webhook_delivery_select_clause"
       },
-      "5115": {
+      "5133": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5156": {
+      "5174": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5170": {
+      "5188": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5350": {
+      "5368": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: columns"
       },
-      "5359": {
+      "5377": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: columns"
       },
-      "5437": {
+      "5455": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5796": {
+      "5814": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "6044": {
+      "6062": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "6303": {
+      "6321": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: trigger"
       },
-      "6347": {
+      "6365": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6355": {
+      "6373": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6428": {
+      "6446": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6808": {
+      "6826": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6879": {
+      "6897": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7058": {
+      "7076": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7363": {
+      "7381": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7462": {
+      "7480": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7514": {
+      "7532": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7540": {
+      "7558": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7718": {
+      "7736": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: level"
       },
-      "7737": {
+      "7755": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: previous"
       }
@@ -1409,71 +1411,75 @@
       }
     },
     "mnemos/persistence/db2_pinakes_records.py": {
-      "192": {
+      "193": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _RECORD_COLUMNS, _RECORD_TABLE"
       },
-      "200": {
+      "201": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _RECORD_TABLE"
       },
-      "218": {
+      "220": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause"
       },
-      "229": {
+      "234": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _CLAIM_COLUMNS"
       },
-      "240": {
+      "245": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _SOURCE_COLUMNS, _SOURCE_TABLE"
       },
-      "251": {
+      "256": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "398": {
+      "425": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: selected"
       },
-      "475": {
+      "502": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: ',, _RECORD_TABLE"
       },
-      "509": {
+      "536": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _SOURCE_TABLE"
       },
-      "521": {
+      "548": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "549": {
+      "576": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "584": {
+      "611": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _RECORD_TABLE"
       },
-      "620": {
+      "657": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "626": {
+      "663": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: ', _RECORD_TABLE"
       },
-      "634": {
+      "700": {
+        "class": "a",
+        "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _RECORD_TABLE, _SOURCE_TABLE"
+      },
+      "716": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _RECORD_TABLE"
       },
-      "647": {
+      "739": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _SOURCE_TABLE"
       },
-      "652": {
+      "744": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _RECORD_TABLE"
       }
@@ -1693,35 +1699,35 @@
       }
     },
     "mnemos/persistence/mariadb.py": {
-      "636": {
+      "639": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "644": {
+      "647": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "989": {
+      "992": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "1008": {
+      "1011": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1063": {
+      "1066": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1243": {
+      "1246": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1499": {
+      "1502": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1641": {
+      "1644": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       }
@@ -1781,623 +1787,623 @@
       }
     },
     "mnemos/persistence/mysql.py": {
-      "763": {
+      "774": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: acl_placeholders, p"
       },
-      "791": {
+      "802": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, p"
       },
-      "796": {
+      "807": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, p, placeholders"
       },
-      "829": {
+      "840": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "878": {
+      "889": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: acl_placeholders, p"
       },
-      "936": {
+      "947": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: definition, table"
       },
-      "960": {
+      "971": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: column, table"
       },
-      "977": {
+      "988": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "984": {
+      "995": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: column, definition, table"
       },
-      "2633": {
+      "2769": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "2645": {
+      "2781": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2825": {
+      "2961": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "2843": {
+      "2979": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "3068": {
+      "3222": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3086": {
+      "3240": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: table"
       },
-      "3122": {
+      "3276": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3831": {
+      "3988": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3854": {
+      "4011": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "3890": {
+      "4047": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "3903": {
+      "4060": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3990": {
+      "4147": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4067": {
+      "4224": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "4082": {
+      "4239": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where_sql"
       },
-      "4090": {
+      "4247": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4126": {
+      "4288": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4178": {
+      "4340": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "4259": {
+      "4429": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: set_cols"
       },
-      "4313": {
+      "4483": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "4334": {
+      "4504": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4371": {
+      "4542": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "4400": {
+      "4572": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "4451": {
+      "4623": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "4477": {
+      "4649": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4599": {
+      "4771": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4683": {
+      "4855": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "4719": {
+      "4891": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "4725": {
+      "4897": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4768": {
+      "4940": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4900": {
+      "5072": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4963": {
+      "5135": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5011": {
+      "5183": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5064": {
+      "5236": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5070": {
+      "5242": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5105": {
+      "5277": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5149": {
+      "5321": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5153": {
+      "5325": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5182": {
+      "5354": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5198": {
+      "5370": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5273": {
+      "5445": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: \", _GROUP_CONCAT_MAX_LEN"
       },
-      "5275": {
+      "5447": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5320": {
+      "5492": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5324": {
+      "5496": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: fence"
       },
-      "5328": {
+      "5500": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: fence"
       },
-      "5332": {
+      "5504": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5393": {
+      "5565": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5511": {
+      "5683": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where"
       },
-      "5518": {
+      "5690": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5549": {
+      "5721": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "5576": {
+      "5748": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "5601": {
+      "5773": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "5643": {
+      "5815": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: set_sql"
       },
-      "5675": {
+      "5847": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5702": {
+      "5874": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "5739": {
+      "5911": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "5769": {
+      "5941": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "5808": {
+      "5980": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5827": {
+      "5999": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5859": {
+      "6031": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols"
       },
-      "5884": {
+      "6056": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause"
       },
-      "5886": {
+      "6058": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "6013": {
+      "6185": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols"
       },
-      "6036": {
+      "6208": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause"
       },
-      "6040": {
+      "6212": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "6069": {
+      "6241": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols"
       },
-      "6092": {
+      "6264": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause"
       },
-      "6096": {
+      "6268": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "6126": {
+      "6298": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols"
       },
-      "6152": {
+      "6324": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause"
       },
-      "6156": {
+      "6328": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "6332": {
+      "6504": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "6357": {
+      "6529": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "6409": {
+      "6581": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6676": {
+      "6848": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6761": {
+      "6933": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _lease_clock_sql"
       },
-      "6790": {
+      "6962": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6819": {
+      "6991": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _lease_expiry_sql"
       },
-      "6869": {
+      "7041": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _lease_expiry_sql"
       },
-      "6883": {
+      "7055": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6904": {
+      "7076": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _lease_clock_sql"
       },
-      "6924": {
+      "7096": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _lease_clock_sql"
       },
-      "6963": {
+      "7135": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "7082": {
+      "7254": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "7151": {
+      "7323": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7160": {
+      "7332": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7211": {
+      "7383": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7290": {
+      "7462": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7399": {
+      "7571": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7420": {
+      "7592": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7484": {
+      "7656": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7553": {
+      "7725": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: eligibility_clause, placeholders"
       },
-      "7635": {
+      "7807": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7715": {
+      "7887": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7784": {
+      "7956": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7835": {
+      "8007": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7876": {
+      "8048": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7886": {
+      "8058": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8224": {
+      "8396": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8227": {
+      "8399": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8273": {
+      "8445": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8276": {
+      "8448": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8304": {
+      "8476": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8329": {
+      "8501": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8352": {
+      "8524": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8386": {
+      "8558": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8643": {
+      "8815": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9359": {
+      "9531": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9931": {
+      "10103": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10045": {
+      "10217": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "10171": {
+      "10343": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10261": {
+      "10433": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10270": {
+      "10442": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10369": {
+      "10541": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: columns"
       },
-      "10397": {
+      "10569": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10458": {
+      "10630": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "10676": {
+      "10848": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10809": {
+      "10981": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "11181": {
+      "11353": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "11209": {
+      "11381": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "11250": {
+      "11422": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "11458": {
+      "11630": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "11518": {
+      "11690": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "11529": {
+      "11701": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "11596": {
+      "11768": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "11624": {
+      "11796": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "11660": {
+      "11832": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "11692": {
+      "11864": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "11729": {
+      "11901": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "11754": {
+      "11926": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "11857": {
+      "12029": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "11881": {
+      "12053": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "12177": {
+      "12349": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "12183": {
+      "12355": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "12208": {
+      "12380": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "12270": {
+      "12442": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _AUDIT_ENTRY_COLUMNS"
       },
-      "12459": {
+      "12631": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _AUDIT_ENTRY_COLUMNS"
       },
-      "12510": {
+      "12682": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _AUDIT_ENTRY_COLUMNS"
       },
-      "12598": {
+      "12770": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "12617": {
+      "12789": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "12639": {
+      "12811": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "12881": {
+      "13069": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "12908": {
+      "13096": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "13017": {
+      "13205": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "13023": {
+      "13211": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "13049": {
+      "13237": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "13137": {
+      "13325": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: level"
       }
@@ -2637,387 +2643,379 @@
       }
     },
     "mnemos/persistence/oracle.py": {
-      "352": {
+      "359": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: excl_clause, ns_clause"
       },
-      "370": {
+      "377": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: acl_placeholders, p"
       },
-      "547": {
+      "554": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: acl_placeholders, p"
       },
-      "778": {
+      "785": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: pdb_target"
       },
-      "1133": {
+      "1140": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where_sql"
       },
-      "1141": {
+      "1148": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1190": {
+      "1197": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1192": {
+      "1199": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: int"
       },
-      "1460": {
+      "1467": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols"
       },
-      "1463": {
+      "1470": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause"
       },
-      "1498": {
+      "1505": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1503": {
+      "1510": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1520": {
+      "1527": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "1553": {
+      "1560": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, excl, where"
       },
-      "1556": {
+      "1563": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "1579": {
+      "1586": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause"
       },
-      "1583": {
+      "1590": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "1624": {
+      "1631": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, excl, where"
       },
-      "1627": {
+      "1634": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "1654": {
+      "1661": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause"
       },
-      "1658": {
+      "1665": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "1723": {
+      "1730": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "1747": {
+      "1754": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "1848": {
+      "1855": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "2025": {
+      "2035": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2058": {
+      "2068": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "2162": {
+      "2172": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2235": {
+      "2245": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2257": {
+      "2267": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2356": {
+      "2366": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2389": {
+      "2404": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2441": {
+      "2456": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "2458": {
+      "2473": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where_sql"
       },
-      "2466": {
+      "2481": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2547": {
+      "2568": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "2581": {
+      "2603": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2616": {
+      "2639": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2674": {
+      "2697": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "2679": {
+      "2702": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2682": {
+      "2705": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2781": {
+      "2804": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2787": {
+      "2810": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2821": {
+      "2844": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2870": {
+      "2893": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, int"
       },
-      "2872": {
+      "2895": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2904": {
+      "2927": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2933": {
+      "2956": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2934": {
+      "2957": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2992": {
+      "3015": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3074": {
+      "3097": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3138": {
+      "3161": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3178": {
+      "3201": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3208": {
+      "3231": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3312": {
+      "3335": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3381": {
+      "3404": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: fence"
       },
-      "3383": {
+      "3406": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: canonical_clause, canonical_fence, fence_clause, placeholders"
       },
-      "3386": {
+      "3409": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3469": {
+      "3492": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "3481": {
+      "3504": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3488": {
+      "3511": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: rank"
       },
-      "3694": {
+      "3717": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3698": {
+      "3721": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: int"
       },
-      "3843": {
+      "3866": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "3981": {
+      "4004": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "4003": {
+      "4026": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4111": {
+      "4134": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4124": {
+      "4147": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4185": {
+      "4208": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4280": {
+      "4303": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4412": {
+      "4435": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4431": {
+      "4454": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "4505": {
+      "4528": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: changed_placeholders"
       },
-      "4585": {
+      "4608": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: eligible, placeholders"
       },
-      "4679": {
+      "4702": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4775": {
+      "4798": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: eligible"
       },
-      "4858": {
+      "4881": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4978": {
+      "5001": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: self"
       },
-      "5009": {
+      "5032": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5080": {
+      "5103": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5145": {
+      "5168": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: self"
       },
-      "5173": {
+      "5196": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5203": {
+      "5226": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: self"
       },
-      "5242": {
+      "5265": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: self"
       },
-      "5286": {
+      "5309": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "5301": {
+      "5324": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5310": {
+      "5333": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5354": {
+      "5377": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5397": {
+      "5420": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: exclude, i"
       },
-      "5400": {
+      "5423": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: exclude"
       },
-      "5414": {
+      "5437": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5433": {
+      "5456": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5458": {
+      "5481": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5478": {
+      "5501": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5503": {
-        "class": "a",
-        "reason": "template has no interpolation holes; statement text is a fixed literal"
-      },
-      "5522": {
-        "class": "a",
-        "reason": "template has no interpolation holes; statement text is a fixed literal"
-      },
-      "5535": {
+      "5526": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
@@ -3025,303 +3023,311 @@
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5675": {
+      "5558": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5771": {
+      "5568": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5811": {
+      "5698": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5823": {
+      "5794": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5848": {
+      "5834": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5854": {
+      "5846": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5880": {
+      "5871": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5914": {
+      "5877": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5922": {
+      "5903": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5972": {
+      "5937": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6008": {
+      "5945": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6081": {
+      "5995": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6107": {
+      "6031": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6154": {
+      "6104": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6164": {
+      "6130": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6208": {
+      "6177": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6229": {
+      "6187": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6242": {
+      "6231": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6255": {
+      "6252": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6274": {
+      "6265": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6365": {
+      "6278": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6411": {
+      "6297": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6481": {
+      "6388": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6523": {
+      "6434": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6544": {
+      "6504": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6569": {
+      "6546": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6611": {
+      "6567": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6618": {
+      "6592": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6624": {
+      "6634": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6637": {
+      "6641": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6656": {
+      "6647": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6684": {
+      "6660": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6704": {
+      "6679": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6751": {
+      "6707": {
+        "class": "a",
+        "reason": "template has no interpolation holes; statement text is a fixed literal"
+      },
+      "6727": {
+        "class": "a",
+        "reason": "template has no interpolation holes; statement text is a fixed literal"
+      },
+      "6774": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: fence"
       },
-      "6808": {
+      "6831": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6840": {
-        "class": "a",
-        "reason": "template has no interpolation holes; statement text is a fixed literal"
-      },
-      "6855": {
-        "class": "a",
-        "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: \"sid\""
-      },
-      "6858": {
-        "class": "a",
-        "reason": "template has no interpolation holes; statement text is a fixed literal"
-      },
-      "6871": {
+      "6863": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
       "6878": {
+        "class": "a",
+        "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: \"sid\""
+      },
+      "6881": {
+        "class": "a",
+        "reason": "template has no interpolation holes; statement text is a fixed literal"
+      },
+      "6894": {
+        "class": "a",
+        "reason": "template has no interpolation holes; statement text is a fixed literal"
+      },
+      "6901": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: table"
       },
-      "6911": {
+      "6934": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6931": {
+      "6954": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "6959": {
+      "6982": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7014": {
+      "7037": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7070": {
+      "7093": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7112": {
+      "7135": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7121": {
+      "7144": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7133": {
+      "7156": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7166": {
+      "7189": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7177": {
+      "7200": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7207": {
+      "7230": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7243": {
+      "7266": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7286": {
+      "7309": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7297": {
+      "7320": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7520": {
+      "7543": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: columns"
       },
-      "7529": {
+      "7552": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: columns"
       },
-      "7617": {
+      "7640": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "7884": {
+      "7907": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7917": {
+      "7940": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "8123": {
+      "8146": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8454": {
+      "8477": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8468": {
+      "8491": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8555": {
+      "8578": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8592": {
+      "8615": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8637": {
+      "8660": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8678": {
+      "8701": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8724": {
+      "8747": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8758": {
+      "8781": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where_clause"
       },
-      "8812": {
+      "8835": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: trigger"
       },
-      "8860": {
+      "8883": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8868": {
+      "8891": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8940": {
+      "8963": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9260": {
+      "9283": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9295": {
+      "9318": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10115": {
+      "10157": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       }
@@ -3597,99 +3603,103 @@
       }
     },
     "mnemos/persistence/pinakes_records.py": {
-      "141": {
+      "142": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: \"postgres\","
       },
-      "152": {
+      "153": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: head"
       },
-      "298": {
+      "299": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: int, sql"
       },
-      "299": {
+      "300": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: sql"
       },
-      "351": {
+      "352": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "433": {
+      "434": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _RECORD_COLUMNS, _RECORD_TABLE"
       },
-      "442": {
+      "443": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _RECORD_TABLE"
       },
-      "459": {
+      "461": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause"
       },
-      "469": {
+      "474": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _CLAIM_COLUMNS, _CLAIM_TABLE"
       },
-      "479": {
+      "484": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _SOURCE_COLUMNS, _SOURCE_TABLE"
       },
-      "489": {
+      "494": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _SOURCE_TABLE"
       },
-      "637": {
+      "664": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _RECORD_INSERT_COLUMNS, _RECORD_TABLE, values"
       },
-      "726": {
+      "753": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: ',, _RECORD_TABLE"
       },
-      "738": {
+      "765": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _CLAIM_TABLE"
       },
-      "743": {
+      "770": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _SOURCE_TABLE"
       },
-      "760": {
+      "787": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _CLAIM_COLUMNS, _CLAIM_TABLE"
       },
-      "786": {
+      "813": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _SOURCE_COLUMNS, _SOURCE_TABLE"
       },
-      "818": {
+      "845": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _RECORD_TABLE"
       },
-      "863": {
+      "900": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _SOURCE_TABLE"
       },
-      "872": {
+      "909": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where"
       },
-      "880": {
+      "945": {
+        "class": "a",
+        "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _RECORD_TABLE, _SOURCE_TABLE"
+      },
+      "962": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _RECORD_TABLE"
       },
-      "888": {
+      "980": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _CLAIM_TABLE"
       },
-      "893": {
+      "985": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _SOURCE_TABLE"
       },
-      "898": {
+      "990": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _RECORD_TABLE"
       }
@@ -3745,787 +3755,795 @@
       }
     },
     "mnemos/persistence/postgres.py": {
-      "489": {
+      "495": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, excl_clause"
       },
-      "501": {
+      "507": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, excl_clause"
       },
-      "513": {
+      "519": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, next_idx, p"
       },
-      "518": {
+      "524": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, excl_clause"
       },
-      "582": {
+      "588": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: order_by"
       },
-      "583": {
+      "589": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: columns, hard_limit, order, order_by, table, where"
       },
-      "584": {
+      "590": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: columns, hard_limit, order, table, where"
       },
-      "768": {
+      "774": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _FEDERATION_NATS_MEMORY_ROW_COLS"
       },
-      "882": {
+      "888": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause"
       },
-      "913": {
+      "919": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: ns_ph, vis_clause"
       },
-      "914": {
+      "920": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: ns_ph, vis_clause"
       },
-      "918": {
+      "924": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: anchor_scope"
       },
-      "977": {
+      "983": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "993": {
+      "999": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1031": {
+      "1037": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1062": {
+      "1068": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1079": {
+      "1085": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1104": {
+      "1110": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1122": {
+      "1128": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1177": {
+      "1183": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: idx, where"
       },
-      "1179": {
+      "1185": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1221": {
+      "1227": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: row"
       },
-      "1273": {
+      "1279": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: int, where"
       },
-      "1275": {
+      "1281": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1425": {
+      "1431": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1586": {
+      "1592": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1647": {
+      "1655": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: q_ph, vis_clause"
       },
-      "1653": {
+      "1661": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1719": {
+      "1727": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "1729": {
+      "1737": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: len, where_sql"
       },
-      "1731": {
+      "1739": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: len, where_sql"
       },
-      "1734": {
+      "1742": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where_sql"
       },
-      "1751": {
+      "1763": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _MEMORY_COLS, archived_clause"
       },
-      "1759": {
+      "1770": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause"
       },
-      "1799": {
+      "1809": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "1865": {
+      "1877": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: set_sql, vis_clause"
       },
-      "1873": {
+      "1882": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: set_sql"
       },
-      "1894": {
+      "1908": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1923": {
+      "1937": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1930": {
+      "1944": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1946": {
+      "1960": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2003": {
+      "2017": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2044": {
+      "2058": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2087": {
+      "2102": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause"
       },
-      "2093": {
+      "2108": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2119": {
+      "2135": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: target_where, vis_clause"
       },
-      "2123": {
+      "2139": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: target_where"
       },
-      "2167": {
+      "2183": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause"
       },
-      "2173": {
+      "2189": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2238": {
+      "2254": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "2261": {
+      "2277": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _MEMORY_COLS, recency_select"
       },
-      "2358": {
+      "2374": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "2369": {
+      "2385": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _MEMORY_COLS"
       },
-      "2400": {
+      "2416": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "2411": {
+      "2427": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: ', _MEMORY_COLS"
       },
-      "2446": {
+      "2462": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2454": {
+      "2470": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2562": {
+      "2578": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2607": {
+      "2623": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: idx, where"
       },
-      "2609": {
+      "2625": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2663": {
+      "2679": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2748": {
+      "2764": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2778": {
+      "2794": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2810": {
+      "2826": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: phs"
       },
-      "2814": {
+      "2830": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2836": {
+      "2852": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2864": {
+      "2880": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: phs"
       },
-      "2867": {
+      "2883": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2891": {
+      "2907": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2923": {
+      "2939": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: phs"
       },
-      "2927": {
+      "2943": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2949": {
+      "2965": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2963": {
+      "2979": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2994": {
+      "3010": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3011": {
+      "3027": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3030": {
+      "3046": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3083": {
+      "3099": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3289": {
+      "3305": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3453": {
+      "3469": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3484": {
+      "3500": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "3493": {
+      "3509": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3657": {
+      "3673": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "3660": {
+      "3676": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "3768": {
+      "3784": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3770": {
+      "3786": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: len, limit_clause, where"
       },
-      "3772": {
+      "3788": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3828": {
+      "3844": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3830": {
+      "3846": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: len, limit_clause, where"
       },
-      "3832": {
+      "3848": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3867": {
+      "3883": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3900": {
+      "3916": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3932": {
+      "3948": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "3935": {
+      "3951": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4918": {
+      "4934": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5012": {
+      "5107": {
+        "class": "a",
+        "reason": "fixed literal statement split across adjacent strings; every value is bound"
+      },
+      "5120": {
+        "class": "a",
+        "reason": "fixed literal statement split across adjacent strings; every value is bound"
+      },
+      "5157": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5038": {
+      "5183": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5172": {
+      "5317": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: self"
       },
-      "5180": {
+      "5325": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: self"
       },
-      "5245": {
+      "5390": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: self"
       },
-      "5255": {
+      "5400": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: self"
       },
-      "5306": {
+      "5451": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "5356": {
+      "5501": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "5361": {
+      "5506": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: self"
       },
-      "5389": {
+      "5534": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5427": {
+      "5572": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5449": {
+      "5594": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5480": {
+      "5625": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5554": {
+      "5699": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5598": {
+      "5743": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5605": {
+      "5750": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5609": {
+      "5754": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5725": {
+      "5870": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5762": {
+      "5907": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5809": {
+      "5954": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5826": {
+      "5971": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5850": {
+      "5995": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5878": {
+      "6023": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5887": {
+      "6032": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5906": {
+      "6051": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5942": {
+      "6087": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5962": {
+      "6107": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5997": {
+      "6142": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6037": {
+      "6182": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6062": {
+      "6207": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6089": {
+      "6234": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6133": {
+      "6278": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6150": {
+      "6295": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6169": {
+      "6314": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6233": {
+      "6378": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "6236": {
+      "6381": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "6242": {
+      "6387": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: fence"
       },
-      "6270": {
+      "6415": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6284": {
+      "6429": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6310": {
+      "6455": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6317": {
+      "6462": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6325": {
+      "6470": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6335": {
+      "6480": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6343": {
+      "6488": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6372": {
+      "6517": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6407": {
+      "6552": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6420": {
+      "6565": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6428": {
+      "6573": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6438": {
+      "6583": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6461": {
+      "6606": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6468": {
+      "6613": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6485": {
+      "6630": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6491": {
+      "6636": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6497": {
+      "6642": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6546": {
+      "6691": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "6549": {
+      "6694": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "6551": {
+      "6696": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6560": {
+      "6705": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6634": {
+      "6779": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: columns"
       },
-      "6647": {
+      "6792": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: columns"
       },
-      "6711": {
+      "6856": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "6933": {
+      "7078": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7055": {
+      "7200": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7399": {
+      "7544": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7426": {
+      "7571": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "7462": {
+      "7607": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7718": {
+      "7863": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7725": {
+      "7870": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "7729": {
+      "7874": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7792": {
+      "7937": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7818": {
+      "7963": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "7821": {
+      "7966": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7858": {
+      "8003": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7891": {
+      "8036": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7929": {
+      "8074": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7956": {
+      "8101": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where_clause"
       },
-      "8122": {
+      "8267": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8185": {
+      "8330": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8527": {
+      "8672": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8540": {
+      "8685": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8607": {
+      "8752": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8625": {
+      "8770": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8658": {
+      "8803": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8669": {
+      "8814": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8679": {
+      "8824": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8772": {
+      "8917": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "8936": {
+      "9081": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8942": {
+      "9087": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8991": {
+      "9136": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9037": {
+      "9182": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9088": {
+      "9233": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: assignments"
       },
-      "9133": {
+      "9278": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: _eligibility"
       },
-      "9140": {
+      "9285": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9199": {
+      "9344": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9299": {
+      "9444": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9377": {
+      "9522": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9455": {
+      "9600": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9621": {
+      "9766": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9641": {
+      "9786": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9751": {
+      "9896": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "9838": {
+      "9983": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: ',, values"
       },
-      "9856": {
+      "10001": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       }
@@ -4608,6 +4626,146 @@
       "312": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _COLUMNS"
+      }
+    },
+    "mnemos/persistence/schedule_ops.py": {
+      "116": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "118": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "119": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "122": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "137": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "142": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "155": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "160": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "171": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "176": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "197": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "206": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "219": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "227": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "241": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "244": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "247": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "251": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "259": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "261": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "262": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      },
+      "265": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers from module constants into dialect templates; data values use bound parameters."
+      }
+    },
+    "mnemos/persistence/schedule_store.py": {
+      "263": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers and fixed column projections; data values and limits use bound parameters."
+      },
+      "293": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers and fixed column projections; data values and limits use bound parameters."
+      },
+      "306": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers and fixed column projections; data values and limits use bound parameters."
+      },
+      "313": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers and fixed column projections; data values and limits use bound parameters."
+      },
+      "392": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers and fixed column projections; data values and limits use bound parameters."
+      },
+      "403": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers and fixed column projections; data values and limits use bound parameters."
+      },
+      "423": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers and fixed column projections; data values and limits use bound parameters."
+      },
+      "447": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers and fixed column projections; data values and limits use bound parameters."
+      },
+      "459": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers and fixed column projections; data values and limits use bound parameters."
+      },
+      "467": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers and fixed column projections; data values and limits use bound parameters."
+      },
+      "509": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers and fixed column projections; data values and limits use bound parameters."
+      },
+      "515": {
+        "class": "b",
+        "reason": "Interpolates fixed schedule table identifiers and fixed column projections; data values and limits use bound parameters."
       }
     },
     "mnemos/persistence/schema.py": {
@@ -4709,643 +4867,639 @@
       }
     },
     "mnemos/persistence/sqlite.py": {
-      "447": {
+      "453": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: p"
       },
-      "500": {
+      "506": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: p"
       },
-      "513": {
+      "519": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, p"
       },
-      "631": {
+      "637": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: base, excl"
       },
-      "668": {
+      "674": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, p"
       },
-      "672": {
+      "678": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, excl"
       },
-      "1051": {
+      "1057": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause"
       },
-      "1132": {
+      "1138": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause"
       },
-      "1137": {
+      "1143": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause_b"
       },
-      "1151": {
+      "1157": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1162": {
+      "1168": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause"
       },
-      "1182": {
+      "1188": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1195": {
+      "1201": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1221": {
+      "1227": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1239": {
+      "1245": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause"
       },
-      "1281": {
+      "1287": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1292": {
+      "1298": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1326": {
+      "1332": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1370": {
+      "1376": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1374": {
+      "1380": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1401": {
+      "1407": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "1541": {
+      "1547": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1630": {
+      "1636": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1655": {
+      "1661": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1680": {
+      "1686": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: condition"
       },
-      "1701": {
+      "1707": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1723": {
+      "1732": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: condition"
       },
-      "1734": {
+      "1743": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1771": {
+      "1780": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "1868": {
+      "1877": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2115": {
+      "2124": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: tag_condition"
       },
-      "2126": {
+      "2135": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: select_cols"
       },
-      "2156": {
+      "2165": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: base_select, where_sql"
       },
-      "2251": {
+      "2260": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: base_select"
       },
-      "2333": {
+      "2342": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: tag_condition"
       },
-      "2337": {
+      "2346": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "2364": {
+      "2373": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: tag_condition"
       },
-      "2376": {
+      "2385": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: select_cols"
       },
-      "2390": {
+      "2399": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: select_cols"
       },
-      "2448": {
+      "2457": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: tag_condition"
       },
-      "2453": {
+      "2462": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where_sql"
       },
-      "2455": {
+      "2464": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where_sql"
       },
-      "2459": {
+      "2468": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where_sql"
       },
-      "2478": {
+      "2490": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _sqlite_memory_cols, archived_clause"
       },
-      "2483": {
+      "2495": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause"
       },
-      "2514": {
+      "2526": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause"
       },
-      "2581": {
+      "2597": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2603": {
+      "2619": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: set_sql, vis_clause"
       },
-      "2605": {
+      "2621": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: set_sql"
       },
-      "2668": {
+      "2689": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "2686": {
+      "2707": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2693": {
+      "2714": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2711": {
+      "2732": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2762": {
+      "2783": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: fence, fence_clause, namespace_clause"
       },
-      "2765": {
+      "2786": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2819": {
+      "2840": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: fence, fence_clause, placeholders"
       },
-      "2822": {
+      "2843": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2864": {
+      "2886": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause"
-      },
-      "2870": {
-        "class": "a",
-        "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
       "2892": {
+        "class": "a",
+        "reason": "template has no interpolation holes; statement text is a fixed literal"
+      },
+      "2915": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause"
       },
-      "2915": {
+      "2938": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2925": {
+      "2948": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "2983": {
+      "3006": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3047": {
+      "3070": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3073": {
+      "3096": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "3105": {
+      "3128": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3113": {
+      "3136": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where"
       },
-      "3120": {
+      "3143": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3159": {
+      "3182": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: order_by"
       },
-      "3160": {
+      "3183": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: order_by"
       },
-      "3162": {
+      "3185": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: columns, order, table, where"
       },
-      "3203": {
+      "3226": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: condition"
       },
-      "3284": {
+      "3307": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3385": {
+      "3408": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, cols, where"
       },
-      "3388": {
+      "3411": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "3422": {
+      "3445": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, cols, where"
       },
-      "3425": {
+      "3448": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "3467": {
+      "3490": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: clause, cols, where"
       },
-      "3470": {
+      "3493": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: cols, where"
       },
-      "3554": {
+      "3577": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: vis_clause"
       },
-      "3562": {
+      "3585": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3572": {
+      "3595": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3588": {
+      "3611": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3602": {
+      "3625": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3614": {
+      "3637": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: condition"
       },
-      "3631": {
+      "3654": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "3651": {
+      "3674": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3755": {
+      "3778": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3869": {
+      "3892": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3947": {
+      "3970": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "3984": {
+      "4007": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4027": {
+      "4050": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4108": {
+      "4131": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "4232": {
+      "4255": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "4280": {
+      "4303": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4330": {
+      "4353": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4378": {
+      "4401": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4433": {
+      "4456": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4531": {
+      "4554": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: sweep_fence"
       },
-      "4545": {
+      "4568": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4570": {
+      "4593": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4591": {
+      "4614": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4626": {
+      "4649": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "4694": {
+      "4717": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: eligibility_clause, placeholders"
       },
-      "4773": {
+      "4796": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4854": {
+      "4877": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "4959": {
+      "4982": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "4980": {
+      "5003": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5009": {
+      "5032": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5029": {
+      "5052": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5042": {
+      "5065": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5060": {
+      "5083": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5075": {
+      "5098": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5094": {
+      "5117": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5110": {
+      "5133": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5121": {
+      "5144": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5131": {
+      "5154": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5362": {
+      "5385": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5387": {
+      "5410": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5422": {
+      "5445": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5429": {
+      "5452": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5455": {
+      "5478": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "5459": {
+      "5482": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5524": {
+      "5547": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "5528": {
+      "5551": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5552": {
+      "5575": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5577": {
+      "5600": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5601": {
+      "5624": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5633": {
+      "5656": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: '"
       },
-      "5649": {
+      "5672": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5704": {
+      "5727": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5707": {
+      "5730": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5733": {
+      "5756": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5786": {
+      "5809": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5805": {
+      "5828": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5847": {
+      "5870": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5856": {
+      "5879": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5866": {
+      "5889": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5892": {
+      "5915": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5929": {
+      "5952": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5946": {
+      "5969": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5965": {
+      "5988": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "5994": {
+      "6017": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6001": {
+      "6024": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6009": {
+      "6032": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6034": {
+      "6057": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6071": {
+      "6094": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6095": {
+      "6118": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6113": {
+      "6136": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6141": {
+      "6164": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6189": {
+      "6212": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6326": {
+      "6349": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6355": {
+      "6378": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6364": {
+      "6387": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6492": {
+      "6515": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6517": {
+      "6540": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6561": {
+      "6584": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6629": {
+      "6652": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6673": {
-        "class": "a",
-        "reason": "template has no interpolation holes; statement text is a fixed literal"
-      },
-      "6714": {
+      "6696": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
@@ -5353,231 +5507,223 @@
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6777": {
+      "6760": {
+        "class": "a",
+        "reason": "template has no interpolation holes; statement text is a fixed literal"
+      },
+      "6800": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: assignments"
       },
-      "6801": {
+      "6824": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6860": {
+      "6883": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6894": {
+      "6917": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6895": {
+      "6918": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6896": {
+      "6919": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "6966": {
+      "6989": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: _PRICED_SQL"
       },
-      "6986": {
+      "7009": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7019": {
+      "7042": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7026": {
+      "7049": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7087": {
+      "7110": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7097": {
+      "7120": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7135": {
+      "7158": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7149": {
+      "7172": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7229": {
+      "7252": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7251": {
+      "7274": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7325": {
+      "7348": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7341": {
+      "7364": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7367": {
+      "7390": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7377": {
+      "7400": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7444": {
+      "7467": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: fence"
       },
-      "7489": {
+      "7512": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: fence"
       },
-      "7517": {
+      "7540": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7527": {
+      "7550": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
-      },
-      "7553": {
-        "class": "a",
-        "reason": "template has no interpolation holes; statement text is a fixed literal"
-      },
-      "7566": {
-        "class": "b",
-        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
       "7576": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7604": {
+      "7589": {
+        "class": "b",
+        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
+      },
+      "7599": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7645": {
+      "7627": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7658": {
+      "7668": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7667": {
+      "7681": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7687": {
+      "7690": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7704": {
+      "7710": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7712": {
+      "7727": {
+        "class": "a",
+        "reason": "template has no interpolation holes; statement text is a fixed literal"
+      },
+      "7735": {
         "class": "a",
         "reason": "interpolates a reviewed helper/constant expression; runtime values are bound: owner_sql"
       },
-      "7765": {
+      "7788": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7774": {
+      "7797": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "7857": {
+      "7880": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where"
       },
-      "7937": {
+      "7960": {
         "class": "a",
         "reason": "interpolates module constant(s) and/or a placeholder count; values are bound"
       },
-      "7953": {
+      "7976": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8139": {
+      "8162": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8267": {
+      "8290": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8598": {
+      "8621": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8627": {
+      "8650": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8711": {
+      "8734": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8981": {
+      "9004": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "8992": {
+      "9015": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9051": {
+      "9074": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9076": {
+      "9099": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9095": {
+      "9118": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9102": {
+      "9125": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: column"
       },
-      "9107": {
+      "9130": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where"
       },
-      "9120": {
+      "9143": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9127": {
+      "9150": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: column"
       },
-      "9132": {
-        "class": "b",
-        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where"
-      },
-      "9152": {
-        "class": "a",
-        "reason": "template has no interpolation holes; statement text is a fixed literal"
-      },
-      "9159": {
-        "class": "b",
-        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: column"
-      },
-      "9164": {
+      "9155": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where"
       },
@@ -5585,115 +5731,127 @@
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9179": {
+      "9182": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: column"
       },
-      "9181": {
+      "9187": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where"
       },
-      "9195": {
+      "9198": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9213": {
+      "9202": {
+        "class": "b",
+        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: column"
+      },
+      "9204": {
+        "class": "b",
+        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: where"
+      },
+      "9218": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9242": {
+      "9236": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9359": {
+      "9265": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "9521": {
+      "9382": {
+        "class": "a",
+        "reason": "template has no interpolation holes; statement text is a fixed literal"
+      },
+      "9544": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "9714": {
+      "9737": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "9956": {
+      "9979": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: placeholders"
       },
-      "9975": {
+      "9998": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10270": {
+      "10302": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10286": {
+      "10318": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10316": {
+      "10348": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10331": {
+      "10363": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10355": {
+      "10387": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10366": {
+      "10398": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10407": {
+      "10439": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10432": {
+      "10464": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10455": {
+      "10487": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10478": {
+      "10510": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10488": {
+      "10520": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10514": {
+      "10546": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10959": {
+      "10991": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: definition, table"
       },
-      "10979": {
+      "11011": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "10987": {
+      "11019": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: operation"
       },
-      "11053": {
+      "11085": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: dim"
       },
-      "11100": {
+      "11132": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "11185": {
+      "11217": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       }
@@ -5764,82 +5922,86 @@
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: _scope, fk, parent, parent_id, table"
       },
       "461": {
+        "class": "a",
+        "reason": "Fixed deletion-scope and replica predicates with bound owner and namespace values."
+      },
+      "477": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: _scope, fence, table"
       },
-      "469": {
+      "485": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: _scope, fk, parent, parent_id, table"
       },
-      "490": {
+      "506": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: _scope"
       },
-      "522": {
+      "538": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: _scope, fence, table"
       },
-      "530": {
+      "546": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: _scope, fk, parent, parent_id, table"
       },
-      "550": {
+      "566": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: _scope"
       },
-      "576": {
+      "599": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: columns"
-      },
-      "582": {
-        "class": "b",
-        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: columns"
-      },
-      "588": {
-        "class": "b",
-        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: _scope, fk, parent, parent_id, table"
-      },
-      "595": {
-        "class": "b",
-        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: _scope"
       },
       "605": {
         "class": "b",
+        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: columns"
+      },
+      "611": {
+        "class": "b",
+        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: _scope, fk, parent, parent_id, table"
+      },
+      "618": {
+        "class": "b",
+        "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: _scope"
+      },
+      "628": {
+        "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: _scope, fence, table"
       },
-      "641": {
+      "667": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "698": {
+      "727": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "778": {
+      "807": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "796": {
+      "825": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: base_sql"
       },
-      "804": {
+      "833": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: limit"
       },
-      "828": {
+      "857": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "845": {
+      "874": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "858": {
+      "887": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       },
-      "907": {
+      "936": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       }
@@ -5887,7 +6049,7 @@
       }
     },
     "scripts/generate_backend_parity_matrix.py": {
-      "566": {
+      "569": {
         "class": "a",
         "reason": "template has no interpolation holes; statement text is a fixed literal"
       }

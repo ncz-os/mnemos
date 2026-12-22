@@ -39,7 +39,7 @@ from mnemos.api.routes.webhooks import router as webhooks_router
 from mnemos.api.routes.document_import import router as document_import_router
 from mnemos.api.routes.intake import router as intake_router
 from mnemos.api.lifecycle_hooks import register_lifespan_hooks
-from mnemos.core.config import get_settings, session_secret_required
+from mnemos.core.config import get_settings, pinakes_compiled_audit_enabled, session_secret_required
 from mnemos.core.extras import EXTERNAL_EXTRA_DISTS, is_extra_installed
 from mnemos.core.lifecycle import lifespan
 from mnemos.core.services import service_enabled
@@ -334,14 +334,9 @@ def _validate_audit_chain_startup() -> bool:
             f"MNEMOS_AUDIT_CHAIN. Root-key error: {exc}"
         )
         if audit_chain_key_required():
-            raise RuntimeError(
-                message
-                + " (MNEMOS_REQUIRE_AUDIT_CHAIN_KEY=YES requires startup to fail.)"
-            ) from exc
+            raise RuntimeError(message + " (MNEMOS_REQUIRE_AUDIT_CHAIN_KEY=YES requires startup to fail.)") from exc
         logging.getLogger(__name__).warning(
-            message
-            + " Set MNEMOS_REQUIRE_AUDIT_CHAIN_KEY=YES to make this "
-            "configuration fail-loud at startup."
+            message + " Set MNEMOS_REQUIRE_AUDIT_CHAIN_KEY=YES to make this " "configuration fail-loud at startup."
         )
         return True
     return False
@@ -376,6 +371,8 @@ if not _oauth_state_secret:
 
 _warn_if_audit_token_unset(_settings)
 _validate_audit_chain_startup()
+
+logger.info("PINAKES compiled audit enabled=%s", pinakes_compiled_audit_enabled())
 app.add_middleware(
     _SessionMiddleware,
     secret_key=_oauth_state_secret,

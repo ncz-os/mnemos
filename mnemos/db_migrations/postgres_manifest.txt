@@ -83,3 +83,5 @@ migrations/0084_agent_identities.sql
 migrations/0090_agent_identity_agent_id_collation.sql
 migrations/0091_source_intake.sql
 migrations/0092_retrieval_weight.sql
+migrations/0093_pinakes_schedule_store.sql
+migrations/0094_pinakes_compiled_audit.sql

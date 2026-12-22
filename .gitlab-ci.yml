@@ -684,6 +684,42 @@ test:oracle-smoke:
     - if: $RUN_ORACLE_SMOKE == "true"
 
 
+# Run the live queue contracts on SaaS Docker runners on branches and MRs,
+# including pipelines where the opt-in integration jobs are disabled.
+test:postgres-queues:
+  stage: test
+  image: python:3.13-slim
+  services:
+    - name: pgvector/pgvector:pg17
+      alias: postgres
+      variables:
+        POSTGRES_PASSWORD: test
+        POSTGRES_DB: mnemos_test
+  variables:
+    MNEMOS_TEST_DB: "postgresql://postgres:test@postgres:5432/mnemos_test"
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential cmake postgresql-client
+    - python -m pip install --quiet -e ".[dev,sqlite]"
+    - |
+      for i in $(seq 1 30); do
+        if pg_isready -d "$MNEMOS_TEST_DB" -t 1; then
+          break
+        fi
+        sleep 1
+      done
+    - psql "$MNEMOS_TEST_DB" -v ON_ERROR_STOP=1 -c 'CREATE ROLE mnemos_user LOGIN' -c 'CREATE ROLE mnemos LOGIN'
+    - python scripts/ci_apply_postgres_migrations.py --dsn "$MNEMOS_TEST_DB"
+  script:
+    - python -m pytest tests/test_compression_queue_cross_backend.py tests/persistence/test_morpheus_lease_queue_mysql.py tests/test_model_registry_sync_postgres.py -k postgres --tb=short -q --junitxml=postgres-queues.xml
+  artifacts:
+    when: always
+    reports:
+      junit: postgres-queues.xml
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+
 # Portable SQL journals must run against real engines on every branch.
 # SaaS Docker runners supply these disposable services, independently of fleet DBs.
 test:journal-sql:

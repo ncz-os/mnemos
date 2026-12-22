@@ -4,6 +4,16 @@ All notable changes to MNEMOS are documented here.
 
 ## Unreleased
 
+## 8.0.6 — 2026-12-22
+
+- **Memory supersession.** `supersede_memory` and `unsupersede_memory` (REST and MCP) mark a memory as replaced by another. The original keeps its history, the replacement pointer appears in reads, and searches and lists can leave superseded memories out with `exclude_superseded=true`. The MCP registry now has 48 tools.
+- **Compiled records keep an audit trail.** With lifecycle automation and the audit chain both on, record changes append signed audit entries in the same transaction, and a source change adds an event to each named source's chain. Source updates and deletions mark dependent records stale. Lifecycle automation stays off by default; see `docs/PINAKES.md`.
+- **PINAKES schedules are stored in the database** on PostgreSQL, SQLite, Oracle, Db2, MariaDB and MySQL.
+- **Secret classification** recognizes more package-registry, cloud and model-provider token prefixes.
+- **Model registry sync.** `scripts/sync_provider_models.py` opens the configured backend instead of requiring Oracle, and PostgreSQL implements the registry sync writes.
+- **Fixes.** Releasing expired queue claims no longer fails with a type error on PostgreSQL.
+- **Upgrading.** This release adds database migrations for the schedule store and the audit payload table. Back up the database before upgrading.
+
 ## 8.0.5 — 2026-12-21
 
 - **History reads are recorded.** Each `checkout_memory` or `get_memory_version` read, and the matching REST routes, writes a `memory.checkout` journal entry for the caller with the memory, commit, version, the head version at that moment and a `stale` flag (never the content). Read them with `GET /v1/journal?topic=memory.checkout`. Recording is best effort and never fails the read.

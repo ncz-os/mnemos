@@ -69,7 +69,7 @@ connector permissions, etc.) — partial matches don't fire.
 Source of truth: ``mnemos/mcp/tools/{memory,pinakes,kg,dag,models,graeae,deletions,kronos}.py``,
 or the ordered list at ``_TOOL_ORDER`` in ``mnemos/mcp/tools/__init__.py``.
 
-**46 tools total; some are capability-filtered.** The registry constant
+**48 tools total; some are capability-filtered.** The registry constant
 ``_TOOL_ORDER`` in ``mnemos/mcp/tools/__init__.py`` is the count every
 other doc (SPECIFICATION.md, KNOSSOS.md) is pinned to, and the
 extra-gated tools live in it too. ``pantheon_list_models``,
@@ -78,7 +78,7 @@ extra-gated tools live in it too. ``pantheon_list_models``,
 ``kronos_anomalies`` and ``kronos_forecast`` require the ``kronos`` extra.
 Any of the 6 not installed on a given deployment is removed from the
 registry at startup, so two correctly-configured instances on the same
-version can legitimately expose 40–46 tools.
+version can legitimately expose 42–48 tools.
 
 Tools marked **write** below are the ``_WRITE_TOOLS`` set in
 ``mnemos/mcp/tools/__init__.py``; everything else in the registry is read.

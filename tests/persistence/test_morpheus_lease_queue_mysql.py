@@ -1,14 +1,12 @@
-"""MORPHEUS lease-queue contract on live MySQL / MariaDB servers.
+"""MORPHEUS lease-queue contract on live MySQL, MariaDB and PostgreSQL servers.
 
 Runs the same contract as the SQLite suite
 (``tests/test_morpheus_queue_sqlite.py``) against a real server through the
-MySQL-family facades. Every engine whose DSN env var is set runs its arm:
+persistence facades. Every engine whose DSN env var is set runs its arm:
 
 * ``mysql`` — ``MNEMOS_TEST_MYSQL_DSN`` (or ``MNEMOS_TEST_MYSQL``);
 * ``mariadb`` — ``MNEMOS_TEST_MARIADB_DSN`` (or ``MNEMOS_TEST_MARIADB``);
-* ``postgres`` — ``MNEMOS_TEST_DB``: PostgreSQL keeps its advisory-lock queue,
-  so its arm asserts the lease methods stay unsupported and the advisory
-  path is what serves admission.
+* ``postgres`` — ``MNEMOS_TEST_DB``.
 
 Each arm provisions a fresh disposable database (the same pattern
 ``tests/test_federation_journal.py`` uses), opens the backend — whose
@@ -60,7 +58,7 @@ def _mysql_dsn(engine: str) -> str | None:
 
 @pytest_asyncio.fixture(params=["mysql", "mariadb", "postgres"])
 async def queue_backend(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
-    """Yield ``(backend, engine_name)`` for the requested engine, or skip."""
+    """Yield the backend for the requested engine, or skip."""
     engine = request.param
     monkeypatch.setenv("MNEMOS_EMBEDDING_DIM", "3")
     settings = SimpleNamespace(database=SimpleNamespace(embedding_dim=3))
@@ -96,7 +94,7 @@ async def queue_backend(request: pytest.FixtureRequest, monkeypatch: pytest.Monk
             )
             instance = cls(pool, settings)
             await instance.open()
-            yield instance, engine
+            yield instance
         finally:
             if instance is not None:
                 await instance.close()
@@ -104,8 +102,6 @@ async def queue_backend(request: pytest.FixtureRequest, monkeypatch: pytest.Monk
                 await cursor.execute(f"DROP DATABASE IF EXISTS `{name}`")
             admin.close()
         return
-    # postgres: the advisory-lock queue serves admission there; the lease
-    # methods must stay unsupported.
     dsn = os.environ.get("MNEMOS_TEST_DB")
     if not dsn:
         pytest.skip("set MNEMOS_TEST_DB for live PostgreSQL lease-queue contract tests")
@@ -121,7 +117,7 @@ async def queue_backend(request: pytest.FixtureRequest, monkeypatch: pytest.Monk
         pool = await asyncpg.create_pool(target, min_size=2, max_size=4)
         instance = PostgresBackend(pool, settings)
         await instance.open()
-        yield instance, engine
+        yield instance
     finally:
         if pool:
             await pool.close()
@@ -151,22 +147,14 @@ async def _admit(queue: MorpheusQueue, namespace: str | None, **config) -> str:
 
 @pytest.mark.asyncio
 async def test_engine_serves_or_declines_the_queue(queue_backend) -> None:
-    """The capability flag matches what the engine actually serves."""
-    backend, engine = queue_backend
-    if engine == "postgres":
-        # PostgreSQL keeps the advisory-lock path: lease methods unsupported.
-        assert queue_served_by(backend) is False
-        assert backend.morpheus.supports_queue is False
-    else:
-        assert queue_served_by(backend) is True
-        assert backend.morpheus.supports_queue is True
+    """Every configured engine advertises durable lease-queue support."""
+    assert queue_served_by(queue_backend) is True
+    assert queue_backend.morpheus.supports_queue is True
 
 
 @pytest.mark.asyncio
 async def test_admission_caps_outstanding_jobs(queue_backend) -> None:
-    backend, engine = queue_backend
-    if engine == "postgres":
-        pytest.skip("PostgreSQL admission is served by the advisory-lock queue")
+    backend = queue_backend
     queue = MorpheusQueue(backend, max_outstanding=2)
     await _admit(queue, "a")
     await _admit(queue, "b")
@@ -180,9 +168,7 @@ async def test_admission_caps_outstanding_jobs(queue_backend) -> None:
 
 @pytest.mark.asyncio
 async def test_per_namespace_conflict_is_distinct_from_full(queue_backend) -> None:
-    backend, engine = queue_backend
-    if engine == "postgres":
-        pytest.skip("PostgreSQL admission is served by the advisory-lock queue")
+    backend = queue_backend
     queue = MorpheusQueue(backend, max_outstanding=16)
     await _admit(queue, "alice")
     with pytest.raises(MorpheusQueueConflict):
@@ -193,9 +179,7 @@ async def test_per_namespace_conflict_is_distinct_from_full(queue_backend) -> No
 
 @pytest.mark.asyncio
 async def test_claim_exclusivity_under_concurrent_claimers(queue_backend) -> None:
-    backend, engine = queue_backend
-    if engine == "postgres":
-        pytest.skip("PostgreSQL admission is served by the advisory-lock queue")
+    backend = queue_backend
     # Two queued runs in different namespaces: the multi-claimer race is
     # only observable when the claimers can be handed DIFFERENT candidates.
     # With a single queued run every claimer's conditional phase flip
@@ -223,9 +207,7 @@ async def test_claim_exclusivity_under_concurrent_claimers(queue_backend) -> Non
 
 @pytest.mark.asyncio
 async def test_claim_takes_oldest_queued_run(queue_backend) -> None:
-    backend, engine = queue_backend
-    if engine == "postgres":
-        pytest.skip("PostgreSQL admission is served by the advisory-lock queue")
+    backend = queue_backend
     queue = MorpheusQueue(backend)
     first = await _admit(queue, "a")
     claim = await queue.claim_next_run(owner="w1")
@@ -244,9 +226,7 @@ async def test_claim_takes_oldest_queued_run(queue_backend) -> None:
 
 @pytest.mark.asyncio
 async def test_expired_lease_surfaces_without_replay(queue_backend) -> None:
-    backend, engine = queue_backend
-    if engine == "postgres":
-        pytest.skip("PostgreSQL admission is served by the advisory-lock queue")
+    backend = queue_backend
     queue = MorpheusQueue(backend)
     run_id = await _admit(queue, "alice")
     claim = await queue.claim_next_run(owner="w1", lease_seconds=1)
@@ -264,9 +244,7 @@ async def test_expired_lease_surfaces_without_replay(queue_backend) -> None:
 
 @pytest.mark.asyncio
 async def test_heartbeat_extends_and_fences_stale_owner(queue_backend) -> None:
-    backend, engine = queue_backend
-    if engine == "postgres":
-        pytest.skip("PostgreSQL admission is served by the advisory-lock queue")
+    backend = queue_backend
     queue = MorpheusQueue(backend)
     run_id = await _admit(queue, "alice")
     claim = await queue.claim_next_run(owner="w1", lease_seconds=30)
@@ -283,9 +261,7 @@ async def test_heartbeat_extends_and_fences_stale_owner(queue_backend) -> None:
 
 @pytest.mark.asyncio
 async def test_rollback_blocked_while_lease_live_then_allowed(queue_backend) -> None:
-    backend, engine = queue_backend
-    if engine == "postgres":
-        pytest.skip("PostgreSQL admission is served by the advisory-lock queue")
+    backend = queue_backend
     queue = MorpheusQueue(backend)
     run_id = await _admit(queue, "alice")
     claim = await queue.claim_next_run(owner="w1", lease_seconds=1)
@@ -298,9 +274,7 @@ async def test_rollback_blocked_while_lease_live_then_allowed(queue_backend) -> 
 
 @pytest.mark.asyncio
 async def test_run_outside_the_queue_consumes_no_slot_and_is_not_claimed(queue_backend) -> None:
-    backend, engine = queue_backend
-    if engine == "postgres":
-        pytest.skip("PostgreSQL admission is served by the advisory-lock queue")
+    backend = queue_backend
     async with backend.transactional() as tx:
         run_id = await backend.morpheus.begin_run(
             tx,
@@ -323,9 +297,7 @@ async def test_run_outside_the_queue_consumes_no_slot_and_is_not_claimed(queue_b
 @pytest.mark.asyncio
 async def test_execution_writes_are_fenced_by_the_lease(queue_backend, monkeypatch) -> None:
     """After the lease is released, the old owner cannot write the run."""
-    backend, engine = queue_backend
-    if engine == "postgres":
-        pytest.skip("PostgreSQL admission is served by the advisory-lock queue")
+    backend = queue_backend
     monkeypatch.setattr(runner, "_get_backend", lambda: backend)
     queue = MorpheusQueue(backend)
     run_id = await _admit(queue, "alice")
@@ -346,10 +318,8 @@ async def test_execution_writes_are_fenced_by_the_lease(queue_backend, monkeypat
 
 @pytest.mark.asyncio
 async def test_run_config_round_trips_through_the_driver(queue_backend) -> None:
-    """The config blob survives the JSON/LONGTEXT column on both engines."""
-    backend, engine = queue_backend
-    if engine == "postgres":
-        pytest.skip("PostgreSQL admission is served by the advisory-lock queue")
+    """The config blob survives the JSON/LONGTEXT column on every engine."""
+    backend = queue_backend
     queue = MorpheusQueue(backend)
     run_id = await _admit(queue, "alice", clusters=[{"cluster_id": 0, "member_memory_ids": []}])
     async with backend.transactional() as tx:

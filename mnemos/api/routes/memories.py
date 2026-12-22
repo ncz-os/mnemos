@@ -97,10 +97,12 @@ from mnemos.domain.models import (
     MemoryListResponse,
     MemorySearchRequest,
     MemoryUpdateRequest,
+    MemorySupersessionRequest,
     RehydrationRequest,
     RehydrationResponse,
     normalize_similarity,
     row_to_memory as _row_to_memory,
+    supersession_banner,
     rows_to_memories as _rows_to_memories,
     score_to_similarity,
 )
@@ -740,11 +742,14 @@ async def get_memory(
             from mnemos.core.injection_defense import defend as _defend_untrusted
 
             narrated_body = _defend_untrusted(narrated_body)
-        return PlainTextResponse(
-            narrated_body,
-            media_type=media_type,
-            headers={"Vary": "Accept"},
-        )
+        headers = {"Vary": "Accept"}
+        if row.get("consolidated_into"):
+            from urllib.parse import quote
+
+            item = _row_to_memory(row, redact_secrets=True)
+            if notice := supersession_banner(item.model_dump()):
+                headers["X-MNEMOS-Supersession"] = quote(notice)
+        return PlainTextResponse(narrated_body, media_type=media_type, headers=headers)
 
     from fastapi.encoders import jsonable_encoder
 
@@ -1966,6 +1971,99 @@ async def bulk_create_memories(
     return BulkCreateResponse(created=len(created_ids), memory_ids=created_ids, errors=errors)
 
 
+@router.post("/memories/{memory_id}/supersede", response_model=MemoryItem)
+async def supersede_memory(
+    memory_id: str,
+    request: MemorySupersessionRequest,
+    user: UserContext = Depends(get_current_user),
+):
+    _require_write_allowed()
+    return await _change_memory_supersession(memory_id, user, request)
+
+
+@router.delete("/memories/{memory_id}/supersede", response_model=MemoryItem)
+async def unsupersede_memory(memory_id: str, user: UserContext = Depends(get_current_user)):
+    _require_write_allowed()
+    return await _change_memory_supersession(memory_id, user, None)
+
+
+async def _change_memory_supersession(memory_id, user, request):
+    from mnemos.nats import publish_event
+    from mnemos.persistence.supersession import (
+        SupersessionConflict,
+        SupersessionForbidden,
+        SupersessionNotFound,
+    )
+
+    backend = _backend_or_503()
+    visibility = _mutation_visibility_for(user, namespace=None if is_root(user) else user.namespace)
+    delivery_ids = []
+    event = None
+    try:
+        async with backend.transactional() as tx:
+            await _maybe_set_pg_rls(tx, user)
+            if request is None:
+                row, changed = await backend.memories.clear_supersession(
+                    tx,
+                    memory_id,
+                    user.user_id,
+                    visibility=visibility,
+                )
+            else:
+                row, changed = await backend.memories.supersede_memory(
+                    tx,
+                    memory_id,
+                    request.superseded_by,
+                    request.reason,
+                    user.user_id,
+                    visibility=visibility,
+                )
+            if changed:
+                await _write_memory_mutation_audit_entry(
+                    backend,
+                    tx,
+                    op="update",
+                    memory_id=memory_id,
+                    content=row["content"],
+                    category=row["category"],
+                    subcategory=row["subcategory"],
+                    metadata=_metadata_for_audit(row["metadata"]),
+                    writer_id=user.user_id,
+                    actor=getattr(user, "agent_id", None),
+                )
+            if changed and request is not None:
+                event = {
+                    "memory_id": memory_id,
+                    "superseded_by": request.superseded_by,
+                    "namespace": row["namespace"],
+                    "owner_id": row["owner_id"],
+                }
+                if backend.supports_webhooks:
+                    delivery_ids = [
+                        intent.delivery_id
+                        for intent in await backend.webhooks.dispatch_event(
+                            tx,
+                            "memory.superseded",
+                            event,
+                            owner_id=row["owner_id"],
+                            namespace=row["namespace"],
+                        )
+                    ]
+            row = await _attach_memory_tags_one(backend, tx, row)
+    except SupersessionNotFound as exc:
+        raise HTTPException(404, f"Memory {exc} not found") from exc
+    except SupersessionForbidden as exc:
+        raise HTTPException(403, "Supersession requires write access in the same namespace") from exc
+    except SupersessionConflict as exc:
+        raise HTTPException(409, "Supersession would create a cycle") from exc
+    except StoredMetadataError as exc:
+        raise HTTPException(422, f"Stored metadata could not be read: {exc}") from exc
+    _schedule_outbox_deliveries(delivery_ids)
+    if event is not None:
+        await publish_event(f"mnemos.memory.superseded.{safe_subject_segment(row['namespace'])}", event)
+    return _row_to_memory(row, redact_secrets=True, frame_data=True)
+
+
 @router.patch("/memories/{memory_id}", response_model=MemoryItem)
 async def update_memory(
     memory_id: str,
@@ -2215,9 +2313,7 @@ async def update_memory(
                     # revision inside THIS SAME transaction via the ABC
                     # method added for this purpose — never leave the fence
                     # without a revision.
-                    committed_revision = await backend.memories.fetch_memory_content_revision(
-                        tx, memory_id
-                    )
+                    committed_revision = await backend.memories.fetch_memory_content_revision(tx, memory_id)
                     if committed_revision is not None:
                         committed_revision = str(committed_revision)
             if updates:

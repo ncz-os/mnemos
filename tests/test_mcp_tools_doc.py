@@ -120,7 +120,7 @@ def test_registry_has_expected_count() -> None:
     ``resolve_registry()`` imports each domain module directly when its
     optional extra is present and falls back to AST parsing when it is
     not, so it returns the full canonical set. Assert the resolved count
-    matches the source ``_TOOL_ORDER`` (37) so a missing module surfaces
+    matches the source ``_TOOL_ORDER`` (48) so a missing module surfaces
     here rather than silently shrinking the registry.
     """
     registry = resolve_registry()
@@ -142,9 +142,9 @@ def test_parameter_tables_match_registry() -> None:
         # Normalize whitespace for comparison
         expected_norm = "\n".join(line.rstrip() for line in expected_table.splitlines())
         doc_norm = "\n".join(line.rstrip() for line in doc_table.splitlines())
-        assert expected_norm == doc_norm, (
-            f"parameter table mismatch for {tool_name}\n--- expected ---\n{expected_table}\n--- doc ---\n{doc_table}"
-        )
+        assert (
+            expected_norm == doc_norm
+        ), f"parameter table mismatch for {tool_name}\n--- expected ---\n{expected_table}\n--- doc ---\n{doc_table}"
 
 
 def expected_names() -> set[str]:
@@ -280,9 +280,9 @@ def test_regenerate_preserves_prose_after_table(tmp_path):
         for t in tools:
             expected_table = render_tool_table(subset[t])
             assert expected_table in new_content, f"table for {t} not updated"
-        assert new_content.count("some prose between sections\n") == 2, (
-            "prose between sections must be preserved verbatim"
-        )
+        assert (
+            new_content.count("some prose between sections\n") == 2
+        ), "prose between sections must be preserved verbatim"
     finally:
         gen_mcp_tools_doc.DOCS_PATH = orig_path
 

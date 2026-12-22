@@ -24,7 +24,7 @@ def test_historical_migration_order():
     # Digest the original prefix so new entries can be appended.
     for names, count, digest in (
         (_bootstrap_names(), 84, "40e0484b899457ae26ad98c2db74f4bb8679233799447e1e38a4e33c9c31d756"),
-        (SQLITE_MIGRATION_FILES, 83, "cd93c28b8a45bf47482b6aabd33f8ab87b08a475ac47a719e8a0adf9a1848a16"),
+        (SQLITE_MIGRATION_FILES, 84, "e1f7b3363e2e30a95342f1469d29c64d834245e95c9340d46d39c3238b48355a"),
     ):
         assert hashlib.sha256("\n".join(names[:count]).encode()).hexdigest() == digest
 
@@ -52,6 +52,8 @@ MASTER_POSTGRES_NUMBERED_ORDER = [
     "0090_agent_identity_agent_id_collation.sql",
     "0091_source_intake.sql",
     "0092_retrieval_weight.sql",
+    "0093_pinakes_schedule_store.sql",
+    "0094_pinakes_compiled_audit.sql",
 ]
 
 
@@ -495,9 +497,9 @@ def test_compose_files_run_v3_5_upgrades_for_existing_volumes():
             "./mnemos/db_migrations/migrations_v3_5_sessions_consultations_namespace.sql:"
             "/migrations/38-sessions-consultations-namespace.sql:ro"
         ) in text, compose_name
-        assert ("./mnemos/db_migrations/migrations/0032_usage_ledger.sql:/migrations/62-usage-ledger.sql:ro") in text, (
-            compose_name
-        )
+        assert (
+            "./mnemos/db_migrations/migrations/0032_usage_ledger.sql:/migrations/62-usage-ledger.sql:ro"
+        ) in text, compose_name
         assert "psql -h postgres -U mnemos_user -d mnemos" in text, compose_name
         assert "-v ON_ERROR_STOP=1" in text, compose_name
         assert "-f /migrations/24-trigger-same-memory-parent.sql" in text, compose_name
@@ -591,9 +593,9 @@ def test_gitlab_ci_no_longer_references_stale_db_top_level_dir():
     # Sanity check the test premise: the stale directory is indeed
     # absent from the working tree.
     stale = repo_root / "db"
-    assert not stale.exists(), (
-        "Test premise broken: this repo somehow has a top-level db/ directory; the F18 fix may not apply"
-    )
+    assert (
+        not stale.exists()
+    ), "Test premise broken: this repo somehow has a top-level db/ directory; the F18 fix may not apply"
 
     stale_references: list[tuple[int, str]] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
@@ -732,9 +734,9 @@ def test_postgres_upgrade_psql_command_is_well_formed(compose_path: str) -> None
     # string closer (opened after `sh -c `), so strip it before inspecting
     # the last -f argument — that stripped value is what psql actually sees.
     body = command[len("sh -c ") :].rstrip()
-    assert body.startswith('"') and body.endswith('"'), (
-        f"{compose_path}: sh -c argument should be one double-quoted string"
-    )
+    assert body.startswith('"') and body.endswith(
+        '"'
+    ), f"{compose_path}: sh -c argument should be one double-quoted string"
     inner = body[1:-1]
     last_f = inner.rsplit("-f ", 1)[-1].strip()
     assert last_f.endswith(".sql"), f"{compose_path}: last -f argument {last_f!r} should end in .sql"

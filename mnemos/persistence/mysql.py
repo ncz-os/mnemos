@@ -68,6 +68,8 @@ from mnemos.core import eligibility as _eligibility
 from mnemos.core.config import embedding_dim_env, runtime_env_float, runtime_env_int, runtime_env_value_stripped
 from mnemos.core.secret_detection import VAULT_NAMESPACE
 from mnemos.core.visibility import ACL_READ_BIT, acl_principals
+from mnemos.persistence.pinakes_source_impact import track_source_mutation
+from mnemos.persistence.supersession import SupersessionMixin
 from mnemos.persistence.agent_identity_sql import (
     IDENTITY_COLUMNS,
     IDENTITY_TABLE,
@@ -78,6 +80,15 @@ from mnemos.persistence.agent_identity_sql import (
 from mnemos.persistence.source_intake_sql import (
     SOURCE_COLUMNS,
     SourceIntakeSqlRepository,
+)
+from mnemos.persistence.schedule_store import (
+    SCHEDULE_AUDIT_TABLE,
+    SCHEDULE_CLAIMS_TABLE,
+    SCHEDULE_HISTORY_TABLE,
+    SCHEDULE_TOKENS_TABLE,
+    ScheduleStoreError,
+    ScheduleStoreRepository,
+    SqlScheduleStoreRepository,
 )
 from mnemos.persistence.base import (
     ACL_CAPABILITY,
@@ -2578,6 +2589,131 @@ class MysqlSourceIntakeOps(MysqlAgentIdentityOps):
     """MySQL-family cursor adapter for source intake."""
 
 
+class MysqlScheduleStoreRepository(SqlScheduleStoreRepository):
+    """PINAKES schedule store rendered for MySQL 8.0.20+ and MariaDB 10.3.3+."""
+
+    def __init__(self, pool: Any, **bounds: int) -> None:
+        super().__init__(**bounds)
+        self._pool = pool
+
+    def _ops(self, tx: Transaction) -> Any:
+        conn = getattr(tx, "conn", None)
+        if conn is None:
+            raise ScheduleStoreError("the schedule store needs an open transaction")
+        return MysqlSourceIntakeOps(conn, tx)
+
+    @asynccontextmanager
+    async def _call_scope(self) -> Any:
+        if self._pool is None:
+            raise ScheduleStoreError("the schedule store has no pool")
+        async with self._pool.acquire() as conn:
+            await conn.begin()
+            tx = _MysqlTransaction(conn)
+            ops = MysqlSourceIntakeOps(conn, tx)
+            try:
+                yield ops
+            except BaseException:
+                if not tx.closed:
+                    await tx.rollback()
+                raise
+            else:
+                if not tx.closed:
+                    await tx.commit()
+            finally:
+                # aiomysql returns the connection to its pool when the
+                # acquire context ends; drain any fence lock this call
+                # took directly on the connection before it goes back.
+                await _release_agent_identity_locks(ops)
+
+    def _assert_widths(
+        self,
+        *,
+        schedule_key: str | None = None,
+        namespace: str | None = None,
+        owner: str | None = None,
+        reason: str | None = None,
+        due_window_key: str | None = None,
+        operation_id: str | None = None,
+        instant: str | None = None,
+        instant_claim_instants: tuple[str | None, ...] = (),
+    ) -> None:
+        from mnemos.persistence.schedule_ops import (
+            INSTANT_MAX_CHARS,
+            KEY_MAX_CHARS,
+            NAMESPACE_MAX_CHARS,
+            OWNER_MAX_CHARS,
+            REASON_MAX_CHARS,
+        )
+
+        for name, value, limit in (
+            ("schedule_key", schedule_key, KEY_MAX_CHARS),
+            ("due_window_key", due_window_key, KEY_MAX_CHARS),
+            ("operation_id", operation_id, KEY_MAX_CHARS),
+            ("namespace", namespace, NAMESPACE_MAX_CHARS),
+            ("owner", owner, OWNER_MAX_CHARS),
+            ("reason", reason, REASON_MAX_CHARS),
+            ("instant", instant, INSTANT_MAX_CHARS),
+            *[(f"instant[{index}]", value, INSTANT_MAX_CHARS) for index, value in enumerate(instant_claim_instants)],
+        ):
+            if isinstance(value, str) and len(value) > limit:
+                raise ValueError(f"{name} must not exceed {limit} characters on this engine")
+
+    async def _insert_first(self, ops: Any, params: dict[str, Any], *, table: str) -> bool:
+        from mnemos.persistence.schedule_ops import INSERT_FIRST_SQL_STRICT
+
+        columns = {
+            SCHEDULE_HISTORY_TABLE: ("schedule_key", "last_run_at", "consecutive_failures"),
+            SCHEDULE_TOKENS_TABLE: ("ledger_day", "tokens_used"),
+            SCHEDULE_CLAIMS_TABLE: (
+                "due_window_key",
+                "schedule_key",
+                "namespace",
+                "owner",
+                "fencing_token",
+                "lease_expires_at",
+                "claimed_at",
+            ),
+            SCHEDULE_AUDIT_TABLE: ("operation_id", "decision", "schedule_key", "namespace", "reason", "recorded_at"),
+        }[table]
+        self._assert_widths(
+            schedule_key=params.get("schedule_key"),
+            due_window_key=params.get("due_window_key"),
+            operation_id=params.get("operation_id"),
+            namespace=params.get("namespace"),
+            owner=params.get("owner"),
+            reason=params.get("reason"),
+            instant=params.get("last_run_at"),
+            instant_claim_instants=(params.get("lease_expires_at"), params.get("claimed_at")),
+        )
+        try:
+            await ops.execute(INSERT_FIRST_SQL_STRICT[table], *(params[column] for column in columns))
+            return True
+        except Exception as exc:  # noqa: BLE001 - duplicate key is the database decision
+            if _is_unique_violation(exc):
+                return False
+            raise
+
+    async def _upsert_tokens(self, ops: Any, ledger_day: str, tokens: int) -> None:
+        from mnemos.persistence.schedule_ops import UPSERT_TOKENS_SQL_MYSQL
+
+        self._assert_widths(instant=ledger_day)
+        await ops.execute(UPSERT_TOKENS_SQL_MYSQL, ledger_day, tokens, tokens)
+
+    async def _upsert_run(self, ops: Any, schedule_key: str, last_run_at: str, ok: bool) -> None:
+        from mnemos.persistence.schedule_ops import UPSERT_RUN_SQL_MYSQL
+
+        self._assert_widths(schedule_key=schedule_key, instant=last_run_at)
+        initial_failures = 0 if ok else 1
+        await ops.execute(
+            UPSERT_RUN_SQL_MYSQL,
+            schedule_key,
+            last_run_at,
+            initial_failures,
+            last_run_at,
+            self._ok_flag(ok),
+        )
+
+
 class MysqlSourceIntakeRepository(SourceIntakeSqlRepository):
     """Source-intake contract rendered for MySQL and MariaDB."""
 
@@ -2905,10 +3041,28 @@ async def _ensure_mysql_source_intake_schema(conn: Any, *, directory_name: str =
                 await cursor.execute(statement)
 
 
+async def _ensure_mysql_compiled_audit_schema(conn: Any, *, directory_name: str = "migrations_mysql") -> None:
+    directory = Path(__file__).resolve().parents[1] / "db_migrations" / directory_name
+    sql = (directory / "0094_pinakes_compiled_audit.sql").read_text(encoding="utf-8")
+    async with conn.cursor() as cursor:
+        await cursor.execute(sql)
+
+
 async def _ensure_mysql_retrieval_weight_schema(conn: Any, *, directory_name: str = "migrations_mysql") -> None:
     """Provision the replay-safe MySQL-family retrieval-weight schema."""
     directory = Path(__file__).resolve().parents[1] / "db_migrations" / directory_name
     sql = (directory / "0092_retrieval_weight.sql").read_text(encoding="utf-8")
+    async with conn.cursor() as cursor:
+        for statement in _split_mysql_statements(sql):
+            statement = _strip_leading_comments(statement)
+            if statement:
+                await cursor.execute(statement)
+
+
+async def _ensure_mysql_schedule_store_schema(conn: Any, *, directory_name: str = "migrations_mysql") -> None:
+    """Provision the replay-safe MySQL-family schedule-store schema."""
+    directory = Path(__file__).resolve().parents[1] / "db_migrations" / directory_name
+    sql = (directory / "0093_pinakes_schedule_store.sql").read_text(encoding="utf-8")
     async with conn.cursor() as cursor:
         for statement in _split_mysql_statements(sql):
             statement = _strip_leading_comments(statement)
@@ -3673,7 +3827,7 @@ def _like_contains_pattern_mysql(text: str) -> str:
 # ── Memory repository ─────────────────────────────────────────────────────────
 
 
-class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
+class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository):
     """MySQL 9.0+ implementation of the MNEMOS memory repository.
 
     Vector search uses ``VEC_DISTANCE_COSINE`` (MySQL 9.0) and requires
@@ -3800,10 +3954,13 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
         async with conn.cursor() as cursor:
             await cursor.execute(
                 """
-                SELECT id, content, category, subcategory, metadata, quality_rating,
+                SELECT id, content, content_hash, category, subcategory, metadata, quality_rating,
                        compressed_content, verbatim_content, owner_id, namespace,
                        permission_mode, source_model, source_provider, source_session,
-                       source_agent, group_id, created, updated, archived_at, deleted_at
+                       source_agent, group_id, created, updated, archived_at, deleted_at,
+                       (SELECT MAX(v.version_num) FROM memory_versions v
+                         WHERE v.memory_id = memories.id AND v.branch = 'main'
+                           AND v.deleted_at IS NULL) AS pinakes_version
                   FROM memories
                  WHERE id = %s AND deleted_at IS NULL
                 """,
@@ -4093,7 +4250,7 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
                        m.owner_id, m.namespace, m.permission_mode, m.source_model,
                        m.source_provider, m.source_session, m.source_agent,
                        m.group_id, m.created, m.updated, m.archived_at,
-                       m.recall_count, m.last_recalled_at, m.consolidated_into
+                       m.recall_count, m.last_recalled_at, m.consolidated_into, m.consolidated_at
                   FROM memories m
                  WHERE {where_sql}
                  ORDER BY m.created DESC, m.id ASC
@@ -4111,10 +4268,15 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
         *,
         visibility: VisibilityFilter,
         include_archived: bool = False,
+        for_update: bool = False,
+        include_deleted: bool = False,
     ) -> Row | None:
+        lock_clause = "FOR UPDATE" if for_update else ""
         conn = tx.conn
         vis_clause, vis_params = _render_visibility(visibility, table_alias="m")
-        where = ["m.id = %s", "m.deleted_at IS NULL"]
+        where = ["m.id = %s"]
+        if not include_deleted:
+            where.append("m.deleted_at IS NULL")
         params: list[Any] = [memory_id]
         if not include_archived:
             where.append("m.archived_at IS NULL")
@@ -4129,9 +4291,9 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
                        m.owner_id, m.namespace, m.permission_mode, m.source_model,
                        m.source_provider, m.source_session, m.source_agent,
                        m.group_id, m.created, m.updated, m.archived_at,
-                       m.recall_count, m.last_recalled_at
+                       m.recall_count, m.last_recalled_at, m.consolidated_into, m.consolidated_at
                   FROM memories m
-                 WHERE {" AND ".join(where)}
+                 WHERE {" AND ".join(where)} {lock_clause}
                 """,
                 params,
             )
@@ -4205,11 +4367,13 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
             "group_id",
             "archived_at",
             "consolidated_into",
+            "consolidated_at",
             "namespace",
             "updated",
         }
     )
 
+    @track_source_mutation("source-change")
     async def update_memory(
         self,
         tx: Transaction,
@@ -4218,8 +4382,12 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
         visibility: VisibilityFilter,
         fields: dict[str, Any],
     ) -> Row | None:
+        if (timestamp := fields.get("consolidated_at")) is not None:
+            fields = {**fields, "consolidated_at": timestamp.replace(tzinfo=None)}
         if not fields:
-            return await self.get_memory(tx, memory_id, visibility=visibility)
+            return await self.get_memory(
+                tx, memory_id, visibility=visibility, include_archived="consolidated_at" in fields
+            )
         conn = tx.conn
         vis_clause, vis_params = _render_visibility(visibility, table_alias="m")
         where = ["m.id = %s", "m.deleted_at IS NULL"]
@@ -4231,7 +4399,9 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
         safe_fields = {k: v for k, v in fields.items() if k in self._UPDATABLE_FIELDS and k != "updated"}
         if not safe_fields:
             if "updated" not in fields or fields.get("updated") is None:
-                return await self.get_memory(tx, memory_id, visibility=visibility)
+                return await self.get_memory(
+                    tx, memory_id, visibility=visibility, include_archived="consolidated_at" in fields
+                )
         set_cols = ", ".join(f"{col} = %s" for col in safe_fields)
         set_vals = list(safe_fields.values())
         if "content" in safe_fields:
@@ -4261,7 +4431,7 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
             )
             if not cursor.rowcount:
                 return None
-        row = await self.get_memory(tx, memory_id, visibility=visibility)
+        row = await self.get_memory(tx, memory_id, visibility=visibility, include_archived="consolidated_at" in fields)
         if row is not None and "content" in safe_fields:
             # CROSS-T02: ``get_memory`` projects a fixed SELECT list that does
             # not carry ``content_hash`` (unlike the ``MEMORY_COLS`` backends),
@@ -4343,6 +4513,7 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
                 return None
         return await self.get_memory(tx, memory_id, visibility=visibility)
 
+    @track_source_mutation("soft-delete")
     async def soft_delete_memory(
         self,
         tx: Transaction,
@@ -4373,6 +4544,7 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
             )
             return row if cursor.rowcount else None
 
+    @track_source_mutation("soft-delete")
     async def delete_memory(
         self,
         tx: Transaction,
@@ -4480,7 +4652,7 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
                                m.owner_id, m.namespace, m.permission_mode, m.source_model,
                                m.source_provider, m.source_session, m.source_agent,
                                m.group_id, m.created, m.updated, m.archived_at,
-                               m.recall_count, m.last_recalled_at, m.consolidated_into,
+                               m.recall_count, m.last_recalled_at, m.consolidated_into, m.consolidated_at,
                                {rank_expr} AS rank_score
                           FROM memories m
                          WHERE {" AND ".join(where)}
@@ -4602,7 +4774,7 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
                            m.owner_id, m.namespace, m.permission_mode, m.source_model,
                            m.source_provider, m.source_session, m.source_agent,
                            m.group_id, m.created, m.updated, m.archived_at,
-                           m.recall_count, m.last_recalled_at, m.consolidated_into,
+                           m.recall_count, m.last_recalled_at, m.consolidated_into, m.consolidated_at,
                            FROM_VECTOR(m.embedding) AS embedding_json
                       FROM memories m
                      WHERE {" AND ".join(page_where)}
@@ -4728,7 +4900,7 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
                            m.owner_id, m.namespace, m.permission_mode, m.source_model,
                            m.source_provider, m.source_session, m.source_agent,
                            m.group_id, m.created, m.updated, m.archived_at,
-                           m.recall_count, m.last_recalled_at, m.consolidated_into,
+                           m.recall_count, m.last_recalled_at, m.consolidated_into, m.consolidated_at,
                            0 AS rank_score
                       FROM memories m
                      WHERE {" AND ".join(like_conditions)}
@@ -4771,7 +4943,7 @@ class MysqlMemoryRepository(HotSearchMixin, MemoryRepository):
                                m.owner_id, m.namespace, m.permission_mode, m.source_model,
                                m.source_provider, m.source_session, m.source_agent,
                                m.group_id, m.created, m.updated, m.archived_at,
-                               m.recall_count, m.last_recalled_at, m.consolidated_into,
+                               m.recall_count, m.last_recalled_at, m.consolidated_into, m.consolidated_at,
                                MATCH (m.content) AGAINST (%s IN BOOLEAN MODE) AS rank_score
                           FROM memories m
                          WHERE {" AND ".join(["MATCH (m.content) AGAINST (%s IN BOOLEAN MODE)", *conditions])}
@@ -12705,6 +12877,10 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
     # MariaDB inherits the flag and swaps in its own subclass.
     _supports_source_intake_persistence = True
     _supports_retrieval_weight_persistence = True
+    # PINAKES scheduler schedule store (``.schedule_store``), implemented in
+    # ``schedule_store``/``schedule_oracle`` and provisioned by migration 0093;
+    # MariaDB inherits the flag and the repository.
+    _supports_schedule_store_persistence = True
     # (table, column) the M8 startup dimension check inspects. MySQL keeps
     # embeddings inline on memories; MariaDB overrides this to its join table.
     _embedding_column_target = ("memories", "embedding")
@@ -12713,6 +12889,7 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
         self._pool = pool
         self._settings = settings
         self._closed = False
+        self._schedule_store = MysqlScheduleStoreRepository(self._pool)
         # Explicit provisioned width. ``open()`` provisions the embedding
         # column at ``self._resolve_embedding_dim()``, so a caller that wants
         # a NON-memo width on a schema it provisions itself (a contract test
@@ -12739,6 +12916,8 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
         self._kg_triples_repo = MysqlKGRepository()
         self._memory_versions_repo = MysqlVersionRepository()
         self._memory_branches_repo = MysqlBranchRepository()
+        self._memories_repo._supersession_versions = self._memory_versions_repo
+        self._memories_repo._supersession_branches = self._memory_branches_repo
         self._compression_repo = MysqlCompressionRepository()
         self._compression_queue_repo = MysqlCompressionQueueRepository()
         self._morpheus_repo = MysqlMorpheusRepository()
@@ -12751,6 +12930,7 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
         self._shared_lock = SharedLockRepository(self)
         self._pinakes_review = PinakesReviewAdapter()
         self._pinakes_records = CompiledRecordAdapter()
+        self._memories_repo._source_records = self._pinakes_records
         self._export_snapshots = ExportSnapshotAdapter()
         self._model_registry_repo = MysqlModelRegistryRepository()
         self._sessions_repo = MysqlSessionsRepository()
@@ -12759,6 +12939,8 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
         self._replica_consistency_repo = UnsupportedReplicaConsistencyRepository()
         self._oauth_repo = MysqlOAuthRepository()
         self._audit_chain_repo = MysqlAuditChainRepository()
+        self._pinakes_records._audit_chain = self._audit_chain_repo
+        self._admin_lifecycle._source_records = self._pinakes_records
         self._kronos_repo = MysqlKronosRepository()
         self._acl_repo = MysqlAclRepository()
         self._retention = MysqlRetentionRepository(self)
@@ -12834,6 +13016,12 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
     @property
     def retrieval_weights(self) -> RetrievalWeightRepository:
         return self._retrieval_weights
+
+    @property
+    def schedule_store(self) -> ScheduleStoreRepository:
+        """PINAKES scheduler schedule store (run history, token ledger,
+        due-window claims and bounded audit trail)."""
+        return self._schedule_store
 
     @property
     def audit_chain(self) -> AuditChainRepository:
@@ -13362,6 +13550,8 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
                 await _ensure_mysql_agent_identity_schema(conn)
                 await _ensure_mysql_source_intake_schema(conn)
                 await _ensure_mysql_retrieval_weight_schema(conn)
+                await _ensure_mysql_schedule_store_schema(conn)
+                await _ensure_mysql_compiled_audit_schema(conn)
                 await _ensure_mysql_audit_actor_schema(conn)
                 await _ensure_mysql_pinakes_lock_schema(conn)
                 await _ensure_mysql_columns(

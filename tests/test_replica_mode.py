@@ -898,6 +898,8 @@ def test_mcp_write_tools_cover_all_mutating_tools():
     # all others use _rest_get / read-only REST calls or pure computation).
     expected_mutating = {
         "update_memory",
+        "supersede_memory",
+        "unsupersede_memory",
         "create_memory",
         "delete_memory",
         "kg_create_triple",

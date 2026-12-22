@@ -27,6 +27,7 @@ from decimal import Decimal
 import hashlib
 import json
 from typing import (
+    TYPE_CHECKING,
     Any,
     AsyncContextManager,
     Literal,
@@ -43,6 +44,10 @@ from mnemos.core.auth_context import UserContext
 from mnemos.persistence.morpheus_queue import MorpheusQueueUnavailable, OutstandingRun
 from mnemos.persistence.types import Row
 from mnemos.persistence.visibility import VisibilityFilter
+
+
+if TYPE_CHECKING:
+    from mnemos.persistence.schedule_store import ScheduleAuditRow, ScheduleClaim, ScheduleHistoryRow
 
 
 class DuplicateMemoryError(ValueError):
@@ -1861,14 +1866,45 @@ class MemoryRepository(ABC):
         *,
         visibility: VisibilityFilter,
         include_archived: bool = False,
+        for_update: bool = False,
+        include_deleted: bool = False,
     ) -> Row | None:
         """Fetch a memory by id, applying the visibility filter.
 
         Returns ``None`` when the memory does not exist OR when the
         filter excludes it. The 404-vs-403 distinction is intentionally
         collapsed at this layer to keep cross-tenant existence
-        invisible; the handler returns 404 for both.
+        invisible; the handler returns 404 for both. Supersession walks
+        existing pointers with `include_deleted` so restored intermediate
+        rows cannot reveal a cycle. `for_update` holds the row until the
+        caller's write transaction ends.
         """
+        ...
+
+    @abstractmethod
+    async def supersede_memory(
+        self,
+        tx: Transaction,
+        old_id: str,
+        new_id: str,
+        reason: str | None,
+        actor: str,
+        *,
+        visibility: VisibilityFilter,
+    ) -> tuple[Row, bool]:
+        """Set a replacement pointer and return the row and whether it changed."""
+        ...
+
+    @abstractmethod
+    async def clear_supersession(
+        self,
+        tx: Transaction,
+        old_id: str,
+        actor: str,
+        *,
+        visibility: VisibilityFilter,
+    ) -> tuple[Row, bool]:
+        """Clear a replacement pointer, including pointers set by consolidation."""
         ...
 
     @abstractmethod
@@ -7012,6 +7048,54 @@ class PinakesReviewRepository(ABC):
         ...
 
 
+COMPILED_AUDIT_EVENT_RECORD_MUTATION: str = "pinakes.record.mutation"
+COMPILED_AUDIT_EVENT_SOURCE_STALE: str = "pinakes.source.stale"
+
+
+@dataclass(frozen=True)
+class CompiledRecordMutationEvent:
+    """One bounded, canonical compiled-record mutation audit event."""
+
+    event: str
+    decision: str
+    operation_id: str
+    task_id: str
+    namespace: str
+    slug: str
+    #: Revision after the mutation, or ``None`` for a delete (the post-state
+    #: has no revision).
+    revision: int | None
+    reason: str
+    source_ids: Sequence[str]
+    content_hash: str | None = None
+    compiler_version: str | None = None
+    prior_revision: int | None = None
+    prior_content_hash: str | None = None
+    record_count: int = 1
+    budget_remaining_batches: int = 0
+    source_hashes: Sequence[tuple[str, str | None]] = ()
+    merged_from: Sequence[str] = ()
+
+
+@dataclass(frozen=True)
+class SourceImpactEvent:
+    """One bounded, canonical source-impact (first stale marking) event."""
+
+    event: str
+    decision: str
+    operation_id: str
+    task_id: str
+    source_ids: Sequence[str]
+    reason: str
+    record_count: int
+    prior_version: int | None = None
+    version: int | None = None
+    prior_content_hash: str | None = None
+    content_hash: str | None = None
+    affected_records: Sequence[tuple[str, str]] = ()
+    affected_count: int = 0
+
+
 #: The lifecycle states a compiled record moves through (ID_EGO_ARCHITECTURE
 #: section 4): ``candidate`` -> ``compiled`` -> ``verified`` -> ``published``,
 #: with ``stale`` / ``quarantined`` meaning "not served as fresh".
@@ -7117,6 +7201,7 @@ class CompiledRecordRepository(ABC):
         state: str | None = None,
         states: Sequence[str] | None = None,
         limit: int | None = None,
+        after_slug: str | None = None,
     ) -> list[Row]:
         """Return record rows in ``namespace`` in slug order, optionally capped.
 
@@ -7184,6 +7269,7 @@ class CompiledRecordRepository(ABC):
         state: str | None = None,
         expected_revision: int | None = None,
         compiled_at: Any = None,
+        audit: Mapping[str, Any] | None = None,
     ) -> Row:
         """Write one revision of ``slug``'s record: header, claims and sources.
 
@@ -7244,6 +7330,11 @@ class CompiledRecordRepository(ABC):
         *,
         source_memory_ids: Sequence[str],
         stale_at: Any = None,
+        record_key: tuple[str, str] | None = None,
+        reason: str = "source-change",
+        operation_id: str | None = None,
+        task_id: str = "pinakes-stale-mark",
+        source_change: tuple[tuple[Any, Any], tuple[Any, Any]] | None = None,
     ) -> int:
         """Stamp ``stale_at`` on every record that cites one of ``source_memory_ids``.
 
@@ -7277,7 +7368,14 @@ class CompiledRecordRepository(ABC):
         ...
 
     @abstractmethod
-    async def delete_record(self, tx: Transaction, *, namespace: str, slug: str) -> int:
+    async def delete_record(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        slug: str,
+        audit: Mapping[str, Any] | None = None,
+    ) -> int:
         """Delete the record with its claims and provenance rows.
 
         Returns the number of record rows deleted. A record whose sources
@@ -9456,6 +9554,78 @@ class SourceIntakePersistence(PersistenceCapabilityBase, Protocol):
     def source_intake(self) -> SourceIntakeRepository: ...
 
 
+class ScheduleStoreRepository(ABC):
+    """Durable history, token accounting, fenced claims, and audit decisions."""
+
+    @abstractmethod
+    async def history_row(self, tx: Transaction | None, *, schedule_key: str) -> ScheduleHistoryRow | None: ...
+
+    @abstractmethod
+    async def record_run(self, tx: Transaction | None, *, schedule_key: str, last_run_at: str, ok: bool) -> None: ...
+
+    @abstractmethod
+    async def tokens_today(self, tx: Transaction | None, *, ledger_day: str) -> int: ...
+
+    @abstractmethod
+    async def add_tokens(self, tx: Transaction | None, *, ledger_day: str, tokens: int) -> int: ...
+
+    @abstractmethod
+    async def claim(
+        self,
+        tx: Transaction | None,
+        *,
+        due_window_key: str,
+        schedule_key: str,
+        namespace: str,
+        owner: str,
+        fencing_token: int,
+        lease_expires_at: str,
+        claimed_at: str,
+    ) -> ScheduleClaim | None: ...
+
+    @abstractmethod
+    async def claim_live(self, tx: Transaction | None, *, due_window_key: str) -> ScheduleClaim | None: ...
+
+    @abstractmethod
+    async def renew_lease(
+        self, tx: Transaction | None, *, due_window_key: str, owner: str, fencing_token: int, lease_expires_at: str
+    ) -> bool: ...
+
+    @abstractmethod
+    async def complete_claim(
+        self, tx: Transaction | None, *, due_window_key: str, owner: str, fencing_token: int
+    ) -> bool: ...
+
+    @abstractmethod
+    async def release_expired_claims(self, tx: Transaction | None, *, before: str, limit: int) -> int: ...
+
+    @abstractmethod
+    async def log_decision(
+        self,
+        tx: Transaction | None,
+        *,
+        operation_id: str,
+        decision: str,
+        schedule_key: str,
+        namespace: str,
+        reason: str | None,
+        recorded_at: str,
+    ) -> None: ...
+
+    @abstractmethod
+    async def audit_trail(self, tx: Transaction | None, *, limit: int = 100) -> list[ScheduleAuditRow]: ...
+
+
+@runtime_checkable
+class ScheduleStorePersistence(PersistenceCapabilityBase, Protocol):
+    """Backend facade for scheduler claims, history, budgets, and audit."""
+
+    _supports_schedule_store_persistence: Literal[True]
+
+    @property
+    def schedule_store(self) -> ScheduleStoreRepository: ...
+
+
 @runtime_checkable
 class RetrievalWeightPersistence(PersistenceCapabilityBase, Protocol):
     """Retrieval-weight transition ledger persistence (V8-O07 job J3).
@@ -9565,6 +9735,7 @@ PersistenceBackend: TypeAlias = Union[
     AgentIdentityPersistence,
     SourceIntakePersistence,
     RetrievalWeightPersistence,
+    ScheduleStorePersistence,
 ]
 
 

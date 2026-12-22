@@ -45,9 +45,10 @@ VAULT_NAMESPACE = "vault"
 # an older classifier stops matching, so ``redact_field_with_stored`` resumes
 # recomputing for those rows. The marker is SERVER-ONLY (see M1,
 # ``persisted_text_classification.strip_caller_secret_metadata``).
+# v4: more package-registry, cloud and model-provider token prefixes.
 # v2 (MN-07): Stripe ``sk_/rk_/pk_live_|test_`` keys, JWTs, the AWS secret
 # access key shape, and whitespace-split tokens are now detected.
-SECRET_CLASSIFIER_VERSION = 3
+SECRET_CLASSIFIER_VERSION = 4
 
 # Metadata key holding the per-field CLEAN verdicts written at ingest
 # (``{field_name: classifier_version}``). SERVER-ONLY, like every other
@@ -106,6 +107,15 @@ _HIGH_CONFIDENCE: list[tuple[str, re.Pattern]] = [
     ("google_api", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     # Slack tokens
     ("slack", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}")),
+    # Package registry, cloud and model-provider tokens
+    ("buildkite", re.compile(r"\bbk(?:ua|rt|at)_[0-9A-Za-z]{30,}")),
+    ("cloudflare", re.compile(r"\bcf(?:ut|at|k)_[0-9A-Za-z]{30,}")),
+    ("nvidia_api", re.compile(r"\bnvapi-[0-9A-Za-z_-]{40,}")),
+    ("groq", re.compile(r"\bgsk_[0-9A-Za-z]{40,}")),
+    ("docker_pat", re.compile(r"\bdckr_(?:pat|oat)_[0-9A-Za-z_-]{20,}")),
+    ("pypi", re.compile(r"\bpypi-AgE[0-9A-Za-z_-]{40,}")),
+    ("huggingface", re.compile(r"\bhf_[0-9A-Za-z]{30,}")),
+    ("npm", re.compile(r"\bnpm_[0-9A-Za-z]{36}")),
     # PEM private key blocks (complete block — see _PEM_PRIVATE_RE)
     ("pem_private", _PEM_PRIVATE_RE),
 ]
@@ -245,7 +255,7 @@ def _iter_split_token_spans_unanchored(text: str):
 # ~3,000 false redactions on the production corpus. A chain that ends in a
 # plain word ("... Models") stops before that word.
 _SPLIT_ANCHOR_PREFIX_RE = re.compile(
-    r"(?:[prs]k_(?:live|test)_|eyJ|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA|AIza|sk-)"
+    r"(?:[prs]k_(?:live|test)_|eyJ|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA|AIza|sk-|bk(?:ua|rt|at)_|cf(?:ut|at|k)_|nvapi-|gsk_|dckr_(?:pat|oat)_|pypi-|hf_|npm_)"
 )
 _SPLIT_ANCHOR_WORD_RE = re.compile(
     r"(?i)\b(?:token|secret|password|passwd|api[_ -]?key|access[_ -]?key|bearer|credential|private[_ -]?key|"
@@ -968,6 +978,14 @@ PREFILTER_SAMPLES: dict[str, str] = {
     "google_api": "AIza" + "a" * 35,
     "slack": "xoxb-" + "1" * 15,
     "pem_private": "-----BEGIN RSA PRIVATE KEY-----",
+    "buildkite": "bkrt_" + "a" * 40,
+    "cloudflare": "cfut_" + "a" * 40,
+    "nvidia_api": "nvapi-" + "a" * 60,
+    "groq": "gsk_" + "a" * 50,
+    "docker_pat": "dckr_pat_" + "a" * 27,
+    "pypi": "pypi-AgE" + "a" * 60,
+    "huggingface": "hf_" + "a" * 34,
+    "npm": "npm_" + "a" * 36,
     "assign": "api_key = " + "aB3" * 5,
     "conn_uri": "postgres://u:secretpass@host/db",
     "basic_auth_uri": "https://u:secretpass@host/x",

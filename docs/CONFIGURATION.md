@@ -530,7 +530,7 @@ These are read directly by the code named beside them rather than through the ty
 | `MNEMOS_ORACLE_THICK` | `mnemos/core/config.py` |
 | `MNEMOS_PANTHEON` | `mnemos/nats/client.py` |
 | `MNEMOS_PANTHEON_DISPATCH` | `mnemos/core/resilience.py` |
-| `MNEMOS_PINAKES_COMPILED_AUDIT_ENABLED` | `mnemos/persistence/base.py` |
+| `MNEMOS_PINAKES_COMPILED_AUDIT_ENABLED` | `mnemos/core/config.py` |
 | `MNEMOS_PINAKES_COMPILE_API_KEY` | `mnemos/core/config.py` |
 | `MNEMOS_PINAKES_COMPILE_BASE_URL` | `mnemos/core/config.py` |
 | `MNEMOS_PINAKES_COMPILE_ENABLED` | `mnemos/core/config.py` |
@@ -540,8 +540,8 @@ These are read directly by the code named beside them rather than through the ty
 | `MNEMOS_PINAKES_COMPILE_MAX_SOURCES` | `mnemos/core/config.py` |
 | `MNEMOS_PINAKES_COMPILE_MODEL` | `mnemos/core/config.py` |
 | `MNEMOS_PINAKES_COMPILE_TIMEOUT_SECONDS` | `mnemos/core/config.py` |
-| `MNEMOS_PINAKES_LIFECYCLE_ENABLED` | `mnemos/persistence/base.py` |
-| `MNEMOS_PINAKES_LIFECYCLE_KILL_SWITCH` | `mnemos/persistence/base.py` |
+| `MNEMOS_PINAKES_LIFECYCLE_ENABLED` | `mnemos/core/config.py` |
+| `MNEMOS_PINAKES_LIFECYCLE_KILL_SWITCH` | `mnemos/core/config.py` |
 | `MNEMOS_PINAKES_SCHEDULER_COMPILE_BATCH` | `mnemos/core/config.py` |
 | `MNEMOS_PINAKES_SCHEDULER_COMPILE_INTERVAL_SECONDS` | `mnemos/core/config.py` |
 | `MNEMOS_PINAKES_SCHEDULER_DAILY_TOKEN_BUDGET` | `mnemos/core/config.py` |

@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import hashlib
 
+from mnemos.persistence.pinakes_source_impact import track_source_mutation
+from mnemos.persistence.supersession import SupersessionMixin
 from mnemos.persistence.oracle_helpers import (
     _call,
     _conn_from_tx,
@@ -128,6 +130,11 @@ from mnemos.persistence.base import CompiledRecordRepository, ExportSnapshotRepo
 from mnemos.persistence.pinakes_records import CompiledRecordAdapter
 from mnemos.persistence.oracle_agent_identity import OracleAgentIdentityRepository
 from mnemos.persistence.oracle_retrieval_weight import OracleRetrievalWeightRepository
+from mnemos.persistence.schedule_oracle import (
+    Db2ScheduleStoreRepository,
+    OracleScheduleStoreRepository,
+)
+from mnemos.persistence.schedule_store import ScheduleStoreRepository
 from mnemos.persistence.oracle_model_registry import OracleModelRegistryRepository
 from mnemos.persistence.oracle_retention import OracleRetentionRepository
 from mnemos.persistence.types import (
@@ -1860,7 +1867,7 @@ def _oracle_version_where_nonroot(user: Any) -> tuple[str, dict[str, Any]]:
     return clause, params
 
 
-class OracleMemoryRepository(MemoryRepository):
+class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
     """Oracle memories repo — ABC-conformant.
 
     Implements the lightweight CRUD surface that maps cleanly to the
@@ -1986,10 +1993,13 @@ class OracleMemoryRepository(MemoryRepository):
             await _call(
                 cursor.execute,
                 """
-                SELECT id, content, category, subcategory, metadata, quality_rating,
+                SELECT id, content, content_hash, category, subcategory, metadata, quality_rating,
                        compressed_content, verbatim_content, owner_id, namespace,
                        permission_mode, source_model, source_provider, source_session,
-                       source_agent, group_id, created, updated, archived_at, deleted_at
+                       source_agent, group_id, created, updated, archived_at, deleted_at,
+                       (SELECT MAX(v.version_num) FROM memory_versions v
+                         WHERE v.memory_id = memories.id AND v.branch = 'main'
+                           AND v.deleted_at IS NULL) AS pinakes_version
                   FROM memories
                  WHERE id = :id AND deleted_at IS NULL
                 """,
@@ -2374,12 +2384,17 @@ class OracleMemoryRepository(MemoryRepository):
         *,
         visibility: VisibilityFilter,
         include_archived: bool = False,
+        for_update: bool = False,
+        include_deleted: bool = False,
     ) -> Row | None:
+        lock_clause = " FOR UPDATE" if for_update else ""
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
         try:
             clause, params = _render_visibility(visibility, table_alias="m")
-            where = ["m.id = :id", "m.deleted_at IS NULL"]
+            where = ["m.id = :id"]
+            if not include_deleted:
+                where.append("m.deleted_at IS NULL")
             if not include_archived:
                 where.append("m.archived_at IS NULL")
             if clause:
@@ -2392,8 +2407,8 @@ class OracleMemoryRepository(MemoryRepository):
                 "m.source_provider, m.source_session, m.source_agent, m.group_id, "
                 "m.created, m.updated, m.archived_at, m.deleted_at, "
                 "m.recall_count, m.last_recalled_at, m.content_hash, "
-                "m.federation_source, m.federation_remote_updated "
-                "FROM memories m WHERE " + " AND ".join(where)
+                "m.federation_source, m.federation_remote_updated, m.consolidated_into, m.consolidated_at "
+                "FROM memories m WHERE " + " AND ".join(where) + lock_clause
             )
             await _call(cursor.execute, sql, params)
             return await _row_to_dict(cursor, await _call(cursor.fetchone))
@@ -2469,7 +2484,7 @@ class OracleMemoryRepository(MemoryRepository):
                        m.owner_id, m.namespace, m.permission_mode, m.source_model,
                        m.source_provider, m.source_session, m.source_agent,
                        m.group_id, m.created, m.updated, m.archived_at,
-                       m.consolidated_into, m.deleted_at
+                       m.consolidated_into, m.consolidated_at, m.deleted_at
                   FROM memories m
                  WHERE {where_sql}
                  ORDER BY m.created DESC, m.id ASC
@@ -2499,11 +2514,13 @@ class OracleMemoryRepository(MemoryRepository):
             "group_id",
             "archived_at",
             "consolidated_into",
+            "consolidated_at",
             "namespace",
             "updated",
         }
     )
 
+    @track_source_mutation("source-change")
     async def update_memory(
         self,
         tx: Transaction,
@@ -2513,7 +2530,9 @@ class OracleMemoryRepository(MemoryRepository):
         fields: dict[str, Any],
     ) -> Row | None:
         if not fields:
-            return await self.get_memory(tx, memory_id, visibility=visibility)
+            return await self.get_memory(
+                tx, memory_id, visibility=visibility, include_archived="consolidated_at" in fields
+            )
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
         try:
@@ -2530,7 +2549,9 @@ class OracleMemoryRepository(MemoryRepository):
                 sets.append("content_hash = :f_content_hash")
                 params["f_content_hash"] = _content_hash(fields["content"])
             if not sets and fields.get("updated") is None:
-                return await self.get_memory(tx, memory_id, visibility=visibility)
+                return await self.get_memory(
+                    tx, memory_id, visibility=visibility, include_archived="consolidated_at" in fields
+                )
             if "updated" in fields and fields.get("updated") is not None:
                 sets.append("updated = CAST(:f_updated AS TIMESTAMP WITH TIME ZONE)")
                 params["f_updated"] = fields["updated"]
@@ -2550,8 +2571,9 @@ class OracleMemoryRepository(MemoryRepository):
                 return None
         finally:
             await _call(cursor.close)
-        return await self.get_memory(tx, memory_id, visibility=visibility)
+        return await self.get_memory(tx, memory_id, visibility=visibility, include_archived="consolidated_at" in fields)
 
+    @track_source_mutation("soft-delete")
     async def soft_delete_memory(
         self,
         tx: Transaction,
@@ -2587,6 +2609,7 @@ class OracleMemoryRepository(MemoryRepository):
             await _call(cursor.close)
         return row
 
+    @track_source_mutation("soft-delete")
     async def delete_memory(
         self,
         tx: Transaction,
@@ -2678,7 +2701,7 @@ class OracleMemoryRepository(MemoryRepository):
             sql = (
                 "SELECT m.id, m.content, m.category, m.subcategory, m.metadata, "
                 "m.quality_rating, m.owner_id, m.namespace, m.created, m.updated, "
-                "m.consolidated_into "
+                "m.consolidated_into, m.consolidated_at "
                 "FROM memories m WHERE " + " AND ".join(where) + " "
                 "ORDER BY m.updated DESC FETCH FIRST :limit ROWS ONLY"
             )
@@ -3483,7 +3506,7 @@ class OracleMemoryRepository(MemoryRepository):
                 "m.owner_id, m.namespace, m.permission_mode, m.source_model, "
                 "m.source_provider, m.source_session, m.source_agent, "
                 "m.group_id, m.created, m.updated, m.archived_at, "
-                "m.consolidated_into, m.recall_count, m.last_recalled_at, "
+                "m.consolidated_into, m.consolidated_at, m.recall_count, m.last_recalled_at, "
                 f"({rank}) AS rank_score "
                 "FROM memories m WHERE " + " AND ".join(where) + " "
                 f"ORDER BY {rank} ASC "
@@ -9338,6 +9361,10 @@ class OracleBackend(OracleAuditJournalMixin):
     _supports_agent_identities_persistence = True
     _supports_source_intake_persistence = True
     _supports_retrieval_weight_persistence = True
+    # PINAKES scheduler schedule store (``.schedule_store``), served by the
+    # Oracle rendering in ``schedule_oracle``; Db2 inherits the flag and the
+    # repository.
+    _supports_schedule_store_persistence = True
     # Claim/send/finalize has not yet been verified against this engine.
     # Db2 inherits this fail-closed value.
     supports_webhooks = False
@@ -9381,6 +9408,8 @@ class OracleBackend(OracleAuditJournalMixin):
         self._kg_triples_repo = OracleKGRepository()
         self._memory_versions_repo = OracleVersionRepository()
         self._memory_branches_repo = OracleBranchRepository()
+        self._memories_repo._supersession_versions = self._memory_versions_repo
+        self._memories_repo._supersession_branches = self._memory_branches_repo
         self._compression_repo = OracleCompressionRepository()
         self._compression_queue_repo = OracleCompressionQueueRepository()
         self._morpheus_repo = OracleMorpheusRepository()
@@ -9393,6 +9422,7 @@ class OracleBackend(OracleAuditJournalMixin):
         self._pinakes_review = PinakesReviewAdapter()
         self._export_snapshots = ExportSnapshotAdapter()
         self._pinakes_records = CompiledRecordAdapter()
+        self._memories_repo._source_records = self._pinakes_records
         self._model_registry_repo = OracleModelRegistryRepository()
         self._oauth_repo = OracleOAuthRepository()
         self._sessions_repo = OracleSessionsRepository()
@@ -9404,11 +9434,23 @@ class OracleBackend(OracleAuditJournalMixin):
             if self._supports_retrieval_weight_persistence
             else None
         )
+        # Db2 inherits the Oracle facade and swaps in its native rendering.
+        self._schedule_store = (
+            (
+                Db2ScheduleStoreRepository(self._pool)
+                if not self._supports_retrieval_weight_persistence
+                else OracleScheduleStoreRepository(self._pool)
+            )
+            if self._supports_schedule_store_persistence
+            else None
+        )
         self._consultations_repo = OracleConsultationsRepository()
         self._federation_repo = OracleFederationRepository(self)
         self._state_kv_repo = OracleStateRepository()
         self._replica_consistency_repo = UnsupportedReplicaConsistencyRepository()
         self._audit_chain_repo = OracleAuditChainRepository()
+        self._pinakes_records._audit_chain = self._audit_chain_repo
+        self._admin_lifecycle._source_records = self._pinakes_records
         self._acl_repo = OracleAclRepository()
         self._kronos_repo = OracleKronosRepository()
         self._agent_identities_repo = OracleAgentIdentityRepository(self._pool)
@@ -10297,6 +10339,14 @@ class OracleBackend(OracleAuditJournalMixin):
     @property
     def source_intake(self) -> SourceIntakeRepository:
         return self._source_intake
+
+    @property
+    def schedule_store(self) -> ScheduleStoreRepository:
+        """PINAKES scheduler schedule store (run history, token ledger,
+        due-window claims and bounded audit trail)."""
+        if not self._supports_schedule_store_persistence:
+            raise AttributeError("schedule_store is not supported by this backend")
+        return self._schedule_store
 
     def _retrieval_weight_default(self) -> str:
         rw_settings = getattr(self._settings, "retrieval_weight", None)

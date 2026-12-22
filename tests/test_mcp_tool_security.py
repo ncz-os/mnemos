@@ -21,6 +21,8 @@ from mnemos.core.auth_context import UserContext
 EXPECTED_USER_TOOLS = [
     "search_memories",
     "update_memory",
+    "supersede_memory",
+    "unsupersede_memory",
     "get_memory",
     "create_memory",
     "delete_memory",

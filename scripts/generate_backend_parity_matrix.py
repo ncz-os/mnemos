@@ -428,11 +428,14 @@ def _capabilities() -> tuple[Capability, ...]:
         ),
         Capability(
             id="compiled_records",
-            label="compiled_records (CompiledRecordRepository)",
+            label="compiled_records (CompiledRecordRepository: provenance, mutation audit, stale markers, repair pagination)",
             test_keyword="compiled_record",
             impl_kind="repo_property",
             impl_property=("pinakes_records",),
-            note="PINAKES compiled-record layer (ID_EGO_ARCHITECTURE section 3): header, claims, provenance + reverse index.",
+            note=(
+                "PINAKES record headers, claims, and reverse provenance index. "
+                "Includes transactional mutation audit, source-impact stale marking, and repair pagination."
+            ),
         ),
         Capability(
             id="pinakes_review",

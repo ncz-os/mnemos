@@ -61,10 +61,10 @@ from mnemos.core.pinakes_rules import (
     compile_record,
     merge_concept_records,
     normalize_concept_key,
-    normalize_content_hash,
     plan_incremental,
     slug_for_subject,
 )
+from mnemos.persistence.pinakes_source_impact import source_snapshot
 from mnemos.persistence.base import (
     CompiledRecordRepository,
     MemoryRepository,
@@ -78,17 +78,6 @@ class _TransactionSource(Protocol):
     """Anything that opens a backend-neutral transaction (the backend facade)."""
 
     def transactional(self, **kwargs: Any) -> Any: ...
-
-
-def _row_get(row: Any, key: str, default: Any = None) -> Any:
-    """Read one column from a row that may be a mapping or a tuple-like."""
-    getter = getattr(row, "get", None)
-    if callable(getter):
-        return getter(key, default)
-    try:
-        return row[key]
-    except (KeyError, IndexError, TypeError):
-        return default
 
 
 def _stored_provenance(rows: Sequence[Mapping[str, Any]]) -> tuple[StoredProvenance, ...]:
@@ -116,17 +105,14 @@ def _snapshot_from_memory_row(memory_id: str, row: Mapping[str, Any] | None) -> 
     """
     if row is None:
         return None
-    content = _row_get(row, "content")
-    stored_hash = _row_get(row, "content_hash")
-    content_hash = str(stored_hash) if stored_hash else normalize_content_hash(content)
-    version = _row_get(row, "version")
+    version, content_hash, permission, vault_state = source_snapshot(row)
     return SourceSnapshot(
         memory_id=memory_id,
-        content="" if content is None else str(content),
-        version=int(version) if version is not None else None,
+        content=str(dict(row).get("content") or ""),
+        version=version,
         content_hash=content_hash,
-        permission=_row_get(row, "permission"),
-        vault_state=_row_get(row, "vault_state"),
+        permission=permission,
+        vault_state=vault_state,
     )
 
 
@@ -445,7 +431,9 @@ class PinakesCompiler:
             for lost in inputs:
                 if lost.slug == survivor.slug:
                     continue
-                await repo.delete_record(active_tx, namespace=namespace, slug=lost.slug)
+                await repo.delete_record(
+                    active_tx, namespace=namespace, slug=lost.slug, audit={"reason": "merged-input"}
+                )
             return merged
 
     async def _read_concept_revisions(
@@ -557,6 +545,7 @@ class PinakesCompiler:
             claims=claim_rows,
             sources=source_rows,
             expected_revision=expected_revision,
+            audit={"reason": "merge", "merged_from": merged.merged_from},
         )
 
     def _transaction(self, tx: Transaction | None) -> Any:

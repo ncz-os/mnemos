@@ -122,12 +122,12 @@ shared lock. A worker that misses its lock deadline records `deferred` or
 | --- | --- | --- | --- |
 | Cluster run admission/result | scheduler → MORPHEUS queue/runner → compile request | P07 for schedule policy; `mnemos/persistence/morpheus_queue.py` for queue contract | `jobs.py`, `runner.py`; cluster outputs remain discovery, not published records |
 | Cited record and provenance | compiler → compiled-record storage/readers | P03 (`mnemos/domain/pinakes/compiler.py`) | citation completion, incremental plan, `CompiledRecordRepository` |
-| Source-change notification/reconciliation | memory mutation or repair scan → reverse provenance index | P06 (`mnemos/persistence/base.py`, compiled adapter) | `mark_records_stale_for_sources`, `stale_at`, `pinakes_record_sources` |
+| Source-change notification/reconciliation | memory mutation or repair scan → reverse provenance index | P06 (`mnemos/persistence/base.py`, compiled adapter) | `mark_records_stale_for_sources`, `list_records(after_slug=…)`, `stale_at`, `pinakes_record_sources` |
 | Stale response and fenced refresh | record read/refresh → compiler/repository | P06 | `replace_record` revision fence; agent-pack stale filtering |
 | Revision-scoped rejection context | review reject → next compile | P09 (`PinakesLifecycle`) | `transition`, rejection repository, bounded `compile_context` |
 | Raw/compiled evidence adapters | fixture runner → raw article search and tiered reader | P05 | `mnemos/mcp/tools/pinakes.py`, `tiered_read.py` |
 | Cross-worker lock | scheduler/compiler/staleness/retention → facade | this reconciliation; persistence ABC owns mechanics | transaction/repository architecture in `mnemos/persistence` |
-| Audit chain | lifecycle mutation/decision → audit persistence | this vocabulary; existing audit-chain policy owns failure mode | `runner._write_morpheus_audit_entry`, audit repository |
+| Audit chain | lifecycle mutation/decision → audit persistence | this vocabulary; existing audit-chain policy owns failure mode | `runner._write_morpheus_audit_entry`, audit repository and `pinakes_audit_payloads` |
 
 When an implementation changes an interface, update its owner and this table
 in the same change. P07 may enqueue compilation, but cannot call compiler

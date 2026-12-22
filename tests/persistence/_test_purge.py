@@ -38,7 +38,7 @@ _MEMORY_ROW_TABLES = (
     ("memory_branches", "memory_id"),
     ("memories", "id"),
 )
-_MEMORY_ID = re.compile(r"\A(?:actor|apv|ln|rr|origin)-[0-9a-f]{12}-[A-Za-z0-9._-]+\Z")
+_MEMORY_ID = re.compile(r"\A(?:actor|apv|ln|rr|origin|sup)-[0-9a-f]{12}-[A-Za-z0-9._-]+\Z")
 # One fixed id is also allowed: the audit-actor contract replays a golden
 # version-one entry whose memory id is a literal. Exact match only.
 _GOLDEN_MEMORY_IDS = frozenset({"mem_1790000000000_f1x7ur"})
@@ -61,9 +61,7 @@ async def purge_owned_memories(
     if not ids:
         return
     for memory_id in ids:
-        if not isinstance(memory_id, str) or not (
-            _MEMORY_ID.match(memory_id) or memory_id in _GOLDEN_MEMORY_IDS
-        ):
+        if not isinstance(memory_id, str) or not (_MEMORY_ID.match(memory_id) or memory_id in _GOLDEN_MEMORY_IDS):
             raise ValueError("memory id is not owned by a registered contract")
     if include_audit_chain:
         from mnemos.audit.route_helper import memory_id_to_audit_bytes

@@ -82,3 +82,5 @@ migrations_v7_8_pinakes_source_trust_sqlite.sql
 0085_memory_audit_actor.sql
 0086_source_intake.sql
 0087_retrieval_weight.sql
+0088_pinakes_compiled_audit.sql
+0089_pinakes_schedule_store.sql

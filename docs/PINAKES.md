@@ -212,10 +212,25 @@ PINAKES — LLM Wiki Substrate
   outside `open` or `clean` is recorded as-is; export redacts such records
   (`source_vaulted`) and the live tiered read does not serve them.
 
-  A refused merge writes nothing. The compile step keeps no audit row of its
-  own — the merge's audit is `MergePlan.merged_from`, the input slugs in merge
-  order, and no PINAKES migration defines an audit table — so "no audit entry
-  written" is verified as "no row appeared in any table the merge writes".
+  A refused merge writes nothing. With lifecycle and compiled audit enabled,
+  an accepted merge appends signed audit entries in the same transaction as
+  the survivor replacement and input deletion. The survivor payload records
+  the input slugs in merge order and the merged source IDs.
+
+## Compiled audit and source staleness
+
+`MNEMOS_PINAKES_LIFECYCLE_ENABLED` defaults to off.
+`MNEMOS_PINAKES_COMPILED_AUDIT_ENABLED` defaults to true and takes effect
+when lifecycle automation and the existing audit chain are both enabled.
+`mnemos doctor` reports effective audit enablement. Required audit
+failures roll back the mutation. Best-effort failures roll back the audit
+append and are logged.
+
+The `pinakes_audit_payloads` table stores bounded canonical metadata keyed
+by the hexadecimal audit entry ID. The existing audit chain signs the
+payload digest. Source updates and deletions mark dependent records stale
+in their transaction, even with compiled audit disabled. Stale marking
+preserves the first timestamp and retains provenance for reconciliation.
 
 ## Slug identity across engines
 

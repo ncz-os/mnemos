@@ -451,9 +451,25 @@ async def _scope_counts(ops: _Ops, user_id: str, namespace: str | None) -> dict[
     return counts
 
 
-async def _soft_delete(ops: _Ops, user_id: str, namespace: str | None, at: datetime) -> dict[str, int]:
+async def _soft_delete(
+    ops: _Ops, user_id: str, namespace: str | None, at: datetime, *, records: Any = None
+) -> dict[str, int]:
     counts: dict[str, int] = {}
     await _audit_scope(ops, user_id, namespace, "deleted_at IS NULL", "delete")
+    if records is not None:
+        sources = await ops.fetchall(
+            f"SELECT id FROM memories WHERE {_scope('owner_id')} AND deleted_at IS NULL{_replica_fence()} "
+            "AND EXISTS (SELECT 1 FROM pinakes_record_sources p WHERE p.source_memory_id = memories.id)",
+            user_id,
+            namespace,
+            namespace,
+        )
+        for start in range(0, len(sources), 200):
+            await records.mark_records_stale_for_sources(
+                ops.tx,
+                source_memory_ids=[str(row["id"]) for row in sources[start : start + 200]],
+                reason="soft-delete",
+            )
     for table, owner_col in _OWNER_TABLES:
         # F-3: a replica's lifecycle belongs to its source, not to a local sweep.
         fence = _replica_fence() if table == "memories" else ""
@@ -537,7 +553,7 @@ async def restore_soft_deleted_target(
     return counts
 
 
-async def _hard_delete_scope(ops: _Ops, request: dict[str, Any]) -> dict[str, int]:
+async def _hard_delete_scope(ops: _Ops, request: dict[str, Any], *, records: Any = None) -> dict[str, int]:
     user_id = request["target_user_id"]
     namespace = request.get("target_namespace")
     counts: dict[str, int] = {}
@@ -553,6 +569,13 @@ async def _hard_delete_scope(ops: _Ops, request: dict[str, Any]) -> dict[str, in
         namespace,
         namespace,
     )
+    if records is not None:
+        for start in range(0, len(memories), 200):
+            await records.mark_records_stale_for_sources(
+                ops.tx,
+                source_memory_ids=[str(row["id"]) for row in memories[start : start + 200]],
+                reason="hard-delete",
+            )
     for memory in memories:
         content_hash = hashlib.sha256(str(memory.get("content") or "").encode()).hexdigest()
         source = request.get("source") or ["deletion_request_worker", str(request["id"])]
@@ -616,22 +639,25 @@ async def _hard_delete_scope(ops: _Ops, request: dict[str, Any]) -> dict[str, in
     return counts
 
 
-async def hard_delete_target(tx: Any, request: dict[str, Any]) -> dict[str, int]:
+async def hard_delete_target(tx: Any, request: dict[str, Any], *, records: Any = None) -> dict[str, int]:
     """Hard-delete one already-soft-deleted scope in the caller's transaction."""
-    return await _hard_delete_scope(_Ops(tx, transaction_dialect(tx)), request)
+    return await _hard_delete_scope(_Ops(tx, transaction_dialect(tx)), request, records=records)
 
 
 async def process_one_deletion_request(
     backend: Any, *, verify_attempts: int, restore_days: int
 ) -> dict[str, Any] | None:
     dialect = backend_dialect(backend)
+    records = getattr(backend, "pinakes_records", None)
     async with backend.transactional() as tx:
         ops = _Ops(tx, dialect)
         request = await _claim(ops, hard=False)
         if request is None:
             return None
         now = datetime.now(timezone.utc)
-        counts = await _soft_delete(ops, request["target_user_id"], request.get("target_namespace"), now)
+        counts = await _soft_delete(
+            ops, request["target_user_id"], request.get("target_namespace"), now, records=records
+        )
         remaining: dict[str, int] = {}
         for attempt in range(1, verify_attempts + 1):
             remaining = await _scope_counts(ops, request["target_user_id"], request.get("target_namespace"))
@@ -655,7 +681,9 @@ async def process_one_deletion_request(
                     "verification_attempts": attempt,
                     "remaining_counts": remaining,
                 }
-            retry = await _soft_delete(ops, request["target_user_id"], request.get("target_namespace"), now)
+            retry = await _soft_delete(
+                ops, request["target_user_id"], request.get("target_namespace"), now, records=records
+            )
             for label, count in retry.items():
                 counts[label] = counts.get(label, 0) + count
         await ops.execute(
@@ -677,6 +705,7 @@ async def process_one_deletion_request(
 
 async def process_one_hard_deletion_request(backend: Any) -> dict[str, Any] | None:
     dialect = backend_dialect(backend)
+    records = getattr(backend, "pinakes_records", None)
     async with backend.transactional() as tx:
         ops = _Ops(tx, dialect)
         request = await _claim(ops, hard=True)
@@ -691,8 +720,8 @@ async def process_one_hard_deletion_request(backend: Any) -> dict[str, Any] | No
         # would otherwise be skipped while the request was still marked
         # complete. Re-run the soft-delete sweep and verify there are no
         # live rows remaining before allowing the irreversible delete.
-        await _resweep_and_verify_scope(ops, user_id, namespace)
-        counts = await _hard_delete_scope(ops, request)
+        await _resweep_and_verify_scope(ops, user_id, namespace, records=records)
+        counts = await _hard_delete_scope(ops, request, records=records)
         now = datetime.now(timezone.utc)
         await ops.execute(
             "UPDATE deletion_requests SET status = 'hard_deleted', hard_deleted_at = ? "
@@ -712,7 +741,7 @@ async def process_one_hard_deletion_request(backend: Any) -> dict[str, Any] | No
         }
 
 
-async def _resweep_and_verify_scope(ops: _Ops, user_id: str, namespace: str | None) -> None:
+async def _resweep_and_verify_scope(ops: _Ops, user_id: str, namespace: str | None, *, records: Any = None) -> None:
     """Re-run the soft-delete sweep on the scope and refuse to advance
     the request if any live rows remain.
 
@@ -737,7 +766,7 @@ async def _resweep_and_verify_scope(ops: _Ops, user_id: str, namespace: str | No
     """
     remaining: dict[str, int] = {}
     for _ in range(max(1, DEFAULT_VERIFY_ATTEMPTS)):
-        await _soft_delete(ops, user_id, namespace, datetime.now(timezone.utc))
+        await _soft_delete(ops, user_id, namespace, datetime.now(timezone.utc), records=records)
         remaining = await _scope_counts(ops, user_id, namespace)
         if not _has_live_rows(remaining):
             return

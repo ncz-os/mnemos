@@ -135,9 +135,9 @@ def test_canonical_tool_modules_listed_in_connectors_readme():
     memory/kg/dag/models. Pin both there."""
     src = (REPO / "docs" / "connectors" / "README.md").read_text()
     for module in ("memory", "kg", "dag", "models", "kronos", "deletions"):
-        assert module in src, (
-            f"docs/connectors/README.md no longer mentions `{module}.py` as a source-of-truth MCP tool module."
-        )
+        assert (
+            module in src
+        ), f"docs/connectors/README.md no longer mentions `{module}.py` as a source-of-truth MCP tool module."
 
 
 def test_readme_lists_list_deletions_among_tools():
@@ -170,6 +170,8 @@ def test_canonical_registry_declares_expected_tools():
         "get_memory",
         "create_memory",
         "update_memory",
+        "supersede_memory",
+        "unsupersede_memory",
         "delete_memory",
         "list_deletions",
         "kg_search",
@@ -186,6 +188,6 @@ def test_canonical_registry_declares_expected_tools():
         "kronos_forecast",
     }
     missing = must_have - declared
-    assert not missing, (
-        f"Canonical MCP tools missing from `_TOOL_ORDER` in mnemos/mcp/tools/__init__.py: {sorted(missing)}"
-    )
+    assert (
+        not missing
+    ), f"Canonical MCP tools missing from `_TOOL_ORDER` in mnemos/mcp/tools/__init__.py: {sorted(missing)}"

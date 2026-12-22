@@ -48,6 +48,7 @@ from mnemos.persistence.base import (
     Transaction,
 )
 from mnemos.persistence.oracle_helpers import _call, _materialize_value
+from mnemos.persistence.pinakes_compiled_audit import CompiledAuditMixin
 from mnemos.persistence.pinakes_records import (
     _CLAIM_COLUMNS,
     _MAX_STALE_MARK_PARAMS,
@@ -179,7 +180,7 @@ async def _materialize_row(row: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-class Db2CompiledRecordRepository(CompiledRecordRepository):
+class Db2CompiledRecordRepository(CompiledAuditMixin, CompiledRecordRepository):
     """Db2 spelling of the PINAKES compiled-record storage contract."""
 
     def _ops(self, tx: Transaction) -> _Db2Rows:
@@ -212,10 +213,14 @@ class Db2CompiledRecordRepository(CompiledRecordRepository):
         state: str | None = None,
         states: Sequence[str] | None = None,
         limit: int | None = None,
+        after_slug: str | None = None,
     ) -> list[dict[str, Any]]:
         clause, params = _state_filter_clause(state, states)
         ops = self._ops(tx)
         sql = f"SELECT {_RECORD_COLUMNS} FROM {_RECORD_TABLE} WHERE namespace = ?{clause}"
+        if after_slug is not None:
+            sql += " AND slug > ?"
+            params = (*params, after_slug)
         sql += " ORDER BY slug"
         sql, tail = _limit(ops, sql, limit)
         rows = await ops.fetchall(sql, namespace, *params, *tail)
@@ -293,6 +298,7 @@ class Db2CompiledRecordRepository(CompiledRecordRepository):
         state: str | None = None,
         expected_revision: int | None = None,
         compiled_at: Any = None,
+        audit: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         resolved_state = state if state is not None else COMPILED_RECORD_DEFAULT_STATE
         _validate_state(resolved_state)
@@ -303,12 +309,18 @@ class Db2CompiledRecordRepository(CompiledRecordRepository):
         _validate_write_inputs(claims, sources, namespace=namespace)
         now = compiled_at if compiled_at is not None else _now()
 
+        prior = (
+            await self.get_record(tx, namespace=namespace, slug=slug)
+            if self._audit_enabled() and expected_revision is not None
+            else None
+        )
         existing = await self.get_revision(tx, namespace=namespace, slug=slug)
         if existing is None:
             if expected_revision is not None:
                 # The writer believed the record existed; it does not. There
                 # is no row version to claim, so this is a stale write.
                 raise StaleContentHash()
+            new_revision = 1
             await self._insert_first_record(
                 tx,
                 namespace=namespace,
@@ -334,6 +346,7 @@ class Db2CompiledRecordRepository(CompiledRecordRepository):
                 raise StaleContentHash(f"record {namespace}/{slug} already exists at revision {existing}")
             if existing != int(expected_revision):
                 raise StaleContentHash()
+            new_revision = int(existing) + 1
             await self._update_record(
                 tx,
                 namespace=namespace,
@@ -356,6 +369,20 @@ class Db2CompiledRecordRepository(CompiledRecordRepository):
         await self._delete_children(tx, namespace=namespace, slug=slug)
         await self._insert_claims(tx, namespace=namespace, slug=slug, claims=claims)
         await self._insert_sources(tx, namespace=namespace, slug=slug, sources=sources, compiled_at=now)
+
+        await self._append_mutation_audit(
+            tx,
+            namespace=namespace,
+            slug=slug,
+            sources=sources,
+            content_hash=content_hash,
+            compiler_version=compiler_version,
+            new_revision=new_revision,
+            prior_revision=None if expected_revision is None else int(expected_revision),
+            audit=audit,
+            prior_content_hash=prior.get("content_hash") if prior else None,
+            stale=bool(prior and prior.get("stale_at") is not None),
+        )
 
         row = await self.get_record(tx, namespace=namespace, slug=slug)
         if row is None:  # pragma: no cover - write committed
@@ -603,6 +630,11 @@ class Db2CompiledRecordRepository(CompiledRecordRepository):
         *,
         source_memory_ids: Sequence[str],
         stale_at: Any = None,
+        record_key: tuple[str, str] | None = None,
+        reason: str = "source-change",
+        operation_id: str | None = None,
+        task_id: str = "pinakes-stale-mark",
+        source_change: tuple[tuple[Any, Any], tuple[Any, Any]] | None = None,
     ) -> int:
         # Deduplicate first so a repeated id is one predicate, then chunk so a
         # large source batch stays under Db2's bind-parameter limit.
@@ -611,6 +643,11 @@ class Db2CompiledRecordRepository(CompiledRecordRepository):
             return 0
         stamp = _naive_utc(stale_at if stale_at is not None else _now())
         ops = self._ops(tx)
+        # Which records will THIS call stamp? Read the unstale dependants
+        # before the UPDATE moves them: the audit records only the records
+        # this change actually marked, never one that was already stale.
+        candidates = await self._unstale_records_for_sources(tx, ids, record_key=record_key)
+        target = " AND namespace = ? AND slug = ?" if record_key is not None else ""
         changed = 0
         for chunk in _chunks(ids, _MAX_STALE_MARK_PARAMS):
             # One statement per source id, OR-ed. ``stale_at IS NULL`` names a
@@ -623,11 +660,56 @@ class Db2CompiledRecordRepository(CompiledRecordRepository):
                 for _ in chunk
             ]
             changed += await ops.execute(
-                f"UPDATE {_RECORD_TABLE} SET stale_at = ? WHERE stale_at IS NULL AND ({' OR '.join(predicates)})",
+                f"UPDATE {_RECORD_TABLE} SET stale_at = ? WHERE stale_at IS NULL AND ({' OR '.join(predicates)}){target}",
                 stamp,
                 *chunk,
+                *(record_key or ()),
+            )
+        # Marking is idempotent: an already-stale record gets no new marker
+        # and no new event. A record already stale when its source changes
+        # again is not a new first marking, so a repeat sweep appends
+        # nothing — the source change is recorded by the event that first
+        # marked the record.
+        if changed:
+            await self._append_source_impact_audit(
+                tx,
+                source_memory_ids=ids,
+                reason=reason,
+                operation_id=operation_id,
+                task_id=task_id,
+                record_count=changed,
+                source_change=source_change,
+                record_key=record_key,
+                newly_stale=candidates,
             )
         return changed
+
+    async def _unstale_records_for_sources(
+        self,
+        tx: Transaction,
+        source_ids: Sequence[str],
+        *,
+        record_key: tuple[str, str] | None = None,
+    ) -> set[tuple[str, str]]:
+        """The records citing ``source_ids`` whose ``stale_at`` is still NULL."""
+        ops = self._ops(tx)
+        fresh: set[tuple[str, str]] = set()
+        for chunk in _chunks(list(source_ids), _MAX_STALE_MARK_PARAMS):
+            predicates = ["rs.source_memory_id = ?" for _ in chunk]
+            sql = (
+                f"SELECT r.namespace, r.slug FROM {_RECORD_TABLE} r "
+                f"WHERE r.stale_at IS NULL AND EXISTS (SELECT 1 FROM {_SOURCE_TABLE} rs "
+                "WHERE rs.namespace = r.namespace AND rs.slug = r.slug AND (" + " OR ".join(predicates) + "))"
+            )
+            params: list[Any] = list(chunk)
+            if record_key is not None:
+                sql += " AND r.namespace = ? AND r.slug = ?"
+                params.extend(record_key)
+            for row in await ops.fetchall(sql, *params):
+                fresh.add((row["namespace"], row["slug"]))
+        if record_key is not None:
+            fresh &= {record_key}
+        return fresh
 
     async def clear_stale(self, tx: Transaction, *, namespace: str, slug: str) -> int:
         return await self._ops(tx).execute(
@@ -636,8 +718,18 @@ class Db2CompiledRecordRepository(CompiledRecordRepository):
             slug,
         )
 
-    async def delete_record(self, tx: Transaction, *, namespace: str, slug: str) -> int:
+    async def delete_record(
+        self,
+        tx: Transaction,
+        *,
+        namespace: str,
+        slug: str,
+        audit: Mapping[str, Any] | None = None,
+    ) -> int:
         ops = self._ops(tx)
+        row = await self.get_record(tx, namespace=namespace, slug=slug)
+        prior_revision = int(row.get("revision")) if row is not None and row.get("revision") is not None else None
+        sources = await self.list_record_sources(tx, namespace=namespace, slug=slug)
         await ops.execute(
             "DELETE FROM pinakes_record_claims WHERE namespace = ? AND slug = ?",
             namespace,
@@ -648,11 +740,25 @@ class Db2CompiledRecordRepository(CompiledRecordRepository):
             namespace,
             slug,
         )
-        return await ops.execute(
+        removed = await ops.execute(
             f"DELETE FROM {_RECORD_TABLE} WHERE namespace = ? AND slug = ?",
             namespace,
             slug,
         )
+        if removed:
+            await self._append_mutation_audit(
+                tx,
+                namespace=namespace,
+                slug=slug,
+                sources=sources,
+                content_hash=str(row.get("content_hash") or "") if row is not None else "",
+                compiler_version=str(row.get("compiler_version") or "") if row is not None else "",
+                new_revision=None,
+                prior_revision=prior_revision,
+                prior_content_hash=row.get("content_hash") if row is not None else None,
+                audit=audit,
+            )
+        return removed
 
 
 __all__ = ["Db2CompiledRecordRepository"]

@@ -122,6 +122,8 @@ services:
       - ./mnemos/db_migrations/migrations/0090_agent_identity_agent_id_collation.sql:/docker-entrypoint-initdb.d/80-agent-identity-agent-id-collation.sql
       - ./mnemos/db_migrations/migrations/0091_source_intake.sql:/docker-entrypoint-initdb.d/81-source-intake.sql
       - ./mnemos/db_migrations/migrations/0092_retrieval_weight.sql:/docker-entrypoint-initdb.d/82-retrieval-weight.sql
+      - ./mnemos/db_migrations/migrations/0093_pinakes_schedule_store.sql:/docker-entrypoint-initdb.d/83-pinakes-schedule-store.sql
+      - ./mnemos/db_migrations/migrations/0094_pinakes_compiled_audit.sql:/docker-entrypoint-initdb.d/84-pinakes-compiled-audit.sql
     ports:
       - '127.0.0.1:5432:5432'
     healthcheck:
@@ -198,6 +200,8 @@ services:
       - ./mnemos/db_migrations/migrations/0090_agent_identity_agent_id_collation.sql:/migrations/80-agent-identity-agent-id-collation.sql:ro
       - ./mnemos/db_migrations/migrations/0091_source_intake.sql:/migrations/81-source-intake.sql:ro
       - ./mnemos/db_migrations/migrations/0092_retrieval_weight.sql:/migrations/82-retrieval-weight.sql:ro
+      - ./mnemos/db_migrations/migrations/0093_pinakes_schedule_store.sql:/migrations/83-pinakes-schedule-store.sql:ro
+      - ./mnemos/db_migrations/migrations/0094_pinakes_compiled_audit.sql:/migrations/84-pinakes-compiled-audit.sql:ro
     command: >
       sh -c "psql -h postgres -U mnemos_user -d mnemos
       -v ON_ERROR_STOP=1
@@ -260,7 +264,9 @@ services:
       -f /migrations/79-agent-identities.sql
       -f /migrations/80-agent-identity-agent-id-collation.sql
       -f /migrations/81-source-intake.sql
-      -f /migrations/82-retrieval-weight.sql"
+      -f /migrations/82-retrieval-weight.sql
+      -f /migrations/83-pinakes-schedule-store.sql
+      -f /migrations/84-pinakes-compiled-audit.sql"
     restart: "no"
 
   ollama:

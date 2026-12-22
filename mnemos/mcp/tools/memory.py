@@ -295,6 +295,7 @@ async def tool_search_memories(
     namespace: str | None = None,
     receipt: bool = False,
     user: UserContext | None = None,
+    exclude_superseded: bool = False,
 ) -> dict[str, Any]:
     limit = _bounded_int(
         limit,
@@ -323,6 +324,8 @@ async def tool_search_memories(
     # callers that named nothing. ``_explicit_namespace`` runs first and
     # raises on a refused name, so a refused request never degrades into a
     # read of the connector default.
+    if exclude_superseded:
+        body["exclude_superseded"] = True
     scope = _read_scope(namespace, user)
     if scope is not None:
         body["namespace"] = scope
@@ -365,6 +368,17 @@ async def tool_update_memory(
     return await _rest_post(f"/v1/memories/{safe_id}", body, method="PATCH")
 
 
+async def tool_supersede_memory(memory_id: str, superseded_by: str, reason: str | None = None):
+    safe_id = _safe_path_segment(memory_id, label="memory_id")
+    return await _rest_post(f"/v1/memories/{safe_id}/supersede", {"superseded_by": superseded_by, "reason": reason})
+
+
+async def tool_unsupersede_memory(memory_id: str):
+    safe_id = _safe_path_segment(memory_id, label="memory_id")
+    status = await _rest_delete(f"/v1/memories/{safe_id}/supersede")
+    return {"memory_id": memory_id, "status": status}
+
+
 async def tool_get_memory(
     memory_id: str,
     format: str | None = None,
@@ -397,13 +411,14 @@ async def tool_get_memory(
     }
     if format not in accept_map:
         raise ValueError("format must be 'prose' or 'dense'")
-    body = await _rest_get_text(
+    body, notice = await _rest_get_text(
         f"/v1/memories/{safe_id}",
         accept=accept_map[format],
     )
     return {
         "memory_id": memory_id,
         "format": format,
+        **({"supersession_banner": notice} if notice else {}),
         # Defense-in-depth for MCP's prose/dense shortcut: the REST API now
         # frames negotiated bodies, but MCP is itself an agent-facing surface
         # and must never expose unframed retrieved prose/dense text if routed
@@ -466,6 +481,7 @@ async def tool_list_memories(
     metadata_eq: dict[str, str] | None = None,
     namespace: str | None = None,
     user: UserContext | None = None,
+    exclude_superseded: bool = False,
 ) -> dict[str, Any]:
     limit = _bounded_int(
         limit,
@@ -498,6 +514,8 @@ async def tool_list_memories(
             params[key] = value
     if metadata_pairs:
         params["meta"] = [f"{pair_key}:{pair_value}" for pair_key, pair_value in metadata_pairs.items()]
+    if exclude_superseded:
+        params["exclude_superseded"] = True
     scope = _read_scope(namespace, user)
     if scope is not None:
         params["namespace"] = scope
@@ -633,6 +651,7 @@ TOOLS: dict[str, dict[str, Any]] = {
         "exact full-text token matching. Returns ranked results; filter by "
         "category and/or subcategory.",
         {
+            "exclude_superseded": {"type": "boolean", "default": False},
             "query": {"type": "string", "description": "Search query"},
             "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": MCP_DEFAULT_LIMIT_MAX},
             "category": {"type": "string", "description": "Optional category filter"},
@@ -686,6 +705,22 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
         ["query"],
         tool_search_memories,
+    ),
+    "supersede_memory": _tool(
+        "Mark a memory as replaced by another memory while retaining its history.",
+        {
+            "memory_id": {"type": "string"},
+            "superseded_by": {"type": "string"},
+            "reason": {"type": "string", "maxLength": 1000},
+        },
+        ["memory_id", "superseded_by"],
+        tool_supersede_memory,
+    ),
+    "unsupersede_memory": _tool(
+        "Clear a memory's replacement pointer.",
+        {"memory_id": {"type": "string"}},
+        ["memory_id"],
+        tool_unsupersede_memory,
     ),
     "update_memory": _tool(
         "Partially update an existing memory. Supply only the fields you want to change.",
@@ -769,6 +804,7 @@ TOOLS: dict[str, dict[str, Any]] = {
         "List memories with optional category/subcategory filter, exact metadata "
         'match (e.g. metadata_eq={"job_id": "J-1"}) and pagination.',
         {
+            "exclude_superseded": {"type": "boolean", "default": False},
             "category": {"type": "string"},
             "subcategory": {"type": "string"},
             "tags": {

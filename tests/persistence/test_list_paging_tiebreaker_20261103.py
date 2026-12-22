@@ -117,7 +117,7 @@ def _mysql_select_list() -> str:
             "m.owner_id, m.namespace, m.permission_mode, m.source_model, "
             "m.source_provider, m.source_session, m.source_agent, "
             "m.group_id, m.created, m.updated, m.archived_at, "
-            "m.recall_count, m.last_recalled_at, m.consolidated_into")
+            "m.recall_count, m.last_recalled_at, m.consolidated_into, m.consolidated_at")
 
 
 def _oracle_select_list() -> str:
@@ -126,7 +126,7 @@ def _oracle_select_list() -> str:
             "m.owner_id, m.namespace, m.permission_mode, m.source_model, "
             "m.source_provider, m.source_session, m.source_agent, "
             "m.group_id, m.created, m.updated, m.archived_at, "
-            "m.consolidated_into, m.deleted_at")
+            "m.consolidated_into, m.consolidated_at, m.deleted_at")
 
 
 # ────────────────────────────── LIVE sqlite: the paging scenario itself ─────

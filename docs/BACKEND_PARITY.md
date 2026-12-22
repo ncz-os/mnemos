@@ -28,11 +28,11 @@ mariadb, oracle, db2) and answers two questions for every cell:
    over the backend name or via a file named
    `test_<capability>_<backend>*.py`?
 
-Summary: **152/210** cells have a surface and a test candidate
-(◐ surface + test candidate), **37** cells expose a surface
+Summary: **153/210** cells have a surface and a test candidate
+(◐ surface + test candidate), **36** cells expose a surface
 without a test candidate, **1** cells have a test candidate for a
 stub backend implementation, and **20** cells have neither
-implementation nor test. (Categories sum to 210: 152 + 37 + 1 + 20 = 210.)
+implementation nor test. (Categories sum to 210: 153 + 36 + 1 + 20 = 210.)
 
 ## Matrix
 
@@ -57,7 +57,7 @@ implementation nor test. (Categories sum to 210: 152 + 37 + 1 + 20 = 210.)
 | state (StateRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: state_kv from OracleBackend |
 | audit_chain (AuditChainRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | mariadb: inherited: audit_chain from MysqlBackend • db2: inherited: audit_chain from OracleBackend |
 | acl (AclRepository) | ? test candidate, no surface | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | db2: inherited: acl from OracleBackend |
-| compiled_records (CompiledRecordRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate |  |
+| compiled_records (CompiledRecordRepository: provenance, mutation audit, stale markers, repair pagination) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |  |
 | pinakes_review (PinakesReviewRepository: review lifecycle + bounded rejection feedback) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |  |
 | model_registry (ModelRegistryRepository, per-operation) | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | mariadb: inherited: upsert_model from MysqlModelRegistryRepository, list_models from MysqlModelRegistryRepository, get_model from MysqlModelRegistryRepository, set_alias from MysqlModelRegistryRepository, resolve_alias from MysqlModelRegistryRepository, upsert_price from MysqlModelRegistryRepository, record_field_obs from MysqlModelRegistryRepository, merge_fields from MysqlModelRegistryRepository, upsert_benchmark from MysqlModelRegistryRepository, curated_routing_get from MysqlModelRegistryRepository, curated_routing_replace from MysqlModelRegistryRepository, sync_log_append from MysqlModelRegistryRepository, export_snapshot from MysqlModelRegistryRepository, snapshot_digest from MysqlModelRegistryRepository, health_read from MysqlModelRegistryRepository, health_write from MysqlModelRegistryRepository |
 | journal (KNEMON journal entries) | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | mariadb: inherited: create_journal_entry from MysqlBackend, list_journal_entries from MysqlBackend, delete_journal_entry from MysqlBackend • oracle: inherited: create_journal_entry from OracleAuditJournalMixin, list_journal_entries from OracleAuditJournalMixin, delete_journal_entry from OracleAuditJournalMixin • db2: inherited: create_journal_entry from OracleAuditJournalMixin, list_journal_entries from OracleAuditJournalMixin, delete_journal_entry from OracleAuditJournalMixin |
@@ -185,7 +185,7 @@ Per-operation rows are the ones this count changed: ``versions`` and
 facade, so a backend with a test but incomplete operations reads here
 with the missing operations named in the row, not as support.
 
-## 37 'surface, no test candidate' — production-risk priority
+## 36 'surface, no test candidate' — production-risk priority
 
 Production runs ``OracleBackend``, so an Oracle cell that exposes a
 surface but has no test candidate is the highest risk: a silent

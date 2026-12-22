@@ -222,9 +222,7 @@ async def _close_rest_client() -> None:
 _PATH_SEGMENT_PATTERN = re.compile(r"\A[A-Za-z0-9_:-]{1,128}\Z")
 
 
-_LOOSE_PATH_REJECT_PATTERN = re.compile(
-    r"(?:\.\.)|[\/\\\x00-\x1f\x7f?#]"
-)
+_LOOSE_PATH_REJECT_PATTERN = re.compile(r"(?:\.\.)|[\/\\\x00-\x1f\x7f?#]")
 
 
 def _safe_path_value(value: object, *, label: str = "value", max_length: int = 512) -> str:
@@ -236,9 +234,7 @@ def _safe_path_value(value: object, *, label: str = "value", max_length: int = 5
     if len(value) > max_length:
         raise ValueError(f"{label} must be at most {max_length} characters")
     if _LOOSE_PATH_REJECT_PATTERN.search(value):
-        raise ValueError(
-            f"{label} contains a path-rewrite character or traversal sequence"
-        )
+        raise ValueError(f"{label} contains a path-rewrite character or traversal sequence")
     return urllib.parse.quote(value, safe="")
 
 
@@ -305,10 +301,13 @@ async def _rest_get(path: str, params: dict[str, Any] | None = None) -> Any:
 
 
 async def _rest_get_text(
-    path: str, *, accept: str, params: dict[str, Any] | None = None,
-) -> str:
+    path: str,
+    *,
+    accept: str,
+    params: dict[str, Any] | None = None,
+) -> tuple[str, str | None]:
     """GET that requests an alternate ``Accept`` representation
-    and returns the raw body text.
+    and returns the raw body text and optional supersession notice.
 
     Used by MCP tools that proxy the HTTP API's content-negotiation
     paths — notably ``get_memory`` with ``format=prose|dense`` which
@@ -326,7 +325,8 @@ async def _rest_get_text(
         headers=headers,
     )
     response.raise_for_status()
-    return response.text
+    notice = response.headers.get("X-MNEMOS-Supersession")
+    return response.text, urllib.parse.unquote(notice) if notice else None
 
 
 async def _rest_post(path: str, body: dict[str, Any], method: str = "POST") -> Any:
@@ -414,9 +414,7 @@ def _get_persistence_backend():
     return _lc._persistence_backend
 
 
-async def _mcp_assert_memory_readable(
-    backend: Any, tx: Any, memory_id: str, user: UserContext
-) -> None:
+async def _mcp_assert_memory_readable(backend: Any, tx: Any, memory_id: str, user: UserContext) -> None:
     """Read-visibility gate for MCP DAG tools, via the persistence ABC.
 
     ``tx`` is the backend ``Transaction`` from ``backend.transactional()``;

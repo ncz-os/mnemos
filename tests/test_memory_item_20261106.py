@@ -55,6 +55,8 @@ DOCUMENTED_FIELDS = {
     "audit_latest_entry_hash",
     "score",
     "superseded_by",
+    "superseded_at",
+    "superseded_reason",
     "vaulted",
 }
 
@@ -94,6 +96,8 @@ def test_defaults_for_a_minimal_item():
     assert item.embedding_status is None
     assert item.score is None
     assert item.superseded_by is None
+    assert item.superseded_at is None
+    assert item.superseded_reason is None
     assert item.vaulted is False
 
 

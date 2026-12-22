@@ -12,6 +12,7 @@ For remote MNEMOS (e.g. from macOS connecting to api-host):
 
 IMPORTANT: All logging must go to stderr. Any stdout output corrupts MCP JSON-RPC framing.
 """
+
 import asyncio
 import json
 import logging
@@ -45,6 +46,7 @@ logger = logging.getLogger("mnemos-mcp")
 # exactly as before, and the returned text is the same JSON payload.
 # The SDK-specific binding lives in `mnemos.mcp._sdk_compat.build_tool_server`.
 
+
 async def list_tools() -> list[types.Tool]:
     return [
         types.Tool(name=name, description=tool["description"], inputSchema=tool_input_schema(tool))
@@ -54,26 +56,43 @@ async def list_tools() -> list[types.Tool]:
 
 # ── Tool dispatch ─────────────────────────────────────────────────────────────
 
+
+def _memory_text(name: str, result: dict[str, Any]) -> str:
+    from mnemos.domain.models import supersession_banner
+
+    if name == "get_memory":
+        banners = [result.get("supersession_banner") or supersession_banner(result)]
+    elif name in {"search_memories", "list_memories"}:
+        banners = [supersession_banner(row) for row in result.get("memories", [])]
+    else:
+        banners = []
+    return "\n".join([*(banner for banner in banners if banner), json.dumps(result, indent=2)])
+
+
 async def call_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
     try:
         result = await execute_tool(name, arguments or {}, user=user_from_context())
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+        return [types.TextContent(type="text", text=_memory_text(name, result))]
     except httpx.HTTPStatusError as e:
         detail = {}
         try:
             detail = e.response.json()
         except Exception:
             detail = {"raw": e.response.text[:500]}
-        return [types.TextContent(
-            type="text",
-            text=json.dumps({"error": str(e), "detail": detail}, indent=2),
-        )]
+        return [
+            types.TextContent(
+                type="text",
+                text=json.dumps({"error": str(e), "detail": detail}, indent=2),
+            )
+        ]
     except Exception as e:
         logger.error(f"Tool {name} failed: {e}", exc_info=True)
-        return [types.TextContent(
-            type="text",
-            text=json.dumps({"error": str(e)}, indent=2),
-        )]
+        return [
+            types.TextContent(
+                type="text",
+                text=json.dumps({"error": str(e)}, indent=2),
+            )
+        ]
 
 
 # The one shared server instance: the stdio bridge runs it, and the HTTP/SSE
@@ -88,6 +107,7 @@ app = build_tool_server(
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
+
 
 async def main():
     try:

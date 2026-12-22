@@ -309,6 +309,8 @@ class MemoryItem(BaseModel):
     # current memory. Search keeps the stale row visible but ranks it
     # behind current rows when recency/decay ordering is applied.
     superseded_by: Optional[str] = None
+    superseded_at: Optional[str] = None
+    superseded_reason: Optional[str] = None
     # True when this row lives in the secret vault (credential-class).
     # Search/list surface it as a DISCOVERY marker so a trusted agent
     # knows a credential exists even though its content stays redacted on
@@ -879,6 +881,20 @@ def _redact_row_fields_batch(pieces):
     ]
 
 
+def supersession_banner(memory: dict[str, Any]) -> str | None:
+    """Render a one-line supersession notice for agent-facing text."""
+    from mnemos.core.injection_defense import quarantine_injections
+    from mnemos.core.secret_detection import redact_content
+
+    replacement = memory.get("superseded_by")
+    if not replacement:
+        return None
+    date = memory.get("superseded_at") or ""
+    reason = redact_content(memory.get("superseded_reason") or "")
+    notice = f"SUPERSEDED on {date} by {replacement}: {reason}"
+    return " ".join(quarantine_injections(notice).splitlines())
+
+
 def row_to_memory(
     row, include_compressed: bool = False, redact_secrets: bool = False, frame_data: bool = False
 ) -> MemoryItem:
@@ -960,6 +976,14 @@ def row_to_memory(
         compressed = defend(compressed) if compressed else compressed
         verbatim = defend(verbatim) if verbatim else verbatim
 
+    superseded_by = row.get("superseded_by") or row.get("consolidated_into")
+    superseded_at = row.get("consolidated_at") if superseded_by else None
+    supersession = raw_meta.get("supersession") if superseded_by and isinstance(raw_meta, dict) else None
+    reason = (
+        supersession.get("reason")
+        if isinstance(supersession, dict) and supersession.get("by") == superseded_by
+        else None
+    )
     return MemoryItem(
         id=row["id"],
         content=content,
@@ -988,7 +1012,9 @@ def row_to_memory(
         archived_at=_isoformat_value(row.get("archived_at")),
         archived=row.get("archived_at") is not None,
         score=normalize_similarity(row),
-        superseded_by=row.get("superseded_by") or row.get("consolidated_into"),
+        superseded_by=superseded_by,
+        superseded_at=_isoformat_value(superseded_at),
+        superseded_reason=reason if isinstance(reason, str) else None,
         vaulted=is_vaulted,
         # issue #38: only stamp a status when the row actually carries an
         # embedding-presence signal (e.g. a selected embedding/has_embedding
@@ -1205,6 +1231,11 @@ class MemoryCreateRequest(BaseModel):
     def _reject_reserved_origin_in_metadata(cls, value):
         reject_malformed_reserved_origin(value)
         return value
+
+
+class MemorySupersessionRequest(BaseModel):
+    superseded_by: str = Field(min_length=1)
+    reason: str | None = Field(default=None, max_length=1000)
 
 
 class MemoryUpdateRequest(BaseModel):
@@ -1577,6 +1608,7 @@ VALID_WEBHOOK_EVENTS = frozenset(
     {
         "memory.created",
         "memory.updated",
+        "memory.superseded",
         "memory.deleted",
         "consultation.completed",
     }

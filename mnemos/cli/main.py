@@ -1227,9 +1227,13 @@ def doctor() -> None:
     Use this before pip install to pick runtime extras and after
     install to verify feature bundles.
     """
+    from mnemos.core.config import pinakes_compiled_audit_enabled
     from mnemos.runtime.hardware import cli_doctor
 
-    raise typer.Exit(code=cli_doctor())
+    result = cli_doctor()
+    enabled = pinakes_compiled_audit_enabled()
+    typer.echo(f"PINAKES compiled audit: {'enabled' if enabled else 'disabled'}")
+    raise typer.Exit(code=result)
 
 
 @remote_app.command("status")

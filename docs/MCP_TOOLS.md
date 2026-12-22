@@ -64,7 +64,7 @@ are rejected with the machine-readable `replica_read_only` failure when
 into replica mode (`mnemos/core/replica_mode.py`). Read tools continue
 unchanged.
 
-Write tools (`_WRITE_TOOLS`): `update_memory`, `create_memory`,
+Write tools (`_WRITE_TOOLS`): `update_memory`, `supersede_memory`, `unsupersede_memory`, `create_memory`,
 `delete_memory`, `kg_create_triple`, `update_triple`, `delete_triple`,
 `bulk_create_memories`, `branch_memory`, `checkout_memory`, `log_memory`,
 `graeae_consult`, `import_agent_pack`, `intake_register_source`,
@@ -75,16 +75,16 @@ commit rows and diffs them in process.
 
 ## Tool groups
 
-The full registry is 46 tools. Six appear only when the matching optional
+The full registry is 48 tools. Six appear only when the matching optional
 extra is installed (`pantheon` for the two `pantheon_*` tools, `graeae` for
 the two `graeae_*` tools, `kronos` for the two `kronos_*` tools);
 `_filter_unavailable_tools` in `mnemos/mcp/tools/__init__.py` removes them
 from the registry at startup when the extra is absent, so a deployment
-exposes 40–46 tools.
+exposes 42–48 tools.
 
 | Group | Module | Tools |
 |---|---|---|
-| Memory | `mnemos/mcp/tools/memory.py` | `search_memories`, `update_memory`, `get_memory`, `create_memory`, `delete_memory`, `list_memories`, `get_stats`, `bulk_create_memories`, `read_article` |
+| Memory | `mnemos/mcp/tools/memory.py` | `search_memories`, `update_memory`, `supersede_memory`, `unsupersede_memory`, `get_memory`, `create_memory`, `delete_memory`, `list_memories`, `get_stats`, `bulk_create_memories`, `read_article` |
 | PINAKES wiki | `mnemos/mcp/tools/pinakes.py` | `list_articles`, `search_articles`, `get_concept`, `trace_lineage`, `list_sources`, `get_source_trust`, `attribute_source`, `answer_question`, `read_records`, `export_agent_pack`, `import_agent_pack`, `compile_records` |
 | Knowledge graph | `mnemos/mcp/tools/kg.py` | `kg_create_triple`, `kg_search`, `kg_timeline`, `update_triple`, `delete_triple` |
 | Versioning (DAG) | `mnemos/mcp/tools/dag.py` | `log_memory`, `branch_memory`, `diff_memory_commits`, `checkout_memory`, `list_memory_versions`, `get_memory_version`, `verify_memory_lineage` |
@@ -110,6 +110,7 @@ roadmap row is 6.3 in [docs/PINAKES.md](PINAKES.md).
 ## `search_memories`
 | Parameter | Type | Required | Default |
 |---|---|---|---|
+| `exclude_superseded` | boolean | no | False |
 | `query` | string | yes | — |
 | `limit` | integer | no | 10 |
 | `category` | string | no | — |
@@ -119,13 +120,34 @@ roadmap row is 6.3 in [docs/PINAKES.md](PINAKES.md).
 | `semantic` | boolean | no | — |
 | `namespace` | string | no | — |
 | `receipt` | boolean | no | False |
-Search MNEMOS memories. Defaults to SEMANTIC (vector) search so natural-language queries match by meaning; set `mode='lexical'` for exact full-text token matching. Returns ranked results; filter by category and/or subcategory.
+Search MNEMOS memories. Defaults to SEMANTIC (vector) search so natural-language queries match by meaning; set `mode='lexical'` for exact full-text token matching. Returns ranked results. Set `exclude_superseded=true` to return current memories only. Superseded memories carry a banner in the text output.
 
 **Write tool:** no. **Extra:** none.
 
 ```json
 {"name": "search_memories", "arguments": {"query": "release plan", "limit": 5}}
 ```
+
+## `supersede_memory`
+| Parameter | Type | Required | Default |
+|---|---|---|---|
+| `memory_id` | string | yes | — |
+| `superseded_by` | string | yes | — |
+| `reason` | string | no | — |
+
+Mark a memory as replaced by another memory. The original stays available with
+its history. Both memories must be writable by the caller in the same namespace.
+
+**Write tool:** yes. **Extra:** none.
+
+## `unsupersede_memory`
+| Parameter | Type | Required | Default |
+|---|---|---|---|
+| `memory_id` | string | yes | — |
+
+Clear a memory's replacement pointer, including one set by consolidation.
+
+**Write tool:** yes. **Extra:** none.
 
 ## `update_memory`
 | Parameter | Type | Required | Default |
@@ -192,6 +214,7 @@ Delete a memory by ID.
 ## `list_memories`
 | Parameter | Type | Required | Default |
 |---|---|---|---|
+| `exclude_superseded` | boolean | no | False |
 | `category` | string | no | — |
 | `subcategory` | string | no | — |
 | `tags` | array[string] | no | — |
@@ -199,7 +222,7 @@ Delete a memory by ID.
 | `offset` | integer | no | 0 |
 | `metadata_eq` | object | no | — |
 | `namespace` | string | no | — |
-List memories with optional category/subcategory filter, exact metadata match (e.g. `metadata_eq={"job_id": "J-1"}`) and pagination.
+List memories with optional category/subcategory filter, exact metadata match (e.g. `metadata_eq={"job_id": "J-1"}`) and pagination. Set `exclude_superseded=true` to list current memories only.
 
 **Write tool:** no. **Extra:** none.
 

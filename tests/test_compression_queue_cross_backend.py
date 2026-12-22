@@ -47,7 +47,7 @@ def _backend_params() -> list[str]:
 # ── Shared helpers ────────────────────────────────────────────────────────────
 
 
-async def _add_memory_sqlite(be: Any, mem_id: str, *, content: str = "x", category: str = "facts") -> None:
+async def _insert_memory(be: Any, mem_id: str, *, owner_id: str, content: str = "x", category: str = "facts") -> None:
     async with be.transactional() as tx:
         await be.memories.insert_memory(
             tx,
@@ -57,7 +57,7 @@ async def _add_memory_sqlite(be: Any, mem_id: str, *, content: str = "x", catego
             subcategory=None,
             metadata_json="{}",
             quality_rating=75,
-            owner_id="alice",
+            owner_id=owner_id,
             namespace="alice-ns",
             permission_mode=0,
             source_model=None,
@@ -70,21 +70,9 @@ async def _add_memory_sqlite(be: Any, mem_id: str, *, content: str = "x", catego
         )
 
 
-async def _add_memory_pg(be: Any, mem_id: str, *, content: str = "x", category: str = "facts") -> None:
-    async with be.transactional() as tx:
-        conn = tx.conn
-        await conn.execute(
-            "INSERT INTO memories (id, content, category, subcategory, metadata, "
-            "content_hash, quality_rating, verbatim_content, owner_id, namespace, "
-            "permission_mode) "
-            "VALUES ($1, $2, $3, NULL, '{}', "
-            "encode(sha256($2::bytea), 'hex'), 75, $2, 'alice', 'alice-ns', 0)",
-            mem_id, content, category,
-        )
-
-
 async def _add_memory_oracle(be: Any, mem_id: str, *, content: str = "x", category: str = "facts") -> None:
     import hashlib
+
     async with be.transactional() as tx:
         conn = tx._conn
         cursor = await conn.cursor()
@@ -104,12 +92,8 @@ async def _add_memory_oracle(be: Any, mem_id: str, *, content: str = "x", catego
 
 async def _cleanup_pg(be: Any, prefix: str) -> None:
     async with be.transactional() as tx:
-        await tx.conn.execute(
-            "DELETE FROM memory_compression_queue WHERE owner_id LIKE $1", f"{prefix}%"
-        )
-        await tx.conn.execute(
-            "DELETE FROM memories WHERE owner_id LIKE $1", f"{prefix}%"
-        )
+        await tx.conn.execute("DELETE FROM memory_compression_queue WHERE owner_id = $1", prefix)
+        await tx.conn.execute("DELETE FROM memories WHERE owner_id = $1", prefix)
 
 
 async def _cleanup_oracle(be: Any, prefix: str) -> None:
@@ -181,11 +165,9 @@ async def backend_case(request, tmp_path):
 
 async def _add_memory(backend_case: tuple, mem_id: str, **kw: Any) -> None:
     """Add a memory row via the backend-appropriate path."""
-    arm, be, _prefix = backend_case
-    if arm == "sqlite":
-        await _add_memory_sqlite(be, mem_id, **kw)
-    elif arm == "postgres":
-        await _add_memory_pg(be, mem_id, **kw)
+    arm, be, prefix = backend_case
+    if arm in ("sqlite", "postgres"):
+        await _insert_memory(be, mem_id, owner_id=prefix, **kw)
     elif arm == "oracle":
         await _add_memory_oracle(be, mem_id, **kw)
 
@@ -348,9 +330,7 @@ async def test_sweep_terminalization(backend_case):
                 await cursor.close()
 
     async with be.transactional() as tx:
-        swept = await be.compression_queue.sweep_stale_compression(
-            tx, stale_threshold_secs=600, max_attempts=3
-        )
+        swept = await be.compression_queue.sweep_stale_compression(tx, stale_threshold_secs=600, max_attempts=3)
     assert swept == 1, f"[{arm}] sweep should reclaim one row"
 
     # Verify terminalized
@@ -416,9 +396,7 @@ async def test_sweep_infra_retry_reset(backend_case):
                 await cursor.close()
 
     async with be.transactional() as tx:
-        swept = await be.compression_queue.sweep_stale_compression(
-            tx, stale_threshold_secs=600, max_attempts=3
-        )
+        swept = await be.compression_queue.sweep_stale_compression(tx, stale_threshold_secs=600, max_attempts=3)
     assert swept == 1, f"[{arm}] sweep should reclaim one row"
 
     # Verify reset to pending with decremented attempts
@@ -430,15 +408,11 @@ async def test_sweep_infra_retry_reset(backend_case):
                 (qid,),
             )
         elif arm == "postgres":
-            row = await tx.conn.fetchrow(
-                "SELECT status, attempts FROM memory_compression_queue WHERE id=$1", str(qid)
-            )
+            row = await tx.conn.fetchrow("SELECT status, attempts FROM memory_compression_queue WHERE id=$1", str(qid))
         elif arm == "oracle":
             cursor = await tx._conn.cursor()
             try:
-                await cursor.execute(
-                    "SELECT status, attempts FROM memory_compression_queue WHERE id=:id", {"id": qid}
-                )
+                await cursor.execute("SELECT status, attempts FROM memory_compression_queue WHERE id=:id", {"id": qid})
                 raw = await cursor.fetchone()
                 row = {"status": raw[0], "attempts": raw[1]} if raw else None
             finally:

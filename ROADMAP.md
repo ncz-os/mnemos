@@ -9,7 +9,7 @@ list wishlist items, speculative features, or aspirational claims.
 
 ---
 
-## Current status — v8.0.5
+## Current status — v8.0.6
 
 The 8.0 line is current. What it delivered:
 

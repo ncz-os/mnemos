@@ -124,6 +124,8 @@ from mnemos.persistence.mysql import (
     _ensure_mysql_pinakes_lock_schema,
     _ensure_mysql_source_intake_schema,
     _ensure_mysql_retrieval_weight_schema,
+    _ensure_mysql_schedule_store_schema,
+    _ensure_mysql_compiled_audit_schema,
     _ensure_mysql_federation_power_managed,
     _ensure_mysql_federation_replica_health,
     _ensure_mysql_model_registry_schema,
@@ -148,6 +150,7 @@ from mnemos.persistence.mysql import (
     MysqlAgentIdentityRepository,
     MysqlAuditChainRepository,
     MysqlOAuthRepository,
+    MysqlScheduleStoreRepository,
     MysqlBranchRepository,
     MysqlCompressionQueueRepository,
     MysqlCompressionRepository,
@@ -636,7 +639,7 @@ class MariadbMemoryRepository(MysqlMemoryRepository):
             "SELECT m.id, m.content, m.category, m.subcategory, m.created, m.updated, "
             "m.owner_id, m.group_id, m.namespace, m.permission_mode, m.quality_rating, "
             "m.source_model, m.source_provider, m.source_session, m.source_agent, "
-            "m.metadata, m.verbatim_content, m.archived_at, m.consolidated_into, "
+            "m.metadata, m.verbatim_content, m.archived_at, m.consolidated_into, m.consolidated_at, "
             "VEC_ToText(me.embedding) AS embedding, "
             "m.provenance AS prov_kind, m.morpheus_run_id, "
             "m.source_memories, m.federation_source "
@@ -1011,7 +1014,7 @@ class MariadbMemoryRepository(MysqlMemoryRepository):
                            m.owner_id, m.namespace, m.permission_mode, m.source_model,
                            m.source_provider, m.source_session, m.source_agent,
                            m.group_id, m.created, m.updated, m.archived_at,
-                           m.recall_count, m.last_recalled_at, m.consolidated_into,
+                           m.recall_count, m.last_recalled_at, m.consolidated_into, m.consolidated_at,
                            {rank_expr} AS rank_score
                       FROM memories m
                       JOIN memory_embeddings me ON me.memory_id = m.id
@@ -1066,7 +1069,7 @@ class MariadbMemoryRepository(MysqlMemoryRepository):
                        m.owner_id, m.namespace, m.permission_mode, m.source_model,
                        m.source_provider, m.source_session, m.source_agent,
                        m.group_id, m.created, m.updated, m.archived_at,
-                       m.recall_count, m.last_recalled_at, m.consolidated_into,
+                       m.recall_count, m.last_recalled_at, m.consolidated_into, m.consolidated_at,
                        VEC_ToText(me.embedding) AS embedding_json
                   FROM memories m
                   JOIN memory_embeddings me ON me.memory_id = m.id
@@ -1785,6 +1788,9 @@ class MariadbBackend(MysqlBackend):
     # ``open()`` provisions them through the inline DDL.
     _supports_agent_identities_persistence = True
     _supports_source_intake_persistence = True
+    # PINAKES scheduler schedule store; MariaDB inherits the repository from
+    # MysqlBackend (migrations_mariadb/0093 is DDL-identical).
+    _supports_schedule_store_persistence = True
 
     def __init__(self, pool: Any, settings: Any, *, embedding_dim: int | None = None) -> None:
         self._pool = pool
@@ -1815,6 +1821,8 @@ class MariadbBackend(MysqlBackend):
         self._kg_triples_repo = MariadbKGRepository()
         self._memory_versions_repo = MariadbVersionRepository()
         self._memory_branches_repo = MariadbBranchRepository()
+        self._memories_repo._supersession_versions = self._memory_versions_repo
+        self._memories_repo._supersession_branches = self._memory_branches_repo
         self._compression_repo = MariadbCompressionRepository()
         self._compression_queue_repo = MariadbCompressionQueueRepository()
         self._morpheus_repo = MariadbMorpheusRepository()
@@ -1827,6 +1835,7 @@ class MariadbBackend(MysqlBackend):
         self._shared_lock = SharedLockRepository(self)
         self._pinakes_review = PinakesReviewAdapter()
         self._pinakes_records = CompiledRecordAdapter()
+        self._memories_repo._source_records = self._pinakes_records
         self._export_snapshots = ExportSnapshotAdapter()
         self._model_registry_repo = MariadbModelRegistryRepository()
         self._replica_consistency_repo = UnsupportedReplicaConsistencyRepository()
@@ -1834,7 +1843,10 @@ class MariadbBackend(MysqlBackend):
         self._federation_repo = MariadbFederationRepository(self)
         self._state_kv_repo = MariadbStateRepository()
         self._oauth_repo = MysqlOAuthRepository()
+        self._schedule_store = MysqlScheduleStoreRepository(self._pool)
         self._audit_chain_repo = MysqlAuditChainRepository()
+        self._pinakes_records._audit_chain = self._audit_chain_repo
+        self._admin_lifecycle._source_records = self._pinakes_records
         # KRONOS recall series shares the MySQL statement shape (aiomysql
         # placeholders, information_schema guard) — inherit the repository.
         self._kronos_repo = MysqlKronosRepository()
@@ -2086,6 +2098,8 @@ class MariadbBackend(MysqlBackend):
                 await _ensure_mysql_agent_identity_schema(conn)
                 await _ensure_mysql_source_intake_schema(conn, directory_name="migrations_mariadb")
                 await _ensure_mysql_retrieval_weight_schema(conn, directory_name="migrations_mariadb")
+                await _ensure_mysql_schedule_store_schema(conn, directory_name="migrations_mariadb")
+                await _ensure_mysql_compiled_audit_schema(conn, directory_name="migrations_mariadb")
                 await _ensure_mysql_audit_actor_schema(conn, directory_name="migrations_mariadb")
                 await _ensure_mysql_pinakes_lock_schema(conn)
                 await _ensure_mysql_columns(

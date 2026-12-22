@@ -3,7 +3,7 @@
 MNEMOS Model Registry — Daily Provider Sync
 
 Queries each LLM provider's model list API and upserts results into the
-model_registry PostgreSQL table.  Intended to run daily via systemd timer
+model_registry table of the configured backend.  Intended to run daily via systemd timer
 so MNEMOS is always the authoritative model registry.
 
 Then runs Arena.ai ranking sync so arena_score / graeae_weight are current.
@@ -57,19 +57,14 @@ async def main() -> int:
     )
     args = parser.parse_args()
 
-    # ── Connect via the MNEMOS persistence ABC (Oracle-native; NO raw asyncpg) ─
+    # ── Open whichever backend this node is configured for ───────────────────
     backend = None
     if not args.dry_run:
         try:
-            from mnemos.core import lifecycle as _lc
-            from mnemos.core.config import get_settings
+            from mnemos.core.lifecycle import build_configured_persistence_backend
 
-            settings = get_settings()
-            oracle_dsn = _lc._oracle_dsn_from_settings(settings)
-            if not oracle_dsn:
-                raise RuntimeError("no oracle:// DSN configured (MNEMOS_DATABASE_DSN)")
-            backend = await _lc._build_oracle_backend(oracle_dsn, settings)
-            logger.info("[SYNC] Oracle persistence backend ready")
+            backend_type, backend = await build_configured_persistence_backend()
+            logger.info(f"[SYNC] {backend_type} persistence backend ready")
         except Exception as exc:
             logger.error(f"[SYNC] cannot init persistence backend: {exc}")
             return 1

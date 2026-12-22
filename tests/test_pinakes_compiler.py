@@ -123,7 +123,7 @@ class _FakeRecordRepo:
         self.writes.append(kwargs)
         return {"namespace": kwargs.get("namespace"), "slug": kwargs.get("slug"), "revision": 1}
 
-    async def delete_record(self, tx: Any, *, namespace: str, slug: str) -> int:
+    async def delete_record(self, tx: Any, *, namespace: str, slug: str, audit: dict[str, Any] | None = None) -> int:
         self.calls.append(("delete_record", {"namespace": namespace, "slug": slug}))
         self.deletes.append((namespace, slug))
         self.records = [record for record in self.records if record["slug"] != slug]

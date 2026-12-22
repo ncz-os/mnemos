@@ -84,6 +84,9 @@ def _handlers_consuming(model_name: str) -> list:
 # rather than removing the test if a new field shows up that the
 # scanner can't see.
 _KNOWN_INDIRECT_REFERENCES: set[tuple[str, str]] = {
+    # Read by _change_memory_supersession, which the route forwards to.
+    ("MemorySupersessionRequest", "superseded_by"),
+    ("MemorySupersessionRequest", "reason"),
     # FederationPeerCreateRequest.* fields are forwarded directly
     # via `**model_dump(...)` to the persistence layer.
     ("FederationPeerCreateRequest", "name"),

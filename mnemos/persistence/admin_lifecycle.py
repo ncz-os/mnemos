@@ -70,12 +70,9 @@ def _scope_match(dialect: str) -> str:
     stored legacy values made of any whitespace count as blank; the other
     engines compare the trimmed value with the empty string.
     """
-    blank = (
-        "mnemos_is_blank_namespace(target_namespace)"
-        if dialect == "postgres"
-        else "TRIM(target_namespace) = ''"
-    )
+    blank = "mnemos_is_blank_namespace(target_namespace)" if dialect == "postgres" else "TRIM(target_namespace) = ''"
     return _SCOPE_MATCH_TEMPLATE.format(blank=blank)
+
 
 _ACTIVE_REQUEST_STATUSES = (
     "requested",
@@ -100,6 +97,7 @@ def _overlap_predicate() -> tuple[str, tuple[str, ...]]:
     quote) cannot alter the SQL.
     """
     return f"status IN ({_REQUEST_LIFECYCLE_SQL})", tuple(_ACTIVE_REQUEST_STATUSES)
+
 
 # Backends that take a row lock with ``FOR UPDATE`` on a plain SELECT.
 _ROW_LOCK_DIALECTS = frozenset({"postgres", "mysql"})
@@ -320,9 +318,7 @@ class AdminLifecycleRepository(_AdminLifecycleABC):
             raise RuntimeError(f"memory {memory_id!r} was not archived")
         from mnemos.audit.route_helper import write_transaction_audit
 
-        await write_transaction_audit(
-            tx, op="archive", memory_id_str=memory_id, snapshot=row, writer_id=archived_by
-        )
+        await write_transaction_audit(tx, op="archive", memory_id_str=memory_id, snapshot=row, writer_id=archived_by)
 
     async def fetch_memory_archive_state(self, tx: Transaction, memory_id: str) -> Any | None:
         return await _ops(tx).fetchone(
@@ -425,9 +421,7 @@ class AdminLifecycleRepository(_AdminLifecycleABC):
                 tx, op="update", memory_id_str=memory_id, snapshot=restored, writer_id=restored_by
             )
 
-    async def fetch_persephone_status(
-        self, tx: Transaction, *, namespace: str | None
-    ) -> tuple[int, Any, Any]:
+    async def fetch_persephone_status(self, tx: Transaction, *, namespace: str | None) -> tuple[int, Any, Any]:
         ops = _ops(tx)
         # Two fully static statements per query (with and without a namespace
         # scope) rather than an interpolated WHERE tail: the namespace travels
@@ -673,9 +667,7 @@ class AdminLifecycleRepository(_AdminLifecycleABC):
             sql = "SELECT * FROM deletion_requests WHERE id = ? FOR UPDATE"
         return await ops.fetchone(sql, request_id)
 
-    async def restore_soft_deleted_request(
-        self, tx: Transaction, *, request_id: str, existing: Any
-    ) -> Any | None:
+    async def restore_soft_deleted_request(self, tx: Transaction, *, request_id: str, existing: Any) -> Any | None:
         ops = _ops(tx)
         from mnemos.persistence.worker_lifecycle import restore_soft_deleted_target as restore_portable
 
@@ -740,7 +732,7 @@ class AdminLifecycleRepository(_AdminLifecycleABC):
             notes=reason,
             source=["admin.force_purge_deletion_request", request_id],
         )
-        await hard_delete_portable(tx, request)
+        await hard_delete_portable(tx, request, records=getattr(self, "_source_records", None))
         # Read the row back inside the same transaction so the returned state
         # is the one the hard delete committed with, not a pre-delete view.
         return await ops.fetchone("SELECT * FROM deletion_requests WHERE id = ?", request_id)

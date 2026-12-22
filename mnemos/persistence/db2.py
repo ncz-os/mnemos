@@ -36,6 +36,7 @@ from mnemos.core import eligibility as _eligibility
 from mnemos.core.config import db2_text_search_override, db2_vector_index_override
 from mnemos.core import webhook_constants
 from mnemos.core.secret_detection import VAULT_NAMESPACE
+from mnemos.persistence.pinakes_source_impact import track_source_mutation
 from mnemos.persistence.oracle import (
     OracleAclRepository,
     OracleAuditChainRepository,
@@ -1336,7 +1337,7 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
                 "m.owner_id, m.namespace, m.permission_mode, m.source_model, "
                 "m.source_provider, m.source_session, m.source_agent, "
                 "m.group_id, m.created, m.updated, m.archived_at, "
-                "m.recall_count, m.last_recalled_at, m.consolidated_into, "
+                "m.recall_count, m.last_recalled_at, m.consolidated_into, m.consolidated_at, "
                 f"({rank_sql}) AS rank_score "
                 "FROM memories m WHERE " + " AND ".join(where) + " "
                 f"ORDER BY {rank_sql} ASC "
@@ -1507,11 +1508,14 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
             await _call(
                 cursor.execute,
                 """
-                SELECT id, content, category, subcategory, metadata,
+                SELECT id, content, content_hash, category, subcategory, metadata,
                        quality_rating, compressed_content, verbatim_content,
                        owner_id, namespace, permission_mode, source_model,
                        source_provider, source_session, source_agent,
-                       group_id, created, updated, archived_at, deleted_at
+                       group_id, created, updated, archived_at, deleted_at,
+                       (SELECT MAX(v.version_num) FROM memory_versions v
+                         WHERE v.memory_id = memories.id AND v.branch = 'main'
+                           AND v.deleted_at IS NULL) AS pinakes_version
                   FROM memories
                  WHERE id = ? AND deleted_at IS NULL
                 """,
@@ -1736,6 +1740,7 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
 
         return await asyncio.to_thread(_go_clear)
 
+    @track_source_mutation("source-change")
     async def update_memory(
         self,
         tx: Any,
@@ -1744,8 +1749,12 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
         visibility: VisibilityFilter,
         fields: dict[str, Any],
     ) -> Row | None:
+        if (timestamp := fields.get("consolidated_at")) is not None:
+            fields = {**fields, "consolidated_at": timestamp.replace(tzinfo=None)}
         if not fields:
-            return await self.get_memory(tx, memory_id, visibility=visibility)
+            return await self.get_memory(
+                tx, memory_id, visibility=visibility, include_archived="consolidated_at" in fields
+            )
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
         try:
@@ -1762,7 +1771,9 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
                 sets_parts.append("content_hash = ?")
                 params_list.append(_content_hash(fields["content"]))
             if not sets_parts and fields.get("updated") is None:
-                return await self.get_memory(tx, memory_id, visibility=visibility)
+                return await self.get_memory(
+                    tx, memory_id, visibility=visibility, include_archived="consolidated_at" in fields
+                )
             if "updated" in fields and fields.get("updated") is not None:
                 sets_parts.append("updated = CAST(? AS TIMESTAMP)")
                 params_list.append(fields["updated"])
@@ -1785,8 +1796,9 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
                 return None
         finally:
             await _call(cursor.close)
-        return await self.get_memory(tx, memory_id, visibility=visibility)
+        return await self.get_memory(tx, memory_id, visibility=visibility, include_archived="consolidated_at" in fields)
 
+    @track_source_mutation("soft-delete")
     async def soft_delete_memory(
         self,
         tx: Any,
@@ -1826,6 +1838,7 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
             await _call(cursor.close)
         return row
 
+    @track_source_mutation("soft-delete")
     async def delete_memory(
         self,
         tx: Any,
@@ -1930,7 +1943,7 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
                        m.owner_id, m.namespace, m.permission_mode, m.source_model,
                        m.source_provider, m.source_session, m.source_agent,
                        m.group_id, m.created, m.updated, m.archived_at,
-                       m.consolidated_into, m.deleted_at
+                       m.consolidated_into, m.consolidated_at, m.deleted_at
                   FROM memories m
                  WHERE {where_sql}
                  ORDER BY m.created DESC, m.id ASC
@@ -1989,12 +2002,17 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
         *,
         visibility: VisibilityFilter,
         include_archived: bool = False,
+        for_update: bool = False,
+        include_deleted: bool = False,
     ) -> Row | None:
+        lock_clause = " WITH RS USE AND KEEP UPDATE LOCKS" if for_update else " WITH UR"
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
         try:
             clause, vis_params = _render_visibility(visibility, table_alias="m")
-            where = ["m.id = ?", "m.deleted_at IS NULL"]
+            where = ["m.id = ?"]
+            if not include_deleted:
+                where.append("m.deleted_at IS NULL")
             params_list: list[Any] = [memory_id]
             if not include_archived:
                 where.append("m.archived_at IS NULL")
@@ -2010,8 +2028,8 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
                 "m.source_provider, m.source_session, m.source_agent, m.group_id, "
                 "m.created, m.updated, m.archived_at, m.deleted_at, "
                 "m.recall_count, m.last_recalled_at, m.content_hash, "
-                "m.federation_source, m.federation_remote_updated "
-                "FROM memories m WHERE " + " AND ".join(where) + " WITH UR"
+                "m.federation_source, m.federation_remote_updated, m.consolidated_into, m.consolidated_at "
+                "FROM memories m WHERE " + " AND ".join(where) + lock_clause
             )
             await _call(cursor.execute, sql, tuple(params_list))
             rows = await _fetch_all_dicts(cursor)
@@ -2176,7 +2194,7 @@ class Db2MemoryRepository(_Db2OraCompatMixin, OracleMemoryRepository):
             sql = (
                 "SELECT m.id, m.content, m.category, m.subcategory, m.metadata, "
                 "m.quality_rating, m.owner_id, m.namespace, m.created, m.updated, "
-                "m.consolidated_into "
+                "m.consolidated_into, m.consolidated_at "
                 "FROM memories m WHERE " + " AND ".join(where) + " "
                 "ORDER BY m.updated DESC FETCH FIRST ? ROWS ONLY"
             )
@@ -7824,6 +7842,8 @@ class Db2Backend(OracleBackend):
         self._kg_triples_repo = Db2KGRepository()
         self._memory_versions_repo = Db2VersionRepository()
         self._memory_branches_repo = Db2BranchRepository()
+        self._memories_repo._supersession_versions = self._memory_versions_repo
+        self._memories_repo._supersession_branches = self._memory_branches_repo
         self._compression_repo = Db2CompressionRepository()
         self._webhooks_repo = Db2WebhookRepository()
         self._consultations_audit_repo = Db2ConsultationAuditRepository()
@@ -7833,6 +7853,7 @@ class Db2Backend(OracleBackend):
         self._pinakes_review = PinakesReviewAdapter()
         self._export_snapshots = ExportSnapshotAdapter()
         self._pinakes_records_repo = Db2CompiledRecordRepository()
+        self._memories_repo._source_records = self._pinakes_records_repo
         self._model_registry_repo = Db2ModelRegistryRepository()
         # Signed agent identity (V8-O08 J4): Db2-native SQL on BOTH Db2
         # cursors (``?`` binds, no Oracle-only token), over the 0088
@@ -7849,6 +7870,8 @@ class Db2Backend(OracleBackend):
         self._sessions_repo = Db2SessionsRepository()
         self._consultations_repo = Db2ConsultationsRepository()
         self._audit_chain_repo = Db2AuditChainRepository()
+        self._pinakes_records_repo._audit_chain = self._audit_chain_repo
+        self._admin_lifecycle._source_records = self._pinakes_records_repo
         self._acl_repo = Db2AclRepository()
         # Db2 (both compat and native) reports a missing event table as
         # SQLSTATE 42704 / SQLCODE -204, not ORA-00942. Keep the native

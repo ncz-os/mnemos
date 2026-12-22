@@ -523,9 +523,9 @@ def _record_kwargs(**overrides: Any) -> dict[str, Any]:
 @_conforming()
 async def test_backend_is_fully_conformant(records: RecordsHandle) -> None:
     assert isinstance(records.repo, CompiledRecordRepository)
-    assert not type(records.repo).__abstractmethods__, (
-        f"{type(records.repo).__name__} still has abstract methods: {sorted(type(records.repo).__abstractmethods__)}"
-    )
+    assert (
+        not type(records.repo).__abstractmethods__
+    ), f"{type(records.repo).__name__} still has abstract methods: {sorted(type(records.repo).__abstractmethods__)}"
     operations = (
         "get_record",
         "get_revision",
@@ -1344,9 +1344,9 @@ def test_fake_validation_rejects_bad_inputs_without_touching_the_database() -> N
             asyncio.run(_run(tx, **overrides))
         # The rejection must be the validation itself, never the lost-race
         # fence (StaleContentHash) masking an unvalidated write path.
-        assert type(excinfo.value) is ValueError, (
-            f"expected a plain ValueError from validation, got {type(excinfo.value).__name__}: {excinfo.value}"
-        )
+        assert (
+            type(excinfo.value) is ValueError
+        ), f"expected a plain ValueError from validation, got {type(excinfo.value).__name__}: {excinfo.value}"
         assert message in str(excinfo.value)
         writes = [sql for sql, _ in tx.conn.executed if sql.split()[0].upper() in {"INSERT", "UPDATE", "DELETE"}]
         assert writes == [], f"validation must fire before any write, saw: {writes}"
@@ -1788,6 +1788,63 @@ def test_db2_row_cap_is_fetch_first_not_limit() -> None:
     assert pg_tail == [5]
 
 
+def test_source_impact_payload_validates_versions_and_hashes() -> None:
+    """``source_impact_payload`` refuses an invalid version or content hash
+    instead of writing it into the chain."""
+    from mnemos.persistence.base import SourceImpactEvent
+    from mnemos.persistence.pinakes_compiled_audit import source_impact_payload
+
+    def event(**overrides):
+        base = dict(
+            event="pinakes.source.stale",
+            decision="completed",
+            operation_id="op",
+            task_id="task",
+            source_ids=["source-1"],
+            reason="source-change",
+            record_count=0,
+            affected_records=(),
+            affected_count=0,
+        )
+        base.update(overrides)
+        return SourceImpactEvent(**base)
+
+    assert source_impact_payload(event(prior_version=1, version=2))["prior_version"] == 1
+    assert source_impact_payload(event(prior_version=None, version=None))["version"] is None
+    with pytest.raises(ValueError, match="prior_version"):
+        source_impact_payload(event(prior_version=-1))
+    with pytest.raises(ValueError, match="version"):
+        source_impact_payload(event(version=True))
+    with pytest.raises(ValueError, match="prior_content_hash"):
+        source_impact_payload(event(prior_content_hash="x" * 65))
+    with pytest.raises(ValueError, match="content_hash"):
+        source_impact_payload(event(content_hash="x" * 65))
+
+
+def test_db2_stale_marking_appends_no_audit_when_nothing_changed(monkeypatch) -> None:
+    """Marking is idempotent on Db2 too: when no record is newly stale the
+    repository appends no source-impact event (parity with SQLite)."""
+    import asyncio
+
+    monkeypatch.setenv("MNEMOS_PINAKES_COMPILED_AUDIT_ENABLED", "true")
+    monkeypatch.setenv("MNEMOS_AUDIT_CHAIN", "required")
+    # SELECT for the unstale dependants finds none, the UPDATE stamps nothing.
+    tx = _fake_db2_tx(
+        {
+            "SELECT r.namespace, r.slug FROM pinakes_records r": [],
+            "UPDATE pinakes_records SET stale_at": 0,
+        }
+    )
+    marked = asyncio.run(
+        _db2_repo().mark_records_stale_for_sources(
+            tx, source_memory_ids=["mem-already-stale"], source_change=((1, "a" * 64), (2, "b" * 64))
+        )
+    )
+    assert marked == 0
+    inserts = [sql for sql, _ in tx.conn.executed if sql.upper().startswith("INSERT INTO MEMORY_AUDIT_CHAIN")]
+    assert inserts == []
+
+
 def test_db2_stale_marks_are_chunked_and_deduplicated() -> None:
     """One statement per distinct source id, chunked so a large batch stays
     under Db2's bind-parameter limit, and a record already stamped is left
@@ -1804,7 +1861,9 @@ def test_db2_stale_marks_are_chunked_and_deduplicated() -> None:
     statements = [sql for sql, _ in tx.conn.executed if sql.upper().startswith("UPDATE PINAKES_RECORDS")]
     assert len(statements) == 2, "one statement per chunk"
     # Each statement binds the stamp plus its chunk of ids.
-    counts = [len(params) for _, params in tx.conn.executed if params and params[0] is not None]
+    counts = [
+        len(params) for sql, params in tx.conn.executed if sql.upper().startswith("UPDATE PINAKES_RECORDS") and params
+    ]
     assert counts, "no binds were recorded"
     assert sum(count for count in counts) == 2 + len(set(ids))
     assert marked == 2

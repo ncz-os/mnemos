@@ -111,11 +111,13 @@ if is_extra_installed("kronos"):
         tool_kronos_forecast,
     )
 else:
+
     async def tool_kronos_anomalies(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {"success": False, "error": "KRONOS not installed"}
 
     async def tool_kronos_forecast(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {"success": False, "error": "KRONOS not installed"}
+
 
 GRAEAE_TOOLS: dict[str, dict[str, Any]] = {}
 if is_extra_installed("graeae"):
@@ -125,11 +127,13 @@ if is_extra_installed("graeae"):
         tool_graeae_get_consultation,
     )
 else:
+
     async def tool_graeae_consult(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {"success": False, "error": "GRAEAE not installed"}
 
     async def tool_graeae_get_consultation(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {"success": False, "error": "GRAEAE not installed"}
+
 
 _DOMAIN_TOOLS: dict[str, dict[str, Any]] = {}
 for _domain_tools in (
@@ -149,6 +153,8 @@ for _domain_tools in (
 _TOOL_ORDER = [
     "search_memories",
     "update_memory",
+    "supersede_memory",
+    "unsupersede_memory",
     "get_memory",
     "create_memory",
     "delete_memory",
@@ -223,6 +229,8 @@ if hive_tools_enabled():
 
 _WRITE_TOOLS = {
     "update_memory",
+    "supersede_memory",
+    "unsupersede_memory",
     "create_memory",
     "delete_memory",
     "kg_create_triple",

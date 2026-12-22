@@ -9,7 +9,7 @@
 
 # NCZ MNEMOS
 
-NCZ MNEMOS v8.0.5 is a memory service for applications and agents that need
+NCZ MNEMOS v8.0.6 is a memory service for applications and agents that need
 to carry context across sessions. Developers can store notes, search them
 and trace an answer back to its sources through the [API](API_DOCUMENTATION.md)
 or [MCP tools](docs/MCP_TOOLS.md). Operators choose where the data lives,
@@ -54,19 +54,19 @@ through a tunnel, set the issuer and admin passphrase, run
 ## Start locally
 
 Choose one installation path. The container includes the add-ons and uses
-a named volume for SQLite. Pin an exact version (`:8.0.5`) for repeatable starts.
+a named volume for SQLite. Pin an exact version (`:8.0.6`) for repeatable starts.
 
 ```sh
 docker run --rm -p 127.0.0.1:5002:5002 -v mnemos-data:/data \
   -e MNEMOS_DATABASE_DSN=sqlite:////data/mnemos.db \
-  ghcr.io/ncz-os/mnemos-enterprise:8.0.5
+  ghcr.io/ncz-os/mnemos-enterprise:8.0.6
 ```
 
 For a core installation with SQLite, use pip in a Python 3.13 or newer
 virtual environment. Install `mnemos-core` from the GitLab checkout.
 
 ```sh
-git clone --branch v8.0.5 https://gitlab.com/ncz-os/mnemos.git
+git clone --branch v8.0.6 https://gitlab.com/ncz-os/mnemos.git
 cd mnemos
 python -m pip install -e '.[sqlite]'
 MNEMOS_SQLITE_PATH=mnemos.db mnemos serve --profile edge --host 127.0.0.1

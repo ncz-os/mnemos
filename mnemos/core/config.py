@@ -3212,6 +3212,20 @@ def audit_chain_required_flag() -> bool:
     return _audit_chain_mode() == "required"
 
 
+def pinakes_lifecycle_enabled() -> bool:
+    return runtime_env_bool("MNEMOS_PINAKES_LIFECYCLE_ENABLED", False) and not runtime_env_bool(
+        "MNEMOS_PINAKES_LIFECYCLE_KILL_SWITCH", False
+    )
+
+
+def pinakes_compiled_audit_enabled() -> bool:
+    return (
+        pinakes_lifecycle_enabled()
+        and runtime_env_bool("MNEMOS_PINAKES_COMPILED_AUDIT_ENABLED", True)
+        and audit_chain_enabled_flag()
+    )
+
+
 def pinakes_compile_enabled() -> bool:
     """Return whether the PINAKES compile surfaces may call a model (default off)."""
     return runtime_env_bool("MNEMOS_PINAKES_COMPILE_ENABLED", False)

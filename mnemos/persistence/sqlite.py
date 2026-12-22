@@ -36,6 +36,8 @@ from mnemos.core.config import embed_http_model_override, hot_rs_enabled
 from mnemos.core.native_accel import load_hot_rs
 from mnemos.core.oauth import _mint_user_id
 from mnemos.core.secret_detection import VAULT_NAMESPACE
+from mnemos.persistence.pinakes_source_impact import track_source_mutation
+from mnemos.persistence.supersession import SupersessionMixin
 from mnemos.persistence.agent_identity_sql import (
     IDENTITY_COLUMNS,
     IDENTITY_TABLE,
@@ -79,6 +81,10 @@ from mnemos.persistence.export_snapshot import ExportSnapshotAdapter
 from mnemos.persistence.pinakes_review import PinakesReviewAdapter
 from mnemos.persistence.base import CompiledRecordRepository, ExportSnapshotRepository, PinakesReviewRepository
 from mnemos.persistence.pinakes_records import CompiledRecordAdapter
+from mnemos.persistence.schedule_store import (
+    ScheduleStoreRepository,
+    SqliteScheduleStoreRepository,
+)
 from mnemos.persistence.base import (
     DeletionFenceRepository,
     RetrievalWeightRepository,
@@ -991,7 +997,7 @@ def _vec_cosine_safe(values: Sequence[float]) -> bool:
         return False
 
 
-class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
+class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryRepository):
     async def embedding_column_dim(self, tx: Transaction) -> int | None:
         """The live width of SQLite's embedding storage.
 
@@ -1698,10 +1704,13 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
             # permission document from the real permission columns, and a
             # projection that omits group_id would leave that document
             # undeterminable on this engine.
-            "SELECT content, category, subcategory, metadata, quality_rating, "
+            "SELECT content, content_hash, category, subcategory, metadata, quality_rating, "
             "verbatim_content, owner_id, "
             "namespace, permission_mode, group_id, source_model, source_provider, source_session, "
-            "source_agent, created, updated FROM memories "
+            "source_agent, created, updated, "
+            "(SELECT MAX(v.version_num) FROM memory_versions v "
+            "WHERE v.memory_id = memories.id AND v.branch = 'main' AND v.deleted_at IS NULL) AS pinakes_version "
+            "FROM memories "
             "WHERE id = ? AND deleted_at IS NULL",
             (memory_id,),
         )
@@ -2468,19 +2477,22 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
         *,
         visibility: VisibilityFilter,
         include_archived: bool = False,
+        for_update: bool = False,
+        include_deleted: bool = False,
     ) -> Row | None:
         conn = self._conn(tx)
+        deleted_clause = "" if include_deleted else " AND deleted_at IS NULL"
         archived_clause = "" if include_archived else " AND archived_at IS NULL"
         # M6 parity with postgres: a soft-deleted row is invisible to get.
         if visibility.scope == VisibilityScope.ROOT_BYPASS and visibility.namespace is None:
             return await _fetch_one(
                 conn,
-                f"SELECT {_sqlite_memory_cols()} FROM memories WHERE id = ? AND deleted_at IS NULL{archived_clause}",
+                f"SELECT {_sqlite_memory_cols()} FROM memories WHERE id = ?{deleted_clause}{archived_clause}",
                 (memory_id,),
             )
         params: list[Any] = [memory_id]
         vis_clause = _render_sqlite_visibility(visibility, params)
-        sql = f"SELECT {_sqlite_memory_cols()} FROM memories WHERE id = ? AND deleted_at IS NULL{archived_clause} AND {vis_clause}"
+        sql = f"SELECT {_sqlite_memory_cols()} FROM memories WHERE id = ?{deleted_clause}{archived_clause} AND {vis_clause}"
         return await _fetch_one(conn, sql, params)
 
     async def get_memory_by_audit_key(
@@ -2521,6 +2533,7 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
                 return found
         return None
 
+    @track_source_mutation("source-change")
     async def update_memory(
         self,
         tx: Transaction,
@@ -2529,6 +2542,8 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
         visibility: VisibilityFilter,
         fields: dict[str, Any],
     ) -> Row | None:
+        if (timestamp := fields.get("consolidated_at")) is not None:
+            fields = {**fields, "consolidated_at": timestamp.isoformat()}
         if not fields:
             return None
         conn = self._conn(tx)
@@ -2552,6 +2567,7 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
                 "group_id",
                 "archived_at",
                 "consolidated_into",
+                "consolidated_at",
                 "namespace",
                 "updated",
             }
@@ -2629,7 +2645,12 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
         # surface exposes only ``metadata``, so direct callers match;
         # this contract is pinned by
         # ``tests/test_ng2_mn_019_sqlite_versions.py``.
-        if row is not None and touched and not await self._version_snapshot_suppressed(tx):
+        if (
+            row is not None
+            and touched
+            and "consolidated_at" not in fields
+            and not await self._version_snapshot_suppressed(tx)
+        ):
             # The UPDATE was RETURNING-matched (visibility passed), so
             # the row still exists; if it vanished under us (pre is
             # None), fail toward writing history rather than dropping it.
@@ -2843,6 +2864,7 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
             params,
         )
 
+    @track_source_mutation("soft-delete")
     async def soft_delete_memory(
         self,
         tx: Transaction,
@@ -2872,6 +2894,7 @@ class SqliteMemoryRepository(_SqliteRepository, MemoryRepository):
             )
         return await _fetch_one(conn, sql, params)
 
+    @track_source_mutation("hard-delete")
     async def delete_memory(
         self,
         tx: Transaction,
@@ -10010,6 +10033,9 @@ class SqliteBackend:
     _supports_agent_identities_persistence = True
     _supports_source_intake_persistence = True
     _supports_retrieval_weight_persistence = True
+    # PINAKES scheduler schedule store (``.schedule_store``), served by the
+    # SQLite reference repository; MariaDB inherits the flag and the accessor.
+    _supports_schedule_store_persistence = True
 
     supports_listen_notify = False
     supports_advisory_locks = False
@@ -10044,6 +10070,8 @@ class SqliteBackend:
         self._kg_triples = SqliteKGRepository()
         self._memory_versions = SqliteVersionRepository()
         self._memory_branches = SqliteBranchRepository()
+        self._memories._supersession_versions = self._memory_versions
+        self._memories._supersession_branches = self._memory_branches
         self._compression = SqliteCompressionRepository()
         self._compression_queue = SqliteCompressionQueueRepository()
         self._morpheus = SqliteMorpheusRepository()
@@ -10056,9 +10084,11 @@ class SqliteBackend:
         self._pinakes_review = PinakesReviewAdapter()
         self._export_snapshots = ExportSnapshotAdapter()
         self._pinakes_records = CompiledRecordAdapter()
+        self._memories._source_records = self._pinakes_records
         self._agent_identities = SqliteAgentIdentityRepository(self)
         self._source_intake = SqliteSourceIntakeRepository(self)
         self._retrieval_weights = SqliteRetrievalWeightRepository(retrieval_weight_default_from(settings))
+        self._schedule_store = SqliteScheduleStoreRepository(self)
         self._model_registry = SqliteModelRegistryRepository()
         self._oauth = SqliteOAuthRepository()
         self._sessions = SqliteSessionsRepository()
@@ -10067,6 +10097,8 @@ class SqliteBackend:
         self._state_kv = SqliteStateRepository()
         self._replica_consistency = UnsupportedReplicaConsistencyRepository()
         self._audit_chain = SqliteAuditChainRepository()
+        self._pinakes_records._audit_chain = self._audit_chain
+        self._admin_lifecycle._source_records = self._pinakes_records
         self._retention = SqliteRetentionRepository(self)
         self._kronos = SqliteKronosRepository()
 
@@ -11530,6 +11562,12 @@ class SqliteBackend:
     @property
     def retrieval_weights(self) -> RetrievalWeightRepository:
         return self._retrieval_weights
+
+    @property
+    def schedule_store(self) -> ScheduleStoreRepository:
+        """PINAKES scheduler schedule store (run history, token ledger,
+        due-window claims and bounded audit trail)."""
+        return self._schedule_store
 
     @property
     def pinakes_records(self) -> CompiledRecordRepository:

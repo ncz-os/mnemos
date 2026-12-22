@@ -19,7 +19,7 @@ MEMORY_COLS = (
     "metadata, quality_rating, compressed_content, verbatim_content, "
     "owner_id, group_id, namespace, permission_mode, "
     "source_model, source_provider, source_session, source_agent, "
-    "archived_at, consolidated_into, content_hash"
+    "archived_at, consolidated_into, consolidated_at, content_hash"
 )
 
 # Backward-compatible persistence-layer alias for modules that still use the
@@ -67,9 +67,7 @@ def normalize_metadata_eq(metadata_eq: Mapping[str, str] | None) -> dict[str, st
         if not value:
             raise ValueError(f"metadata_eq[{key!r}] must not be empty")
         if len(value) > METADATA_EQ_VALUE_MAX_LENGTH:
-            raise ValueError(
-                f"metadata_eq[{key!r}] must be at most {METADATA_EQ_VALUE_MAX_LENGTH} characters"
-            )
+            raise ValueError(f"metadata_eq[{key!r}] must be at most {METADATA_EQ_VALUE_MAX_LENGTH} characters")
         out[key] = value
     return out
 
