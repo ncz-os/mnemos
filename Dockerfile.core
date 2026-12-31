@@ -7,7 +7,7 @@
 #
 # This is the trunk of the published image matrix. Everything else is built
 # FROM this image with a thin pip-install layer (OCI layer dedup — the heavy
-# base, including the llama-cpp-python compile and the baked GGUF embedder, is
+# base, including the llama-cpp-python compile, is
 # built ONCE and shared across the mnemos / mnemos-enterprise / mnemos-stiphos
 # tags):
 #
@@ -114,7 +114,7 @@ LABEL org.opencontainers.image.title="mnemos-core" \
 WORKDIR /app
 
 # Runtime system deps only. libgomp1 is required by llama-cpp-python's
-# libllama.so (OpenMP); curl fetches the embedding GGUF below + powers
+# libllama.so (OpenMP); curl powers
 # HEALTHCHECK fallbacks. NO compiler in the runtime stage.
 RUN apt-get update && apt-get -y upgrade && apt-get install -y --no-install-recommends \
     libpq5 libgomp1 curl && \
@@ -139,14 +139,9 @@ RUN python -m pip install --no-deps --no-index --find-links /wheelhouse mnemos-c
 # the wheel stays installed for dependency metadata + pip check.
 COPY . ./
 
-# In-process embedding model (architectural decision mem_1779334716543_f8ebd4,
-# operator-locked 2026-05-21): in-process embed generation, no Ollama, no
-# llama-server HTTP. nomic-embed-text-v1.5.Q8_0 (768-dim) matches the default
-# vector(768) column. Override at runtime via MNEMOS_EMBED_MODEL_PATH. This GGUF
-# is architecture-neutral.
-RUN mkdir -p /opt/mnemos/models && \
-    curl -fsSL -o /opt/mnemos/models/nomic-embed-text-v1.5.Q8_0.gguf \
-      https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q8_0.gguf
+# The embedding model is not part of the image. The server downloads it on the
+# first start, checks its SHA-256 and keeps it under /data (docs/EMBEDDING_MODEL.md).
+RUN mkdir -p /opt/mnemos
 
 # Hosted/multi-tenant hardening: create the non-root account every published
 # image in the matrix (this one, mnemos-everything, mnemos-enterprise)
@@ -192,7 +187,7 @@ ENV HOME=/home/mnemos
 # published; deployments that DO run Redis override it.
 ENV RATE_LIMIT_STORAGE_URI=memory:// \
     PYTHONUNBUFFERED=1 \
-    MNEMOS_EMBED_MODEL_PATH=/opt/mnemos/models/nomic-embed-text-v1.5.Q8_0.gguf \
+    MNEMOS_EMBED_MODEL_DIR=/data/models \
     MNEMOS_PERSISTENCE_BACKEND=sqlite \
     MNEMOS_DATABASE_DSN=sqlite:////data/mnemos.db \
     MNEMOS_SQLITE_PATH=/data/mnemos.db \

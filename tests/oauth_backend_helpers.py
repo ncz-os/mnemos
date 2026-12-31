@@ -61,15 +61,18 @@ class OAuthDatabase:
 @pytest_asyncio.fixture(params=BACKENDS)
 async def oauth_database(request, tmp_path):
     from mnemos.core.config import _DatabaseSettings, get_settings
+    from tests.persistence._embedding_dim import configured_embedding_dim
+    from tests.persistence.test_memory_origin_contract import _probe_provisioned_dim
 
     kind = request.param
     env_name = f"MNEMOS_TEST_OAUTH_{kind.upper()}_DSN"
     dsn = f"sqlite:///{tmp_path / 'oauth.db'}" if kind == "sqlite" else os.environ.get(env_name, "").strip()
     if not dsn:
         pytest.skip(f"{env_name} not set; {kind} live persistence unverified")
-    settings = get_settings().model_copy(
-        update={"database": _DatabaseSettings(backend=kind, dsn=dsn, embedding_dim=768)}
-    )
+    # Only SQLite and PostgreSQL have a private database or schema per case.
+    width = None if kind in {"sqlite", "postgres"} else await _probe_provisioned_dim(kind, dsn)
+    with configured_embedding_dim(width):
+        settings = get_settings().model_copy(update={"database": _DatabaseSettings(backend=kind, dsn=dsn)})
     database = OAuthDatabase(kind=kind, settings=settings, dsn=dsn)
     try:
         if kind == "postgres":

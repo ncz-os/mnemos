@@ -4,7 +4,11 @@
   "title": "MIF — Modeled Information Format (v1.0)",
   "description": "JSON Schema for validating the derived JSON-LD projection of a MIF v1.0 concept",
   "type": "object",
-  "required": ["@context", "@type", "@id", "conceptType", "content", "created"],
+  "required": ["@context", "@type", "@id", "content", "created"],
+  "anyOf": [
+    { "required": ["conceptType"] },
+    { "required": ["memoryType"] }
+  ],
   "properties": {
     "@context": {
       "description": "JSON-LD context",
@@ -24,8 +28,8 @@
     },
     "@id": {
       "type": "string",
-      "pattern": "^urn:mif:",
-      "description": "Unique identifier in URN format"
+      "pattern": "^urn:mif:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+      "description": "Concept URN: urn:mif:<uuid>, where <uuid> is the frontmatter id (SPECIFICATION.md §6.1)"
     },
     "conceptType": {
       "type": "string",
@@ -136,11 +140,6 @@
       "type": "string",
       "format": "date-time",
       "description": "When compression was applied (Level 3)"
-    },
-    "blocks": {
-      "type": "object",
-      "additionalProperties": { "type": "string" },
-      "description": "Named block references (^block-id) with their text content for granular linking"
     },
     "extensions": {
       "type": "object",
@@ -321,7 +320,8 @@
             { "$ref": "#/$defs/EntityReference" },
             {
               "type": "array",
-              "items": { "$ref": "#/$defs/EntityReference" }
+              "items": { "$ref": "#/$defs/EntityReference" },
+              "minItems": 1
             },
             { "type": "string" }
           ]
@@ -355,7 +355,7 @@
     },
     "Relationship": {
       "type": "object",
-      "description": "v1.0 typed relationship: authoritative in frontmatter, mirrored as an OKF-legible body markdown link (SPECIFICATION.md 4.4)",
+      "description": "v1.0 typed relationship: authoritative in frontmatter, mirrored as an OKF-legible body markdown link (SPECIFICATION.md §5.3, §8)",
       "required": ["type", "target"],
       "properties": {
         "type": {
@@ -588,8 +588,8 @@
         },
         "version": {
           "type": "string",
-          "pattern": "^\\d+\\.\\d+\\.\\d+.*$",
-          "description": "Semantic version of the ontology"
+          "pattern": "^(latest|\\d+\\.\\d+\\.\\d+.*)$",
+          "description": "Semantic version of the ontology, or the literal `latest`: the version of the definition the consumer has loaded for this id (SPECIFICATION.md §4.3)"
         },
         "uri": {
           "type": "string",

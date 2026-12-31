@@ -30,7 +30,7 @@ def _make_bundle(tmp_path):
         },
     ]
     out = tmp_path / "bundle"
-    mif_charon.export_bundle(memories, out)
+    mif_charon.export_bundle(memories, out, mode="full")
     return out
 
 

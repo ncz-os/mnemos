@@ -63,6 +63,7 @@ from mnemos.persistence.base import (
     WebhookRepository,
 )
 from mnemos.persistence.admin_lifecycle import AdminLifecycleRepository
+from mnemos.persistence.identity_lock import ensure_mysql_identity_lock_schema
 from mnemos.persistence.pinakes_lock import (
     SharedLockRepository,
 )
@@ -88,6 +89,8 @@ from mnemos.persistence.mysql import (
     _DDL_COMPRESSION_QUEUE,
     _DDL_CONSULTATION_MEMORY_REFS,
     _DDL_DELETION_REQUESTS,
+    _DDL_EMBEDDING_STORE_CLAIM,
+    _DDL_EMBEDDING_STORE_CLAIM_SEED,
     _DDL_DELETION_LOG,
     _DDL_ENTITIES,
     _DDL_FEDERATION_PEERS,
@@ -119,12 +122,19 @@ from mnemos.persistence.mysql import (
     _ensure_mysql_columns,
     _ensure_mysql_pinakes_slug_collation,
     _ensure_mysql_federation_journal,
+    _recover_mysql_replica_conversion,
+    _ensure_mysql_journal_tables,
     _ensure_mysql_agent_identity_schema,
     _ensure_mysql_audit_actor_schema,
     _ensure_mysql_pinakes_lock_schema,
     _ensure_mysql_source_intake_schema,
     _ensure_mysql_retrieval_weight_schema,
+    _ensure_mysql_embedding_space_schema,
+    _mysql_schema_lock,
     _ensure_mysql_schedule_store_schema,
+    _ensure_mysql_identifier_collation,
+    _ensure_mysql_key_collation,
+    _ensure_mysql_version_group_schema,
     _ensure_mysql_compiled_audit_schema,
     _ensure_mysql_federation_power_managed,
     _ensure_mysql_federation_replica_health,
@@ -237,6 +247,25 @@ CREATE TABLE IF NOT EXISTS memory_tags (
         REFERENCES memories (id) ON DELETE CASCADE
 ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 """
+
+_DDL_MEMORY_EMBEDDING_MODELS = """\
+CREATE TABLE IF NOT EXISTS memory_embedding_models (
+    memory_id     VARCHAR(64) CHARACTER SET ascii NOT NULL,
+    model         VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    model_version VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    normalized    TINYINT NULL,
+    vector_check  VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    recorded_at   DATETIME(6) NOT NULL DEFAULT NOW(6),
+    vector_space  VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    vector_dimension INT NULL,
+    attribution   VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'recorded',
+    PRIMARY KEY (memory_id),
+    KEY ix_memory_embedding_models_space (vector_space),
+    CONSTRAINT fk_memory_embedding_models_memory FOREIGN KEY (memory_id)
+        REFERENCES memories (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
 
 # MariaDB-specific override of mysql._DDL_MEMORY_ARCHIVE: `id` here is a FK to
 # memories.id, which this module declares `CHARACTER SET ascii` above (unlike
@@ -359,6 +388,7 @@ CREATE TABLE IF NOT EXISTS memory_versions (
     branch            VARCHAR(128)  NOT NULL DEFAULT 'main',
     merge_parents     JSON,
     deleted_at        TIMESTAMP(6) NULL,
+    group_id          VARCHAR(256),
     PRIMARY KEY (id),
     UNIQUE KEY uq_memory_versions_memory_version (memory_id, branch, version_num),
     INDEX idx_mv_memory_id (memory_id),
@@ -369,6 +399,7 @@ CREATE TABLE IF NOT EXISTS memory_versions (
     INDEX idx_mv_owner_namespace (owner_id, namespace),
     INDEX idx_mv_parent_version (parent_version_id),
     INDEX idx_mv_deleted (deleted_at),
+    INDEX idx_mv_group (group_id),
     CONSTRAINT fk_mv_memory
         FOREIGN KEY (memory_id) REFERENCES memories(id) ON DELETE CASCADE
 ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
@@ -514,7 +545,10 @@ CREATE TABLE IF NOT EXISTS morpheus_extract_run_memories (
 _INIT_DDLS = [
     _DDL_MEMORIES,
     _DDL_MEMORY_TAGS,
+    _DDL_MEMORY_EMBEDDING_MODELS,
     _DDL_DELETION_REQUESTS,
+    _DDL_EMBEDDING_STORE_CLAIM,
+    _DDL_EMBEDDING_STORE_CLAIM_SEED,
     _DDL_DELETION_LOG,
     _DDL_MEMORY_ARCHIVE,
     _DDL_MEMORY_EMBEDDINGS,
@@ -600,6 +634,11 @@ class MariadbMemoryRepository(MysqlMemoryRepository):
     #: MariaDB stores vectors in the ``memory_embeddings`` join table, not
     #: inline on ``memories`` — the live-width read must point there.
     _embedding_column_target: tuple[str, str] = ("memory_embeddings", "embedding")
+    _VECTOR_FROM = "memories m JOIN memory_embeddings me ON me.memory_id = m.id"
+    _VECTOR_COLUMN = "me.embedding"
+    _VECTOR_TEXT = "VEC_ToText(me.embedding)"
+    _PENDING_FROM = "memories m LEFT JOIN memory_embeddings me ON me.memory_id = m.id"
+    _PENDING_CONDITION = "me.embedding IS NULL"
 
     async def fetch_memory_export(
         self,
@@ -621,13 +660,13 @@ class MariadbMemoryRepository(MysqlMemoryRepository):
         where = ["m.deleted_at IS NULL"]
         params: list[Any] = []
         if not include_secrets:
-            where.append("(m.namespace IS NULL OR m.namespace <> %s)")
+            where.append("(m.namespace IS NULL OR m.namespace <> CAST(%s AS BINARY))")
             params.append(VAULT_NAMESPACE)
         if effective_owner:
-            where.append("m.owner_id = %s")
+            where.append("m.owner_id = CAST(%s AS BINARY)")
             params.append(effective_owner)
         if effective_ns:
-            where.append("m.namespace = %s")
+            where.append("m.namespace = CAST(%s AS BINARY)")
             params.append(effective_ns)
         if category:
             where.append("m.category = %s")
@@ -670,7 +709,7 @@ class MariadbMemoryRepository(MysqlMemoryRepository):
         *,
         memory_id: str,
         content: str,
-        category: str,
+        category: str | None,
         subcategory: str | None,
         metadata_json: str,
         quality_rating: int,
@@ -737,14 +776,18 @@ class MariadbMemoryRepository(MysqlMemoryRepository):
                         """
                         INSERT INTO memory_embeddings(memory_id, embedding)
                         VALUES (%s, VEC_FromText(%s))
+                        ON DUPLICATE KEY UPDATE embedding = VEC_FromText(%s)
                         """,
-                        (memory_id, vec_literal),
+                        (memory_id, vec_literal, vec_literal),
                     )
-                return "INSERT 0 1" if inserted else "INSERT 0 0"
         except Exception as exc:
             if _is_unique_violation(exc):
                 return "INSERT 0 0"
             raise
+        if not inserted:
+            return "INSERT 0 0"
+        await self._snapshot_created_memory(tx, memory_id=memory_id, content=content)
+        return "INSERT 0 1"
 
     async def upsert_memory_embedding(self, tx: Transaction, memory_id: str, embedding: Sequence[float]) -> None:
         if not embedding:
@@ -840,9 +883,9 @@ class MariadbMemoryRepository(MysqlMemoryRepository):
         ``INSERT`` of the new vector: once the ``FOR UPDATE`` probe has
         matched, the locked ``memories`` row cannot change revision, so the
         replace-then-insert writes the vector for exactly the revision the
-        fence validated. This deliberately avoids ``INSERT ... ON DUPLICATE
-        KEY UPDATE``, whose ODKU assignment is evaluated on an existing join
-        row without re-checking the ``content_hash`` fence. ``cursor.rowcount``
+        fence validated. The insert is an upsert because the server can hold
+        a removed row's key as taken (see below); the ``DELETE`` and the row
+        lock keep it inside the ``content_hash`` fence. ``cursor.rowcount``
         is not used for the result: MySQL/MariaDB report affected-rows 0 for
         a no-op write (the common re-apply case), which would misreport
         "already current" as "fenced out". The ``FOR UPDATE`` probe reflects
@@ -870,21 +913,21 @@ class MariadbMemoryRepository(MysqlMemoryRepository):
             # newer ``content_hash`` between this point and the join-table
             # write -- the fence decision made above stays valid.
             #
-            # Replace-then-insert instead of ``INSERT ... ON DUPLICATE KEY
-            # UPDATE``: MySQL/MariaDB evaluate the ``ON DUPLICATE KEY UPDATE``
-            # assignment on the already-present join row *without* re-checking
-            # the ``memories.content_hash`` fence, so a stale join row could in
-            # principle be overwritten by an ODKU path that bypasses the fence
-            # predicate. An explicit ``DELETE`` followed by an unconditional
-            # ``INSERT`` inside the locked window writes the vector for exactly
-            # the revision the probe matched, with no ODKU ambiguity.
+            # Replace under the row lock taken above, so the vector is written
+            # for exactly the revision the probe matched. The insert still
+            # carries ``ON DUPLICATE KEY UPDATE``: once a cascading delete has
+            # removed a vector row, the server can report its key as taken
+            # although no row is visible, and only an upsert writes it again.
             await cursor.execute(
                 "DELETE FROM memory_embeddings WHERE memory_id = %s",
                 (memory_id,),
             )
             await cursor.execute(
-                "INSERT INTO memory_embeddings(memory_id, embedding) VALUES (%s, VEC_FromText(%s))",
-                (memory_id, vec_literal),
+                """
+                INSERT INTO memory_embeddings(memory_id, embedding) VALUES (%s, VEC_FromText(%s))
+                ON DUPLICATE KEY UPDATE embedding = VEC_FromText(%s)
+                """,
+                (memory_id, vec_literal, vec_literal),
             )
             return True
 
@@ -986,6 +1029,10 @@ class MariadbMemoryRepository(MysqlMemoryRepository):
             if val is not None:
                 where.append(f"m.{col} = %s")
                 params.append(val)
+        space_condition, space_params = await self._vector_space_condition(tx, embedding)
+        if space_condition:
+            where.append(space_condition.replace("?", "%s"))
+            params.extend(space_params)
         if tags:
             placeholders = ", ".join(["%s"] * len(tags))
             where.append(
@@ -1499,7 +1546,7 @@ class MariadbFederationRepository(MysqlFederationRepository):
         params.append(max(1, min(int(limit), 1000)))
         async with tx.conn.cursor() as cursor:
             await cursor.execute(
-                "SELECT m.id AS id, m.content AS content, m.metadata AS metadata "
+                "SELECT m.id AS id, m.content AS content, m.metadata AS metadata, m.content_hash AS content_hash "
                 "FROM memories m "
                 "LEFT JOIN memory_embeddings me ON me.memory_id = m.id "
                 f"WHERE {' AND '.join(clauses)} "
@@ -1561,9 +1608,9 @@ class MariadbFederationRepository(MysqlFederationRepository):
         prefer_compressed: bool,
         include_embedding: bool = False,
     ) -> list[Row]:
-        memory_where = [_eligibility.eligible_for_federation("m")]
+        memory_where = [_eligibility.eligible_for_federation("m", dialect="mariadb")]
         tombstone_where = [
-            _eligibility.eligible_for_federation_tombstone("m"),
+            _eligibility.eligible_for_federation_tombstone("m", dialect='mariadb'),
             "m.consolidated_at IS NOT NULL",
         ]
         # F07: explicit withdrawal branch — rows that USED TO BE federated
@@ -1572,7 +1619,7 @@ class MariadbFederationRepository(MysqlFederationRepository):
         # NATS path already handles deletion correctly; this is the HTTP
         # counterpart so a polling replica gets an actionable tombstone
         # instead of silently losing the row on the next poll.
-        withdrawal_where = [_eligibility.eligible_for_federation_withdrawal("m")]
+        withdrawal_where = [_eligibility.eligible_for_federation_withdrawal("m", dialect="mariadb")]
         memory_params: list[Any] = []
         tombstone_params: list[Any] = []
         withdrawal_params: list[Any] = []
@@ -1830,7 +1877,7 @@ class MariadbBackend(MysqlBackend):
         self._nats_dispatch_log_repo = MariadbNatsDispatchLogRepository()
         self._consultations_audit_repo = MariadbConsultationAuditRepository()
         self._consultations_repo = MariadbConsultationsRepository()
-        self._admin_lifecycle = AdminLifecycleRepository()
+        self._admin_lifecycle = AdminLifecycleRepository(self._memories_repo)
         self._deletion_fence = DeletionFenceAdapter()
         self._shared_lock = SharedLockRepository(self)
         self._pinakes_review = PinakesReviewAdapter()
@@ -2052,7 +2099,7 @@ class MariadbBackend(MysqlBackend):
         if self._closed or self._pool is None:
             return
         try:
-            async with self._pool.acquire() as conn:
+            async with self._pool.acquire() as conn, _mysql_schema_lock(conn):
                 # PINAKES source trust: the review adapter's column list names
                 # ``source_metadata``; a node provisioned before the column
                 # existed fails every review read until it is added. MariaDB
@@ -2085,23 +2132,19 @@ class MariadbBackend(MysqlBackend):
                 await _ensure_mysql_acl_schema(conn, _DDL_MEMORY_ACL_MARIADB)
                 await _ensure_mysql_webhook_schema(conn)
                 await _ensure_mysql_model_registry_schema(conn, mariadb=True)
-                # separate_embeddings=True: MariaDB keeps vectors in the
-                # memory_embeddings join table, not on memories -- the update
-                # trigger must not compare OLD.embedding/NEW.embedding (that
-                # column does not exist here), and explicit vector mutations
-                # are journaled by the memory_embeddings triggers appended by
-                # the shared helper (migrations_mariadb/0074 keeps the same
-                # shape on file for ordered migration runners).
-                await _ensure_mysql_federation_journal(conn, separate_embeddings=True)
+                await _ensure_mysql_journal_tables(conn)
                 await _ensure_mysql_federation_replica_health(conn)
                 await _ensure_mysql_federation_power_managed(conn)
                 await _ensure_mysql_agent_identity_schema(conn)
                 await _ensure_mysql_source_intake_schema(conn, directory_name="migrations_mariadb")
                 await _ensure_mysql_retrieval_weight_schema(conn, directory_name="migrations_mariadb")
                 await _ensure_mysql_schedule_store_schema(conn, directory_name="migrations_mariadb")
+                await _ensure_mysql_embedding_space_schema(conn, directory_name="migrations_mariadb")
                 await _ensure_mysql_compiled_audit_schema(conn, directory_name="migrations_mariadb")
                 await _ensure_mysql_audit_actor_schema(conn, directory_name="migrations_mariadb")
+                await _ensure_mysql_version_group_schema(conn, directory_name="migrations_mariadb")
                 await _ensure_mysql_pinakes_lock_schema(conn)
+                await ensure_mysql_identity_lock_schema(conn)
                 await _ensure_mysql_columns(
                     conn,
                     "memories",
@@ -2214,7 +2257,17 @@ class MariadbBackend(MysqlBackend):
                         "last_unreachable_reason": "last_unreachable_reason TEXT COLLATE utf8mb4_unicode_ci NULL",
                     },
                 )
-                await conn.commit()
+                # Last, so columns added above are covered too.
+                await _recover_mysql_replica_conversion(conn, self._settings)
+                await _ensure_mysql_identifier_collation(conn, directory_name="migrations_mariadb")
+                await _ensure_mysql_key_collation(conn)
+                await _ensure_mysql_federation_journal(conn, separate_embeddings=True)
+                from mnemos.persistence.mcp_audit import ensure_mysql_mcp_audit_schema
+
+                await ensure_mysql_mcp_audit_schema(conn, "migrations_mariadb")
+            from mnemos.persistence.version_snapshot import backfill_initial_versions
+
+            await backfill_initial_versions(self)
         except Exception:
             _LOG.exception("MariadbBackend.open failed while provisioning the required schema")
             raise

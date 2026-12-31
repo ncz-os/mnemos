@@ -42,6 +42,8 @@ from mnemos.tools.styx.config import SOURCE_BACKEND, SOURCE_HTTP, StyxConfig
 from mnemos.tools.styx.errors import StyxConfigError, StyxError
 from mnemos.tools.export_stream import completion_count_matches
 
+#: What a store without any vector is provisioned with.
+_DEFAULT_WIDTH = 768
 _STREAM_CHUNK = 1024 * 256
 _HTTP_EXPORT_PAGE_LIMIT = 1000
 _LOOPBACK_HOSTS = {"localhost", "ip6-localhost"}
@@ -64,6 +66,9 @@ class BundleResult:
     record_count: int
     kind: str
     vault_included: bool
+    #: Conditions an operator has to decide on. While any is present, no older
+    #: backup is pruned.
+    warnings: tuple[str, ...] = ()
 
 
 def _is_loopback(endpoint: str) -> bool:
@@ -76,8 +81,24 @@ def _is_loopback(endpoint: str) -> bool:
         return False
 
 
+async def _stored_width(sqlite_path: Path) -> int:
+    """The vector width the store was created with; a store without one gets the default."""
+    from mnemos.persistence.sqlite import SqliteBackend  # noqa: PLC0415 - optional backend
+    from mnemos.persistence.stored_width import StoredVectorsError, stored_embedding_width  # noqa: PLC0415
+
+    backend = SqliteBackend(sqlite_path, SimpleNamespace(database=SimpleNamespace(embedding_dim=None)))
+    try:
+        await backend.open_existing()
+        return await stored_embedding_width(backend) or _DEFAULT_WIDTH
+    except StoredVectorsError as exc:
+        raise StyxError(f"{sqlite_path}: {exc}") from exc
+    finally:
+        await backend.close()
+
+
 async def _produce_from_backend(config: StyxConfig, dest: Path) -> BundleResult:
     from mnemos.persistence.sqlite import (
+        SchemaNotUpgradedError,  # noqa: PLC0415 - optional backend
         SqliteBackend,  # noqa: PLC0415 - optional backend
     )
     from mnemos.portability import charon  # noqa: PLC0415 - core dependency
@@ -86,9 +107,15 @@ async def _produce_from_backend(config: StyxConfig, dest: Path) -> BundleResult:
     if sqlite_path is None or not sqlite_path.exists():
         raise StyxConfigError(f"no MNEMOS store to export at {sqlite_path}")
 
-    backend = SqliteBackend(sqlite_path, SimpleNamespace())
-    await backend.open()
+    width = await _stored_width(sqlite_path)
+    backend = SqliteBackend(sqlite_path, SimpleNamespace(database=SimpleNamespace(embedding_dim=width)))
+    # Opened as it is: a backup never creates, upgrades or repairs its source.
+    await backend.open_existing()
     try:
+        try:
+            await backend.require_current_schema()
+        except SchemaNotUpgradedError as exc:
+            raise StyxError(str(exc)) from exc
         manifest = await charon.export_bundle_from_backend(
             backend,
             dest,
@@ -98,6 +125,9 @@ async def _produce_from_backend(config: StyxConfig, dest: Path) -> BundleResult:
             # artifact must never leave this host unencrypted.
             include_vault=True,
             redact_vault=False,
+            include_archived=True,
+            mode="full",
+            include_history=True,
         )
     finally:
         await backend.close()
@@ -108,12 +138,51 @@ async def _produce_from_backend(config: StyxConfig, dest: Path) -> BundleResult:
             "predates the include_vault capability, so the bundle is missing the "
             "vault namespace and is not a complete backup. Refusing to upload it."
         )
+    _require_restorable(manifest)
     return BundleResult(
         path=dest,
         record_count=int(manifest.get("count", 0)),
         kind="mif-bundle",
         vault_included=True,
+        warnings=_unbacked_warnings(int(manifest.get("archives_without_entry") or 0)),
     )
+
+
+def _unbacked_warnings(count: int) -> tuple[str, ...]:
+    if not count:
+        return ()
+    return (
+        f"{count} archived memories have their text but no archive entry and cannot be unarchived; "
+        "reconcile them (see docs/STYX.md)",
+    )
+
+
+#: Sidecars a complete backup carries, whatever they hold.
+_REQUIRED_SIDECARS = ("memories", "kg_triples", "memory_versions", "memory_branches", "compression")
+
+
+def _require_restorable(manifest: dict) -> None:
+    """Refuse a bundle that a restore would refuse, before retention runs on it."""
+    problems = []
+    if manifest.get("vault_redacted") is not False:
+        problems.append("the vault is redacted")
+    if manifest.get("mode") != "full":
+        problems.append(f"the export mode is {manifest.get('mode')!r}, not 'full'")
+    sidecars = manifest.get("sidecars")
+    sidecars = sidecars if isinstance(sidecars, dict) else {}
+    missing = [name for name in _REQUIRED_SIDECARS if not isinstance(sidecars.get(name), dict)]
+    if missing:
+        problems.append(f"sidecars are missing: {', '.join(missing)}")
+    cut = sorted(name for name, spec in sidecars.items() if isinstance(spec, dict) and spec.get("truncated"))
+    if cut:
+        problems.append(f"sidecars are truncated: {', '.join(cut)}")
+    if manifest.get("archives_missing"):
+        problems.append(f"{manifest['archives_missing']} archived memories have no archived text")
+    if problems:
+        raise StyxError("the MIF export is not a complete backup and is not uploaded: " + "; ".join(problems))
+
+
+_UNCONFIRMED_VAULT = "The HTTP export did not confirm secret inclusion on every memory page."
 
 
 def _produce_from_http(config: StyxConfig, dest: Path, *, allow_remote: bool = False) -> BundleResult:
@@ -127,6 +196,8 @@ def _produce_from_http(config: StyxConfig, dest: Path, *, allow_remote: bool = F
 
     parts = urllib.parse.urlsplit(endpoint)
     query = dict(urllib.parse.parse_qsl(parts.query))
+    memory_filters = query.keys() & {"category", "namespace", "owner_id"}
+    filters = memory_filters | (query.keys() & {"deletion_log_from", "deletion_log_to", "deletion_log_cursor"})
     # include_secrets is the service-side equivalent of include_vault: the
     # documented root-only backup escape hatch. Without it the export silently
     # omits the vault namespace.
@@ -144,6 +215,7 @@ def _produce_from_http(config: StyxConfig, dest: Path, *, allow_remote: bool = F
             "limit": str(_HTTP_EXPORT_PAGE_LIMIT),
             "offset": "0",
             "include_sidecars": "true",
+            "include_unattached_kg": "true",
             "include_secrets": "true",
             "mpf_version": "0.2",
         }
@@ -160,7 +232,9 @@ def _produce_from_http(config: StyxConfig, dest: Path, *, allow_remote: bool = F
     payload = dest / "export.ndjson"
     try:
         with (
-            urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open(request, timeout=900) as response,  # noqa: S310
+            urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open(
+                request, timeout=900
+            ) as response,  # noqa: S310
             _private_file(payload) as handle,
         ):
             content_type = response.headers.get("Content-Type", "").lower()
@@ -171,7 +245,10 @@ def _produce_from_http(config: StyxConfig, dest: Path, *, allow_remote: bool = F
                 if not chunk:
                     break
                 handle.write(chunk)
-        record_count = _validate_http_export(payload)
+        found: list[str] = []
+        record_count = _validate_http_export(payload, found)
+        if filters:
+            found.append("The HTTP endpoint limits the backup with " + ", ".join(sorted(filters)) + ".")
         # The wire artifact is an NDJSON sequence of page envelopes, not the
         # JSONL record format accepted by ``memory_import``. Materialize one
         # validated MPF envelope so an encrypted STYX artifact is directly
@@ -197,20 +274,25 @@ def _produce_from_http(config: StyxConfig, dest: Path, *, allow_remote: bool = F
         raise StyxError(f"streaming export from {parts.path} failed: {exc}") from exc
 
     with _private_file(dest / "styx-source.json", "w") as handle:
-        handle.write(json.dumps(
-            {
-                "source": "http",
-                "endpoint": parts.path,
-                "records": record_count,
-                "page_size": _HTTP_EXPORT_PAGE_LIMIT,
-                "snapshot": "repeatable-read",
-            },
-            indent=2,
-        ))
-    return BundleResult(path=dest, record_count=record_count, kind="mpf-envelope", vault_included=True)
+        handle.write(
+            json.dumps(
+                {
+                    "source": "http",
+                    "endpoint": parts.path,
+                    "records": record_count,
+                    "page_size": _HTTP_EXPORT_PAGE_LIMIT,
+                    "snapshot": "repeatable-read",
+                },
+                indent=2,
+            )
+        )
+    return BundleResult(
+        path=dest, record_count=record_count, kind="mpf-envelope",
+        vault_included=not memory_filters and _UNCONFIRMED_VAULT not in found, warnings=tuple(found),
+    )
 
 
-def _validate_http_export(payload: Path) -> int:
+def _validate_http_export(payload: Path, warnings: list[str] | None = None) -> int:
     """Return the protocol record count, rejecting any incomplete stream.
 
     NDJSON lines are protocol frames, not records: page framing can put up to
@@ -241,6 +323,9 @@ def _validate_http_export(payload: Path) -> int:
     record_count = 0
     completed = False
     unique_count = 0
+    unbacked = 0
+    vault_confirmed = True
+    saw_memory_page = False
     # T-010: the seen-identity set lives in a disk-backed SQLite spool, not
     # in a caller-side dict, so peak RAM stays flat however large the corpus
     # grows. Fixed working-set budget: 16MB (see tests/test_streaming_export.py
@@ -248,6 +333,10 @@ def _validate_http_export(payload: Path) -> int:
     import hashlib as _hashlib
     import sqlite3 as _sqlite3
     import tempfile as _tempfile
+
+    from mnemos.domain.portability.archives import holds_only_placeholder, read_archive  # noqa: PLC0415
+    from mnemos.domain.portability.record_validation import validate_memory_fields, validate_memory_payload  # noqa: PLC0415
+    from mnemos.domain.portability.version_topology import exported_head_matches, main_history_heads  # noqa: PLC0415
 
     duplicates: list[str] = []
     duplicates_seen_count = 0
@@ -277,8 +366,9 @@ def _validate_http_export(payload: Path) -> int:
                 pending_seen = pending_dups = 0
 
             try:
-                spool.execute("CREATE TABLE seen (identity TEXT PRIMARY KEY, digest TEXT)")
+                spool.execute("CREATE TABLE seen (identity TEXT PRIMARY KEY, digest TEXT, memory TEXT)")
                 spool.execute("CREATE TABLE dup_seen (identity TEXT PRIMARY KEY)")
+                spool.execute("CREATE TABLE main_heads (identity TEXT PRIMARY KEY, version_num INTEGER, entry TEXT)")
                 with payload.open("r", encoding="utf-8") as handle:
                     for line_number, line in enumerate(handle, start=1):
                         if not line.strip():
@@ -311,11 +401,40 @@ def _validate_http_export(payload: Path) -> int:
                                     duplicates_seen_count,
                                     ", ".join(duplicates) + (" …" if duplicates_seen_count > len(duplicates) else ""),
                                 )
+                            for identity, memory, head in spool.execute(
+                                "SELECT seen.identity, seen.memory, main_heads.entry "
+                                "FROM seen JOIN main_heads USING (identity) WHERE seen.memory IS NOT NULL"
+                            ):
+                                head = json.loads(head)
+                                if head.get("main_head_omitted") is not True and not exported_head_matches(
+                                    json.loads(memory), head
+                                ):
+                                    raise StyxError(f"streaming export main head differs from memory {identity!r}")
                             completed = True
                             continue
                         records = frame.get("records")
                         if not isinstance(records, list):
                             raise StyxError(f"streaming export frame {line_number} has no records array")
+                        # Later deletion-log pages carry only records=[] and deletion_log.
+                        if records or "mpf_version" in frame or "deletion_log" not in frame or not saw_memory_page:
+                            saw_memory_page = True
+                            if frame.get("includes_secrets") is not True:
+                                vault_confirmed = False
+                        versions = frame.get("memory_versions")
+                        if versions is not None:
+                            if not isinstance(versions, list) or not all(
+                                isinstance(row, dict) and isinstance(row.get("content"), str) for row in versions
+                            ):
+                                raise StyxError(f"streaming export frame {line_number} has invalid memory history")
+                            spool.executemany(
+                                "INSERT INTO main_heads VALUES (?, ?, ?) ON CONFLICT(identity) DO UPDATE SET "
+                                "version_num = excluded.version_num, entry = excluded.entry "
+                                "WHERE main_heads.version_num < excluded.version_num",
+                                (
+                                    (mid, head["version_num"], json.dumps(head))
+                                    for mid, head in main_history_heads(versions, "record_id").items()
+                                ),
+                            )
                         record_count += len(records)
                         for entry in records:
                             if not isinstance(entry, dict):
@@ -325,15 +444,38 @@ def _validate_http_export(payload: Path) -> int:
                                 raise StyxError(
                                     f"streaming export frame {line_number} has a record without an identity"
                                 )
+                            is_memory = entry.get("kind") == "memory"
+                            payload_value = entry.get("payload")
+                            body = payload_value if isinstance(payload_value, dict) else {}
+                            if holds_only_placeholder(body, identity) and not body.get("archive"):
+                                raise StyxError(
+                                    f"streaming export carries archived record {identity!r} without its "
+                                    "archived text; the export is not a complete backup"
+                                )
+                            try:
+                                if is_memory:
+                                    validate_memory_payload(entry.get("payload_version"), payload_value)
+                                    validate_memory_fields(body, native_restore=True)
+                                else:
+                                    read_archive(body)
+                            except ValueError as exc:
+                                raise StyxError(
+                                    f"streaming export record {identity!r}: {exc}; "
+                                    "a restore would refuse it, so it is not a complete backup"
+                                ) from exc
                             serialized = json.dumps(entry, sort_keys=True, ensure_ascii=False)
                             digest = _hashlib.sha256(serialized.encode("utf-8")).hexdigest()
                             prior = spool.execute("SELECT digest FROM seen WHERE identity=?", (identity,)).fetchone()
                             if prior is None:
-                                spool.execute("INSERT INTO seen VALUES (?,?)", (identity, digest))
+                                spool.execute(
+                                    "INSERT INTO seen VALUES (?,?,?)",
+                                    (identity, digest, json.dumps(body) if is_memory else None),
+                                )
                                 pending_seen += 1
                                 if pending_seen >= commit_batch:
                                     _flush()
                                 unique_count += 1
+                                unbacked += bool(body.get("archived_at")) and not body.get("archive")
                             elif prior[0] != digest:
                                 raise StyxError(
                                     f"streaming export re-emitted record {identity!r} with a "
@@ -363,6 +505,10 @@ def _validate_http_export(payload: Path) -> int:
                 raise StyxError(f"streaming export validation spool failed: {exc}") from exc
     if not completed:
         raise StyxError("streaming export ended before its completion marker")
+    if warnings is not None:
+        if not saw_memory_page or not vault_confirmed:
+            warnings.append(_UNCONFIRMED_VAULT)
+        warnings.extend(_unbacked_warnings(unbacked))
     return unique_count
 
 

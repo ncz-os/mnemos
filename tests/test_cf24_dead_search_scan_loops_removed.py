@@ -168,7 +168,7 @@ async def test_admin_stats_invalidator_keeps_stats_and_epoch(monkeypatch):
 def test_dag_merge_branch_keeps_epoch_bump_in_live_merge_path():
     """The merge branch that touches live tracks must keep the epoch bump."""
     src = _module_source(dag_route)
-    assert "_vis_epoch_get_incr" in src, "the live-merge path must keep bumping the visibility epoch"
+    assert "bump_visibility_epoch" in src, "the live-merge path must keep bumping the visibility epoch"
 
 
 def test_document_import_keeps_stats_invalidation_once_per_document():

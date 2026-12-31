@@ -213,9 +213,9 @@ async def test_mysql_semantic_search_without_recency_uses_visibility_params_once
     assert "vec_fromtext" not in compact_sql
     assert "vec_distance_cosine" not in compact_sql
     assert "where" in compact_sql
-    assert "m.owner_id = %s and m.namespace = %s" in compact_sql
+    assert "m.owner_id = cast(%s as binary) and m.namespace = cast(%s as binary)" in compact_sql
     assert "order by rank_score asc" in compact_sql
-    assert params == ("[0.2500000,0.5000000,0.7500000]", "alice", "ns1", 7)
+    assert params == ("[0.25,0.5,0.75]", "alice", "ns1", 7)
     assert len(params) == 4
     assert params[1:3] == ("alice", "ns1")
     embedder.embed.assert_called_once_with("needle")
@@ -326,7 +326,7 @@ async def test_mysql_fenced_set_reports_fence_match_not_rowcount() -> None:
     assert "update memories set embedding" in update_sql
     assert "to_vector(%s)" in update_sql
     assert calls[0][1] == ("mem1", "rev-1")
-    assert calls[1][1] == ("[0.1000000,0.2000000,0.3000000]", "mem1", "rev-1")
+    assert calls[1][1] == ("[0.100000001,0.200000003,0.300000012]", "mem1", "rev-1")
 
     # Fence mismatched: no row is returned and no UPDATE runs.
     calls.clear()
@@ -473,6 +473,9 @@ async def test_mysql_update_memory_projects_committed_revision(monkeypatch) -> N
     cursor.fetchone = AsyncMock(side_effect=fetchone)
     cursor.rowcount = 1
     tx = _tx_for_cursor(cursor)
+    # Version history has its own tests (test_version_snapshot_mixin.py); it is
+    # switched off here the way an import switches it off.
+    tx._suppress_version_snapshot = True
 
     base_row = {"id": "mem1", "content": "bravo revision text"}
 

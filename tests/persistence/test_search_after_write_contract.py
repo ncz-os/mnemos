@@ -369,7 +369,7 @@ class FakeMemoryRepository:
         *,
         memory_id: str,
         content: str,
-        category: str,
+        category: str | None,
         subcategory: str | None,
         metadata_json: str,
         quality_rating: int,
@@ -1188,6 +1188,7 @@ async def _purge_prefix_rows(backend: Any, prefix: str) -> int:
     for memory_id in collected:
         try:
             async with backend.transactional() as tx:
+                await backend.memories.clear_memory_embedding(tx, memory_id)
                 await backend.memories.delete_memory(tx, memory_id, visibility=vis)
             deleted += 1
         except Exception:
@@ -1207,11 +1208,12 @@ async def _insert_rows(backend: Any, rows: dict[str, list[float]]) -> None:
 
 
 async def _delete_rows(backend: Any, memory_ids: Sequence[str]) -> None:
-    """Soft-delete the named rows; best effort, never masks the result."""
+    """Clear test vectors before soft deletion so they cannot establish the next store's model."""
     vis = VisibilityFilter.for_system()
     for memory_id in memory_ids:
         try:
             async with backend.transactional() as tx:
+                await backend.memories.clear_memory_embedding(tx, memory_id)
                 await backend.memories.delete_memory(tx, memory_id, visibility=vis)
         except Exception:
             continue
@@ -1439,6 +1441,7 @@ async def test_live_sqlite_semantic_search_after_create_with_embedding(backend_c
         # Clean up the test row so it does not persist across runs
         try:
             async with backend.transactional() as tx:
+                await backend.memories.clear_memory_embedding(tx, mem_id)
                 await backend.memories.delete_memory(tx, mem_id, visibility=VisibilityFilter.for_system())
         except Exception:
             # Best-effort cleanup; do not mask the test result

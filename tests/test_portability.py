@@ -27,6 +27,7 @@ import pytest
 
 from mnemos.api.dependencies import UserContext
 from mnemos.api.routes import portability
+from mnemos.domain.portability.concept_ids import described_concept, recorded_memory_id
 
 
 def _alice() -> UserContext:
@@ -483,7 +484,7 @@ def _mv_row(id: str = "ver_1", memory_id: str = "mem_alice1"):
         "snapshot_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
         "snapshot_by": "alice",
         "change_type": "create",
-        "commit_hash": "abc123",
+        "commit_hash": "ab" * 32,
         "parent_version_id": None,
         "branch": "main",
         "merge_parents": None,
@@ -542,6 +543,9 @@ def test_export_with_sidecars_emits_three_arrays(monkeypatch):
         rows=[_memory_row()],
         routed_rows={
             "FROM kg_triples": [_kg_row()],
+            "SELECT DISTINCT ON (memory_id, branch)": [
+                {"memory_id": "mem_alice1", "branch": "main", "head_version_id": "ver_1"}
+            ],
             "FROM memory_versions": [_mv_row()],
             "FROM memory_compressed_variants": [_cv_row()],
         },
@@ -575,7 +579,7 @@ def test_export_with_sidecars_emits_three_arrays(monkeypatch):
     # memory_version shape carries DAG + snapshot fields
     mv = env.memory_versions[0]
     assert mv["record_id"] == "mem_alice1"
-    assert mv["commit_hash"] == "abc123"
+    assert mv["commit_hash"] == "ab" * 32
     assert mv["branch"] == "main"
     assert mv["change_type"] == "create"
     assert mv["verbatim_content"] == "hello verbatim"
@@ -1080,7 +1084,7 @@ def test_import_counts_unsupported_kinds(monkeypatch):
     assert stats.unsupported_kinds == {"document": 1, "fact": 1}
 
 
-def test_import_payload_version_mismatch_skipped(monkeypatch):
+def test_import_payload_version_mismatch_fails(monkeypatch):
     conn = _Conn()
     _install(monkeypatch, conn)
     env = _envelope([_memory_record(payload_version="mnemos-2.4")])
@@ -1093,8 +1097,9 @@ def test_import_payload_version_mismatch_skipped(monkeypatch):
         )
     )
     assert stats.imported == 0
-    assert stats.skipped == 1
-    assert any("mnemos-2.4" in e for e in stats.errors)
+    assert stats.skipped == 0
+    assert stats.failed == 1
+    assert any("unsupported payload_version 'mnemos-2.4'" in err for err in stats.errors)
 
 
 def test_import_empty_content_fails(monkeypatch):
@@ -1132,6 +1137,27 @@ def test_import_preserves_zero_permission_mode_and_quality_rating(monkeypatch):
     assert stats.imported == 1
     insert_args = next(args for sql, args in conn.executes if "INSERT INTO memories" in sql)
     assert insert_args[5] == 0
+    # An ordinary import stores the record private to the importing caller;
+    # the access mode in the file is honored only by a trusted restore.
+    assert insert_args[9] == 600
+
+
+def test_trusted_restore_preserves_zero_permission_mode(monkeypatch):
+    conn = _Conn()
+    _install(monkeypatch, conn)
+    record = _memory_record()
+    record.payload["permission_mode"] = 0
+
+    stats = asyncio.run(
+        portability.import_memories(
+            envelope=_envelope([record]),
+            preserve_owner=True,
+            user=_root(),
+        )
+    )
+
+    assert stats.imported == 1
+    insert_args = next(args for sql, args in conn.executes if "INSERT INTO memories" in sql)
     assert insert_args[9] == 0
 
 
@@ -1372,6 +1398,34 @@ def test_import_idempotent_on_id_collision(monkeypatch):
     )
     assert stats.imported == 0
     assert stats.skipped == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returns_status", [True, False])
+async def test_import_audits_only_records_added_by_this_import(monkeypatch, returns_status):
+    from unittest.mock import AsyncMock
+
+    from mnemos.domain.portability import import_ as import_domain
+    from mnemos.persistence.base import DuplicateMemoryError
+
+    backend, tx = _direct_backend(_Conn())
+    existing = _memory_row(id="mem_existing", content="body")
+    # An omitted verbatim field in a native envelope represents a stored null.
+    existing.update(metadata={}, verbatim_content=None, created=None, updated=None)
+    conflict = "INSERT 0 0" if returns_status else DuplicateMemoryError("memory already exists")
+    backend.memories.insert_memory = AsyncMock(side_effect=["INSERT 0 1", conflict])
+    backend.memories.fetch_memory_by_id = AsyncMock(return_value=existing)
+    audit = AsyncMock()
+    monkeypatch.setattr(import_domain, "_write_mpf_import_audit_entry", audit)
+
+    stats = await import_domain.import_memories(
+        backend, tx,
+        envelope=_envelope([_memory_record(id="mem_new"), _memory_record(id="mem_existing")]),
+        preserve_owner=True, user=_root(),
+    )
+
+    assert (stats.imported, stats.skipped, stats.failed) == (1, 1, 0), stats.errors
+    assert [call.kwargs["memory_id"] for call in audit.await_args_list] == ["mem_new"]
 
 
 def test_import_refuses_duplicate_record_id_within_envelope(monkeypatch):
@@ -1715,7 +1769,7 @@ def test_import_rejected_conflict_blocks_sidecar_attachment(monkeypatch):
                     "source_provider": None,
                     "source_session": None,
                     "source_agent": None,
-                    "verbatim_content": "body",
+                    "verbatim_content": None,
                     "created": None,
                     "updated": None,
                 },
@@ -1744,6 +1798,7 @@ def test_import_rejected_conflict_blocks_sidecar_attachment(monkeypatch):
     )
 
     assert stats.failed >= 1
+    assert any("(content differ)" in err for err in stats.errors), stats.errors
     # The kg_triples sidecar MUST NOT attach to the rejected record.
     assert stats.sidecars_imported.get("kg_triples", 0) == 0
     assert all("INSERT INTO kg_triples" not in sql for sql, _ in conn.executes), (
@@ -1793,7 +1848,7 @@ def test_import_rejects_conflict_on_stale_permission_mode(monkeypatch):
                     "source_provider": None,
                     "source_session": None,
                     "source_agent": None,
-                    "verbatim_content": "body",
+                    "verbatim_content": None,
                     "created": None,
                     "updated": None,
                 },
@@ -1821,7 +1876,7 @@ def test_import_rejects_conflict_on_stale_permission_mode(monkeypatch):
 
     assert stats.failed >= 1
     assert any(
-        "permission_mode" in err for err in stats.errors
+        "(permission_mode differ)" in err for err in stats.errors
     ), f"expected permission_mode mismatch error in {stats.errors!r}"
     assert stats.sidecars_imported.get("kg_triples", 0) == 0
     assert all("INSERT INTO kg_triples" not in sql for sql, _ in conn.executes)
@@ -2046,22 +2101,7 @@ def test_import_idempotent_when_sidecar_envelopes_omit_optional_timestamps(monke
 
 
 def test_import_early_validation_rejection_blocks_sidecar(monkeypatch):
-    """Round-37 finding: pre-insert validation rejections (empty
-    content, unsupported payload_version) hit ``continue`` BEFORE
-    persisted_id is computed and id_remap is populated. Without
-    adding the envelope record_id to rejected_persisted_ids at
-    those points, a root+preserve_owner=true import can reject
-    the memory record and STILL attach kg_triples /
-    compression_manifest / memory_versions to a pre-existing DB
-    row carrying the same id, because the allowlist build sees
-    nothing rejected.
-
-    Setup: envelope claims memory id ``mem_alice1`` with empty
-    content (early-fail validation). DB has the pre-existing row
-    matching that id under root+preserve_owner unscoped allowlist.
-    The kg_triples sidecar referencing ``mem_alice1`` MUST be
-    refused — not attached to the pre-existing row.
-    """
+    """Reject sidecars for an unsupported record even if its ID already exists."""
     conn = _Conn(
         routed_rows={
             "SELECT id, owner_id, namespace FROM memories": [
@@ -2073,8 +2113,10 @@ def test_import_early_validation_rejection_blocks_sidecar(monkeypatch):
 
     env = portability.MPFEnvelope(
         mpf_version="0.1.0",
-        records=[_memory_record(id="mem_alice1", content="")],
+        records=[_memory_record(id="mem_alice1", payload_version="mnemos-2.4")],
         kg_triples=[_kg_sidecar_entry()],
+        memory_versions=[_mv_sidecar_entry()],
+        compression_manifest=[_cm_sidecar_entry()],
     )
 
     stats = asyncio.run(
@@ -2085,13 +2127,13 @@ def test_import_early_validation_rejection_blocks_sidecar(monkeypatch):
         )
     )
 
-    assert stats.failed >= 1
-    assert any("empty content" in err for err in stats.errors), f"expected empty-content rejection in {stats.errors!r}"
-    assert stats.sidecars_imported.get("kg_triples", 0) == 0
-    assert all("INSERT INTO kg_triples" not in sql for sql, _ in conn.executes), (
-        "kg_triples must not attach to a pre-existing DB row when its "
-        "envelope memory record was rejected by early-validation"
-    )
+    assert stats.imported == 0
+    assert stats.skipped == 0
+    assert stats.failed == 1
+    assert any("mem_alice1: unsupported payload_version" in err for err in stats.errors)
+    assert stats.sidecars_imported == {}
+    assert stats.sidecars_failed == {"kg_triples": 1, "memory_versions": 1, "compression_manifest": 1}
+    assert all(not sql.startswith("INSERT INTO ") for sql, _ in conn.executes)
 
 
 def test_import_accepts_011_envelope(monkeypatch):
@@ -2166,9 +2208,10 @@ def _mv_sidecar_entry(
 
 
 # Standard test fixture's derived id under non-root path:
-# _derive_caller_scoped_id('mem_alice1', 'alice', 'alice-ns', 'body').
-# Hardcoded so tests don't need to import the helper. Round-14 fix.
-_ALICE_MEM_ALICE1_DERIVED = "mnemos_70c2ee51e5c57c5fd6ba105e5ded1595"
+# The id an ordinary import stores alice's 'mem_alice1' record with body 'body' under.
+_ALICE_MEM_ALICE1_DERIVED = recorded_memory_id(
+    "alice", "alice-ns", described_concept("mem_alice1", None), "mem_alice1", "body"
+)
 
 
 def _allowlist_row(memory_id="mem_alice1", owner_id="alice", namespace="alice-ns"):
@@ -2563,6 +2606,7 @@ def test_import_kg_metadata_aborts_entire_migration(monkeypatch):
             portability.import_memories(
                 envelope=env,
                 preserve_owner=False,
+                import_unattached_kg=True,
                 user=_alice(),
             )
         )
@@ -2675,8 +2719,9 @@ def test_import_compression_manifest_referencing_foreign_record_id_rejected(monk
 
 def test_import_kg_triple_with_no_memory_id_is_first_class(monkeypatch):
     """A kg_triple without memory_id is a stand-alone fact (e.g.
-    Graphiti-style first-class triple). It should NOT be rejected
-    by the allowlist gate — there's no memory FK to validate."""
+    Graphiti-style first-class triple). When the caller asks for such
+    rows it should NOT be rejected by the allowlist gate — there's no
+    memory FK to validate."""
     conn = _Conn(
         routed_rows={
             "FROM memories WHERE id = ANY": [],
@@ -2692,6 +2737,7 @@ def test_import_kg_triple_with_no_memory_id_is_first_class(monkeypatch):
         portability.import_memories(
             envelope=env,
             preserve_owner=False,
+            import_unattached_kg=True,
             user=_alice(),
         )
     )
@@ -2768,51 +2814,16 @@ def test_import_compression_manifest_cross_namespace_same_owner_rejected(monkeyp
         )
     )
     assert stats.sidecars_failed == {"compression_manifest": 1}
-    assert any("ns_B" in e or "ns_A" in e for e in stats.errors), f"expected ns mismatch rejection, got {stats.errors}"
+    # An ordinary import attaches dependent rows only to records the same
+    # envelope carries, so a memory outside it is refused before its
+    # namespace is even compared.
+    assert any("mem_alice_in_B" in e and "refused" in e for e in stats.errors), stats.errors
     assert not any("INSERT INTO memory_compressed_variants" in e[0] for e in conn.executes)
 
 
-def test_import_partial_memory_versions_coverage_rejected(monkeypatch):
-    """Codex review #2: if envelope ships memory_versions sidecar
-    that doesn't cover every kind:memory record, the import must
-    reject upfront (before any trigger suppression). Otherwise
-    records without coverage land in `memories` with no v1 — the
-    trigger is suppressed and the sidecar has no entry."""
-    conn = _Conn()
-    _install(monkeypatch, conn)
-
-    env = portability.MPFEnvelope(
-        records=[
-            _memory_record(id="mem_covered"),
-            _memory_record(id="mem_uncovered"),
-        ],
-        memory_versions=[
-            # Only mem_covered has a v1; mem_uncovered does not.
-            {**_mv_sidecar_entry(), "record_id": "mem_covered"},
-        ],
-    )
-
-    from fastapi import HTTPException
-
-    with pytest.raises(HTTPException) as exc:
-        asyncio.run(
-            portability.import_memories(
-                envelope=env,
-                preserve_owner=True,
-                user=_root(),
-            )
-        )
-    assert exc.value.status_code == 400
-    assert "memory_versions sidecar must cover" in exc.value.detail
-    assert "mem_uncovered" in exc.value.detail
-    # Critically: NO INSERTs executed — we rejected before opening
-    # the transaction.
-    assert not any("INSERT INTO" in e[0] for e in conn.executes)
-
-
 def test_import_full_memory_versions_coverage_passes(monkeypatch):
-    """Companion to the partial-coverage rejection test: when every
-    record HAS a v1 in the sidecar, the import proceeds normally.
+    """Partial coverage is tested in ``test_version_restore_coverage.py``.
+    When every record HAS a v1 in the sidecar, the import proceeds normally.
     Runs under root + preserve_owner=true (the only path that
     accepts memory_versions sidecars in CHARON v0.2)."""
     conn = _Conn(
@@ -3001,6 +3012,9 @@ def test_import_post_verification_ignores_pre_existing_uncovered_memories(monkey
             # branch treats the test's existing memory as authorized.
             "SELECT content, category, subcategory, metadata": [
                 {
+                    "id": "mem_alice1",
+                    "group_id": None,
+                    "archived_at": None,
                     "content": "body",
                     "category": "solutions",
                     "subcategory": None,
@@ -3013,7 +3027,7 @@ def test_import_post_verification_ignores_pre_existing_uncovered_memories(monkey
                     "source_provider": None,
                     "source_session": None,
                     "source_agent": None,
-                    "verbatim_content": "body",
+                    "verbatim_content": None,
                     "created": None,
                     "updated": None,
                 },
@@ -3139,6 +3153,8 @@ def test_import_memory_versions_prefetches_all_parents_once(monkeypatch):
                     "namespace": "alice-ns",
                 },
             ],
+            # The parent is a live version.
+            "$1::uuid AND deleted_at IS NULL": [{"memory_id": "mem_alice1"}],
             "SELECT DISTINCT memory_id FROM memory_versions": [
                 {"memory_id": "mem_alice1"},
             ],
@@ -3439,7 +3455,7 @@ def test_import_non_root_record_id_is_caller_scoped_not_envelope_verbatim(monkey
     insert = next(e for e in captured if "INSERT INTO memories" in e[0])
     args = insert[1]
     # The id stored MUST be the derived hash, NOT bob's id.
-    assert args[0].startswith("mnemos_"), f"non-root insert must use derived id; got {args[0]!r}"
+    assert args[0].startswith("mem_mif_"), f"non-root insert must use derived id; got {args[0]!r}"
     assert (
         "mem_bob_secret" not in args
     ), f"non-root insert must NOT use envelope id verbatim; args contained 'mem_bob_secret'"

@@ -1,12 +1,12 @@
 -- Freeze group tenancy on snapshots; ACLs remain normalized in memory_acl and
 -- are joined through memory_versions.memory_id.
+-- Versions that exist before the column get no group: the one they were taken
+-- under was not recorded.
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'memory_versions'::regclass
                  AND attname = 'group_id' AND NOT attisdropped) THEN
     ALTER TABLE memory_versions ADD COLUMN group_id TEXT;
-    UPDATE memory_versions mv SET group_id = m.group_id FROM memories m
-     WHERE mv.memory_id = m.id AND mv.group_id IS NULL;
   END IF;
 END;
 $$;
@@ -19,6 +19,8 @@ BEGIN
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
+BEGIN;
 DROP TRIGGER IF EXISTS trg_memory_version_group_snapshot ON memory_versions;
 CREATE TRIGGER trg_memory_version_group_snapshot BEFORE INSERT ON memory_versions
 FOR EACH ROW EXECUTE FUNCTION mnemos_version_group_snapshot();
+COMMIT;

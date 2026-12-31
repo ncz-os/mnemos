@@ -1,4 +1,4 @@
-"""Tests for the offline MPF → MIF 1.0 migration tool.
+"""Tests for the offline MPF → MIF 1.5 migration tool.
 
 Covers both input shapes (single-envelope JSON and JSONL), the
 CHARON-surface refusal guard (envelope sidecars, v0.2 record fields, and
@@ -61,7 +61,7 @@ def test_convert_envelope_to_bundle(tmp_path):
 
     manifest = mpf_to_mif.convert(str(src), str(out))
     assert manifest["count"] == 2  # the kg_triple record is skipped
-    assert manifest["mif_version"] == "1.0.0"
+    assert manifest["mif_version"] == "1.5.0"
 
     # The migrated bundle imports back to the same memories.
     back = {m["content"]: m for m in mif_charon.import_bundle(out)}
@@ -93,7 +93,7 @@ def test_cli_main(tmp_path, capsys):
     src = _write_envelope(tmp_path, _mpf_envelope())
     out = tmp_path / "bundle"
     mpf_to_mif.main(["--file", str(src), "--out", str(out)])
-    assert "MIF 1.0.0 bundle" in capsys.readouterr().out
+    assert "MIF 1.5.0 bundle" in capsys.readouterr().out
     assert (out / "mif-manifest.json").is_file()
 
 
@@ -133,6 +133,22 @@ def test_convert_envelope_empty_sidecars_allowed(tmp_path):
     # Empty sidecar arrays carry nothing, so there is no loss to refuse.
     manifest = mpf_to_mif.convert(str(src), str(out))
     assert manifest["count"] == 2
+
+
+@pytest.mark.parametrize("jsonl", [False, True])
+def test_distinct_verbatim_content_requires_loss_authorization(tmp_path, jsonl):
+    envelope = _mpf_envelope()
+    envelope["records"][0]["payload"]["verbatim_content"] = "NCZ MNEMOS adopts the Memory Interchange Format."
+    if jsonl:
+        src = tmp_path / "memories.jsonl"
+        src.write_text("".join(json.dumps(record) + "\n" for record in envelope["records"]), encoding="utf-8")
+    else:
+        src = _write_envelope(tmp_path, envelope)
+    out = tmp_path / "bundle"
+    with pytest.raises(RuntimeError, match="distinct verbatim_content"):
+        mpf_to_mif.convert(str(src), str(out))
+    assert not out.exists()
+    assert mpf_to_mif.convert(str(src), str(out), drop_unsupported_sidecars=True)["count"] == 2
 
 
 def test_convert_jsonl_skips_blank_lines_and_non_memory(tmp_path):
@@ -244,7 +260,7 @@ def test_cli_drop_unsupported_sidecars_flag(tmp_path, capsys):
     out = tmp_path / "bundle"
 
     mpf_to_mif.main(["--file", str(src), "--out", str(out), "--drop-unsupported-sidecars"])
-    assert "MIF 1.0.0 bundle" in capsys.readouterr().out
+    assert "MIF 1.5.0 bundle" in capsys.readouterr().out
     assert (out / "mif-manifest.json").is_file()
 
 

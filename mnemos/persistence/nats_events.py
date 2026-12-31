@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
-import json
+import hashlib
 import logging
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from mnemos.core.config import (
     federation_feed_include_private,
@@ -14,15 +14,20 @@ from mnemos.core.config import (
     nats_federation_enabled,
     nats_webhooks_enabled,
 )
-from mnemos.core.secret_detection import VAULT_NAMESPACE
+from mnemos.core.secret_detection import is_vault_designated
+from mnemos.core.stored_metadata import read_metadata
 from mnemos.nats import client as nats_client
 from mnemos.nats import publisher as nats_publisher
 
 logger = logging.getLogger("mnemos.persistence.nats_events")
 
 WEBHOOKS_OUTBOX_SUBJECT_PREFIX = "mnemos.webhooks.outbox"
-FEDERATION_MEMORY_SUBJECT_PREFIX = "mnemos.federation.memory"
+FEDERATION_MEMORY_SUBJECT_PREFIX = nats_client.FEDERATION_MEMORY_SUBJECT_PREFIX
+FEDERATION_STATE_SUBJECT_PREFIX = nats_client.FEDERATION_STATE_SUBJECT_PREFIX
 FEDERATION_MEMORY_SCHEMA_VERSION = "1"
+FEDERATION_UPSERT_EVENT = "memory.upsert"
+FEDERATION_WITHDRAW_EVENT = "memory.withdraw"
+FEDERATION_SCOPE_CHANGE_EVENT = "memory.scope_change"
 
 
 async def _publish_event(subject: str, payload: Mapping[str, Any], *, msg_id: str) -> None:
@@ -42,6 +47,13 @@ def webhooks_nats_enabled() -> bool:
 
 def federation_nats_enabled() -> bool:
     return nats_federation_enabled()
+
+
+async def track_federation_memory_changes(tx: Any, memory_ids: Iterable[str]) -> None:
+    """Capture prior state when the transaction publishes direct federation events."""
+    track = getattr(tx, "track_federation_memory_changes", None)
+    if track is not None:
+        await track(memory_ids)
 
 
 # Characters that may appear in a NATS subject token verbatim. Everything
@@ -160,15 +172,8 @@ def _row_value(row: Mapping[str, Any] | Any, key: str, default: Any = None) -> A
 
 
 def _json_object(value: Any) -> dict[str, Any]:
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str):
-        try:
-            decoded = json.loads(value)
-        except json.JSONDecodeError:
-            return {}
-        return decoded if isinstance(decoded, dict) else {}
-    return {}
+    decoded = read_metadata(value)
+    return dict(decoded) if isinstance(decoded, Mapping) else {}
 
 
 def _wire_datetime(value: Any) -> str | None:
@@ -194,7 +199,7 @@ def is_federation_memory_publishable(row: Mapping[str, Any] | Any) -> bool:
         return False
     # Secret vault is NEVER federated (credential boundary), independent of
     # the world-read gate below — mirrors the SQL feed_query vault exclusion.
-    if _row_value(row, "namespace") == VAULT_NAMESPACE:
+    if is_vault_designated(row):
         return False
     # Trusted feed servers replicate the full corpus; the Unix world-read bit
     # only gates untrusted/multi-tenant deployments. See
@@ -215,28 +220,93 @@ def federation_memory_upsert_event(row: Mapping[str, Any] | Any) -> dict[str, An
     if not memory_id:
         return None
     updated = _wire_datetime(_row_value(row, "updated"))
-    event_id = f"federation.memory.upsert.{memory_id}.{updated or 'unknown'}"
-    content = _row_value(row, "content") or ""
+    event_id = bounded_federation_event_id(f"federation.memory.upsert.{memory_id}.{updated or 'unknown'}")
+    # The redaction every federation path applies before text leaves the node.
+    from mnemos.core.secret_detection import HISTORY_TEXT_FIELDS
+    from mnemos.domain.federation.native_bridge import _redacted_row
+
+    raw = {key: _row_value(row, key) for key in ("content", "verbatim_content", *HISTORY_TEXT_FIELDS)}
+    raw["stored_compressed_content"] = _row_value(row, "compressed_content")
+    raw["metadata"] = _row_value(row, "metadata")
+    fields = _redacted_row(raw)
+    content = fields["content"] or ""
+    rating = _row_value(row, "quality_rating")
+
     return {
         "schema_version": FEDERATION_MEMORY_SCHEMA_VERSION,
         "event_id": event_id,
-        "event_type": "memory.upsert",
+        "event_type": FEDERATION_UPSERT_EVENT,
         "memory_id": str(memory_id),
         "id": str(memory_id),
         "content": content,
-        "verbatim_content": _row_value(row, "verbatim_content") or content,
-        "category": _row_value(row, "category") or "federation",
-        "subcategory": _row_value(row, "subcategory"),
-        "metadata": _json_object(_row_value(row, "metadata")),
-        "quality_rating": _row_value(row, "quality_rating") or 75,
+        "verbatim_content": fields["verbatim_content"] or content,
+        "category": fields["category"] or "federation",
+        "subcategory": fields["subcategory"],
+        "metadata": _json_object(fields["metadata"]),
+        "quality_rating": 75 if rating is None else rating,
         "owner_id": _row_value(row, "owner_id"),
         "namespace": _row_value(row, "namespace") or "default",
         "permission_mode": _row_value(row, "permission_mode"),
-        "source_model": _row_value(row, "source_model"),
-        "source_provider": _row_value(row, "source_provider"),
-        "source_session": _row_value(row, "source_session"),
-        "source_agent": _row_value(row, "source_agent"),
+        "source_model": fields["source_model"],
+        "source_provider": fields["source_provider"],
+        "source_session": fields["source_session"],
+        "source_agent": fields["source_agent"],
         "created": _wire_datetime(_row_value(row, "created")),
+        "updated": updated,
+        "source_node": nats_client.get_node_name(),
+    }
+
+
+def federation_scope_digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def bounded_federation_event_id(value: str) -> str:
+    """Fit the narrowest dispatch-log event ID column, preserving short IDs."""
+    if len(value.encode("utf-8")) <= 128:
+        return value
+    return f"federation.sha256.{federation_scope_digest(value)}"
+
+
+def federation_memory_scope_change_event(
+    upsert: Mapping[str, Any], *, old_namespace: str
+) -> dict[str, Any]:
+    """Describe the destination using the same values as the wire upsert."""
+    memory_id = upsert["memory_id"]
+    updated = upsert["updated"]
+    event_id = f"federation.memory.scope_change.{memory_id}.{updated}.{safe_subject_segment(old_namespace)}"
+    return {
+        "schema_version": FEDERATION_MEMORY_SCHEMA_VERSION,
+        "event_id": bounded_federation_event_id(event_id),
+        "event_type": FEDERATION_SCOPE_CHANGE_EVENT,
+        "memory_id": memory_id,
+        "namespace": old_namespace,
+        "updated": updated,
+        "source_node": upsert["source_node"],
+        "new_namespace_sha256": federation_scope_digest(upsert["namespace"]),
+        "new_category_sha256": federation_scope_digest(upsert["category"]),
+    }
+
+
+def federation_memory_withdrawal_event(
+    row: Mapping[str, Any] | Any, *, namespace: str | None = None
+) -> dict[str, Any] | None:
+    """The content-free event for a row that left the publication scope.
+
+    ``namespace`` is the one the row was last published under; the notice is
+    addressed there, not to where the row is now.
+    """
+    memory_id = _row_value(row, "id")
+    if not memory_id or is_federation_memory_publishable(row):
+        return None
+    updated = _wire_datetime(_row_value(row, "updated"))
+    return {
+        "schema_version": FEDERATION_MEMORY_SCHEMA_VERSION,
+        "event_id": bounded_federation_event_id(f"federation.memory.withdraw.{memory_id}.{updated or 'unknown'}"),
+        "event_type": FEDERATION_WITHDRAW_EVENT,
+        "memory_id": str(memory_id),
+        "id": str(memory_id),
+        "namespace": namespace or _row_value(row, "namespace") or "default",
         "updated": updated,
         "source_node": nats_client.get_node_name(),
     }
@@ -245,7 +315,11 @@ def federation_memory_upsert_event(row: Mapping[str, Any] | Any) -> dict[str, An
 async def publish_federation_memory_upsert_event(event: Mapping[str, Any]) -> None:
     if not federation_nats_enabled():
         return
-    subject = federation_memory_subject(str(event.get("namespace") or "default"))
+    namespace = str(event.get("namespace") or "default")
+    if event.get("event_type") in (FEDERATION_WITHDRAW_EVENT, FEDERATION_SCOPE_CHANGE_EVENT):
+        subject = f"{FEDERATION_STATE_SUBJECT_PREFIX}.{safe_subject_segment(namespace)}"
+    else:
+        subject = federation_memory_subject(namespace)
     await _publish_event(
         subject,
         event,

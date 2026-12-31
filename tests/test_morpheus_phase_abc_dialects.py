@@ -106,12 +106,25 @@ class _MysqlConsolidateCursor:
             ]
         elif normalized.startswith("SELECT COUNT(*) FROM memories"):
             self._one = (0,)
+        elif normalized.startswith("SELECT category, subcategory, permission_mode"):
+            self._one = {
+                "content": "member content",
+                "permission_mode": self.connection.permission_mode,
+                "metadata": dict(self.connection.metadata),
+            }
+        elif normalized.startswith(("SELECT id FROM memory_versions", "SELECT v.id FROM memory_versions")):
+            self._one = {"id": "member-v1"}
+        elif normalized.startswith("SELECT id, version_num FROM memory_versions"):
+            self._one = {"id": "member-v1", "version_num": 1}
+        elif normalized.startswith("INSERT INTO memory_versions"):
+            self.connection.versions.append(params[-1])
+            self.rowcount = 1
         elif normalized.startswith("UPDATE memories"):
             # Emulate MySQL's left-to-right assignment behavior. The buggy
             # query reads the column after permission_mode was assigned and
             # therefore snapshots 400; the fixed query binds locked row[3].
             new_mode = int(params[1])
-            original_mode_bind = int(params[5]) if len(params) == 9 else None
+            original_mode_bind = int(params[4]) if len(params) == 8 else None
             self.connection.permission_mode = new_mode
             self.connection.metadata["pre_consolidate_permission_mode"] = (
                 original_mode_bind if original_mode_bind is not None else self.connection.permission_mode
@@ -129,6 +142,7 @@ class _MysqlConsolidateConnection:
     def __init__(self):
         self.permission_mode = 644
         self.metadata = {}
+        self.versions = []
 
     def cursor(self):
         return _MysqlConsolidateCursor(self)
@@ -147,13 +161,46 @@ async def test_mysql_consolidate_snapshots_original_permission_mode():
     assert result.memories_consolidated == 1
     assert conn.permission_mode == 400
     assert conn.metadata["pre_consolidate_permission_mode"] == 644
+    assert conn.versions == ["member"]
+
+
+@pytest.mark.asyncio
+async def test_db2_consolidation_keeps_run_and_member_locks_after_cursor_close():
+    from mnemos.persistence.db2 import _adapt_oracle_to_db2
+
+    queries = []
+
+    class Cursor:
+        def execute(self, sql, params):
+            translated, _ = _adapt_oracle_to_db2(sql, params)
+            queries.append(translated)
+            self.description = [("config",), ("cluster_min_size",), ("namespace",)]
+
+        def fetchone(self):
+            return json.dumps({"clusters": [{"member_memory_ids": ["a", "b"]}]}), 2, None
+
+        def fetchall(self):
+            if queries[-1].startswith("SELECT id, owner_id, namespace"):
+                return [{"id": mid, "owner_id": "alice", "namespace": "ns"} for mid in ("a", "b")]
+            return []
+
+        def close(self):
+            pass
+
+    await Db2MorpheusRepository().phase_consolidate(
+        SimpleNamespace(conn=SimpleNamespace(cursor=Cursor)), run_id="run", consolidated_permission_mode=400
+    )
+    reads = [sql for sql in queries if sql.startswith("SELECT")]
+    assert len(reads) == 3
+    assert all(sql.endswith(" WITH RS USE AND KEEP UPDATE LOCKS") for sql in reads)
+    assert "CAST(? AS VARCHAR(256)) IS NULL" in reads[-1]
 
 
 def test_oracle_merge_and_db2_inheritance_keep_rmw_json_fallback():
     oracle_source = "\n".join(inspect.getsource(getattr(OracleMorpheusRepository, name)) for name in _PHASE_METHODS)
     assert "MERGE INTO morpheus_extract_failures" in oracle_source
     assert "MERGE INTO morpheus_extract_run_memories" in oracle_source
-    assert 'metadata.setdefault("pre_consolidate_permission_mode"' in oracle_source
+    assert 'metadata["pre_consolidate_permission_mode"] = int(row["permission_mode"]' in oracle_source
     assert Db2MorpheusRepository.phase_consolidate is OracleMorpheusRepository.phase_consolidate
     assert Db2MorpheusRepository.phase_extract_store is OracleMorpheusRepository.phase_extract_store
     assert "oracledb" not in Db2MorpheusRepository._set_morpheus_clob_inputs.__code__.co_names
@@ -216,6 +263,7 @@ class _PostgresConsolidateConnection:
                     "consolidated_into": None,
                     "morpheus_run_id": None,
                     "metadata": "{}",
+                    "snapshot_changed": True,
                 },
                 {
                     "id": "member",
@@ -225,6 +273,7 @@ class _PostgresConsolidateConnection:
                     "consolidated_into": None,
                     "morpheus_run_id": None,
                     "metadata": "{}",
+                    "snapshot_changed": True,
                 },
             ]
         if "SELECT COUNT(*)" in sql:
@@ -267,6 +316,8 @@ async def test_postgres_consolidate_update_carries_the_replica_fence():
     assert result.memories_consolidated == 1
     updates = [s for s in conn.statements if s.startswith("UPDATE memories")]
     assert len(updates) == 1
+    snapshot = next(s for s in conn.statements if s.startswith("WITH snapshot_settings"))
+    assert conn.statements.index(snapshot) < conn.statements.index(updates[0])
     # The defect was the literal text ``{fence_clause}`` reaching Postgres;
     # the remaining braces are SQL string literals (``'{}'::jsonb`` and the
     # jsonb path key), which are supposed to be there.

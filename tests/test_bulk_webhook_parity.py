@@ -90,7 +90,7 @@ async def test_bulk_create_emits_memory_created_for_each_success(
     assert {call["namespace"] for call in webhook_calls} == {"alice-ns"}
     assert {call["payload"]["owner_id"] for call in webhook_calls} == {"alice"}
     assert {call["payload"]["namespace"] for call in webhook_calls} == {"alice-ns"}
-    assert backend.commits == 1
+    assert backend.commits == 2  # the deletion check, then the write
     assert backend.rollbacks == 0
 
 
@@ -131,7 +131,7 @@ async def test_bulk_create_uses_single_batch_embedding_call(
         [0.0, 1.0, 2.0],
         [1.0, 2.0, 3.0],
     ]
-    assert backend.commits == 1
+    assert backend.commits == 2  # the deletion check, then the write
     assert backend.rollbacks == 0
 
 
@@ -169,7 +169,7 @@ async def test_bulk_create_dispatches_only_successful_items(
     assert [call["payload"]["content"] for call in webhook_calls] == ["valid one", "valid two"]
     assert {call["owner_id"] for call in webhook_calls} == {"alice"}
     assert {call["namespace"] for call in webhook_calls} == {"alice-ns"}
-    assert backend.commits == 1
+    assert backend.commits == 2  # the deletion check, then the write
     assert backend.rollbacks == 0
 
 
@@ -204,5 +204,5 @@ async def test_bulk_create_fails_when_outbox_enqueue_fails(
         "dispatch_event",
         "dispatch_event",
     ]
-    assert backend.commits == 1
+    assert backend.commits == 2  # the deletion check, then the write
     assert backend.rollbacks == 0

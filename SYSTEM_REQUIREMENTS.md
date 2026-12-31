@@ -1,7 +1,7 @@
 # System Requirements
 
 Reference for operators planning a MNEMOS deployment. Covers the
-resource floor for each of the operating modes that the current v8.0.6 release line supports
+resource floor for each of the operating modes that the current v8.1.0 release line supports
 today, plus what drops off at each tier.
 
 Profiles are descriptive sizing tiers. The feature set is controlled by
@@ -112,10 +112,9 @@ differ. Use these as a sanity check when sizing a new host.
 
 ## Deployment note
 
-Docker fresh volumes run all mounted initdb migrations. Existing volumes
-do not. The compose files include a one-shot `postgres-upgrade` service so the
-ordered migration tail applies to existing data directories before MNEMOS
-starts.
+Fresh Docker volumes run the mounted initdb migrations. For an existing
+volume, NCZ MNEMOS verifies embedding compatibility and applies the ordered
+migrations during server startup.
 
 ## Platform and package prerequisites
 

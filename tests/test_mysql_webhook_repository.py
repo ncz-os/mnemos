@@ -43,6 +43,13 @@ from mnemos.persistence.base import (
 # Reuse the live MySQL DSN or MariaDB DSN — both are valid for the
 # ``aiomysql`` pool and the SQL the contract relies on.  Operators may
 # point either at a real MySQL server (8.0+) or a MariaDB server (10.6+).
+from tests.purge_prefix import scoped_like_pattern, unique_prefix  # noqa: E402
+
+#: Every owner this module creates carries this per-run prefix, so the
+#: fixture cleanup removes exactly the rows of this run and no test sees
+#: due deliveries left by an earlier one.
+_RUN_PREFIX = unique_prefix("webhook_repo")
+
 DSN = os.environ.get("MNEMOS_TEST_MYSQL") or os.environ.get("MNEMOS_TEST_MARIADB")
 
 pytestmark = pytest.mark.skipif(
@@ -197,9 +204,7 @@ async def mysql_pool() -> AsyncIterator[Any]:
         kwargs["user"] = parsed.username
     if parsed.password:
         kwargs["password"] = parsed.password
-    from tests.purge_prefix import scoped_like_pattern, unique_prefix
-
-    pattern = scoped_like_pattern(unique_prefix("webhook_repo"))
+    pattern = scoped_like_pattern(_RUN_PREFIX)
     pool = await aiomysql.create_pool(minsize=1, maxsize=4, **kwargs)
     async with pool.acquire() as conn:
         await _ensure_webhook_schema(conn)
@@ -271,7 +276,7 @@ async def test_create_and_get_subscription_roundtrip(repo, mysql_pool):
             events=("memory.created", "consultation.completed"),
             secret="top-secret",
             description="my subscription",
-            owner_id="webhook_repo_create_user",
+            owner_id=f"{_RUN_PREFIX}create_user",
             namespace="default",
         )
     assert isinstance(record, WebhookSubscriptionRecord)
@@ -279,7 +284,7 @@ async def test_create_and_get_subscription_roundtrip(repo, mysql_pool):
     assert record.url == "https://example.com/hook"
     assert record.events == ("memory.created", "consultation.completed")
     assert record.description == "my subscription"
-    assert record.owner_id == "webhook_repo_create_user"
+    assert record.owner_id == f"{_RUN_PREFIX}create_user"
     assert record.namespace == "default"
     assert record.revoked is False
     assert record.revoked_at is None
@@ -289,7 +294,7 @@ async def test_create_and_get_subscription_roundtrip(repo, mysql_pool):
         fetched = await repo.get_subscription(
             tx,
             subscription_id=subscription_id,
-            owner_id="webhook_repo_create_user",
+            owner_id=f"{_RUN_PREFIX}create_user",
             namespace="default",
         )
     assert fetched == record
@@ -328,20 +333,20 @@ async def test_revoke_subscription_is_idempotent_and_scoped(repo, mysql_pool):
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_revoke_user",
+            owner_id=f"{_RUN_PREFIX}revoke_user",
             namespace="default",
         )
     async with _tx(mysql_pool) as tx:
         first = await repo.revoke_subscription(
             tx,
             subscription_id=subscription_id,
-            owner_id="webhook_repo_revoke_user",
+            owner_id=f"{_RUN_PREFIX}revoke_user",
             namespace="default",
         )
         second = await repo.revoke_subscription(
             tx,
             subscription_id=subscription_id,
-            owner_id="webhook_repo_revoke_user",
+            owner_id=f"{_RUN_PREFIX}revoke_user",
             namespace="default",
         )
         wrong_owner = await repo.revoke_subscription(
@@ -358,7 +363,7 @@ async def test_revoke_subscription_is_idempotent_and_scoped(repo, mysql_pool):
         record = await repo.get_subscription(
             tx,
             subscription_id=subscription_id,
-            owner_id="webhook_repo_revoke_user",
+            owner_id=f"{_RUN_PREFIX}revoke_user",
             namespace="default",
         )
     assert record is not None
@@ -379,7 +384,7 @@ async def test_dispatch_event_appends_first_attempt_pending_rows(repo, mysql_poo
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_dispatch_user",
+            owner_id=f"{_RUN_PREFIX}dispatch_user",
             namespace="default",
         )
         await repo.create_subscription(
@@ -389,7 +394,7 @@ async def test_dispatch_event_appends_first_attempt_pending_rows(repo, mysql_poo
             events=("consultation.completed",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_dispatch_user",
+            owner_id=f"{_RUN_PREFIX}dispatch_user",
             namespace="default",
         )
     payload = {"memory_id": "mem-1", "kind": "create"}
@@ -398,7 +403,7 @@ async def test_dispatch_event_appends_first_attempt_pending_rows(repo, mysql_poo
             tx,
             "memory.created",
             payload,
-            owner_id="webhook_repo_dispatch_user",
+            owner_id=f"{_RUN_PREFIX}dispatch_user",
             namespace="default",
         )
         delivery_ids = [intent.delivery_id for intent in _intents]
@@ -410,14 +415,14 @@ async def test_dispatch_event_appends_first_attempt_pending_rows(repo, mysql_poo
         deliveries = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_dispatch_user",
+            owner_id=f"{_RUN_PREFIX}dispatch_user",
             namespace="default",
             limit=10,
         )
         other = await repo.list_deliveries(
             tx,
             subscription_id=other_sub_id,
-            owner_id="webhook_repo_dispatch_user",
+            owner_id=f"{_RUN_PREFIX}dispatch_user",
             namespace="default",
             limit=10,
         )
@@ -452,7 +457,7 @@ async def test_claim_delivery_assigns_lease_and_winner_takes_all(repo, mysql_poo
             events=("memory.created",),
             secret="the-secret",
             description=None,
-            owner_id="webhook_repo_claim_user",
+            owner_id=f"{_RUN_PREFIX}claim_user",
             namespace="default",
         )
         [delivery_id] = [
@@ -461,7 +466,7 @@ async def test_claim_delivery_assigns_lease_and_winner_takes_all(repo, mysql_poo
                 tx,
                 "memory.created",
                 {"memory_id": "claim-me"},
-                owner_id="webhook_repo_claim_user",
+                owner_id=f"{_RUN_PREFIX}claim_user",
                 namespace="default",
             )
         ]
@@ -486,7 +491,7 @@ async def test_claim_delivery_assigns_lease_and_winner_takes_all(repo, mysql_poo
     assert claim_a.url == "https://example.com/hook"
     assert claim_a.secret == "the-secret"
     assert claim_a.subscription_revoked is False
-    assert claim_a.owner_id == "webhook_repo_claim_user"
+    assert claim_a.owner_id == f"{_RUN_PREFIX}claim_user"
     assert claim_a.namespace == "default"
 
     async with _tx(mysql_pool) as tx:
@@ -512,7 +517,7 @@ async def test_claim_delivery_rejects_stale_writer_revision(repo, mysql_pool):
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_wrev_user",
+            owner_id=f"{_RUN_PREFIX}wrev_user",
             namespace="default",
         )
         [delivery_id] = [
@@ -521,7 +526,7 @@ async def test_claim_delivery_rejects_stale_writer_revision(repo, mysql_pool):
                 tx,
                 "memory.created",
                 {"memory_id": "mem"},
-                owner_id="webhook_repo_wrev_user",
+                owner_id=f"{_RUN_PREFIX}wrev_user",
                 namespace="default",
             )
         ]
@@ -548,7 +553,7 @@ async def test_claim_due_deliveries_skip_locked_keeps_workers_independent(repo, 
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_skip_user",
+            owner_id=f"{_RUN_PREFIX}skip_user",
             namespace="default",
         )
         [first_id] = [
@@ -557,7 +562,7 @@ async def test_claim_due_deliveries_skip_locked_keeps_workers_independent(repo, 
                 tx,
                 "memory.created",
                 {"memory_id": "due-0"},
-                owner_id="webhook_repo_skip_user",
+                owner_id=f"{_RUN_PREFIX}skip_user",
                 namespace="default",
             )
         ]
@@ -569,7 +574,7 @@ async def test_claim_due_deliveries_skip_locked_keeps_workers_independent(repo, 
                     tx,
                     "memory.created",
                     {"memory_id": f"due-{i}"},
-                    owner_id="webhook_repo_skip_user",
+                    owner_id=f"{_RUN_PREFIX}skip_user",
                     namespace="default",
                 )
             ]
@@ -620,7 +625,7 @@ async def test_release_delivery_claim_keeps_row_live(repo, mysql_pool):
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_release_user",
+            owner_id=f"{_RUN_PREFIX}release_user",
             namespace="default",
         )
         [delivery_id] = [
@@ -629,7 +634,7 @@ async def test_release_delivery_claim_keeps_row_live(repo, mysql_pool):
                 tx,
                 "memory.created",
                 {"memory_id": "release-me"},
-                owner_id="webhook_repo_release_user",
+                owner_id=f"{_RUN_PREFIX}release_user",
                 namespace="default",
             )
         ]
@@ -657,7 +662,7 @@ async def test_release_delivery_claim_keeps_row_live(repo, mysql_pool):
         deliveries = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_release_user",
+            owner_id=f"{_RUN_PREFIX}release_user",
             namespace="default",
             limit=10,
         )
@@ -689,7 +694,7 @@ async def test_release_delivery_claim_rejects_wrong_token(repo, mysql_pool):
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_relbad_user",
+            owner_id=f"{_RUN_PREFIX}relbad_user",
             namespace="default",
         )
         [delivery_id] = [
@@ -698,7 +703,7 @@ async def test_release_delivery_claim_rejects_wrong_token(repo, mysql_pool):
                 tx,
                 "memory.created",
                 {"memory_id": "x"},
-                owner_id="webhook_repo_relbad_user",
+                owner_id=f"{_RUN_PREFIX}relbad_user",
                 namespace="default",
             )
         ]
@@ -734,7 +739,7 @@ async def test_guard_delivery_claim_returns_true_when_owned(repo, mysql_pool):
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_guard_user",
+            owner_id=f"{_RUN_PREFIX}guard_user",
             namespace="default",
         )
         [delivery_id] = [
@@ -743,7 +748,7 @@ async def test_guard_delivery_claim_returns_true_when_owned(repo, mysql_pool):
                 tx,
                 "memory.created",
                 {"memory_id": "guard-me"},
-                owner_id="webhook_repo_guard_user",
+                owner_id=f"{_RUN_PREFIX}guard_user",
                 namespace="default",
             )
         ]
@@ -779,7 +784,7 @@ async def test_finalize_delivery_success_creates_chain_terminal(repo, mysql_pool
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_succ_user",
+            owner_id=f"{_RUN_PREFIX}succ_user",
             namespace="default",
         )
         [delivery_id] = [
@@ -788,7 +793,7 @@ async def test_finalize_delivery_success_creates_chain_terminal(repo, mysql_pool
                 tx,
                 "memory.created",
                 {"memory_id": "ok"},
-                owner_id="webhook_repo_succ_user",
+                owner_id=f"{_RUN_PREFIX}succ_user",
                 namespace="default",
             )
         ]
@@ -825,7 +830,7 @@ async def test_finalize_delivery_success_creates_chain_terminal(repo, mysql_pool
         deliveries = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_succ_user",
+            owner_id=f"{_RUN_PREFIX}succ_user",
             namespace="default",
             limit=10,
         )
@@ -848,7 +853,7 @@ async def test_finalize_delivery_retryable_failure_schedules_successor(repo, mys
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_retry_user",
+            owner_id=f"{_RUN_PREFIX}retry_user",
             namespace="default",
         )
         [delivery_id] = [
@@ -857,7 +862,7 @@ async def test_finalize_delivery_retryable_failure_schedules_successor(repo, mys
                 tx,
                 "memory.created",
                 {"memory_id": "retry-me"},
-                owner_id="webhook_repo_retry_user",
+                owner_id=f"{_RUN_PREFIX}retry_user",
                 namespace="default",
             )
         ]
@@ -894,7 +899,7 @@ async def test_finalize_delivery_retryable_failure_schedules_successor(repo, mys
         deliveries = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_retry_user",
+            owner_id=f"{_RUN_PREFIX}retry_user",
             namespace="default",
             limit=10,
         )
@@ -913,7 +918,7 @@ async def test_finalize_delivery_failure_after_lease_expired_returns_not_applied
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_expired_user",
+            owner_id=f"{_RUN_PREFIX}expired_user",
             namespace="default",
         )
         [delivery_id] = [
@@ -922,7 +927,7 @@ async def test_finalize_delivery_failure_after_lease_expired_returns_not_applied
                 tx,
                 "memory.created",
                 {"memory_id": "exp"},
-                owner_id="webhook_repo_expired_user",
+                owner_id=f"{_RUN_PREFIX}expired_user",
                 namespace="default",
             )
         ]
@@ -958,7 +963,7 @@ async def test_finalize_delivery_failure_after_lease_expired_returns_not_applied
         deliveries = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_expired_user",
+            owner_id=f"{_RUN_PREFIX}expired_user",
             namespace="default",
             limit=10,
         )
@@ -980,7 +985,7 @@ async def test_finalize_delivery_success_after_lease_expired_with_matching_token
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_latesucc_user",
+            owner_id=f"{_RUN_PREFIX}latesucc_user",
             namespace="default",
         )
         [delivery_id] = [
@@ -989,7 +994,7 @@ async def test_finalize_delivery_success_after_lease_expired_with_matching_token
                 tx,
                 "memory.created",
                 {"memory_id": "late-ok"},
-                owner_id="webhook_repo_latesucc_user",
+                owner_id=f"{_RUN_PREFIX}latesucc_user",
                 namespace="default",
             )
         ]
@@ -1039,7 +1044,7 @@ async def test_finalize_delivery_duplicate_success_converges_as_abandoned(repo, 
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_dupe_user",
+            owner_id=f"{_RUN_PREFIX}dupe_user",
             namespace="default",
         )
         [first_id] = [
@@ -1048,7 +1053,7 @@ async def test_finalize_delivery_duplicate_success_converges_as_abandoned(repo, 
                 tx,
                 "memory.created",
                 {"memory_id": "chain-1"},
-                owner_id="webhook_repo_dupe_user",
+                owner_id=f"{_RUN_PREFIX}dupe_user",
                 namespace="default",
             )
         ]
@@ -1138,7 +1143,7 @@ async def test_finalize_delivery_duplicate_success_converges_as_abandoned(repo, 
         deliveries = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_dupe_user",
+            owner_id=f"{_RUN_PREFIX}dupe_user",
             namespace="default",
             limit=10,
         )
@@ -1160,7 +1165,7 @@ async def test_store_delivery_response_body_does_not_change_status(repo, mysql_p
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_body_user",
+            owner_id=f"{_RUN_PREFIX}body_user",
             namespace="default",
         )
         [delivery_id] = [
@@ -1169,7 +1174,7 @@ async def test_store_delivery_response_body_does_not_change_status(repo, mysql_p
                 tx,
                 "memory.created",
                 {"memory_id": "body"},
-                owner_id="webhook_repo_body_user",
+                owner_id=f"{_RUN_PREFIX}body_user",
                 namespace="default",
             )
         ]
@@ -1186,7 +1191,7 @@ async def test_store_delivery_response_body_does_not_change_status(repo, mysql_p
         deliveries = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_body_user",
+            owner_id=f"{_RUN_PREFIX}body_user",
             namespace="default",
             limit=10,
         )
@@ -1208,7 +1213,7 @@ async def test_repair_delivery_chains_terminalizes_obsolete_live_rows(repo, mysq
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_repair_user",
+            owner_id=f"{_RUN_PREFIX}repair_user",
             namespace="default",
         )
     body = _payload_for("memory.created", {"memory_id": "obsolete"})
@@ -1243,7 +1248,7 @@ async def test_repair_delivery_chains_terminalizes_obsolete_live_rows(repo, mysq
         pre = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_repair_user",
+            owner_id=f"{_RUN_PREFIX}repair_user",
             namespace="default",
             limit=10,
         )
@@ -1258,7 +1263,7 @@ async def test_repair_delivery_chains_terminalizes_obsolete_live_rows(repo, mysq
         post = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_repair_user",
+            owner_id=f"{_RUN_PREFIX}repair_user",
             namespace="default",
             limit=10,
         )
@@ -1282,7 +1287,7 @@ async def test_status_transition_clock_advances_only_on_real_status_changes(repo
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_tsclock_user",
+            owner_id=f"{_RUN_PREFIX}tsclock_user",
             namespace="default",
         )
         [delivery_id] = [
@@ -1291,7 +1296,7 @@ async def test_status_transition_clock_advances_only_on_real_status_changes(repo
                 tx,
                 "memory.created",
                 {"memory_id": "ts"},
-                owner_id="webhook_repo_tsclock_user",
+                owner_id=f"{_RUN_PREFIX}tsclock_user",
                 namespace="default",
             )
         ]
@@ -1300,7 +1305,7 @@ async def test_status_transition_clock_advances_only_on_real_status_changes(repo
         before = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_tsclock_user",
+            owner_id=f"{_RUN_PREFIX}tsclock_user",
             namespace="default",
             limit=10,
         )
@@ -1321,7 +1326,7 @@ async def test_status_transition_clock_advances_only_on_real_status_changes(repo
         after = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_tsclock_user",
+            owner_id=f"{_RUN_PREFIX}tsclock_user",
             namespace="default",
             limit=10,
         )
@@ -1343,7 +1348,7 @@ async def test_succeeded_terminal_trigger_blocks_status_transition_away(repo, my
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_terminal_user",
+            owner_id=f"{_RUN_PREFIX}terminal_user",
             namespace="default",
         )
         [delivery_id] = [
@@ -1352,7 +1357,7 @@ async def test_succeeded_terminal_trigger_blocks_status_transition_away(repo, my
                 tx,
                 "memory.created",
                 {"memory_id": "terminal"},
-                owner_id="webhook_repo_terminal_user",
+                owner_id=f"{_RUN_PREFIX}terminal_user",
                 namespace="default",
             )
         ]
@@ -1414,7 +1419,7 @@ async def test_unique_live_chain_attempt_index_blocks_duplicate_live_rows(repo, 
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_unique_user",
+            owner_id=f"{_RUN_PREFIX}unique_user",
             namespace="default",
         )
         [first_id] = [
@@ -1423,7 +1428,7 @@ async def test_unique_live_chain_attempt_index_blocks_duplicate_live_rows(repo, 
                 tx,
                 "memory.created",
                 {"memory_id": "unique"},
-                owner_id="webhook_repo_unique_user",
+                owner_id=f"{_RUN_PREFIX}unique_user",
                 namespace="default",
             )
         ]

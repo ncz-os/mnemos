@@ -18,7 +18,10 @@ import pytest
 
 from mnemos.persistence.base import BranchRepository
 from mnemos.persistence.oracle import OracleBranchRepository
+from mnemos.persistence.portability_state import BranchPortabilityMixin
 
+# Supplied by the shared portability mixin rather than this repository.
+PORTABILITY_METHODS = ("fetch_memory_branches_for_export", "restore_memory_branch", "omitted_main_heads")
 METHODS = (
     "create_memory_branch",
     "delete_memory_branches_for_memories",
@@ -37,12 +40,12 @@ def _params(func: object) -> list[tuple[str, object, object]]:
 
 def test_subclasses_the_documented_base() -> None:
     assert issubclass(OracleBranchRepository, BranchRepository)
-    assert OracleBranchRepository.__bases__ == (BranchRepository,)
+    assert OracleBranchRepository.__bases__ == (BranchPortabilityMixin, BranchRepository)
 
 
 def test_base_declares_exactly_the_documented_abstract_methods() -> None:
-    assert BranchRepository.__abstractmethods__ == frozenset(METHODS)
-    for name in METHODS:
+    assert BranchRepository.__abstractmethods__ == frozenset(METHODS + PORTABILITY_METHODS)
+    for name in METHODS + PORTABILITY_METHODS:
         assert getattr(BranchRepository, name).__isabstractmethod__ is True
 
 

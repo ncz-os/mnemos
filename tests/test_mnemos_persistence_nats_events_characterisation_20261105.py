@@ -30,12 +30,6 @@ Private (still pinned — callers and tests reach them)
     ``_json_object()``          — metadata -> dict normaliser.
     ``_wire_datetime()``        — datetime -> wire-format string.
 
-Behaviour that looks like a defect is pinned ``xfail(strict=True)`` with
-an inline comment and listed in the delivery report; no production code is
-changed by this file. Three xfails assert the OPPOSITE of the current
-behaviour (they encode the desired value and FAIL-to-xpass today); when
-the defect is fixed they XPASS strictly, which is the signal to flip them
-to ordinary assertions.
 All tests are synchronous (``asyncio.run`` drives the coroutine paths), so
 the module carries NO global ``pytest.mark.asyncio`` — that avoids the
 pytest-asyncio "marked but not an async function" warnings a file-wide
@@ -136,6 +130,7 @@ def _row(**overrides) -> dict:
         "id": "mem_001",
         "content": "hello",
         "verbatim_content": "hello",
+        "compressed_content": None,
         "category": "facts",
         "subcategory": None,
         "metadata": {"k": "v"},
@@ -659,13 +654,9 @@ def test_upsert_event_event_id_falls_back_to_unknown_without_updated(monkeypatch
 
 def test_upsert_event_applies_documented_defaults(monkeypatch):
     _set_include_private(monkeypatch, "1")
-    row = _row(content="", verbatim_content=None, category=None, quality_rating=0, namespace=None)
+    row = _row(content="", verbatim_content=None, category=None, quality_rating=None, namespace=None)
     event = ne.federation_memory_upsert_event(row)
     assert event is not None
-    # ``or`` defaults: empty/None content falls back to "", category to
-    # "federation", namespace to "default"... but quality_rating=0 is
-    # ALSO truthily coerced to 75 (the strict xfail at the bottom pins
-    # that collapse as a suspected defect).
     assert event["content"] == ""
     assert event["verbatim_content"] == ""
     assert event["category"] == "federation"
@@ -780,30 +771,17 @@ def test_publish_federation_timeout_is_swallowed(monkeypatch, caplog):
     assert "NATS publish timed out" in caplog.text
 
 
-# ---------------------------------------------------------------------------
-# Suspected defects — pinned strict xfail
-#
-# Each body asserts the desired behaviour, so today it fails -> xfail;
-# when the production defect is fixed the test XPASSes strictly, which is
-# the signal to convert it into an ordinary assertion. None of these fix
-# production code — they only pin the current (wrong) value.
-# ---------------------------------------------------------------------------
+def test_upsert_event_preserves_zero_quality_rating(monkeypatch):
+    from types import SimpleNamespace
+    from mnemos.federation import nats_consumer
+    from mnemos.workers.federation_memory_nats_consumer import _memory_from_event
 
-
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT 1 (NATS-EVENTS-CHAR-1): quality_rating=0 is truthily coerced to the "
-        "75 default by `_row_value(row, 'quality_rating') or 75`. A legitimate "
-        "zero-rated memory is re-published as 75 to federation peers."
-    ),
-)
-def test_xfail_upsert_event_zero_quality_rating_is_not_defaulted(monkeypatch):
     _set_include_private(monkeypatch, "1")
     event = ne.federation_memory_upsert_event(_row(quality_rating=0))
     assert event is not None
-    # Desired: a stored 0 is forwarded verbatim. Current: `or 75` fires.
     assert event["quality_rating"] == 0
+    assert _memory_from_event(event, SimpleNamespace(name="peer"))["quality_rating"] == 0
+    assert nats_consumer._memory_from_event(event, "peer", event["id"])["quality_rating"] == 0
 
 
 @pytest.mark.xfail(

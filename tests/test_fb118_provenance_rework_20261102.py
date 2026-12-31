@@ -38,7 +38,7 @@ _TEST_BOUND_FALLBACK = 1024 * 1024
 
 
 def _meta_bound():
-    from mnemos.domain import models as models_mod
+    from mnemos.core import stored_metadata as models_mod
 
     return getattr(models_mod, "_MAX_META_JSON_PARSE_BYTES", _TEST_BOUND_FALLBACK)
 
@@ -51,7 +51,7 @@ def _meta_bound():
 class TestKeyIsReadAtCallTime:
     def test_bound_constant_exists(self):
         """The bounded-parse constant is a module constant (tunable, not magic)."""
-        from mnemos.domain import models as models_mod
+        from mnemos.core import stored_metadata as models_mod
 
         assert getattr(models_mod, "_MAX_META_JSON_PARSE_BYTES", None) is not None
 

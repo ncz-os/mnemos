@@ -4,6 +4,981 @@ All notable changes to MNEMOS are documented here.
 
 ## Unreleased
 
+## 8.1.0 — 2026-12-31
+
+Before upgrading:
+
+- **Db2 is effectively new in this release.** Version 8.0.6 and earlier cannot
+  initialize a Db2 store.
+- **Older shareable exports** that carry only a substitute ID cannot be matched
+  to a later deletion.
+- **Direct NATS federation:** upgrade subscribers before publishers.
+- **MySQL, MariaDB, Oracle and Db2:** the first start scans once for memories
+  without version history, so it can take longer on a large store. Upgrade all
+  replicas together.
+
+- Memory commit logs, branch listings, and commit reads use the persistence layer on all six backends.
+- REST branch creation and merging use the persistence layer on all six
+  backends. Merging into main records version history, configured audit
+  entries, and memory update webhooks.
+- REST branch creation no longer fails on PostgreSQL databases whose
+  `memory_versions` table has no `created_at` column.
+- PostgreSQL commit logs stop walking when the requested number of visible
+  commits has been found.
+- Oracle and Db2 migration 0107 widens `memories.consolidated_into` to 100 characters.
+- MySQL, MariaDB, Oracle, and Db2 add an initial snapshot at schema upgrade
+  for memories without stored versions. The snapshot records the current row
+  and preserves the deletion state.
+- Namespace-scoped deletion removes the API keys in scope and preserves
+  account-wide OAuth sessions, linked identities, and group memberships.
+  Full account deletion continues to remove those records and all API keys.
+- Knowledge graph triple creation, filtered lists, and subject timelines use the persistence layer on all six backends.
+- Triple edits and deletes use the persistence layer on all six backends.
+- Memory reverts use the persistence layer on all six backends. Main reverts record version changes and configured audit entries in the write transaction. Feature branch reverts update their own branch.
+
+- MCP tool calls persist redacted audit records on all six backends.
+- SQLite, MySQL and MariaDB order substring fallback results by creation time, with ties ordered by memory ID.
+- Version history on all six backends honors explicit namespace exclusions on pinned root reads.
+
+- **Direct NATS federation.** PostgreSQL publishes content-free notices
+  when memories move between namespaces or categories. Filtered subscribers
+  retire copies that leave their scope and accept later revisions that return.
+  Scope notices and withdrawals use a separate JetStream subject family.
+  Upgrade subscribers before publishers as described in NATS Operations.
+
+- **MIF bundle verification.** Compiled backups sign the vault designations
+  of cited sources at export. Restore checks stored content and provenance
+  before commit. Container expansion accounts for the reader's expanded
+  concept sizes, and YAML frontmatter requires unique keys. Edits to extended
+  citation lists survive a full round trip outside the vault namespace.
+  Unredacted concepts in that namespace require native citation limits.
+
+- **Embedding.** Endpoint identity keeps explicit publishers, and local
+  compatibility checks use the identity each backend can produce. Federation
+  and full bundle imports use the loaded GGUF identity for vector admission
+  and can use an existing store claim while the model is unavailable.
+  New stores use the producer's width when a space pin leaves it unspecified.
+  Recognized model tags and endpoint answers inherit the named version's
+  width rules. Workers follow the model recorded by the first writer.
+  Startup resolves implicit presets from the store before checking its space
+  pin. Cached and newly downloaded GGUF files are checked for the store's
+  width even before the first vector is recorded. The installer preserves
+  compatible shortened endpoint widths. `attribute-embeddings --apply`
+  exits 1 if any declarations were refused. Periodic recovery
+  reuses the validated width and pages nonblank memories. Health reports
+  model directory lock failures. Federation advances past failed rows and caps
+  its retry delay. Recall receipts bind the retrieval mode used. Same-width
+  maintenance supports exact targets. All quickstart profiles use the current
+  enterprise image and require a REST bearer key.
+
+- **Deletion, export and restore.**
+  - Deletion records carry the vault designation of their memory, erasure and
+    run rollback records included, and a default export selects by it.
+  - A direct delete takes the memory's graph rows with it, and on SQLite
+    leaves a soft-deleted memory in place.
+  - MySQL and MariaDB soft delete reaches archived memories.
+  - MariaDB stores a vector again under the id of a removed memory, so a
+    restore of that id keeps the memory and its vector.
+  - Streamed exports send unattached graph rows once.
+  - A bundle export writes deletion records a page at a time.
+  - New copies of shareable MIF concepts retain both published and canonical
+    names for deletion checks. A trusted restore skips a deletion record
+    when the destination memory is still in its grace period.
+  - An export snapshot that cannot hold every deletion record is refused with
+    413; narrow the slice and open it again.
+  - A merge or revert into `main` writes an audit entry.
+  - `memory_import --preserve-metadata` keeps archive, consolidation, tag,
+    lineage, replica and origin fields, and splits unattached rows across
+    requests.
+  - MIF containers check that native memory IDs are unique and agree with
+    the IDs declared by their concepts.
+  - Repeating a full MIF restore recognizes the main history already restored
+    for concepts with edited text or updated citations.
+  - Consolidation and rollback record the resulting memory state in main
+    history. MPF and full MIF exports declare a new main segment when the
+    exported state differs from retained history. STYX checks HTTP backup
+    history before publishing it.
+  - Default MPF exports omit server classification markers. Re-importing
+    one into its source store can report failures for version history while
+    leaving stored data intact. Use `include_secrets=true` for backups that
+    need to restore the same history on repeated imports.
+  - Trusted native MPF restore preserves literal blank text and category
+    values supported by the destination. A destination that requires a
+    category uses `imported` for a missing value. MPF 0.2 keeps native version
+    change types in a version field and preserves customer metadata as stored.
+- **The store keeps the vector space it holds.**
+  - A new one-row table, `embedding_store_claim`, names the space of the
+    store's recorded vectors (migration `0104_embedding_store_claim` on all
+    six backends). An upgraded store takes the claim from its recorded vectors
+    in use at the first vector write, restore or attribution; nothing is
+    embedded again.
+  - The claim stays when no memory in use holds a vector, for example after
+    the last one was archived or deleted. A vector of another model is then
+    not stored: the memory is kept without a vector. Earlier, the next named
+    vector decided the model of such a store.
+  - The claim changes with `mnemos db reembed --apply` and
+    `mnemos db release-embeddings --apply`, and ends by itself only once no
+    model record is left in the store.
+  - Restoring an archive uses its original text and metadata to decide
+    whether a vector can be computed again. Restoring a deleted scope leaves
+    its archives intact until each archive is opened.
+  - Startup refuses a configured model that cannot share the claimed space,
+    also when no memory in use holds a vector; `mnemos db reembed` moves the
+    store.
+  - PostgreSQL: a `REPEATABLE READ` or `SERIALIZABLE` transaction that stores
+    a vector after another transaction claimed or moved the store fails with
+    a serialization error; run it again.
+  - Writers of the claimed space do not wait for each other. MySQL and MariaDB
+    no longer take the MORPHEUS claim row for vector writes, and Oracle and
+    Db2 no longer lock `memory_embedding_models` exclusively for them.
+  - Federation and full bundle imports check the recorded space and the
+    producer's exact identity, including a version established by a local
+    fallback. When an endpoint can still supply a tag, publisher or revision,
+    vector exchange waits for a producer response or a recorded claim.
+    Bundle imports count vectors without a model in `embeddings_left_out`.
+  - Endpoint checks compare version labels before trailing widths and
+    require a known model in the response to match the configured model.
+    A configured tag must be present on an existing claim.
+  - SQLite: an embedding requested inside a store transaction no longer waits
+    for that transaction to read the store's space, and the memory search
+    route embeds the query before it opens the transaction.
+  - A local tier starts from the exact space the store records. A configured
+    name without a tag reopens the store its tagged answer recorded, and a
+    stated tag or publisher is kept when an answer is joined to a configured
+    alias. A model setting names the producer only for the backend it
+    configures. A new store's stated width is checked against the model in
+    use.
+  - `mnemos db release-embeddings` requires attributed vectors before it
+    moves a store to a space without records, even when no rows need clearing.
+    Local archive and deletion recovery keep the vector and model record
+    of a memory without text. Bundle imports check vector compatibility.
+  - After a content PATCH, the response reports `pending` or `ready` for
+    the committed revision even when the refresh failed. A newer revision
+    or an unreadable state leaves the status unknown.
+  - The installer checks stated and inherited widths before migration. The root
+    Compose stack starts Ollama only with the `ollama` profile and leaves
+    model downloads to the operator.
+- **History, restore and vector bookkeeping.**
+  - SQLite semantic search and memory context select live memories, and
+    context selects memories that are not archived.
+  - The first version recorded for an older memory keeps the group it had
+    (MySQL, MariaDB, Oracle, Db2).
+  - A new version or imported head puts the branch of a live memory back in
+    use, and a PostgreSQL deletion version follows an undeleted version.
+  - `GET /v1/memories/{id}?restore=true` restores in one transaction on every
+    backend; restore takes its row lock in the form Oracle and Db2 accept.
+  - A revert reads its source version under the locks it writes with. A revert
+    or merge into main writes an audit entry, and a revert records its user.
+  - Version previews and diffs mask by the snapshot's namespace and recorded
+    spans, and a commit and its parent hash share one vault scope.
+  - SQLite removes native vectors on hard deletion, replica withdrawal and
+    bulk erasure. Incomplete cleanup marks the index for repair and logs a warning.
+  - Archived memories are not embedded, a refused model ends the backfill,
+    `db reembed` counts every live vector it cannot confirm, and returning
+    memories decide the space of an empty store under the claim lock.
+  - MySQL and MariaDB startup turns foreign key checks back on after a failed
+    key change.
+- **Import and export checks.**
+  - Compiled records, provenance references and snapshots take a source's
+    vault designation from its row, archive entry and metadata.
+  - An ordinary MPF import stores a record under an id that names its concept
+    (`mem_mif_…` instead of `mnemos_…`); a copy stored by an earlier release
+    is still recognized. A later deletion holds for later imports of the
+    concept in either format.
+  - A trusted restore refuses a bundle whose concept body of an archived
+    memory was edited, and compiled records when ids are not preserved. It
+    reports deletion records that were restored, already present or in
+    conflict with a live memory, and vault history that was left out.
+  - A restore rejects history that descends from a deleted or refused
+    version, and accepts its own versions when run again.
+  - Container and MPF inputs have separate limits on file size, nesting,
+    record count, rows per sidecar and UTF-8 bytes per entry. JSON keys must
+    be unique. MPF JSONL accepts one final sidecar trailer within the same
+    line size limit as a record. The trailer counts separately from records.
+  - A bundle's total includes the manifest, each sidecar read and the larger
+    of each concept's file size and expanded size. MIF output paths must
+    omit parent components and links, except for system aliases on macOS.
+  - An ordinary import keeps a record's own id only when that id names the
+    record's concept; otherwise the memory gets an id derived from the
+    concept. A trusted restore keeps ids as before.
+  - A trusted restore applies the deletion records of the file before its
+    memories, and restores history of which a version was left out.
+  - Without vault consent, a restore keeps the identity of a vault deletion
+    and not its text, and leaves out compiled records whose source the backup
+    designates.
+  - A trusted MPF restore applies tags, consolidation and replica state in
+    the transaction that creates the memories. Full MIF backups preserve
+    replica timestamps. Ordinary MIF imports start without internal lineage.
+  - Default exports redact provenance, version change types and archive
+    actors. A live memory whose text matches its archive marker keeps its text.
+  - `memory_import` sends an envelope over the request limit in several
+    requests, each memory with its own history, graph and compression rows.
+    A deletion of a derived copy travels with its live original. Conflicting
+    record identities in a file with deletions stop the import before submission.
+  - `memory_import --restore-vault` exits non-zero when vault records were
+    left out.
+  - Edits of an archived memory are refused also when its row holds
+    text.
+  - The id an ordinary import derives for a record that brings its own id
+    carries a key of the owner and that source id, in place of a key that
+    covered the text. A deletion of the stored memory now holds for a later
+    file that brings the same id with a revised text and another concept, or
+    none, in either format. Ids written by a pre-release build are still read.
+  - Imports check deletions under both native and concept names, including
+    native ids that are URNs. Shareable MIF deletion records name related
+    concepts in the bundle by their public ids. A trusted restore that keeps
+    owners and ids can restore a live original alongside a newly restored
+    deletion of its copy. Existing destination deletions still apply.
+  - Trusted MPF and full MIF restores keep MORPHEUS run ids. A missing
+    run gets a completed entry with phase `restored`. The file carries
+    no execution history or scheduling information.
+  - Full bundle exports reserve native ids and their generated URNs before
+    assigning concept names and paths. Imports check that each reference
+    names a single memory.
+  - A bundle is refused when a concept file no longer states the memory id
+    its manifest entry records, or carries the concept id of a memory row in
+    the bundle without stating that row's id. A concept follows the vault
+    designation of its row by its concept id as well.
+  - A container keeps the memory id its bundle records for each concept, and
+    the unpacked manifest states it again.
+  - On MySQL, MariaDB and Oracle a direct delete reads the memory under its
+    row lock, and on every backend that keeps the row the deletion record
+    takes its namespace and vault designation from that image.
+  - New citations in a metadata update replace the imported concept's list
+    too. Citation addresses with a malformed percent escape are rejected.
+  - A blank memory in a MIF 1.0 bundle of an earlier release is skipped and
+    counted instead of refusing the bundle.
+
+- **Deletion.** A memory that live memories are consolidated into is not
+  deleted (HTTP 409). Deleting an archived memory removes its archive entry. A
+  scope erasure releases consolidation pointers into the memories it removes.
+
+- **Upgrade notes for the vector-space release.** Back up the database first;
+  the steps below are the ones that can need an operator.
+  - An existing store keeps its vector width and model without any setting. A
+    configured width or model that disagrees with a populated store is refused
+    at startup and nothing is changed. SQLite, Oracle and Db2 also check a
+    fixed vector width before migration when the column is empty. The models
+    recorded with the vectors are compared as well as the width.
+  - **Set the model of a store that names none.** A store with vectors of
+    another width than 768, no recorded model and no model setting does not
+    start: the server stops with "this store holds 1024-dimensional vectors
+    that do not say which model produced them" and changes nothing. Set
+    `MNEMOS_EMBED_MODEL=bge-m3` if the vectors are from `bge-m3`. For another
+    model, set what was in use: `MNEMOS_EMBED_MODEL_PATH` for a file, or
+    `MNEMOS_EMBED_MODEL=endpoint` with `MNEMOS_EMBED_HTTP_URL` and
+    `MNEMOS_EMBED_HTTP_MODEL` for an endpoint (the URL and model alone do not
+    select it), with `MNEMOS_EMBEDDING_DIM` for a model MNEMOS does not know.
+    Do this before the upgrade. A 768-dimension store built with
+    `nomic-embed-text-v1.5` needs nothing on a host that runs the in-process
+    GGUF model; where automatic selection finds OpenVINO or a CIX NPU, name the
+    model (`MNEMOS_EMBED_MODEL=nomic-embed-text-v1.5`) or the backend and model
+    that wrote the store. Keep the settings of any other model, and give the
+    endpoint settings for a store an endpoint built.
+  - The model in use, named or default, must be able to produce the store's
+    width; a local model cannot return shortened vectors.
+  - Stop every API server and deletion worker of the previous version before
+    upgrading MySQL or MariaDB (migration `0099`).
+  - The images no longer contain an embedding model. The first start downloads
+    the one the store needs into `/data/models`: put `/data` on a volume, or
+    place the file there first on a host without internet access. Until it is
+    there, new memories wait for their vector and searches are lexical.
+    Missing built-in files under `/opt/mnemos/models` resolve to the same
+    preset in the download directory. Keep the configured path for a custom
+    model and mount its file there.
+  - Upgrade the primary before its read replicas: a replica checks for the
+    `memory_embedding_models` columns of `0098` when it starts.
+  - `mnemos-install --upgrade` gives the tables, views, sequences and
+    functions it creates to the role that owns `memories`, so the server can
+    replay the migrations as that role. It reports migration relations and
+    function signatures the role lacks ownership rights to alter. For Oracle
+    and Db2, use `mnemos db ensure-schema`.
+  - On PostgreSQL, changing the width of an empty vector column takes an
+    exclusive lock on `memories` for the check and the change together.
+    Keep writers stopped until every provisioning process finishes successfully.
+    The installer checks existing SQLite and PostgreSQL stores for width and
+    model compatibility before applying migrations.
+  - The root and staging Compose stacks require `MNEMOS_API_KEY` and start the
+    authenticated server after PostgreSQL is healthy. For existing volumes, the
+    server verifies embedding compatibility before applying migrations.
+  - On PostgreSQL, `mnemos-install --upgrade` names objects of another owner
+    that it did not create and leaves them alone. Give those that belong to
+    MNEMOS to the role that owns `memories` yourself.
+  - On MySQL and MariaDB, the first start changes the collation of the owner,
+    namespace, group and principal columns (migration
+    `0099_identifier_collation`), which rebuilds their tables. Plan time for
+    it on a large store, and look for names that differ only in case: they are
+    different names from then on. The server stops before conversion
+    while an open deletion request (requested, confirmed,
+    sweep_verifying, soft_deleted or hard_deleting) covers rows stored under
+    another spelling, including rows an earlier sweep already deleted. Cancel,
+    restore or complete the request with the previous version first. Check
+    this yourself before running the migration by hand. Startup repeats the
+    check after conversion and on recovery. If a request began during the
+    conversion, stop all writers and restore the pre-upgrade backup.
+  - MySQL and MariaDB also rebuild indexes on memory references, including
+    deletion records, PINAKES sources, MORPHEUS runs and federation journal
+    entries. Keep federation workers stopped during conversion. Startup
+    seeds missing journal events by exact ID and preserves receive sequences.
+    Allow space for the separate receive group table and time for each affected
+    peer to replay. Use [receive group reconciliation](docs/FEDERATION_JOURNAL.md#mysql-and-mariadb-receivers)
+    for pending groups after replay. Imports with known literal identities
+    outside the groups can continue. If an earlier restore omitted deletion
+    records, repeat the trusted restore from the original backup and verify
+    the deletion log against the source for each spelling.
+  - On Oracle and Db2, look in the server log for repeated version numbers
+    after the first start. While there are any, the unique index of migration
+    `0100` is missing; `docs/version_number_reconciliation.md` has the steps.
+  - On PostgreSQL, SQLite, Oracle and Db2, versions from before the upgrade
+    carry no group: migration `0101` clears it from every existing version
+    once, so group members do not read those versions.
+    `docs/version_group_reconciliation.md` tells how to set a verified group.
+    The removed values are kept in `memory_version_groups_cleared`. A
+    PostgreSQL standby now waits for that table before it serves. The
+    installer allows each migration file 120 seconds; for a large version
+    history set `MNEMOS_MIGRATION_TIMEOUT_SECONDS` and stop writers first.
+  - On Db2, writing deletion records and selecting them by time require migration
+    `0095` to change the columns of `deletion_log`. The change ends with a
+    table reorganization, and an interrupted change is completed at the next
+    start. SQLSTATE `42501` during the two date conversions, including the
+    removal of the old default, can leave a date column in place. Startup
+    then reports degraded deletion timestamps. Catalog reads, restoration
+    of the timestamp default, `ADMIN_GET_TAB_INFO` and any required
+    `ADMIN_CMD` reorganization must succeed. If one fails, have the table
+    owner complete `0095` before restarting.
+  - STYX no longer upgrades or repairs the store it backs up. It refuses a
+    SQLite store that has not run this release's migrations; start the server
+    on it once, or on a copy, before the first STYX backup.
+  - Changing the text of an archived memory is answered with 409 until the
+    memory is restored.
+  - Coordinate federation upgrades across peers. This release changes the
+    migrations fingerprint even where both builds report 8.0.6. Strict peers
+    with the same major and minor version stop synchronization on a schema
+    fingerprint mismatch (409), including content and withdrawals. Expect
+    that interruption until the peers run matching migrations. After the
+    schema check passes, a 412 for the embedding fingerprint allows content
+    synchronization to continue without vectors.
+  - Journal migration `0105` preserves sequenced withdrawal audiences and
+    clears pending publication audiences for protected memories. Journal
+    triggers stay in service through replacement. Allow time on every
+    provisioning start for a scan of journal history with memory writes
+    and publication paused. MySQL and MariaDB lock the memory ID range in
+    pages within one transaction. Database maintenance such as repacking
+    and journal compaction opens the existing schema.
+  - Removed memories stay removed whichever id a file gives them: imports
+    compare a record that brings its own id with the deletion log by its
+    concept as well (the two import exceptions under Known issues apply). A restore is refused while any scope its version history
+    belongs to is being deleted.
+  - Restores report what they leave out. After a trusted restore, read
+    `embeddings_left_out` (`mnemos db backfill-embeddings --apply` embeds those
+    memories), `memories_conflicting`, `memory_versions_conflicting` and
+    `memory_branches_conflicting`.
+- **`bge-m3` is the embedding model of new stores, and the operator can choose.**
+  `MNEMOS_EMBED_MODEL` takes `bge-m3` (1024 dimensions),
+  `nomic-embed-text-v1.5` (768) or `endpoint`. The file is downloaded on the
+  first start at a pinned revision, checked against its SHA-256, resumed after
+  an interruption and reused; `/health` reports `embedding_model_state`. New
+  settings `MNEMOS_EMBED_MODEL_DIR`, `MNEMOS_EMBED_MODEL_AUTOFETCH`,
+  `MNEMOS_EMBED_MODEL_URL` and `MNEMOS_EMBED_MODEL_SHA256`. `mnemos db reembed`
+  moves a store to another model of the same width. For a local target,
+  [prepare and verify the model file](docs/EMBEDDING_MODEL.md#offline)
+  before stopping the server.
+- **A vector and the record of its model stay together.** A trigger on every
+  backend removes the record when a vector is replaced or cleared, so a writer
+  that keeps no records (an older version during a rolling upgrade) leaves the
+  vector unattributed instead of described by the wrong model.
+- **Model names and versions.** Another publisher's model of a known name, a
+  version tag and a stated model version are spaces of their own. Vectors of
+  an unexpected width are never stored or used for search. When
+  `MNEMOS_EMBED_SPACE_MODEL` is set, an embedder that cannot name its model is
+  not used.
+- **Every new vector is checked the same way.** Answers of embedding endpoints,
+  the backfills and `mnemos db reembed` accept only finite numbers of the
+  store's width that name a model the store's vectors come from. Remote
+  namespaces and revisions in model names are kept, and a version that the
+  embedder states is recorded and used by `reembed` and `release-embeddings`.
+  Archived memories keep their vector in both.
+- **One choice of the embedding backend.** Startup, the model download, the
+  embedder, `/health` and the federation fingerprint agree on it, and settings
+  of an endpoint that is not in use are ignored. The embedding model settings
+  in the `[providers]` section of `config.toml` take effect.
+- The backfill after a model download is tracked for each store and tried again
+  while memories are left without a vector.
+- **One backfill for every backend.** `mnemos db backfill-embeddings` embeds
+  the live memories without a vector (`--apply`; without it, it only counts).
+  A vector is stored only while the memory still has none and its content is
+  unchanged; content is redacted as on the write path. Both
+  `scripts/backfill_embeddings*.py` now run it, and exit 1 when a memory could
+  not be embedded. The embedding maintenance commands no longer create or
+  upgrade the schema, and `mnemos db backfill-embeddings --apply` is refused,
+  like a start of the server, when nothing says which model produced the
+  stored vectors.
+- `mnemos db release-embeddings` writes an audit entry for each vector it
+  removes. It checks one embedding of the model to keep before it clears
+  anything. A vector its record no longer describes is kept with the record.
+- **One rule for storing a vector.** Every write path (create, bulk create,
+  update, the backfills, import and federation) stores a vector only when its
+  model and width are established and agree with the store. The first recorded
+  vector claims the store's model, also when two processes start at once.
+  Behavior changes:
+  - A vector of another version of the recorded model, or a versioned one for a
+    store recorded without a version, is not stored; the memory is kept and the
+    log says why.
+  - A vector without a model name is not stored once the store records models.
+  - A store whose only unattributed vectors belong to archived or deleted
+    memories asks for the model at startup, like one with live vectors, and
+    `attribute-embeddings` covers deleted memories.
+  - Startup refuses a store pin (`MNEMOS_EMBED_SPACE_MODEL`), a model revision
+    or a model width that contradicts the store.
+  - A replica copies a peer's vector only when the peer states the model stored
+    with it (`embedding_model_source` `recorded`). Rows from compatible peers
+    that omit this information are embedded locally.
+  - A peer whose fingerprint does not match, or cannot be exchanged, has its
+    vectors ignored.
+  - `reembed` also replaces vectors their record no longer describes, and fails
+    while a live vector is not of the named model.
+  - `MNEMOS_EMBED_MODEL_SHA256` cannot replace the checksum of a built-in file.
+  - `release-embeddings` checks one embedding before it clears anything, so it
+    needs the embedder.
+  - A peer's vectors are ignored when `copy_embeddings` is off for it, also if
+    the peer sends them.
+  - On MariaDB with `innodb_snapshot_isolation`, a transaction that stores a
+    vector runs with that setting off and turns it back on when it ends.
+- **Federation.** Content is synchronized whether or not the vectors of two
+  nodes agree: a peer that refuses the embedding fingerprint is read without
+  its vectors, and the fingerprint is compared only for a peer with
+  `copy_embeddings`. A replica clears the vector of a memory whose content
+  changed when the peer sends no usable one. A repeated event no longer
+  replaces a newer local vector. A database error while a vector is copied
+  ends the batch instead of being skipped. The node's fingerprint names the
+  model that produces its vectors, with its version (`name@version`) when the
+  embedder states one, and spellings of one model agree. Oracle
+  and Db2 store the content hash of federated memories.
+- Bundle import checks each vector's values, width and model before insertion.
+  Omitting a vector when the memory lacks text for backfill requires
+  `discard_unreproducible=True`.
+- When a semantic search fails on PostgreSQL, the full-text fallback runs in
+  the same request again.
+- Every backend stores all digits of a 32-bit vector, and MySQL and MariaDB
+  read the stored bytes for an audit entry, so the entry written when a memory
+  is created verifies against the stored row. Entries signed by earlier
+  versions from the shorter text form still verify.
+- **Migrations.** Db2 `0095` reports a failed step and completes a run that
+  stopped part-way. Oracle `0098` adds each object in a block of its own.
+  MySQL and MariaDB servers that start together upgrade one after the other.
+  Branch rows on Oracle and Db2 accept memory ids of the full column width.
+- **Export scope and redaction.** Shareable bundles redact tags. Default
+  exports in both formats replace a branch name that holds a secret with a
+  stand-in. A concept file states only graph rows and tags that the export's
+  own owner, namespace and vault filters select. A vault row exported in
+  redacted form keeps its bookkeeping fields only, and deletion records follow
+  the vault flags. Compiled records that rest on vault memories travel only in
+  a complete backup.
+- **Vault designation from metadata.** A memory whose metadata holds
+  `secret_vaulted: true` is vault data for MIF export, bundle import, MPF
+  import and export, snapshots, `mpf_to_mif` and the import CLI. MIF keeps the
+  marking (`mnemos:vaulted`).
+- A revert and a branch merge keep the vault designation of the memory and of
+  the version they replace, also when the older text does not carry it.
+- **Deletions and withdrawals hold on import.** A record named only by its
+  concept id is matched to the memory it was derived from, live or deleted. A
+  federated replica its peer withdrew is not restored from an older file until
+  the peer publishes it again.
+- **Behavior change for trusted restores.** Dependent rows are written to a
+  memory that already exists only when it is the memory in the bundle; others
+  are reported (`memories_conflicting`, `memory_versions_conflicting`). A
+  memory whose group cannot be stored is not stored without it. A memory with
+  text can be embedded again after its vector is omitted
+  (`embeddings_left_out`). An export with graph
+  confidences outside 0 to 1 can be restored.
+- An ordinary import ignores the file's copy of this store's consolidation and
+  supersession records, and a consolidation always records the access mode it
+  replaces.
+- **Compiled records.** The signed history now states a record's lifecycle
+  state and a digest of its provenance, and a restore checks both together
+  with namespace, slug, revision, claim order and sources. A record whose
+  state is not vouched for is restored as `candidate`. Export signs the stale
+  marker separately. Records without verified freshness, including those from
+  older bundles, stay unserved until refreshed. A record with an empty text
+  tier restores. Histories of namespaces
+  that contain `/` use an escaped key; earlier ones are still found.
+- **Archived memories travel with their text.** Full exports in both formats
+  carry the archived text next to the placeholder, a trusted restore puts the
+  archive back, and an ordinary import stores the text as a live memory. STYX
+  refuses a backup that lacks the text of an archived memory
+  (`archives_missing`).
+- **One id for one concept.** MPF import, MIF bundle import and the import CLI
+  give a concept of another author the same memory id, and still recognize the
+  ids earlier releases gave it. A deletion or withdrawal seen by one importer
+  holds for the others, also with fresh ids, apart from the two import
+  exceptions under Known issues.
+- **Behavior change for trusted restores: existing history.** A version that
+  is deleted in the target, or has another access mode, no longer counts as
+  restored. A restore moves a branch of an existing memory forward only;
+  a diverged branch keeps its head and is reported
+  (`memory_branches_conflicting`). A record matched by its concept id is
+  compared like one matched by id. History that a memory gathered under an
+  earlier owner or namespace is restored with it.
+- **Graph confidence is a number.** Import refuses any other value, and export
+  leaves out a stored one.
+- **Behavior change for compiled records.** A restored record whose sources
+  changed takes the state `stale`, so readers do not get it. A record whose
+  text does not match its signed hash gets a hash of its own and the state
+  `candidate`. A history without its beginning no longer vouches for a record.
+  A source recorded as sealed stays sealed. Db2 signs the lifecycle state as
+  the other backends do.
+- MPF export pages (`offset`) count only the records the caller can receive.
+- `mnemos import mif` reads vault markings from concept files and from the
+  bundle's memory rows, and accepts `--restore-vault` for a container as for a
+  directory. The JSON importer leaves out the sidecar rows of every record it
+  refuses.
+- **Containers and bundles.** Import checks file, record and row sizes
+  (`MNEMOS_IMPORT_MAX_*`, see `docs/CHARON.md`), nesting and strict JSON.
+  `unpack_container` needs a new or empty directory, accepts plain relative
+  concept paths only, refuses a container that holds less than its bundle
+  declared or rows it does not declare, and leaves nothing behind when it
+  refuses one. `pack_container` writes record by record within the same
+  bounds. The JSON-LD context and type of a concept are kept. Backend exports need a new or empty directory.
+- Bodies with CRLF line breaks restore exactly. Citations that an older bundle
+  carries only in its sidecar are kept. A citation list cleared by an update
+  stays cleared on export. A redacted foreign concept keeps its times.
+  Preserved summaries and embedding source text follow the body's recorded
+  redactions. Concept files of earlier releases restore their quality rating.
+- **Snapshot pages** read eligibility, records and dependent rows in one view
+  and distinguish row IDs by case. Restart the export with a new snapshot
+  on HTTP 409 when a record's main history has changed or the frozen
+  sidecars use an earlier redaction policy.
+- **Import CLI.** `--preserve-metadata` keeps group, verbatim text and exact
+  content on every input form. `--owner-id`/`--namespace` with a source that
+  carries sidecars is refused, a file with nothing but sidecars needs
+  `--preserve-metadata`, and both exit non-zero. `mpf_to_mif` names record
+  fields and vectors in JSONL input that MIF would lose.
+- **STYX.** Backups include archived memories and, over HTTP, graph rows that
+  belong to no memory. A bundle with truncated or missing sidecars is not
+  uploaded. Filtered HTTP exports and exports without confirmation of
+  secret inclusion carry a warning and leave older backups in place.
+- **Docling.** `--emit-mif` into the vault namespace needs
+  `--emit-mif-include-secrets`. A supported file that fails or yields no
+  chunks stops bundle publication. The command reports a nonzero exit status.
+- **Db2.** Deletion writes and time-based selection are refused while a deletion-log
+  time column has day precision (migration 0095 not applied).
+
+- **Upgrade guidance for HTTP embedding fallback.** The fallback must serve
+  the primary's model and version. For example, `bge-m3` and
+  `bge-large-en-v1.5` both produce 1024 dimensions, but a file of the latter
+  cannot serve as a fallback for the former. Set `MNEMOS_EMBED_MODEL_PATH` to
+  a matching GGUF or list a matching endpoint in `MNEMOS_EMBED_HTTP_URL_FALLBACK`.
+  If no compatible producer is available, new memories wait without a vector.
+  After the endpoint recovers, run `mnemos db backfill-embeddings --apply`.
+  To move a 768-dimensional Nomic store to 1024-dimensional `bge-m3`, export
+  it and import into a new store as described in [the model guide](docs/EMBEDDING_MODEL.md).
+  In-place `mnemos db reembed` requires the same width.
+- **Vectors of different models are kept apart.** Each vector's record now also
+  holds its vector space, its dimension and how the model name is known
+  (migration `0098_embedding_vector_space`, SQLite `0092`).
+  - A fallback embedder or NPU sidecar must match the primary's model.
+    Run `mnemos db backfill-embeddings --apply` after an HTTP outage to
+    embed ordinary memories stored without vectors.
+  - Semantic search leaves out rows recorded in another space than the
+    query's. Vectors with no record are searched as before unless
+    `MNEMOS_EMBED_UNATTRIBUTED_ROWS=exclude`.
+  - MORPHEUS clusters each model's vectors on their own.
+  - The federation feed names the model stored with a vector, not only the
+    sender's current embedder (`embedding_model_source`).
+  - New commands `mnemos db embedding-models`, `attribute-embeddings` and
+    `release-embeddings`; new setting `MNEMOS_EMBED_SPACE_MODEL`.
+- **Several fallback embedding endpoints.** `MNEMOS_EMBED_HTTP_URL_FALLBACK`
+  takes a comma-separated list, tried in order; an entry may end in
+  `;max_chars=N` and is skipped for longer text. With a fallback configured,
+  connecting is limited to `MNEMOS_EMBED_HTTP_CONNECT_TIMEOUT` (2 s). Fallback
+  requests carry at most `MNEMOS_EMBED_HTTP_FALLBACK_BATCH` texts (8). A
+  primary endpoint without fallbacks behaves as before.
+- The in-process fallback loads its model for a single text too, not only for
+  a batch.
+
+- **MIF v1.5.0 Level 3.** Validated exports write the conformance statement
+  when relationship links match the frontmatter and all custom relationship
+  types can be declared. Otherwise the bundle keeps
+  those relationships and omits `.mif/config.yaml`.
+  - **Citations.** `citations` on `POST /v1/memories`, bulk create, `PATCH
+    /v1/memories/{id}` and the MCP `create_memory`, `bulk_create_memories` and
+    `update_memory` tools. Each entry is a MIF `Citation`; `citationType`,
+    `citationRole`, `title` and `url` are required and never filled in by the
+    server. Citations are returned on reads, exported to MIF and kept on
+    import.
+  - **The model behind each vector.** When a vector is written, the model
+    that produced it (and its version where known, and whether the vector is
+    unit length) is stored with it in the new `memory_embedding_models` table
+    on every backend (migration `0096_memory_embedding_models`, SQLite
+    `0090`). MIF export describes the stored vector in `embedding` and keeps
+    a foreign concept's original reference separately. Vectors written
+    before this change have no record and export their dimensions alone, as
+    before; nothing is filled in for them.
+  - A compressed memory's stored text is exported as `summary` when it fits
+    the 500-character limit, and `.mif/config.yaml` lists the `mnemos`
+    extension prefix.
+
+- **MIF bundle export and restore, edge cases.** Bodies that open with
+  whitespace or break lines with a form feed, a lone carriage return or a
+  Unicode line separator now export as conformant concept files, and a full
+  restore writes back the exact exported text (line-break kind included) with
+  its embedding and verbatim text. Graph predicates with a word that opens
+  with a digit get a relationship type that `.mif/config.yaml` can declare.
+  Preserved MIF fields in row metadata no longer supply `mnemos:` properties,
+  row-written extension keys or a malformed `@id`, and a preserved `@id` or
+  path is settled after the names the store derives. Shareable sidecar rows
+  carry no row metadata and no row ids of memories outside the bundle. A
+  restore applies an authored replacement relationship only within one owner.
+
+- A memory update (`PATCH /v1/memories/{id}`, MCP `update_memory`) keeps the
+  metadata keys the server maintains: `mif`, `origin`, `supersession`, the
+  consolidation records and the MPF record fields. A `metadata` value still
+  replaces the caller's own keys, and no longer writes the maintained ones
+  (`origin` is set through the `origin` field). An update that changes text
+  but carries no `metadata` now leaves the stored metadata in place instead of
+  resetting it.
+
+- **Behavior change on MySQL, MariaDB, Oracle and Db2.** Creating a memory
+  and changing its content, category, subcategory, metadata, verbatim
+  content, access mode or namespace now records a version in
+  `memory_versions` and advances the `main` branch, in the same transaction
+  as the write, as PostgreSQL and SQLite already did. A write that changes
+  none of those values records nothing. A memory with no recorded version
+  starts its history at version 1 on its next change; versions recorded
+  earlier (by a restore or a supersession) remain.
+
+- Callers other than root read versions (`GET /v1/memories/{id}/versions`, one
+  version, and the diff) on MySQL, MariaDB and Oracle as on the other engines.
+  On MySQL and MariaDB `memory_versions` has a `group_id` column (migration
+  0097, applied on start): a version records the group its memory had when it
+  was taken, and group members read group-readable versions. Versions that
+  exist at the upgrade carry no group; their owner, granted principals and root
+  read them. On PostgreSQL, SQLite, Oracle and Db2, migration `0101` clears the
+  group of every existing version once (see the upgrade notes above and
+  `docs/version_group_reconciliation.md`).
+
+- **Deletion requests and replicas.** With the replica fence on (the default),
+  the audit entries, the sweep of versions, branches and archive entries, and
+  the verification counts leave replicated memories out, as the deletion
+  itself does. A request that names the owner of replicated memories covers
+  that owner's local rows, completes, and leaves the replicas to their source
+  peer.
+
+- Two refresh requests for the same MCP OAuth token at the same moment no longer
+  end in a server error on MariaDB 11.6 and later: one is rotated and the other
+  is refused as a replay, as on the other engines.
+
+- A failed schema migration on PostgreSQL, MySQL or MariaDB reports its own
+  error at startup, not the failure to release the schema lock that follows.
+
+- **Version history is scoped to the caller.**
+  - Grants in `memory_acl` apply to live and version reads on every engine
+    that supports them. Commit reads and branch creation through MCP are
+    scoped to the caller. A branch starts only from a version the caller can
+    read.
+  - Version reads apply vault access, and mask metadata and origin, by the
+    rules of the live row.
+  - MySQL and MariaDB distinguish names that differ only in case (migration
+    `0099_identifier_collation`, also applied on start). History access checks
+    on MySQL, MariaDB and Db2 preserve trailing spaces in owner, namespace,
+    group and principal names.
+  - Oracle and Db2 number versions one at a time per branch (migration
+    `0100_memory_versions_branch_number`; the unique index is left out while a
+    database still holds duplicate numbers).
+  - PostgreSQL restores version ids that are not UUIDs under a stable mapped
+    id. A trusted MPF restore accepts a file whose history covers only some
+    of its records; the others start with an initial version.
+  - A branch log starts at the branch head and follows the parents on every
+    engine. It works for a new branch, and its limit counts the commits the
+    caller can read.
+  - Supersession, revert and merge take the next number no version holds,
+    deleted ones included. A version that could not be stored is reported and
+    never becomes the branch head. Oracle and Db2 report repeated version
+    numbers at every start; `docs/version_number_reconciliation.md` says how
+    to resolve them.
+  - Oracle stores a restored version with long text, and creating a branch
+    through the PostgreSQL route works again.
+
+- **Upgrades change only what belongs to MNEMOS.** The collation change on
+  MySQL and MariaDB covers the columns migration `0099` lists and keeps the
+  rest of each definition. The PostgreSQL installer gives the schema owner
+  only the objects that its own run created, and names the others it left.
+  Replica readiness on PostgreSQL checks the tables the server reads, not
+  tables of the same name in another schema.
+
+- **Oracle timestamps.** Schema startup fills `created` and `updated` from the
+  `created_at` and `updated_at` columns once, when it adds them; later starts
+  keep the stored values. Times that an earlier release set back at startup are
+  not recovered.
+
+- A write is checked against active deletion requests for the namespace the
+  row is stored under, in the transaction of the write: single and bulk
+  create, update, session ingest, document import and source intake.
+
+- Db2 selects deletion records by time only after the catalog has confirmed
+  that `deletion_log` holds a time of day (migration `0095`). Records written
+  before that change have a day only; an export from a moment within that day
+  includes them.
+
+- On MySQL and MariaDB, the note that an error ended a transaction and its
+  savepoints is dropped with that transaction, so it cannot apply to a later one.
+
+- Bulk create works on Db2. When the database ends the transaction, bulk
+  create reports the batch as not stored (503) instead of listing items that
+  were rolled back.
+
+- Replacing the text of a memory removes its old vector in the same
+  transaction, and so does restoring a replica, whose content hash is
+  restored too.
+
+- An update that puts a credential in `metadata`, `citations` or the verbatim
+  text moves the memory to the vault namespace, as a content update does, and
+  records the row's own namespace as the original. The federation feed masks
+  metadata by the rules that apply to content; hash-like values are masked
+  too, and metadata that is not a JSON object is left out.
+
+- Creating a memory under an id that exists reports a conflict and leaves the
+  stored row, its tags and its history alone.
+
+- Vectors are written to MySQL, MariaDB, Oracle and Db2 without rounding, and
+  lineage verification compares the exact stored vector. An audit write that
+  fails because the server ended the transaction reports that error.
+
+- A new Db2 database is set up without errors: migrations 0093 and 0094 no
+  longer use statements Db2 rejects. Databases that already have these
+  objects are left as they are.
+
+- **Behavior change for MPF import.** An ordinary `POST /v1/import` leaves out
+  records the file marks as vault data (`vault_skipped`) and graph rows that
+  belong to no memory (`kg_triples_unattached_skipped`, opt in with
+  `import_unattached_kg=true`), the same as CHARON bundle import. The trusted
+  restore imports both.
+
+- Trusted restores reproduce group ownership (memory and each version,
+  including a version that had none) and compressed variant text in both
+  formats. MPF memory payloads carry `group_id`. MySQL and MariaDB now store a
+  group on version rows (`memory_versions.group_id`, migration 0097).
+
+- Imports, deletion-record restores and deletes of one memory id are
+  serialized on every backend (new `memory_identity_locks` table on MySQL,
+  MariaDB, Oracle and Db2, created on open). Imports recheck source ids,
+  stored ids and the parents of dependent rows before commit.
+
+- Resumable export snapshots revalidate each dependent row, and default
+  exports redact the free-text fields of compressed variants.
+
+- SQLite removes a memory's graph rows with the memory on every delete path
+  (migration `0091_memory_delete_graph_cleanup`). Direct deletion works on the
+  synchronous `sqlite3` connection.
+
+- The import CLI treats the MPF record id as authoritative, refuses a payload
+  that names another id, reports deletion-log outcomes, and counts a failed
+  envelope request as a failure even when the envelope has no memory records.
+
+- Deletion-log continuation cursors always carry a UTC offset. Db2 writes
+  rollback deletion times in UTC and reports at startup when its deletion-log
+  columns still have day precision.
+
+- **Behavior change for MPF import.** An ordinary `POST /v1/import` (no
+  `preserve_owner`) stores every record with access mode 600 regardless of the
+  file, attaches graph and compression rows only to records carried by the
+  same envelope, and reports records deleted earlier in `deleted_skipped`.
+  Integrations that depended on the file's `permission_mode`, or on attaching
+  rows to memories already in the store, must use the trusted restore
+  (`preserve_owner=true`, root).
+
+- The import CLI sends records that carry a source id through `/v1/import`
+  instead of creating new memories, and `mif` imports vault concepts only with
+  `--restore-vault --preserve-metadata` and a manifest that records them as
+  included and unredacted.
+
+- Trusted MPF restore accepts the `deletion_log` sidecar and reconciles it
+  into the target's deletion log; re-running a restore is idempotent on
+  SQLite as on the other backends. STYX restore examples now pass
+  `redact_vault=False`, and the import report counts vault memories left out.
+
+- Resumable export snapshots serve only memories, and rows attached to them,
+  that are still live and inside the scope the snapshot was opened for.
+
+- Ordinary CHARON bundle import assigns namespace, access mode and group
+  itself, classifies stored text, and does not replay version history from the
+  file. Export applies one redaction policy on every writer.
+
+- CHARON import writes dependent rows only for memories it created (or during
+  an authorized restore), imports vault memories only with restore consent, and
+  checks deletions inside the write transaction. Graph rows written by an
+  ordinary import get ids derived from the memory the import created.
+
+- Direct deletion is recorded in the deletion log on every backend, with an
+  execution time. New deletion records keep no content digest, and MPF export
+  no longer emits `tombstone_hash`. Existing records are not changed.
+
+- CHARON backend export applies the MPF redaction policy by default; bundle
+  import takes ownership from the caller unless `preserve_owner=True`; bundle
+  and MPF import honor the deletion log.
+- **MIF entity references and validity dates.** Entity references come
+  from typed knowledge-graph rows in every export mode and for imported
+  concepts, and validity dates held for an imported concept are written. The
+  official MIF v1.5.0 checks run on exported bundles when
+  `MNEMOS_MIF_CHECKOUT` is set.
+- **Compiled records in complete bundles.** A `full` bundle export carries
+  compiled records and their signed history; `restore_compiled=True` on a
+  trusted restore writes back the records whose history verifies and whose
+  cited memories are live. See `docs/CHARON.md`.
+- **MIF bundle export** reads concept pages and sidecars from one read-only
+  snapshot where the backend offers one (`consistent_snapshot` in the
+  manifest; Db2 reads page by page), and its report counts archived and vault
+  memories it left out.
+- **MIF bundles** have `shareable` (default) and `full` modes, carry
+  supersession as MIF relationships, opt-in version history, and pack to and
+  from the MIF Container Profile. Export needs a fresh output directory.
+- **MIF v1.5.0.** CHARON bundles use the v1.5.0 schema and context URL. Fields with no MNEMOS column (title, relationships, temporal, citations, documents and more) and a foreign concept `id` can survive import and re-export through preserved fields. MNEMOS properties are written under `properties` (older bundles that used `extensions` still import). Import validates each concept and rejects an invalid bundle. Export skips and counts empty memories and makes unsafe namespaces and long summaries valid. See `docs/CHARON.md`.
+
+- **Stored values on reads.** A masked read classifies the stored metadata, in
+  addition to applying the masking recorded at ingest. Version reads by
+  callers other than root are scoped by the snapshot's namespace and vault
+  metadata, PostgreSQL commit, branch, merge and revert reads included.
+  History responses mask the category, source and author labels like the body.
+  Live memory and federation responses represent a NULL category as an empty
+  string. Native restores retain the stored NULL on Oracle and Db2.
+- **Federation.** The feed and NATS publication select by vault designation
+  from the namespace or the metadata. Upgrade queues feed withdrawals for
+  retained publication audiences. Direct NATS subscribers and stores whose
+  earlier compaction removed the audience need a
+  [one-time replica check](docs/FEDERATION_JOURNAL.md#upgrading-existing-replicas). A
+  rolled-back bulk item is not published over NATS. A vector a peer sends is
+  used only when vectors were asked for. Replaying a consolidation or
+  withdrawal no longer repairs a replica row.
+  PostgreSQL orders direct NATS publications and withdrawals by timestamps
+  that advance as each memory changes. MySQL and MariaDB reconcile
+  case-insensitive receive checkpoints and replace mismatched replica
+  payloads through authoritative replay or redispatch.
+- **Version history.** A new version's parent is the branch head when it names
+  a version that is not deleted, otherwise the latest such version. Unnumbered
+  legacy rows are left out of version listings on Oracle and Db2, of MPF
+  exports and of bundle imports (`unnumbered_versions_skipped`). On Oracle and
+  Db2 a numbered read or diff returns HTTP 409 when more than one undeleted
+  version is visible for a requested number. History lists can show each
+  visible version with that number. A PostgreSQL
+  trigger (migration `0102`) continues from undeleted history. SQLite updates
+  skip soft-deleted memories. On Db2 a hard delete now removes the rows of
+  `memory_version_groups_cleared` with the version.
+- A content `PATCH` reports the state of the new vector in `embedding_status`,
+  and a failed refresh no longer removes a vector stored meanwhile.
+- The schedule audit `reason` is limited to 255 UTF-8 bytes on every backend.
+- An archived memory refuses metadata, citation and origin edits (HTTP 409)
+  until it is restored.
+- MySQL and MariaDB: concurrent creates and first edits of different memories
+  no longer deadlock on the branch head.
+- SQLite, MySQL, MariaDB, Oracle and Db2: the first versioned edit of a memory
+  with no main history records the earlier state as version 1 and the edit as
+  version 2. Supersession, withdrawal of a supersession, MORPHEUS consolidation
+  and rollback follow the same rule on all six backends.
+  Each version carries its own source labels and group. On Oracle and Db2,
+  versions with an unresolved owner or namespace remain restricted until
+  the operator verifies the historical identity. See `KNOWN_LIMITATIONS.md`.
+- MySQL and MariaDB: memory ids and branch names compare case-sensitively. The
+  server converts the columns on start, taking down and restoring the foreign
+  keys to `memories.id`; the database user needs `ALTER`, and `CREATE` and `DROP`
+  for the short-lived table that records the keys.
+- A duplicate-merge response, which returns an existing row, is masked like a
+  read.
+- A MySQL or MariaDB server refuses to start while a tenant or principal
+  column still compares case-insensitively.
+- The MCP `create_memory` tool keeps an explicit empty `citations` list.
+
+### Known issues at this release
+
+Embedding models and widths:
+
+- A local revision or version that no model file or server states cannot be
+  told apart: vectors of such a model share one name.
+- `reembed` clears the vectors of other models before it embeds them again. An
+  interrupted run leaves memories without a vector until it is run again.
+  If a vector selected for removal belongs to a memory without text,
+  `reembed` and `release-embeddings` stop unless the operator passes
+  `--discard-unreproducible` to remove that vector permanently.
+- Local archive and deletion recovery clear a vector recorded under another
+  model when the memory has text.
+  Run `mnemos db backfill-embeddings --apply` to embed it again. A vector
+  without a model record or without reproducible text stays with its memory.
+  A retained vector from another model remains outside the claimed space.
+- Full MIF imports omit incompatible or unattributed vectors. If backfill
+  has no usable text, import rolls back unless the operator explicitly
+  accepts the omission with `discard_unreproducible=True`. The report counts
+  these vectors in `unreproducible_embeddings_left_out` and includes them
+  in `embeddings_left_out`.
+- MariaDB can answer concurrent vector writes of different memories with error
+  1213 (deadlock) from its vector index, as earlier versions could. The failed
+  write is not stored.
+- A custom endpoint model that states no version or publisher cannot be told
+  from another one under the same name. A new store of such a node exchanges no
+  vectors with federation peers until the endpoint has answered.
+
+Version history and deletion records:
+
+- On Db2, `/health` reports degraded status and `deletion_log_times_unverified`
+  until both deletion timestamps are verified. Deletion writes and time-bounded
+  reads, including automatically anchored MPF deletion exports, require both
+  columns to hold timestamps. Apply migration `0095` and restart the server.
+  Older records written to DATE columns retain day precision.
+- On Oracle and Db2, migration `0100` requires unique numbers across all
+  stored versions of each branch, including deleted rows and rows outside
+  the caller's scope. A numbered read or diff can succeed with just one
+  visible match per number. Verify uniqueness with the query in
+  [version number reconciliation](docs/version_number_reconciliation.md).
+- PostgreSQL checks imported numbers under the branch lock outside `main`.
+  Earlier duplicate numbers on those branches remain ambiguous. Back up the
+  store and reconcile them before relying on numbered reads. The duplicate
+  query and renumbering steps in `docs/version_number_reconciliation.md`
+  also apply to those PostgreSQL branches.
+
+Installer:
+
+- An existing systemd unit is not changed on upgrade. If it has no writable
+  model directory, add `StateDirectory=mnemos` and set
+  `MNEMOS_EMBED_MODEL_DIR=/var/lib/mnemos/models`.
+- Keep manual schema changes paused during PostgreSQL upgrades. On retry,
+  the installer lists objects that require ownership review before replay.
+  Check their definitions against the selected migrations. Give verified
+  migration objects to the owner of `memories` and resolve any naming
+  conflicts before retrying. Keep `public.mnemos_upgrade_baseline` in place
+  until the installer finishes.
+
+Import:
+
+- An archived memory that holds its text but has no archive entry (possible
+  after an import from an earlier release) is exported and backed up with that
+  text and counted as `archives_without_entry`, but cannot be unarchived.
+- An export limited to a scope leaves earlier versions out, and a restore
+  starts the history there (bundle restores report `version_parents_omitted`; MPF
+  exports drop the reference). When a filtered export omits the latest
+  main version, a restore keeps the included branches and starts a main
+  segment from the exported memory.
+- SQLite copies vectors stored only inline at the first start, in batches.
+  Maintenance commands stop while the copy is incomplete. Start the server
+  or run `mnemos db ensure-schema`, then retry the command.
+  Allow space for the canonical copy, the native sqlite-vec index and the
+  write-ahead log. Native repair holds the writer slot for up to 500 entries
+  per batch. Search uses the canonical vectors until verification succeeds.
+  If another connection writes during repair, restart with writers stopped
+  to finish the index.
+- A memory that an earlier release imported by ordinary MPF, under an id
+  starting `mnemos_`, and that was then deleted is not recognized by a later
+  import that names only the concept.
+- The CLI checks the count and UTF-8 size of outer array entries and MPF
+  embedding map entries before parsing a JSON document. Each embedding
+  entry includes its key and vector. The CLI counts ordinary JSONL records
+  after parsing each bounded line. It counts a mapping of memory records
+  after parsing the object. Memory use still grows with the document size.
+- Fresh copies made by earlier releases have random ids and are not recognized
+  as copies.
+- Resolving imported concept names and copies can read all memories and
+  deletion records in scope. The time this takes on very large stores has
+  not been measured.
+- A deletion record is selected as vault data by its namespace and by the
+  designation stored on it when it was written.
+
 ## 8.0.6 — 2026-12-22
 
 - **Memory supersession.** `supersede_memory` and `unsupersede_memory` (REST and MCP) mark a memory as replaced by another. The original keeps its history, the replacement pointer appears in reads, and searches and lists can leave superseded memories out with `exclude_superseded=true`. The MCP registry now has 48 tools.

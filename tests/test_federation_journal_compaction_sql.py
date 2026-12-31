@@ -227,7 +227,7 @@ def test_oracle_narrowed_trigger_splits_into_one_plsql_block():
 def test_mysql_provisioning_replays_the_narrowed_trigger():
     """The MySQL/MariaDB nodes provision the journal in code, not via a runner."""
     source = (Path(__file__).resolve().parents[1] / "mnemos" / "persistence" / "mysql.py").read_text()
-    assert "0068_federation_journal_narrow_trigger.sql" in source
+    assert "0105_federation_publication_scope.sql" in source
 
 
 def test_sqlite_migration_is_registered():
@@ -240,12 +240,8 @@ def test_mysql_provisioning_strips_embedding_from_the_narrowed_trigger():
     """The provisioning path must never emit an embedding comparison for
     ``separate_embeddings=True`` nodes.
 
-    MySQL nodes (``separate_embeddings=False``) apply 0062 then 0068, both of
-    which compare ``OLD.embedding``. MariaDB nodes (``separate_embeddings=True``)
-    apply 0062 (embedding comparison stripped) then 0072 (embedding comparison
-    and column removed), so the final trigger body must reference
-    ``OLD.embedding`` nowhere. Drives the real provisioning function with a
-    recording cursor and checks the emitted ``fed_journal_update`` DDL.
+    MySQL stores embeddings on the memory row. MariaDB journals writes
+    to its separate embedding table. Both check the publication marker.
     """
     import asyncio
 
@@ -258,6 +254,9 @@ def test_mysql_provisioning_strips_embedding_from_the_narrowed_trigger():
         async def execute(self, statement):
             self._sink.append(statement)
 
+        async def fetchall(self):
+            return self.present
+
         async def __aenter__(self):
             return self
 
@@ -265,25 +264,67 @@ def test_mysql_provisioning_strips_embedding_from_the_narrowed_trigger():
             return False
 
     class _Conn:
-        def __init__(self):
+        def __init__(self, present=()):
             self.statements = []
+            self._cursor = _Cursor(self.statements)
+            self._cursor.present = present
 
         def cursor(self):
-            return _Cursor(self.statements)
+            return self._cursor
 
     def _trigger_bodies(separate_embeddings: bool) -> str:
         conn = _Conn()
         asyncio.run(mysql._ensure_mysql_federation_journal(conn, separate_embeddings=separate_embeddings))
-        # Only check the FINAL update trigger (the last one emitted), since
-        # earlier triggers (e.g. 0062) are replaced by later ones (0068/0072).
-        updates = [s for s in conn.statements if "CREATE TRIGGER fed_journal_update" in s]
-        return updates[-1] if updates else ""
+        updates = [s for s in conn.statements if "CREATE TRIGGER IF NOT EXISTS fed_journal_update_scope" in s]
+        assert "secret_vaulted" in updates[-1]
+        return updates[-1]
 
     assert "OLD.embedding" in _trigger_bodies(separate_embeddings=False)
     assert "OLD.embedding" not in _trigger_bodies(separate_embeddings=True), (
         "the final trigger shape still compares the embedding column on a "
         "dedicated-embeddings table"
     )
+    for separate_embeddings in (False, True):
+        names = ["fed_journal_insert", "fed_journal_update", "fed_journal_delete"]
+        if separate_embeddings:
+            names += ["fed_embedding_insert", "fed_embedding_update", "fed_embedding_delete"]
+        old = _Conn([(name,) for name in names])
+        asyncio.run(mysql._ensure_mysql_federation_journal(old, separate_embeddings=separate_embeddings))
+        for name in names:
+            install = next(i for i, s in enumerate(old.statements) if f" {name}_scope " in s)
+            assert install < old.statements.index(f"DROP TRIGGER IF EXISTS {name}")
+        current = _Conn([(name + "_scope",) for name in names])
+        asyncio.run(mysql._ensure_mysql_federation_journal(current, separate_embeddings=separate_embeddings))
+        assert not any(s.startswith(("CREATE TRIGGER", "DROP TRIGGER")) for s in current.statements)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separate_embeddings", [False, True])
+async def test_mysql_journal_locks_in_pages_before_seeding(separate_embeddings):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mnemos.persistence.mysql import _ensure_mysql_federation_journal
+
+    page = [(f"m{i:04}",) for i in range(1024)]
+    execute = AsyncMock()
+    fetchall = AsyncMock(side_effect=[[], page, []])
+
+    @asynccontextmanager
+    async def cursor():
+        yield SimpleNamespace(execute=execute, fetchall=fetchall)
+
+    await _ensure_mysql_federation_journal(SimpleNamespace(cursor=cursor), separate_embeddings=separate_embeddings)
+    calls = [call.args for call in execute.await_args_list]
+    start = calls.index(("START TRANSACTION",))
+    seed = next(i for i, args in enumerate(calls) if args[0].startswith("INSERT INTO federation_changes"))
+    assert calls[start + 1:seed] == [
+        ("UPDATE federation_change_clock SET value = value WHERE id = 1",),
+        ("SELECT id FROM memories ORDER BY id LIMIT 1024 FOR UPDATE",),
+        ("SELECT id FROM memories WHERE id > %s ORDER BY id LIMIT 1024 FOR UPDATE", ("m1023",)),
+    ]
+    assert calls[-1] == ("COMMIT",)
 
 
 def test_postgres_narrowing_runs_after_the_trigger_that_creates_it():
@@ -550,10 +591,10 @@ def test_postgres_ef_search_is_bound_as_text():
     assert "str(ef_search)" in region, "hnsw.ef_search must be bound as a string"
 
 
-def test_mysql_provisioning_points_at_the_0068_trigger():
+def test_mysql_provisioning_points_at_the_current_trigger():
     """The provisioning path names the same file the migration runner ships."""
     mysql = (_PERSISTENCE / "mysql.py").read_text()
-    assert "0068_federation_journal_narrow_trigger.sql" in mysql
+    assert "0105_federation_publication_scope.sql" in mysql
     assert "0067_federation_journal_narrow_trigger.sql" not in mysql
     for directory in (
         "migrations",
@@ -562,7 +603,7 @@ def test_mysql_provisioning_points_at_the_0068_trigger():
         "migrations_mysql",
         "migrations_mariadb",
     ):
-        assert (MIGRATIONS / directory / "0068_federation_journal_narrow_trigger.sql").is_file(), directory
+        assert (MIGRATIONS / directory / "0105_federation_publication_scope.sql").is_file(), directory
         assert not (MIGRATIONS / directory / "0067_federation_journal_narrow_trigger.sql").exists(), directory
 
 

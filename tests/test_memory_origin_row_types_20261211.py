@@ -33,6 +33,11 @@ from mnemos.persistence.row_types import (
     normalize_row_value,
 )
 
+# The bounds below are on the work a call does. They are measured in CPU time
+# of this thread, so a busy host that deschedules the test between two clock
+# reads does not look like a slow call.
+_cpu_clock = time.thread_time
+
 
 # ── normalize_row_value: the row-boundary coercion ──────────────────────────
 
@@ -156,10 +161,10 @@ def test_hostile_decimal_oversized_exponent_is_refused_quickly():
     # errors in well under 5 ms (the old format(value, 'f') path took 114 ms
     # and 11.7 s respectively, and larger never returned).
     for hostile in (Decimal("1E+100000"), Decimal("1E+1000000"), Decimal("1E+99999999")):
-        start = time.perf_counter()
+        start = _cpu_clock()
         with pytest.raises(NonIntegralValueError):
             normalize_integer_row_value("quality_rating", hostile)
-        elapsed_ms = (time.perf_counter() - start) * 1000
+        elapsed_ms = (_cpu_clock() - start) * 1000
         assert elapsed_ms < 5.0, f"{hostile} took {elapsed_ms:.1f} ms (must be < 5 ms)"
 
 
@@ -197,9 +202,9 @@ def _best_of_five(fn, *args):
     """
 
     def _once():
-        start = time.perf_counter()
+        start = _cpu_clock()
         result = fn(*args)
-        return result, (time.perf_counter() - start) * 1000
+        return result, (_cpu_clock() - start) * 1000
 
     result, best_ms = _once()
     for _ in range(4):
@@ -331,16 +336,16 @@ def test_tiny_exponent_fuzz_100000_calls_under_5ms():
         value = Decimal(
             (sign, (coeff // 10000 % 10, coeff // 1000 % 10, coeff // 100 % 10, coeff // 10 % 10, coeff % 10), exp)
         )
-        start = time.perf_counter()
+        start = _cpu_clock()
         try:
             result = normalize_integer_row_value("quality_rating", value)
         except NonIntegralValueError:
             pass  # a typed refusal is a valid outcome
         else:
-            assert result is None or isinstance(
-                result, int
-            ), f"fuzz returned an unexpected value {result!r} for {value!r}"
-        elapsed_ms = (time.perf_counter() - start) * 1000
+            assert result is None or isinstance(result, int), (
+                f"fuzz returned an unexpected value {result!r} for {value!r}"
+            )
+        elapsed_ms = (_cpu_clock() - start) * 1000
         assert elapsed_ms < 5.0, f"normalize_integer_row_value({value!r}) took {elapsed_ms:.1f} ms"
 
 
@@ -349,10 +354,10 @@ def test_hostile_decimal_huge_integer_is_refused_quickly_and_echo_capped():
     # capped to 64 characters (the old uncapped !r echo produced a
     # 1,000,071-character message).
     huge = Decimal("1" + "0" * 1_000_000)
-    start = time.perf_counter()
+    start = _cpu_clock()
     with pytest.raises(NonIntegralValueError) as excinfo:
         normalize_integer_row_value("quality_rating", huge)
-    elapsed_ms = (time.perf_counter() - start) * 1000
+    elapsed_ms = (_cpu_clock() - start) * 1000
     assert elapsed_ms < 5.0, f"huge integer took {elapsed_ms:.1f} ms (must be < 5 ms)"
     assert len(str(excinfo.value)) < 200, "error message must be capped, not an unbounded echo"
 
@@ -370,9 +375,9 @@ def test_decimal_as_int_handles_hostile_values_without_formatting():
         Decimal("1E+1000000"),
         Decimal("1" + "0" * 1_000_000),
     ):
-        start = time.perf_counter()
+        start = _cpu_clock()
         assert decimal_as_int(hostile) is None
-        assert (time.perf_counter() - start) * 1000 < 5.0
+        assert (_cpu_clock() - start) * 1000 < 5.0
 
 
 def test_normalize_row_value_keeps_hostile_decimal_as_decimal():
@@ -696,18 +701,18 @@ def test_fixed_seed_fuzz_over_required_value_set():
     rng = random.Random(20261212)
     for _ in range(100_000):
         value = _fuzz_values(rng)
-        start = time.perf_counter()
+        start = _cpu_clock()
         try:
             result = normalize_integer_row_value("quality_rating", value)
         except NonIntegralValueError:
             pass  # a typed refusal is a valid outcome
         else:
             # A returned value must be int, None, or the unchanged passthrough.
-            assert (
-                result is None or isinstance(result, int) or result is value or type(result) is type(value)
-            ), f"fuzz returned an unexpected coerced value {result!r} for {value!r}"
+            assert result is None or isinstance(result, int) or result is value or type(result) is type(value), (
+                f"fuzz returned an unexpected coerced value {result!r} for {value!r}"
+            )
             assert not isinstance(result, bool) or value is True or value is False
-        elapsed_ms = (time.perf_counter() - start) * 1000
+        elapsed_ms = (_cpu_clock() - start) * 1000
         assert elapsed_ms < 5.0, f"normalize_integer_row_value({value!r}) took {elapsed_ms:.1f} ms"
 
 
@@ -785,7 +790,7 @@ def test_20000_case_fuzz_with_hostile_subclasses_under_5ms():
     rng = random.Random(20261213)  # Different seed for this test
     for _ in range(20_000):
         value = _fuzz_values_with_hostile_subclasses(rng)
-        start = time.perf_counter()
+        start = _cpu_clock()
         try:
             result = normalize_integer_row_value("quality_rating", value)
         except NonIntegralValueError:
@@ -798,14 +803,14 @@ def test_20000_case_fuzz_with_hostile_subclasses_under_5ms():
             # For hostile subclasses, we expect either a typed refusal or passthrough.
             if type(value) in (int, float, Decimal, bool):
                 # For exact types, result should be int, None, or passthrough
-                assert (
-                    result is None or isinstance(result, int) or result is value or type(result) is type(value)
-                ), f"fuzz returned an unexpected coerced value {result!r} for {value!r}"
+                assert result is None or isinstance(result, int) or result is value or type(result) is type(value), (
+                    f"fuzz returned an unexpected coerced value {result!r} for {value!r}"
+                )
             else:
                 # For hostile subclasses, result should be the same object (passthrough)
                 # or we should have gotten a NonIntegralValueError
-                assert result is value or type(result) is type(
-                    value
-                ), f"fuzz returned unexpected value {result!r} for hostile subclass {value!r}"
-        elapsed_ms = (time.perf_counter() - start) * 1000
+                assert result is value or type(result) is type(value), (
+                    f"fuzz returned unexpected value {result!r} for hostile subclass {value!r}"
+                )
+        elapsed_ms = (_cpu_clock() - start) * 1000
         assert elapsed_ms < 5.0, f"normalize_integer_row_value({value!r}) took {elapsed_ms:.1f} ms (must be < 5 ms)"

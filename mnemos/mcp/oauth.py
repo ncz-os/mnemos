@@ -297,7 +297,9 @@ class PersistenceOAuthStore:
             await self.backend.oauth.mcp_save_token(tx, row)
 
     async def rotate_refresh(self, token_hash: str, client_id: str, successor: dict[str, Any]) -> str:
-        async with self.backend.transactional() as tx:
+        isolation = getattr(self.backend.oauth, "mcp_rotation_isolation", None)
+        options = {"isolation": isolation} if isolation else {}
+        async with self.backend.transactional(**options) as tx:
             return await self.backend.oauth.mcp_rotate_refresh(tx, token_hash, client_id, successor)
 
 

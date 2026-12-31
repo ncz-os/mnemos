@@ -299,7 +299,7 @@ fleet without bloating the install.
 ### 5.4 Hot-path expansion
 
 The compression read paths preferring compressed variants over raw
-content is incremental. As of v8.0.6:
+content is incremental. As of v8.1.0:
 
 * `/v1/memories/search` honors `include_compressed` to swap
   variants into the response.
@@ -368,6 +368,9 @@ NATS JetStream gives us:
 
 The subjects are versioned: `mnemos.memory.created.{namespace}`,
 `mnemos.memory.updated.{namespace}`, `mnemos.memory.deleted.{namespace}`.
+Direct PostgreSQL publishers use `mnemos.federation.memory.<namespace>`
+for full upserts and `mnemos.federation.state.<old_namespace>` for scope
+notices and withdrawals. See [NATS Operations](NATS_OPERATIONS.md#upgrading-direct-federation).
 Receivers can subject-filter to only the namespaces they care
 about, reducing broker traffic for cross-namespace deployments.
 
@@ -641,4 +644,4 @@ round-trip on the native subset.
 
 ---
 
-*v1.0 — 2026-05-08. Tracks MNEMOS server v8.0.6*
+*v1.0 — 2026-05-08. Tracks MNEMOS server v8.1.0*

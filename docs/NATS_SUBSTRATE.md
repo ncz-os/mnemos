@@ -79,7 +79,7 @@ installed. Use the API's PostgreSQL connection settings, set
 `MNEMOS_NATS_WEBHOOKS_ENABLED=true` and `MNEMOS_NATS_URL`, then run
 `python -m mnemos.workers.webhooks_dispatch_nats_consumer`.
 
-### Federation memory upsert — `mnemos.federation.memory.>` (`MNEMOS_FEDERATION`)
+### Federation memory — `MNEMOS_FEDERATION`
 
 Enabled by `MNEMOS_NATS_FEDERATION_ENABLED`. Repository-level memory writes
 publish a full upsert event on `mnemos.federation.memory.<namespace>` with
@@ -92,8 +92,25 @@ is not world-readable.
 `mnemos/workers/federation_memory_nats_consumer.py:consumer_loop` consumes
 it on durable `mnemos_federation_memory_upsert`, writing the dedupe row and
 the memory upsert inside one transaction so a failed write rolls the dedupe
-row back with it. This path requires a Postgres backend; other backends keep
-the HTTP-backed federation consumers.
+row back with it. PostgreSQL publishes the direct events. Other source
+backends support the HTTP-backed federation consumers.
+
+When a published row leaves the publication set, the publisher sends
+`memory.withdraw` on `mnemos.federation.state.<old_namespace>`. When
+it remains publishable and its namespace or category changes, it sends
+`memory.scope_change` on the same state subject alongside the upsert at the
+destination. Each state event carries the schema version, event ID, memory
+ID, source node, old namespace and update timestamp. Scope notices also
+carry `new_namespace_sha256` and `new_category_sha256`, hex SHA-256 digests
+of the UTF-8 values from the destination upsert. State events carry no memory
+text or metadata. Both families use the same namespace subject encoding.
+
+The subscriber applies a scope notice as a withdrawal if the old namespace
+matches its subscription and namespace filter and the destination falls
+outside its subjects, namespace filter, or category filter. The receiver
+uses its persisted timestamp fence for state events and upserts. See
+[Upgrading direct federation](NATS_OPERATIONS.md#upgrading-direct-federation)
+for stream coverage, permissions, and deployment order.
 
 ### PANTHEON routing audit — `mnemos.pantheon.routing` (`MNEMOS_PANTHEON`)
 

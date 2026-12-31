@@ -20,9 +20,7 @@
 -- missing 11 columns Postgres carries and using `pending' as the default
 -- status (not a valid value in Postgres's CHECK constraint).
 --
--- The legacy `owner_id` column is dead — no SQL outside this table
--- references it — so we drop it in the same migration. Postgres never
--- had it; aligning here keeps the ABC surface uniform across backends.
+-- Keep existing owner_id values and the default used by SQLite writers.
 --
 -- The legacy `namespace` column is NOT NULL DEFAULT 'default'; on
 -- Postgres it's nullable with NULL = "all namespaces" (load-bearing for
@@ -38,6 +36,7 @@
 -- The first apply leaves the marker set; subsequent open() calls skip
 -- the whole file.
 
+BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS schema_marker (
     name    TEXT PRIMARY KEY,
     applied INTEGER NOT NULL DEFAULT 0
@@ -63,10 +62,8 @@ UPDATE morpheus_runs
 
 ALTER TABLE morpheus_runs DROP COLUMN namespace_legacy;
 
--- ── 2. add missing columns (all idempotent via DEFAULT 0 / NULL) ────────
--- The migration runner also swallows "duplicate column name" errors as
--- a defense-in-depth measure, so even if the marker check is bypassed
--- these ADD COLUMN statements are idempotent on re-run.
+-- The v4.2 consolidate and extract migrations supply their four counters.
+-- On an existing store the runner skips columns already present.
 
 ALTER TABLE morpheus_runs ADD COLUMN phase TEXT;
 ALTER TABLE morpheus_runs ADD COLUMN triggered_by TEXT NOT NULL DEFAULT 'cron';
@@ -80,22 +77,7 @@ ALTER TABLE morpheus_runs ADD COLUMN memories_scanned INTEGER NOT NULL DEFAULT 0
 ALTER TABLE morpheus_runs ADD COLUMN clusters_found INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE morpheus_runs ADD COLUMN summaries_created INTEGER NOT NULL DEFAULT 0;
 
--- v4.2 consolidate mirror
-ALTER TABLE morpheus_runs ADD COLUMN memories_consolidated INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE morpheus_runs ADD COLUMN clusters_consolidated INTEGER NOT NULL DEFAULT 0;
-
--- v4.2 extract mirror
-ALTER TABLE morpheus_runs ADD COLUMN triples_extracted INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE morpheus_runs ADD COLUMN memories_processed_for_extraction INTEGER NOT NULL DEFAULT 0;
-
--- ── 3. drop the dead owner_id column ───────────────────────────────────
--- Pre-condition: greps across the whole repo confirm nothing outside
--- this table definition references morpheus_runs.owner_id. Documented
--- in SPECIFICATION.md but never queried or written.
-
-ALTER TABLE morpheus_runs DROP COLUMN owner_id;
-
--- ── 4. align status default ────────────────────────────────────────────
+-- Status default
 -- SQLite has no CHECK constraint enforcement on legacy status values,
 -- and SQLite doesn't support ``ALTER COLUMN DROP DEFAULT`` at the
 -- SQL level — only ``ALTER TABLE ... ADD COLUMN`` with a DEFAULT, and
@@ -112,7 +94,7 @@ ALTER TABLE morpheus_runs DROP COLUMN owner_id;
 -- Postgres / Oracle / Db2 parity migrations.
 SELECT 1;
 
--- ── 5. indexes (matching Postgres partial / ordering indexes) ─────────
+-- Indexes
 -- Postgres has:
 --   CREATE INDEX idx_morpheus_runs_status    ON morpheus_runs(status);
 --   CREATE INDEX idx_morpheus_runs_started   ON morpheus_runs(started_at DESC);
@@ -127,11 +109,12 @@ SELECT 1;
 CREATE INDEX IF NOT EXISTS idx_morpheus_runs_namespace
     ON morpheus_runs(namespace);
 
--- ── 6. mark migration applied ─────────────────────────────────────────
+-- Mark the migration applied.
 -- The Python migration runner reads this marker row on the next open()
 -- call and skips re-running this whole file. The key MUST match the
 -- migration filename so the lookup in `_apply_migrations` finds it.
 -- Done last so a partial body failure leaves the marker unset and the
 -- migration will retry on the next open().
 
-INSERT INTO schema_marker (name, applied) VALUES ('migrations_v6_3_morpheus_runs_parity_sqlite.sql', 1);
+INSERT OR REPLACE INTO schema_marker (name, applied) VALUES ('migrations_v6_3_morpheus_runs_parity_sqlite.sql', 1);
+COMMIT;

@@ -133,7 +133,8 @@ def test_morpheus_sweep_orphans_cli_prints_swept_count(monkeypatch):
 
     backend, conn = _old_and_fresh_pool()
 
-    async def _open_backend():
+    async def _open_backend(*, provision):
+        assert not provision
         # The CLI now opens a backend via ``_open_cli_persistence_backend``
         # (post-item-11a). The fake backend stands in for that.
         return backend, False

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 from typer.testing import CliRunner
 
 from mnemos.cli import main as cli
@@ -19,7 +23,8 @@ class _FakeBackend:
 
 
 def _open(backend, closes=False):
-    async def opener():
+    async def opener(*, provision):
+        assert not provision
         return backend, closes
 
     return opener
@@ -48,3 +53,23 @@ def test_repack_needs_a_postgres_backend(monkeypatch):
     result = runner.invoke(cli.app, ["db", "repack"])
     assert result.exit_code == 1
     assert "requires the PostgreSQL backend" in result.output
+
+
+def test_reconcile_receive_group_uses_the_operator_inventory(monkeypatch):
+    tx = object()
+
+    @asynccontextmanager
+    async def transactional():
+        yield tx
+
+    reconcile = AsyncMock(return_value=True)
+    backend = SimpleNamespace(
+        transactional=transactional, federation=SimpleNamespace(reconcile_legacy_receive_group=reconcile),
+    )
+    monkeypatch.setattr(cli, "_open_cli_persistence_backend", _open(backend))
+    result = runner.invoke(
+        cli.app, ["db", "reconcile-federation-receive-group", "peer", "Report", "report", "--remote-id", "REPORT"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Receive group reconciled." in result.output
+    reconcile.assert_awaited_once_with(tx, "peer", "Report", "report", remote_ids=["REPORT"])

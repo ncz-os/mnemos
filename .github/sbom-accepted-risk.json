@@ -3,14 +3,14 @@
     {
       "package": "stdlib",
       "version": "go1.27.3",
-      "reason": "Upstream's latest ngrok (3.39.16, checked 2026-12-20) is built with Go 1.27.3 and no newer build exists. Re-check on every release scan and update when upstream ships.",
-      "review_by": "2026-12-27"
+      "reason": "Upstream's latest ngrok (3.39.17, checked 2026-12-30) is built with Go 1.27.3 and no newer build exists. Re-check on every release scan and update when upstream ships.",
+      "review_by": "2027-01-06"
     },
     {
       "package": "golang.org/x/net",
       "version": "v0.62.0",
-      "reason": "Upstream's latest ngrok (3.39.16) and rclone (1.76.1), both checked 2026-12-20, still carry golang.org/x/net v0.62.0. Re-check on every release scan and update when upstream ships.",
-      "review_by": "2026-12-27"
+      "reason": "Upstream's latest rclone (1.76.1, checked 2026-12-30) still carries golang.org/x/net v0.62.0. Re-check on every release scan and update when upstream ships.",
+      "review_by": "2027-01-06"
     }
   ]
 }

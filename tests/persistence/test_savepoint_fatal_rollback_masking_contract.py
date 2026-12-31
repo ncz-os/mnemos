@@ -63,6 +63,14 @@ from tests.persistence.test_morpheus_consolidation_audit_chain_contract import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _own_marks():
+    """Start without the marks that stand-in transactions of other modules left."""
+    from mnemos.persistence.savepoint_state import clear_fatal_savepoint_marks
+
+    clear_fatal_savepoint_marks()
+
+
 async def _kill_transaction(tx: Any, arm: str) -> None:
     """Make the server-side transaction state match a real fatal error.
 
@@ -200,3 +208,34 @@ async def test_rolled_back_fatal_error_surfaces_from_charon_import(
     await _scenario_charon(
         failure_backend, _arm_of(failure_backend), monkeypatch, mode=mode, tmp_path=tmp_path, caplog=caplog
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_the_mark_ends_with_its_transaction(fails):
+    """A later transaction object may get the id of an earlier one."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from mnemos.persistence.mysql import MysqlBackend
+    from mnemos.persistence.savepoint_state import mark_savepoint_fatal, savepoint_rollback_marked
+
+    connection = MagicMock(begin=AsyncMock(), commit=AsyncMock(), rollback=AsyncMock())
+
+    @asynccontextmanager
+    async def acquire():
+        yield connection
+
+    store = MysqlBackend.__new__(MysqlBackend)
+    store._pool = SimpleNamespace(acquire=acquire)
+    seen = []
+    try:
+        async with store.transactional() as tx:
+            seen.append(tx)
+            mark_savepoint_fatal(tx)
+            if fails:
+                raise RuntimeError("statement")
+    except RuntimeError:
+        assert fails
+    assert not savepoint_rollback_marked(seen[0])

@@ -66,10 +66,24 @@ def _redact_field(value: Any) -> Any:
     return redact_content(str(value))
 
 
-def _is_vault_row(row: Mapping[str, Any]) -> bool:
-    from mnemos.core.secret_detection import VAULT_NAMESPACE
+def redacted_feed_metadata(value: Any, *, source: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    """A row's metadata as a peer may receive it.
 
-    return str(row.get("namespace") or "") == VAULT_NAMESPACE
+    Leaves flagged when the row was written are masked first, then every
+    remaining string is redacted the way a shareable export redacts it.
+    Metadata that is not a JSON object is left out: a replica could not merge
+    it, and its content cannot be checked.
+    """
+    from mnemos.domain.portability.serializers import redact_metadata
+
+    cleaned = redact_metadata(dict(value) if isinstance(value, Mapping) else value, source=source)
+    return cleaned if isinstance(cleaned, dict) and cleaned else None
+
+
+def _is_vault_row(row: Mapping[str, Any]) -> bool:
+    from mnemos.core.secret_detection import is_vault_designated
+
+    return is_vault_designated(row)
 
 
 def _redacted_row(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -84,9 +98,34 @@ def _redacted_row(row: Mapping[str, Any]) -> dict[str, Any]:
         # tell the receiver "drop this id" or "redirect to canonical".
         # No redaction needed; the receiver applies its own deletion.
         return out
+    from mnemos.core.secret_detection import HISTORY_TEXT_FIELDS, redact_transfer_field
+    from mnemos.core.stored_metadata import read_metadata
+
+    # Keep each field in its own coordinates through masking. Identical
+    # copies also share any spans recorded under the other field name.
+    if "metadata" in out:
+        out["metadata"] = read_metadata(out["metadata"])
+    row = dict(out)
+    out.pop("stored_compressed_content", None)
+    journal_variant = out.pop("journal_compressed", None)
     for key in ("content", "compressed_content", "verbatim_content"):
+        if row.get(key) is not None:
+            out[key] = redact_transfer_field(row, key)
+    if (
+        journal_variant and row.get("compressed_content") == journal_variant
+        and out["compressed_content"] != "[REDACTED]"
+    ):
+        out["content"] = out["compressed_content"]
+        out["verbatim_content"] = None
+    for key in HISTORY_TEXT_FIELDS:
         if key in out:
-            out[key] = _redact_field(out.get(key))
+            out[key] = _redact_field(out[key])
+    # Both serializers serve the same string category for uncategorized rows.
+    if "category" in out and out["category"] is None:
+        out["category"] = ""
+    if "metadata" in out:
+        metadata = out["metadata"]
+        out["metadata"] = redacted_feed_metadata(metadata, source=row) if isinstance(metadata, Mapping) else None
     return out
 
 
@@ -125,6 +164,7 @@ def _memory_item_payload(row: Mapping[str, Any]) -> dict[str, Any]:
         "archived": archived_at is not None,
         "embedding": row.get("embedding"),
         "embedding_model": row.get("embedding_model"),
+        "embedding_model_source": row.get("embedding_model_source"),
         "embedding_dim": row.get("embedding_dim"),
         "audit_latest_entry_id": row.get("audit_latest_entry_id"),
         "audit_latest_entry_hash": row.get("audit_latest_entry_hash"),
@@ -133,32 +173,37 @@ def _memory_item_payload(row: Mapping[str, Any]) -> dict[str, Any]:
 
 def _wire_payload(row: Mapping[str, Any]) -> dict[str, Any]:
     if row.get("type") == "consolidation":
-        return {
+        result = {
             "type": "consolidation",
             "id": row["id"],
             "consolidated_into": row["consolidated_into"],
             "consolidated_at": _iso_value(row["consolidated_at"]) or "",
-            "federation_sequence": row.get("federation_sequence"),
         }
-    if row.get("type") == "withdrawal":
+    elif row.get("type") == "withdrawal":
         # F07: explicit withdrawal/tombstone signal. Receivers drop the
         # local copy of `id` on receipt. See FederationWithdrawalEvent
         # for the wire-shape contract.
         namespace_val = row.get("namespace")
-        return {
+        result = {
             "type": "withdrawal",
             "id": row["id"],
             "namespace": namespace_val if namespace_val else None,
             "withdrawn_at": _iso_value(row.get("updated") or row.get("created")) or "",
             "reason": "ineligible",
-            "federation_sequence": row.get("federation_sequence"),
         }
-    result = _memory_item_payload(row)
+    else:
+        result = _memory_item_payload(row)
     result["federation_sequence"] = row.get("federation_sequence")
+    if row.get("federation_event_sequence") is not None:
+        result["federation_event_sequence"] = row["federation_event_sequence"]
     return result
 
 
 def pure_python_serialize_memory_for_feed(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    return _feed_lines(_redacted_non_vault_rows(rows))
+
+
+def _feed_lines(rows: Sequence[Mapping[str, Any]]) -> list[str]:
     return [json.dumps(_feed_payload(row), separators=(",", ":"), ensure_ascii=False) for row in rows]
 
 
@@ -176,7 +221,7 @@ def serialize_memory_for_feed(rows: Sequence[Mapping[str, Any]]) -> list[str]:
             return list(_NATIVE_FEDERATION.serialize_memory_for_feed(dict_rows))
         except Exception:
             pass
-    return pure_python_serialize_memory_for_feed(dict_rows)
+    return _feed_lines(dict_rows)
 
 
 def pure_python_serialize_memory_rows(rows: Sequence[Mapping[str, Any]]) -> bytes:

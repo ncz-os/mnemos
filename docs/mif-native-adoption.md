@@ -1,9 +1,9 @@
-# NCZ MNEMOS → native MIF 1.0 adoption (CHARON)
+# NCZ MNEMOS → native MIF adoption (CHARON)
 
 **Status:** in progress — Phase 0+1 landed (this branch). **ADR:** MNEMOS memory
 `mem_1782679514682_85c817` (GRAEAE consult `e3f81616`, 2026-06-28).
 
-MNEMOS adopts the **Modeled Information Format (MIF) 1.0** (<https://mif-spec.dev>)
+MNEMOS adopts the **Modeled Information Format (MIF)** (<https://mif-spec.dev>, currently v1.5.0)
 as its **native, full-Level-3** portability format and **retires the MPF**
 (Memory Portability Format) envelope. MNEMOS contributed the MIF 1.0 W3C-PROV
 provenance layer (#85) and the vendor-neutral DocumentReference design (#84), so

@@ -178,6 +178,7 @@ async def test_source_update_un_archives_the_replica(backend):
         changed = await backend.federation.update_federated_memory_if_newer(
             tx,
             local_id=LOCAL_ID,
+            peer_name="peer",
             content="fresh text from the source",
             category="facts",
             subcategory=None,

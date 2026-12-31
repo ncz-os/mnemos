@@ -11,6 +11,7 @@ from typing import Any
 # it and persistence may not import domain (import-linter contract
 # "persistence has no upward deps"). Re-exported so existing callers of
 # this module keep working.
+from mnemos.core.secret_detection import with_vault_designation  # noqa: E402
 from mnemos.persistence.archive_format import (  # noqa: E402,F401
     ARCHIVE_CONTENT_PREFIX,
     ARCHIVE_SCHEMA_VERSION,
@@ -158,16 +159,18 @@ async def restore_memory(
     expected_namespace: str | None = None,
 ) -> None:
     """Restore an archived memory's live content from ``memory_archive``."""
+    from mnemos.persistence.postgres import PostgresMemoryRepository, PostgresTransaction
+
     restored_by = restored_by or "system:persephone-restore"
     async with conn.transaction():
         row = await conn.fetchrow(
             """
-            SELECT m.id, m.archived_at, a.compressed_content, a.compression_algo
+            SELECT m.id, m.archived_at, m.namespace, m.metadata, a.compressed_content, a.compression_algo
               FROM memories m
               JOIN memory_archive a ON a.id = m.id
              WHERE m.id = $1
                AND m.deleted_at IS NULL
-             FOR UPDATE OF m
+             FOR UPDATE OF m, a
             """,
             memory_id,
         )
@@ -178,11 +181,16 @@ async def restore_memory(
 
         payload = _decompress_payload(_row_get(row, "compressed_content"))
         memory = payload["memory"]
-        metadata = memory.get("metadata") or {}
+        metadata = with_vault_designation(memory.get("metadata") or {}, _row_get(row, "namespace"), row, memory)
 
         await conn.execute(
             "SELECT set_config('mnemos.current_user_id', $1, true)",
             restored_by,
+        )
+        await PostgresMemoryRepository().forget_foreign_vectors(
+            PostgresTransaction(conn, None),
+            [memory_id],
+            restored={memory_id: {"content": memory["content"], "metadata": metadata}},
         )
         args = [
             memory_id,

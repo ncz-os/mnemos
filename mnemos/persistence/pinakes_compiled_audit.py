@@ -34,6 +34,47 @@ _VERSION_LIMIT = 64  # pinakes_records.compiler_version is VARCHAR(64)
 _ID_LIMIT = 128
 
 
+def record_chain_key(namespace: str, slug: str) -> str:
+    """The history key of one compiled record.
+
+    ``/`` separates the parts, so a namespace that contains it (or that equals
+    the ``source`` prefix of source histories) is escaped: two records never
+    share a key. A namespace without such text keeps its plain key.
+    """
+    name = namespace.replace("%", "%25").replace("/", "%2F")
+    if name == "source":
+        name = "%73ource"
+    return f"pinakes/{name}/{slug}"
+
+
+def recorded_vault_state(value: Any) -> Any:
+    return "sealed" if value == "" else value
+
+
+def provenance_digest(sources: Sequence[Mapping[str, Any]]) -> str:
+    """SHA-256 over every provenance row of a record, in source-id order.
+
+    Covers what the bounded ``source_ids`` / ``source_hashes`` lists cannot:
+    every source, and each one's version, permission and vault state.
+    """
+    rows = []
+    for source in sorted(sources, key=lambda item: str(item["source_memory_id"])):
+        version = source.get("source_version")
+        permission = source.get("permission")
+        rows.append(
+            {
+                "id": str(source["source_memory_id"]),
+                "version": None if version is None else int(version),
+                "content_hash": source.get("content_hash") or None,
+                "permission": None if permission is None else {str(key): permission[key] for key in permission},
+                # An empty state is closed, so it is not the absent (open) one.
+                "vault_state": recorded_vault_state(source.get("vault_state")),
+            }
+        )
+    text = json.dumps(rows, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def canonical_json_bytes(value: Mapping[str, Any]) -> bytes:
     """Canonical sorted-key compact JSON text, UTF-8 encoded."""
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
@@ -136,6 +177,10 @@ def compiled_record_payload(event: CompiledRecordMutationEvent) -> dict[str, Any
         payload["revision"] = validate_revision(event.revision, field="revision")
     if event.prior_revision is not None:
         payload["prior_revision"] = validate_revision(event.prior_revision, field="prior_revision")
+    if event.state:
+        payload["state"] = validate_bounded_text(event.state, _REASON_LIMIT, field="state")
+    if event.provenance_digest:
+        payload["provenance_digest"] = validate_hash(event.provenance_digest, field="provenance_digest")
     if event.prior_content_hash:
         payload["prior_content_hash"] = validate_hash(event.prior_content_hash, field="prior_content_hash")
     return payload
@@ -275,6 +320,27 @@ async def _lock_source_chains(tx, keys: Sequence[str]) -> None:
         await ops.execute("LOCK TABLE pinakes_audit_payloads IN EXCLUSIVE MODE")
 
 
+async def lock_source_chain_heads_before_reads(tx, keys: Sequence[str]) -> None:
+    """Take the MySQL-family source chain locks before the transaction reads.
+
+    MariaDB refuses a locking read of a row committed after the transaction's
+    first plain read (error 1020), so a writer that read first and then waited
+    for another writer's chain head would be refused instead of extending the
+    chain after it. Taken as the first statement, the same lock waits and then
+    sees the committed head. A transaction that has already read keeps the
+    engine's refusal. The other engines lock in ``_lock_source_chains``.
+    """
+    from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
+
+    ops = _Ops(tx, transaction_dialect(tx))
+    if ops.dialect != "mysql":
+        return
+    # Sorted so two batches sharing sources take the locks in one order.
+    head = "SELECT entry_id FROM memory_audit_chain WHERE memory_id = ? ORDER BY signed_at DESC, entry_id DESC LIMIT 1 FOR UPDATE"
+    for digest in sorted({memory_id_audit_key(key) for key in keys}):
+        await ops.fetchall(head, digest)
+
+
 async def _append(tx, repo, *, key: str, op: AuditOp, payload: Mapping[str, Any]) -> None:
     from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
 
@@ -315,6 +381,22 @@ class CompiledAuditMixin:
 
     _audit_chain = None
 
+    async def fetch_audit_payload(self, tx, entry_id: str) -> str | None:
+        """The stored payload text of one history entry (hex entry id), if any."""
+        from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
+
+        row = await _Ops(tx, transaction_dialect(tx)).fetchone(
+            "SELECT payload FROM pinakes_audit_payloads WHERE entry_id = ?", str(entry_id)
+        )
+        if row is None:
+            return None
+        value = next(iter(row.values())) if hasattr(row, "values") else row[0]
+        if hasattr(value, "read"):  # a LOB handle
+            value = value.read()
+        return (
+            value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else (None if value is None else str(value))
+        )
+
     @staticmethod
     def _audit_enabled() -> bool:
         from mnemos.core.config import pinakes_compiled_audit_enabled
@@ -335,6 +417,7 @@ class CompiledAuditMixin:
         audit,
         prior_content_hash=None,
         stale=False,
+        state=None,
     ) -> None:
         from mnemos.core.config import audit_chain_required_flag
 
@@ -358,12 +441,14 @@ class CompiledAuditMixin:
             merged_from=context.get("merged_from", ()),
             content_hash=content_hash if new_revision is not None else None,
             compiler_version=compiler_version,
+            state=state if new_revision is not None else None,
+            provenance_digest=provenance_digest(sources) if new_revision is not None else None,
         )
         async with _audit_write(tx, required=audit_chain_required_flag(), event=event.event):
             await _append(
                 tx,
                 self._audit_chain,
-                key=f"pinakes/{namespace}/{slug}",
+                key=record_chain_key(namespace, slug),
                 op=_record_chain_op(event),
                 payload=compiled_record_payload(event),
             )

@@ -1,4 +1,4 @@
-"""MIF 1.0 native portability — mapping + lossless round-trip + conformance.
+"""MIF 1.5 native portability — mapping + lossless round-trip + conformance.
 
 Covers Phase 0+1 of the MNEMOS→native-MIF adoption (ADR mem_1782679514682_85c817):
 the MNEMOS↔MIF concept mapping, schema validity against the published MIF
@@ -94,10 +94,11 @@ def test_provenance_maps_source_fields():
     c = mif.memory_to_concept(_memory())
     prov = c["provenance"]
     assert prov["agent"] == "claude"
-    assert prov["agentVersion"] == "anthropic/opus"
+    assert "agentVersion" not in prov
+    assert c["properties"]["mnemos:source_model"] == "opus"
     assert prov["sourceType"] == "agent_inferred"
     assert prov["sourceRef"] == "sess-1"
-    assert prov["confidence"] == pytest.approx(0.85)
+    assert "confidence" not in prov  # quality_rating is not a confidence
 
 
 def test_vault_memory_never_emits_secret_content():

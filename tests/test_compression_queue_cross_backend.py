@@ -75,7 +75,7 @@ async def _add_memory_oracle(be: Any, mem_id: str, *, content: str = "x", catego
 
     async with be.transactional() as tx:
         conn = tx._conn
-        cursor = await conn.cursor()
+        cursor = conn.cursor()
         try:
             ch = hashlib.sha256(content.encode()).hexdigest()
             await cursor.execute(
@@ -87,7 +87,7 @@ async def _add_memory_oracle(be: Any, mem_id: str, *, content: str = "x", catego
                 {"id": mem_id, "content": content, "category": category, "hash": ch},
             )
         finally:
-            await cursor.close()
+            cursor.close()
 
 
 async def _cleanup_pg(be: Any, prefix: str) -> None:
@@ -98,18 +98,18 @@ async def _cleanup_pg(be: Any, prefix: str) -> None:
 
 async def _cleanup_oracle(be: Any, prefix: str) -> None:
     async with be.transactional() as tx:
-        cursor = await tx._conn.cursor()
+        cursor = tx._conn.cursor()
         try:
             await cursor.execute(
-                "DELETE FROM memory_compression_queue WHERE owner_id LIKE :p",
+                "DELETE FROM memory_compression_queue WHERE memory_id LIKE :p",
                 {"p": f"{prefix}%"},
             )
             await cursor.execute(
-                "DELETE FROM memories WHERE owner_id LIKE :p",
+                "DELETE FROM memories WHERE id LIKE :p",
                 {"p": f"{prefix}%"},
             )
         finally:
-            await cursor.close()
+            cursor.close()
 
 
 def _unique_id(prefix: str) -> str:
@@ -152,9 +152,9 @@ async def backend_case(request, tmp_path):
             await pool.close()
 
     elif arm == "oracle":
-        from mnemos.persistence.oracle import OracleBackend
+        from mnemos.persistence.oracle import OracleBackend, create_oracle_pool
 
-        be = OracleBackend(ORACLE_DSN, SimpleNamespace(database=SimpleNamespace(embedding_dim=768)))
+        be = OracleBackend(await create_oracle_pool(ORACLE_DSN), SimpleNamespace())
         await be.open()
         try:
             yield (arm, be, prefix)
@@ -236,14 +236,14 @@ async def test_attempts_increment(backend_case):
                 str(c1[0]["id"]),
             )
         elif arm == "oracle":
-            cursor = await tx._conn.cursor()
+            cursor = tx._conn.cursor()
             try:
                 await cursor.execute(
                     "UPDATE memory_compression_queue SET status='pending', started_at=NULL WHERE id=:id",
                     {"id": c1[0]["id"]},
                 )
             finally:
-                await cursor.close()
+                cursor.close()
 
     # Second dequeue: attempts → 2
     async with be.transactional() as tx:
@@ -319,7 +319,7 @@ async def test_sweep_terminalization(backend_case):
                 str(qid),
             )
         elif arm == "oracle":
-            cursor = await tx._conn.cursor()
+            cursor = tx._conn.cursor()
             try:
                 await cursor.execute(
                     "UPDATE memory_compression_queue SET attempts=3, error='boom', "
@@ -327,7 +327,7 @@ async def test_sweep_terminalization(backend_case):
                     {"id": qid},
                 )
             finally:
-                await cursor.close()
+                cursor.close()
 
     async with be.transactional() as tx:
         swept = await be.compression_queue.sweep_stale_compression(tx, stale_threshold_secs=600, max_attempts=3)
@@ -345,12 +345,12 @@ async def test_sweep_terminalization(backend_case):
         elif arm == "postgres":
             st = await tx.conn.fetchval("SELECT status FROM memory_compression_queue WHERE id=$1", str(qid))
         elif arm == "oracle":
-            cursor = await tx._conn.cursor()
+            cursor = tx._conn.cursor()
             try:
                 await cursor.execute("SELECT status FROM memory_compression_queue WHERE id=:id", {"id": qid})
                 st = (await cursor.fetchone())[0]
             finally:
-                await cursor.close()
+                cursor.close()
     assert st == "failed", f"[{arm}] terminalized status should be 'failed', got {st!r}"
 
 
@@ -385,7 +385,7 @@ async def test_sweep_infra_retry_reset(backend_case):
                 str(qid),
             )
         elif arm == "oracle":
-            cursor = await tx._conn.cursor()
+            cursor = tx._conn.cursor()
             try:
                 await cursor.execute(
                     "UPDATE memory_compression_queue SET attempts=3, error='infra_retry: x', "
@@ -393,7 +393,7 @@ async def test_sweep_infra_retry_reset(backend_case):
                     {"id": qid},
                 )
             finally:
-                await cursor.close()
+                cursor.close()
 
     async with be.transactional() as tx:
         swept = await be.compression_queue.sweep_stale_compression(tx, stale_threshold_secs=600, max_attempts=3)
@@ -410,13 +410,13 @@ async def test_sweep_infra_retry_reset(backend_case):
         elif arm == "postgres":
             row = await tx.conn.fetchrow("SELECT status, attempts FROM memory_compression_queue WHERE id=$1", str(qid))
         elif arm == "oracle":
-            cursor = await tx._conn.cursor()
+            cursor = tx._conn.cursor()
             try:
                 await cursor.execute("SELECT status, attempts FROM memory_compression_queue WHERE id=:id", {"id": qid})
                 raw = await cursor.fetchone()
                 row = {"status": raw[0], "attempts": raw[1]} if raw else None
             finally:
-                await cursor.close()
+                cursor.close()
     assert row["status"] == "pending", f"[{arm}] infra_retry should reset to 'pending', got {row['status']!r}"
     assert row["attempts"] == 2, f"[{arm}] infra_retry should decrement attempts to 2, got {row['attempts']}"
 

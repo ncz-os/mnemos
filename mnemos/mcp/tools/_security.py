@@ -224,9 +224,8 @@ def _schedule_audit_persist(
 
     Imports lazily to avoid a circular dep with mnemos.db.* at module
     load. Silently no-ops in sync contexts (no running loop) and on
-    any pool/DB failure — the logger entry above is the always-on
-    surface, the table is the durable mirror when a postgres pool is
-    available.
+    any write failure. The logger entry remains available alongside the
+    durable record.
 
     Round-3 residual #2 of #146 (#149): the created task is tracked
     in _INFLIGHT_AUDIT_TASKS and removed via add_done_callback so a
@@ -275,9 +274,7 @@ def _schedule_audit_persist(
         )
         return
 
-    # Round-1 of #146: persist_audit_record tries the in-process
-    # pool first (API process), then falls back to httpx POST to
-    # /v1/internal/mcp_audit (standalone MCP bridges).
+    # In-process tools use the store, and standalone bridges use the audit endpoint.
     task = loop.create_task(
         persist_audit_record(
             caller_user_id=caller_user_id,

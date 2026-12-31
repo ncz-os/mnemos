@@ -1995,26 +1995,20 @@ def test_the_bearer_mask_needs_a_digit_or_punctuation_in_the_token():
 
 @pytest.fixture
 def deep_json_overflows(monkeypatch):
-    """Make the JSON decoder behind the secret classifier overflow on a deep array.
+    """Make the stored-JSON loader behind the secret classifier overflow on a deep array.
 
-    Whether a 32k-deep array overflows the real parser depends on the interpreter
-    (it does on 3.13, it parses on 3.14), so the overflow is injected: the decoder
-    raises RecursionError for deeply nested arrays and is real for everything else.
+    The loader bounds nesting itself, so the overflow is injected to check what
+    the export does if decoding ever raises it: the loader raises RecursionError
+    for deeply nested arrays and is real for everything else.
     """
-    real_loads = json.loads
+    real_load = secret_detection.load_stored_json
 
-    def loads(text, *args, **kwargs):
+    def load(text):
         if isinstance(text, str) and text.startswith("[" * 1000):
             raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
-        return real_loads(text, *args, **kwargs)
+        return real_load(text)
 
-    class _JsonWithOverflow:
-        def __getattr__(self, name):
-            return getattr(json, name)
-
-    shim = _JsonWithOverflow()
-    shim.loads = loads
-    monkeypatch.setattr(secret_detection, "json", shim)
+    monkeypatch.setattr(secret_detection, "load_stored_json", load)
 
 
 def test_a_deeply_nested_looking_field_skips_only_its_record(deep_json_overflows):
@@ -2658,9 +2652,11 @@ def _split_chain_text():
 @pytest.mark.parametrize(("shape", "ceiling"), [("api_key", 15.0), ("split", 20.0)])
 def test_two_hundred_hostile_records_at_the_caps_finish_within_the_budget_time(shape, ceiling):
     text = _rep("api_" + "key ") if shape == "api_key" else _split_chain_text()
-    start = time.perf_counter()
+    # CPU time of this thread: the bound is on the work done, and wall time
+    # on a shared host also counts every other process.
+    start = time.thread_time()
     result = build(_hostile_corpus(text))
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
     assert elapsed < ceiling, elapsed
     assert result.truncated and skipped(result)[ap.REASON_BUDGET_EXHAUSTED] > 0
     assert sum(skipped(result).values()) + len(result.entries) == 200

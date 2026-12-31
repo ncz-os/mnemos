@@ -12,7 +12,7 @@ import json
 import logging
 from typing import Any, Mapping, Optional
 
-from .client import get_jetstream
+from .client import FEDERATION_STATE_SUBJECT_PREFIX, get_jetstream
 
 logger = logging.getLogger("mnemos.nats.publisher")
 
@@ -49,4 +49,10 @@ async def publish_event(
             subject, getattr(ack, "seq", "?"), getattr(ack, "stream", "?"),
         )
     except Exception as exc:
-        logger.warning("publish_event: %s failed: %s", subject, exc)
+        if subject.startswith(f"{FEDERATION_STATE_SUBJECT_PREFIX}."):
+            logger.warning(
+                "publish_event: federation state subject %s unavailable: %s. Check stream subjects and permissions.",
+                subject, exc,
+            )
+        else:
+            logger.warning("publish_event: %s failed: %s", subject, exc)

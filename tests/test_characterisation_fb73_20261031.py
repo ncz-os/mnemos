@@ -365,9 +365,9 @@ class TestJsonImporterWireShapes:
             "j.jsonl",
             json.dumps(_MPF_RECORD)
             + "\n"
-            + json.dumps(_SIDECAR_TRAILER)
-            + "\n"
             + json.dumps({"content": "flat two"})
+            + "\n"
+            + json.dumps(_SIDECAR_TRAILER)
             + "\n",
         )
         importer = JsonImporter(str(f), preserve_metadata=True, dry_run=True)
@@ -410,8 +410,8 @@ class TestJsonImporterWireShapes:
 
 class TestCharonBundle:
     def test_manifest_shape_and_layout(self, tmp_path):
-        manifest = charon.export_bundle([dict(_CONFORMANT_MEMORY)], tmp_path)
-        assert manifest["mif_version"] == "1.0.0"
+        manifest = charon.export_bundle([dict(_CONFORMANT_MEMORY)], tmp_path, mode="full")
+        assert manifest["mif_version"] == "1.5.0"
         assert manifest["generator"] == "mnemos-core"
         assert manifest["count"] == 1
         assert manifest["context"]
@@ -430,7 +430,7 @@ class TestCharonBundle:
 
     def test_round_trip_recovers_the_memory(self, tmp_path):
         src = [dict(_CONFORMANT_MEMORY)]
-        charon.export_bundle(src, tmp_path)
+        charon.export_bundle(src, tmp_path, mode="full")
         out = charon.import_bundle(tmp_path)
         assert len(out) == 1
         row = out[0]
@@ -441,24 +441,24 @@ class TestCharonBundle:
     def test_non_conformant_memory_raises_a_value_error_naming_the_memory(self, tmp_path):
         bad = dict(_CONFORMANT_MEMORY)
         bad["id"] = "mem_bad"
-        bad["content"] = ""
+        bad["created"] = "not a timestamp"
         with pytest.raises(ValueError) as excinfo:
-            charon.export_bundle([bad], tmp_path / "bad")
+            charon.export_bundle([bad], tmp_path / "bad", mode="full", strict=True)
         message = str(excinfo.value)
         assert "'mem_bad'" in message
         assert "non-conformant MIF concept" in message
-        assert "content" in message
+        assert "created" in message
 
     def test_validate_false_skips_the_conformance_check(self, tmp_path):
         bad = dict(_CONFORMANT_MEMORY)
         bad["id"] = "mem_bad"
-        bad["content"] = ""
-        manifest = charon.export_bundle([bad], tmp_path / "bad2", validate=False)
+        bad["created"] = "not a timestamp"
+        manifest = charon.export_bundle([bad], tmp_path / "bad2", validate=False, mode="full")
         assert manifest["count"] == 1
 
     def test_stream_manifest_keeps_the_return_shape_and_writes_full_disk_manifest(self, tmp_path):
-        manifest = charon.export_bundle([dict(_CONFORMANT_MEMORY)], tmp_path, stream_manifest=True)
-        assert set(manifest) == {"mif_version", "schema", "context", "generator", "count"}
+        manifest = charon.export_bundle([dict(_CONFORMANT_MEMORY)], tmp_path, stream_manifest=True, mode="full")
+        assert set(manifest) == {"mif_version", "schema", "context", "generator", "mode", "count"}
         disk = json.loads((tmp_path / charon.MANIFEST_NAME).read_text(encoding="utf-8"))
         assert disk["count"] == 1
         assert len(disk["concepts"]) == 1

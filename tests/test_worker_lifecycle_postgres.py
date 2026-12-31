@@ -124,7 +124,7 @@ class _HardDeleteAsyncpgConnection(_AsyncpgOnlyConnection):
     async def fetch(self, sql: str, *args: object):
         normalized = " ".join(sql.split())
         self.calls.append(("fetch", normalized, args))
-        if normalized.startswith("SELECT id, content, owner_id, namespace FROM memories"):
+        if normalized.startswith("SELECT id, content, owner_id, namespace, metadata FROM memories"):
             return [
                 {
                     "id": "memory-1",

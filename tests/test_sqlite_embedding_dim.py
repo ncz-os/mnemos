@@ -136,6 +136,8 @@ async def test_vec0_dim_mismatch_raises_with_migration_instructions(tmp_path):
     _seed_database(
         db_path,
         "CREATE TABLE memory_embedding_vec (id INT, marker TEXT DEFAULT 'float[768]')",
+        "CREATE TABLE schema_marker (name TEXT PRIMARY KEY, applied INTEGER)",
+        "INSERT INTO schema_marker VALUES ('previous', 1)",
     )
 
     backend = SqliteBackend(db_path, _make_settings(512))
@@ -144,9 +146,11 @@ async def test_vec0_dim_mismatch_raises_with_migration_instructions(tmp_path):
     msg = str(exc_info.value)
     assert "vec0 dimension mismatch" in msg
     assert "768" in msg and "512" in msg
-    assert "DROP TABLE memory_embedding_vec" in msg
-    assert "re-embed" in msg
+    assert "new store" in msg and "docs/EMBEDDING_MODEL.md" in msg
     await backend.close()
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT * FROM schema_marker").fetchall() == [("previous", 1)]
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'memories'").fetchone()
 
 
 @pytest.mark.asyncio
@@ -179,7 +183,7 @@ async def test_fallback_dim_mismatch_raises_with_migration_instructions(tmp_path
     msg = str(exc_info.value)
     assert "fallback embedding dimension mismatch" in msg
     assert "5" in msg and "512" in msg
-    assert "DELETE FROM memory_embeddings" in msg
+    assert "export a full bundle" in msg
     await backend.close()
 
 
@@ -222,7 +226,7 @@ async def test_fallback_mixed_dim_rows_fail_closed(tmp_path):
     assert "fallback embedding dimension mismatch" in msg
     # Histogram surfaces the bad dim + count, not just one sample.
     assert "dim=5 x1" in msg
-    assert "DELETE FROM memory_embeddings" in msg
+    assert "export a full bundle" in msg
     await backend.close()
 
 

@@ -63,13 +63,30 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 from urllib.parse import unquote, urlparse
 
+from mnemos.core.eligibility import ordinary_history_sql, unmarked_vault_sql
+from mnemos.core.embedding_identity import float32_text
+from mnemos.persistence.branch_log import LOG_COLUMNS, branch_commit_ids, commits_in_walk_order
+from mnemos.persistence.embedding_models import EmbeddingModelMixin
+from mnemos.persistence.memory_references import (
+    VAULT_DELETION_SOURCE,
+    prepare_direct_removal,
+    release_attached_graph_rows,
+    rollback_source,
+    vault_designated_run_ids,
+)
+from mnemos.persistence.portability_state import MemoryLineagePortabilityMixin
+from mnemos.persistence.deletion_log import naive_utc_timestamp, record_direct_deletion
+from mnemos.persistence.identity_lock import ensure_mysql_identity_lock_schema, lock_memory_identities
 from mnemos.core.auth_context import UserContext
 from mnemos.core import eligibility as _eligibility
 from mnemos.core.config import embedding_dim_env, runtime_env_float, runtime_env_int, runtime_env_value_stripped
-from mnemos.core.secret_detection import VAULT_NAMESPACE
+from mnemos.core.secret_detection import VAULT_NAMESPACE, redact_recall_text
 from mnemos.core.visibility import ACL_READ_BIT, acl_principals
+from mnemos.persistence.portability_state import BranchPortabilityMixin
+from mnemos.persistence.savepoint_state import clear_savepoint_fatal
 from mnemos.persistence.pinakes_source_impact import track_source_mutation
 from mnemos.persistence.supersession import SupersessionMixin
+from mnemos.persistence.version_snapshot import VersionSnapshotMixin
 from mnemos.persistence.agent_identity_sql import (
     IDENTITY_COLUMNS,
     IDENTITY_TABLE,
@@ -322,69 +339,6 @@ def _content_hash(content: Any) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
-def _version_where_nonroot(user: Any) -> tuple[str, list[Any]]:
-    """Per-version owner/world/group predicate for MySQL (NG2-MN-020).
-
-    MySQL/MariaDB ship no ``memory_acl`` table (unlike postgres /
-    sqlite / oracle / db2 via 0043), so there is no ACL disjunct to
-    render — ACL history access on this backend follows the live-row
-    assert gate only. Owner / world / group mirror the
-    ``_render_visibility`` shape; the namespace pin and vault
-    subtraction are applied by the caller alongside this fragment.
-    """
-    group_ids = list(getattr(user, "group_ids", []) or [])
-    params: list[Any] = [getattr(user, "user_id", None)]
-    if group_ids:
-        placeholders = ", ".join(["%s"] * len(group_ids))
-        group_clause = f"group_id IN ({placeholders})"
-        params += group_ids
-    else:
-        group_clause = "0=1"
-    clause = (
-        "(owner_id = %s"
-        " OR (MOD(permission_mode, 10) >= 4)"
-        " OR (MOD(FLOOR(COALESCE(permission_mode, 0) / 10), 10) >= 4"
-        f" AND group_id IS NOT NULL AND {group_clause}))"
-    )
-    return clause, params
-
-
-def _snapshot_visible(row: Row, user: Any) -> bool:
-    """Python-side re-check of the version-visibility contract (NG2-MN-020).
-
-    The SQL predicate (``_version_where_nonroot``) covers owner / world
-    / group plus the namespace pin, but the vault subtraction
-    (``namespace <> 'vault'``) lives in
-    ``VisibilityFilter.exclude_namespaces`` and must be honoured here
-    too so a vault-namespace snapshot row is never returned to a
-    non-root caller even if it carries a permissive permission_mode.
-    MySQL/MariaDB ship no ``memory_acl`` table, so there is no ACL
-    disjunct: ACL history access on this backend follows the live-row
-    assert gate only (documented scope limit, not a silent split —
-    postgres / sqlite / oracle / db2 render the ACL EXISTS term in
-    SQL).
-    """
-    from mnemos.core.security import is_root
-    from mnemos.core.secret_detection import VAULT_NAMESPACE
-
-    if is_root(user):
-        return True
-    if row.get("namespace") == VAULT_NAMESPACE:
-        return False
-    try:
-        mode = int(row.get("permission_mode") or 0)
-    except (TypeError, ValueError):
-        return False
-    if str(row.get("owner_id")) == str(getattr(user, "user_id", None)):
-        return True
-    if mode % 10 >= 4:
-        return True
-    group_ids = {str(g) for g in (list(getattr(user, "group_ids", []) or []))}
-    group_id = row.get("group_id")
-    tens = (mode // 10) % 10
-    return bool(tens >= 4 and group_id is not None and str(group_id) in group_ids)
-
-
 def _json_array_text(value: Sequence[Any] | None) -> str | None:
     if value is None:
         return None
@@ -463,7 +417,7 @@ def _validate_and_format_vector(embedding: Sequence[float]) -> str:
             raise ValueError(f"embedding[{idx}] is not float-convertible: {value!r}") from exc
         if not math.isfinite(num):
             raise ValueError(f"embedding[{idx}] is non-finite ({num!r}); NaN and Inf are rejected.")
-        formatted.append(f"{num:.7f}")
+        formatted.append(float32_text(num))
     return "[" + ",".join(formatted) + "]"
 
 
@@ -747,8 +701,9 @@ def _version_visibility_clause(
     p = _validated_table_prefix(table_alias) if table_alias else "memory_versions."
     params: list[Any] = [user_id]
     group_list = list(group_ids or [])
+    # Binary comparisons preserve trailing spaces even on PAD SPACE collations.
     if group_list:
-        group_clause = f"{p}group_id IN ({', '.join(['%s'] * len(group_list))})"
+        group_clause = f"{p}group_id IN ({', '.join(['CAST(%s AS BINARY)'] * len(group_list))})"
         params += group_list
     else:
         group_clause = "0=1"
@@ -765,11 +720,11 @@ def _version_visibility_clause(
     # upgrading the application code — every non-root version read now
     # embeds this EXISTS term, so an un-migrated deployment errors
     # (fail-closed) rather than silently returning pre-0073 results.
-    # The live-memory ``_render_visibility`` path remains ACL-less — a
-    # documented parity gap kept separate from history reads.
+    # The live-memory ``_render_visibility`` renders the same grant term on
+    # ``memories.id``.
     principals = acl_principals(user_id or "", group_ids)
     if principals:
-        acl_placeholders = ", ".join(["%s"] * len(principals))
+        acl_placeholders = ", ".join(["CAST(%s AS BINARY)"] * len(principals))
         acl_clause = (
             " OR EXISTS (SELECT 1 FROM memory_acl macl "
             f"WHERE macl.memory_id = {p}memory_id "
@@ -784,12 +739,15 @@ def _version_visibility_clause(
     # and the live-memory ``_render_visibility`` renderer: a snapshot with
     # NULL ``permission_mode`` must evaluate the world/group bits as 0 so
     # it is reachable through the owner / ACL disjuncts, never through a
-    # NULL arithmetic comparison that would silently hide it.
+    # NULL arithmetic comparison that would silently hide it. The digits
+    # are taken with ``MOD`` / ``FLOOR``, as ``_render_visibility`` does: a
+    # bare ``%`` is a format marker to the driver once parameters are bound,
+    # and ``/`` is decimal division on this engine.
     clause = (
         "("
-        f"{p}owner_id = %s"
-        f" OR COALESCE({p}permission_mode, 0) % 10 >= 4"
-        f" OR (COALESCE({p}permission_mode, 0) / 10 % 10 >= 4 "
+        f"{p}owner_id = CAST(%s AS BINARY)"
+        f" OR MOD(COALESCE({p}permission_mode, 0), 10) >= 4"
+        f" OR (MOD(FLOOR(COALESCE({p}permission_mode, 0) / 10), 10) >= 4 "
         f"AND {p}group_id IS NOT NULL AND {group_clause})"
         f"{acl_clause})"
     )
@@ -799,13 +757,12 @@ def _version_visibility_clause(
     # non-root callers with an unresolved namespace fail closed before
     # execution, so the bind here is always a concrete value and
     # ``namespace = %s`` never degenerates to a NULL comparison.
-    clause = f"{clause} AND {p}namespace = %s"
+    clause = f"{clause} AND {unmarked_vault_sql(p + 'metadata', dialect='mysql')} AND {p}namespace = CAST(%s AS BINARY)"
     params.append(namespace)
-    excl = tuple(exclude_namespaces or ())
-    if excl:
-        placeholders = ", ".join(["%s"] * len(excl))
-        clause = f"{clause} AND ({p}namespace IS NULL OR {p}namespace NOT IN ({placeholders}))"
-        params += list(excl)
+    excl = tuple(dict.fromkeys((*exclude_namespaces, VAULT_NAMESPACE)))
+    placeholders = ", ".join(["CAST(%s AS BINARY)"] * len(excl))
+    clause = f"{clause} AND ({p}namespace IS NULL OR {p}namespace NOT IN ({placeholders}))"
+    params += list(excl)
     return clause, params
 
 
@@ -829,17 +786,45 @@ def _version_root_exclusion(
     clause = ""
     params: list[Any] = []
     if visibility.namespace is not None:
-        clause = " AND namespace = %s"
+        clause = " AND namespace = CAST(%s AS BINARY)"
         params.append(visibility.namespace)
     excl = tuple(visibility.exclude_namespaces or ())
-    # An explicit pin to an otherwise-excluded namespace (the root-only
-    # vault opt-in) makes it visible; subtracting it too would render an
-    # empty read.
-    if excl and visibility.namespace not in excl:
-        placeholders = ", ".join(["%s"] * len(excl))
+    # A namespace pin narrows the read independently of the exclusions.
+    # A row must satisfy both when they are present. Explicit vault reads
+    # clear the vault exclusion before reaching this predicate.
+    if excl:
+        placeholders = ", ".join(["CAST(%s AS BINARY)"] * len(excl))
         clause += f" AND (namespace IS NULL OR namespace NOT IN ({placeholders}))"
         params += list(excl)
+        if VAULT_NAMESPACE in excl:
+            clause += f" AND {unmarked_vault_sql('metadata', dialect='mysql')}"
     return clause, params
+
+
+def _version_user_clause(user: Any, *, table_alias: str = "") -> tuple[str, list[Any]]:
+    """`` AND …`` fragment scoping one ``memory_versions`` read to ``user``.
+
+    Empty for root, which reads every undeleted snapshot. Everyone else is
+    limited to the snapshots their own tenancy admits, never the vault, and a
+    caller without a namespace reads nothing. The REST version repository
+    applies the same predicate from its ``VisibilityFilter``.
+    """
+    from mnemos.core.security import is_root
+
+    if is_root(user):
+        return "", []
+    namespace = getattr(user, "namespace", None)
+    if namespace is None:
+        return " AND 0=1", []
+    visibility = VisibilityFilter.for_read(user, namespace=namespace)
+    clause, params = _version_visibility_clause(
+        visibility.user_id,
+        visibility.group_ids,
+        table_alias=table_alias,
+        namespace=namespace,
+        exclude_namespaces=visibility.exclude_namespaces,
+    )
+    return f" AND {clause}", params
 
 
 def _render_visibility(
@@ -854,29 +839,32 @@ def _render_visibility(
         excl = tuple(visibility.exclude_namespaces or ())
         if not excl:
             return clause, params
-        placeholders = ", ".join(["%s"] * len(excl))
+        placeholders = ", ".join(["CAST(%s AS BINARY)"] * len(excl))
         excl_clause = f"({p}namespace IS NULL OR {p}namespace NOT IN ({placeholders}))"
+        if VAULT_NAMESPACE in excl:
+            # The vault is the namespace or the marker; both are left out together.
+            excl_clause = f"({excl_clause} AND {unmarked_vault_sql(p + 'metadata', dialect='mysql')})"
         clause = f"({clause}) AND {excl_clause}" if clause else excl_clause
         return clause, params + list(excl)
 
     if visibility.scope == VisibilityScope.ROOT_BYPASS:
         if visibility.namespace is None:
             return _with_exclusions("", [])
-        return _with_exclusions(f"{p}namespace = %s", [visibility.namespace])
+        return _with_exclusions(f"{p}namespace = CAST(%s AS BINARY)", [visibility.namespace])
 
     if visibility.namespace is None:
         return "1=0", []
 
     if visibility.scope == VisibilityScope.OWN_ONLY:
         return _with_exclusions(
-            f"{p}owner_id = %s AND {p}namespace = %s",
+            f"{p}owner_id = CAST(%s AS BINARY) AND {p}namespace = CAST(%s AS BINARY)",
             [visibility.user_id, visibility.namespace],
         )
 
     group_ids = list(visibility.group_ids)
     params: list[Any] = [visibility.user_id]
     if group_ids:
-        placeholders = ", ".join(["%s"] * len(group_ids))
+        placeholders = ", ".join(["CAST(%s AS BINARY)"] * len(group_ids))
         group_clause = f"{p}group_id IN ({placeholders})"
         params += group_ids
     else:
@@ -884,7 +872,7 @@ def _render_visibility(
 
     principals = acl_principals(visibility.user_id or "", group_ids)
     if principals:
-        acl_placeholders = ", ".join(["%s"] * len(principals))
+        acl_placeholders = ", ".join(["CAST(%s AS BINARY)"] * len(principals))
         acl_clause = (
             " OR EXISTS (SELECT 1 FROM memory_acl macl "
             f"WHERE macl.memory_id = {p}id "
@@ -897,13 +885,13 @@ def _render_visibility(
 
     return _with_exclusions(
         "("
-        f"{p}owner_id = %s"
+        f"{p}owner_id = CAST(%s AS BINARY)"
         f" OR {p}federation_source IS NOT NULL"
         f" OR (MOD({p}permission_mode, 10) >= 4)"
         f" OR (MOD(FLOOR(COALESCE({p}permission_mode, 0) / 10), 10) >= 4"
         f" AND {p}group_id IS NOT NULL AND {group_clause})"
         f"{acl_clause}"
-        f") AND {p}namespace = %s",
+        f") AND {p}namespace = CAST(%s AS BINARY)",
         params + [visibility.namespace],
     )
 
@@ -1327,6 +1315,39 @@ CREATE TABLE IF NOT EXISTS memory_tags (
     CONSTRAINT fk_memory_tags_memory FOREIGN KEY (memory_id)
         REFERENCES memories (id) ON DELETE CASCADE
 ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+_DDL_MEMORY_EMBEDDING_MODELS = """\
+CREATE TABLE IF NOT EXISTS memory_embedding_models (
+    memory_id     VARCHAR(64) NOT NULL,
+    model         VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    model_version VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    normalized    TINYINT NULL,
+    vector_check  VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    recorded_at   DATETIME(6) NOT NULL DEFAULT NOW(6),
+    vector_space  VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    vector_dimension INT NULL,
+    attribution   VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'recorded',
+    PRIMARY KEY (memory_id),
+    KEY ix_memory_embedding_models_space (vector_space),
+    CONSTRAINT fk_memory_embedding_models_memory FOREIGN KEY (memory_id)
+        REFERENCES memories (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+# The vector space the recorded vectors of the store belong to: one row,
+# claim_id = 1, read under a row lock by every writer of a vector.
+_DDL_EMBEDDING_STORE_CLAIM = """\
+CREATE TABLE IF NOT EXISTS embedding_store_claim (
+    claim_id     INT NOT NULL,
+    vector_space VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    claimed_at   DATETIME(6) NOT NULL DEFAULT NOW(6),
+    PRIMARY KEY (claim_id)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+
+_DDL_EMBEDDING_STORE_CLAIM_SEED = """\
+INSERT IGNORE INTO embedding_store_claim (claim_id) VALUES (1)
 """
 
 _DDL_DELETION_REQUESTS = """\
@@ -1930,6 +1951,7 @@ CREATE TABLE IF NOT EXISTS memory_versions (
     branch            VARCHAR(128)  NOT NULL DEFAULT 'main',
     merge_parents     JSON,
     deleted_at        TIMESTAMP(6) NULL,
+    group_id          VARCHAR(256),
     PRIMARY KEY (id),
     UNIQUE KEY uq_memory_versions_memory_version (memory_id, branch, version_num),
     INDEX idx_mv_memory_id (memory_id),
@@ -1940,6 +1962,7 @@ CREATE TABLE IF NOT EXISTS memory_versions (
     INDEX idx_mv_owner_namespace (owner_id, namespace),
     INDEX idx_mv_parent_version (parent_version_id),
     INDEX idx_mv_deleted (deleted_at),
+    INDEX idx_mv_group (group_id),
     CONSTRAINT fk_mv_memory
         FOREIGN KEY (memory_id) REFERENCES memories(id) ON DELETE CASCADE
 ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
@@ -3059,6 +3082,498 @@ async def _ensure_mysql_retrieval_weight_schema(conn: Any, *, directory_name: st
                 await cursor.execute(statement)
 
 
+async def _ensure_mysql_version_group_schema(conn: Any, *, directory_name: str = "migrations_mysql") -> None:
+    """Give ``memory_versions`` its ``group_id`` column on an existing database.
+
+    Fresh databases get the column and ``idx_mv_group`` from
+    ``_DDL_MEMORY_VERSIONS``. A database created before the column existed
+    gains both here, each from its own ``information_schema`` probe. Versions
+    taken before the column existed keep no group, because the group they were
+    taken under is not known; no recorded group is ever rewritten.
+    """
+    directory = Path(__file__).resolve().parents[1] / "db_migrations" / directory_name
+    sql = (directory / "0097_memory_versions_group.sql").read_text(encoding="utf-8")
+    async with conn.cursor() as cursor:
+        for statement in _split_mysql_statements(sql):
+            statement = _strip_leading_comments(statement)
+            if statement:
+                await cursor.execute(statement)
+
+
+_MODIFY_IDENTIFIER = re.compile(r"MODIFY COLUMN (\w+) VARCHAR\(\d+\) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+#: A character column as ``SHOW CREATE TABLE`` prints it, up to its attributes.
+_CHARACTER_COLUMN = re.compile(
+    r"\s*`(?P<name>[^`]+)` (?P<type>varchar\(\d+\))(?: CHARACTER SET (?P<charset>\w+))?(?: COLLATE \w+)?(?P<rest>.*?),?$",
+    re.IGNORECASE,
+)
+
+
+def _identifier_columns(directory_name: str = "migrations_mysql") -> dict[str, tuple[str, ...]]:
+    """The table and column pairs migration 0099 changes, read from its file."""
+    directory = Path(__file__).resolve().parents[1] / "db_migrations" / directory_name
+    sql = (directory / "0099_identifier_collation.sql").read_text(encoding="utf-8")
+    pairs: dict[str, tuple[str, ...]] = {}
+    for statement in map(_strip_leading_comments, _split_mysql_statements(sql)):
+        table = re.match(r"ALTER TABLE (\w+)", statement)
+        if table:
+            pairs[table.group(1)] = tuple(_MODIFY_IDENTIFIER.findall(statement))
+    return pairs
+
+
+#: Deletion requests that still have a sweep, a restore or a final deletion ahead.
+#: ``confirmed`` is among them: a sweep that failed verification leaves its
+#: request there with rows already soft-deleted.
+_OPEN_DELETION_STATUSES = ("requested", "confirmed", "sweep_verifying", "soft_deleted", "hard_deleting")
+
+
+async def _refuse_open_case_variant_deletions(cursor: Any, *, converted: bool = False) -> None:
+    """Refuse the collation change while an open deletion request covers names it would tell apart.
+
+    Under the earlier collation a request also covers the rows of names that
+    differ from its target only in case or accents. After the change no sweep,
+    restore or final deletion of that request would find them. Every row the
+    request covers today counts, whether it is live or was soft-deleted at any
+    time, because the final deletion takes all of them. Every owner table is
+    looked at, also one that an interrupted run has converted already.
+    """
+    from mnemos.persistence.worker_lifecycle import _OWNER_TABLES, _table_fence
+
+    def covered(column: str, target: str) -> tuple[str, str]:
+        """The earlier match, and the exact one, of a row name against a request target."""
+        loose = (
+            f"CONVERT({column} USING utf8mb4) COLLATE utf8mb4_unicode_ci = "
+            f"CONVERT({target} USING utf8mb4) COLLATE utf8mb4_unicode_ci"
+        )
+        exact = (
+            f"CONVERT({column} USING utf8mb4) COLLATE utf8mb4_bin = CONVERT({target} USING utf8mb4) COLLATE utf8mb4_bin"
+        )
+        return loose, exact
+
+    statuses = ", ".join(f"'{status}'" for status in _OPEN_DELETION_STATUSES)
+    found: set[str] = set()
+    for table, owner in _OWNER_TABLES:
+        owner_loose, owner_exact = covered(f"`{table}`.`{owner}`", "r.target_user_id")
+        space_loose, space_exact = covered(f"`{table}`.namespace", "r.target_namespace")
+        # The replica exclusion is the sweeps' own: they never take a replica.
+        await cursor.execute(
+            f"SELECT DISTINCT r.id FROM deletion_requests r JOIN `{table}` ON {owner_loose} "
+            f"AND (r.target_namespace IS NULL OR {space_loose}) "
+            f"WHERE r.status IN ({statuses}){_table_fence(table)} "
+            f"AND NOT ({owner_exact} AND (r.target_namespace IS NULL OR {space_exact}))"
+        )
+        found.update(_as_text(row[0]) for row in await cursor.fetchall())
+    if found:
+        raise RuntimeError(
+            f"open deletion requests cover names that differ only in case ({', '.join(sorted(found))}); identifiers "
+            "become case-sensitive with migration 0099 and these requests could not be restored or completed. "
+            + (
+                "They became open while the collation was being changed, so a process of the previous version was "
+                "still running. Stop every old server and deletion worker, restore the backup taken before the "
+                "upgrade, and upgrade again"
+                if converted
+                else "Cancel, restore or complete them with the previous version, then upgrade. "
+                "No collation was changed"
+            )
+        )
+
+
+#: Local references follow the spelling of the parent during conversion.
+_UNKEYED_MEMORY_REFERENCES = {
+    "kg_triples": "memory_id",
+    "memories": "consolidated_into",
+    "consultation_memory_refs": "memory_id",
+    "memory_compression_queue": "memory_id",
+    "morpheus_extract_failures": "memory_id",
+    "morpheus_extract_run_memories": "memory_id",
+    "pinakes_record_sources": "source_memory_id",
+}
+#: Historical and remote spellings are independent of any current local row.
+_JOURNAL_KEYS = {"federation_changes": "memory_id", "federation_receive_state": "remote_id"}
+
+_MEMORY_KEY_TABLES = (
+    *_UNKEYED_MEMORY_REFERENCES,
+    *_JOURNAL_KEYS,
+    "memory_acl",
+    "memory_archive",
+    "memory_branches",
+    "memory_compressed_variants",
+    "memory_compression_candidates",
+    "memory_embedding_models",
+    "memory_embeddings",
+    "memory_tags",
+    "memory_versions",
+    "session_memory_injections",
+)
+
+#: Foreign keys taken down for a collation change, kept until they are back.
+_PENDING_KEYS_TABLE = "mnemos_pending_foreign_keys"
+
+
+async def _ensure_mysql_key_collation(conn: Any) -> None:
+    """Make memory ids and branch names compare case-sensitively.
+
+    Covers ``memories.id``, the branch names, every column that a foreign
+    key ties to ``memories.id`` and the columns that name a memory without
+    one (graph rows, consolidation pointers). Neither engine changes the collation of a
+    keyed column while the key stands (MariaDB refuses even with key checks
+    off), so the keys are taken down and put back. Their definitions are stored
+    first, and an interrupted start restores them on the next one.
+    """
+    async with conn.cursor() as cursor:
+        await cursor.execute(
+            "SELECT TABLE_NAME, COLUMN_NAME, CONSTRAINT_NAME FROM information_schema.KEY_COLUMN_USAGE "
+            "WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME = 'memories' AND REFERENCED_COLUMN_NAME = 'id'"
+        )
+        references = [tuple(_as_text(value) for value in row) for row in await cursor.fetchall()]
+        wanted = {("memories", "id"), ("memory_versions", "memory_id"), ("memory_versions", "branch")}
+        wanted |= {("memory_branches", "memory_id"), ("memory_branches", "name")}
+        wanted |= {(table, column) for table, column, _ in references}
+        wanted.update(_UNKEYED_MEMORY_REFERENCES.items(), _JOURNAL_KEYS.items())
+        # Keys an interrupted run took down are no longer listed above.
+        wanted |= {(table, column) for table, _, column, _, _ in await _stored_memory_keys(cursor)}
+        tables = ", ".join(["%s"] * len(_MEMORY_KEY_TABLES))
+        await cursor.execute(
+            "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+            f"AND TABLE_NAME IN ({tables}) "
+            "AND COLLATION_NAME IS NOT NULL AND RIGHT(COLLATION_NAME, 4) <> '_bin' "
+            "ORDER BY TABLE_NAME, ORDINAL_POSITION",
+            _MEMORY_KEY_TABLES,
+        )
+        pending: dict[str, list[str]] = {}
+        for row in await cursor.fetchall():
+            table, column = _as_text(row[0]), _as_text(row[1])
+            if (table, column) in wanted:
+                pending.setdefault(table, []).append(column)
+        if pending:
+            unknown = sorted({table for table, _, _ in references} - set(_MEMORY_KEY_TABLES))
+            if unknown:
+                raise RuntimeError(
+                    f"cannot make memory ids case-sensitive: foreign keys of {', '.join(unknown)} reference "
+                    "memories.id. Drop them, start the server once, then add them again"
+                )
+            await _take_down_memory_keys(cursor, pending, references)
+            await _match_memory_key_spelling(cursor, pending)
+            if "remote_id" in pending.get("federation_receive_state", ()):
+                from mnemos.persistence.federation_journal import preserve_mysql_receive_state
+
+                await preserve_mysql_receive_state(cursor)
+            await cursor.execute("SET SESSION foreign_key_checks = 0")
+            try:
+                for table, columns in pending.items():
+                    await cursor.execute(f"SHOW CREATE TABLE `{table}`")
+                    lines = _as_text((await cursor.fetchone())[1]).splitlines()
+                    table_charset = re.search(r"DEFAULT CHARSET=(\w+)", lines[-1])
+                    stated = {m.group("name"): m for m in map(_CHARACTER_COLUMN.match, lines) if m}
+                    modifications = []
+                    for column in columns:
+                        found = stated.get(column)
+                        charset = found and (found.group("charset") or (table_charset and table_charset.group(1)))
+                        # The MariaDB schema keeps ids in ascii; each column keeps its character set.
+                        if charset not in ("utf8mb4", "ascii"):
+                            raise RuntimeError(f"{table}.{column} is not a utf8mb4 or ascii column; startup is refused")
+                        modifications.append(
+                            f"MODIFY COLUMN `{column}` {found.group('type')} CHARACTER SET {charset} COLLATE {charset}_bin"
+                            + found.group("rest")
+                        )
+                    await cursor.execute(f"ALTER TABLE `{table}` " + ", ".join(modifications))
+            finally:
+                await cursor.execute("SET SESSION foreign_key_checks = 1")
+        await _restore_memory_keys(cursor)
+
+
+async def _recover_mysql_replica_conversion(conn: Any, settings: Any) -> None:
+    """Recover receive groups staged by an earlier release candidate."""
+    from mnemos.persistence.federation_journal import recover_mysql_staged_receive_state
+
+    nats_peers = getattr(getattr(settings, "federation", None), "nats_peers", ())
+    configured_peers = [peer.name.strip() for peer in nats_peers]
+    tx = _MysqlTransaction(conn)
+    try:
+        async with conn.cursor() as cursor:
+            await recover_mysql_staged_receive_state(cursor, configured_peers)
+        await tx.commit()
+    except BaseException:
+        await tx.rollback()
+        raise
+
+
+async def _take_down_memory_keys(cursor: Any, pending: dict[str, list[str]], references: list[tuple[str, ...]]) -> None:
+    """Store, then drop, each foreign key to ``memories.id`` that a change touches."""
+    affected = [
+        (table, constraint)
+        for table, column, constraint in references
+        if "id" in pending.get("memories", ()) or column in pending.get(table, ())
+    ]
+    if not affected:
+        return
+    await _begin_mysql_collation_change(cursor)
+    columns = {(table, constraint): column for table, column, constraint in references}
+    for table, constraint in affected:
+        await cursor.execute(
+            "SELECT DELETE_RULE, UPDATE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS "
+            "WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = %s AND CONSTRAINT_NAME = %s",
+            (table, constraint),
+        )
+        delete_rule, update_rule = (_as_text(value) for value in await cursor.fetchone())
+        await cursor.execute(
+            f"REPLACE INTO {_PENDING_KEYS_TABLE} VALUES (%s, %s, %s, %s, %s)",
+            (table, constraint, columns[(table, constraint)], delete_rule, update_rule),
+        )
+        await cursor.execute("COMMIT")
+        await cursor.execute(f"ALTER TABLE `{table}` DROP FOREIGN KEY `{constraint}`")
+
+
+async def _match_memory_key_spelling(cursor: Any, pending: dict[str, list[str]]) -> None:
+    """Rewrite references that name a row in another case to that row's spelling.
+
+    Runs while the old collation still matches them, so none of them loses its
+    row when the comparison becomes exact.
+    """
+    if "branch" in pending.get("memory_versions", ()):
+        await cursor.execute(
+            "UPDATE memory_versions v JOIN memory_branches b ON b.memory_id = v.memory_id AND b.name = v.branch "
+            "SET v.branch = b.name WHERE BINARY v.branch <> BINARY b.name"
+        )
+    if "consolidated_into" in pending.get("memories", ()):
+        await cursor.execute(
+            "UPDATE memories c JOIN memories m ON m.id = c.consolidated_into SET c.consolidated_into = m.id "
+            "WHERE BINARY c.consolidated_into <> BINARY m.id"
+        )
+    for table, columns in pending.items():
+        column = _UNKEYED_MEMORY_REFERENCES.get(table, "id" if table == "memory_archive" else "memory_id")
+        if table == "memories" or table in _JOURNAL_KEYS or column not in columns:
+            continue
+        await cursor.execute(
+            f"UPDATE `{table}` c JOIN memories m ON m.id = c.`{column}` SET c.`{column}` = m.id "
+            f"WHERE BINARY c.`{column}` <> BINARY m.id"
+        )
+
+
+async def _begin_mysql_collation_change(cursor: Any) -> None:
+    """The existing key recovery table also marks an unfinished identifier conversion."""
+    await cursor.execute(
+        f"CREATE TABLE IF NOT EXISTS {_PENDING_KEYS_TABLE} (table_name VARCHAR(64) NOT NULL, "
+        "constraint_name VARCHAR(64) NOT NULL, column_name VARCHAR(64) NOT NULL, delete_rule VARCHAR(32) NOT NULL, "
+        "update_rule VARCHAR(32) NOT NULL, PRIMARY KEY (table_name, constraint_name)) "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    )
+
+
+async def _mysql_collation_pending(cursor: Any) -> bool:
+    await cursor.execute(
+        "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s",
+        (_PENDING_KEYS_TABLE,),
+    )
+    return bool(await cursor.fetchall())
+
+
+async def _stored_memory_keys(cursor: Any) -> list[tuple[str, ...]]:
+    """Foreign keys taken down and not yet put back."""
+    if not await _mysql_collation_pending(cursor):
+        return []
+    await cursor.execute(
+        f"SELECT table_name, constraint_name, column_name, delete_rule, update_rule FROM {_PENDING_KEYS_TABLE}"
+    )
+    return [tuple(_as_text(value) for value in row) for row in await cursor.fetchall()]
+
+
+async def _restore_memory_keys(cursor: Any) -> None:
+    """Put back the stored foreign keys, then remove their record."""
+    stored = await _stored_memory_keys(cursor)
+    if not stored:
+        return
+    await cursor.execute("SET SESSION foreign_key_checks = 0")
+    try:
+        for table, constraint, column, delete_rule, update_rule in stored:
+            await cursor.execute(
+                "SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS "
+                "WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = %s AND CONSTRAINT_NAME = %s",
+                (table, constraint),
+            )
+            if not await cursor.fetchone():
+                await cursor.execute(
+                    f"ALTER TABLE `{table}` ADD CONSTRAINT `{constraint}` FOREIGN KEY (`{column}`) "
+                    f"REFERENCES memories (id) ON DELETE {delete_rule} ON UPDATE {update_rule}"
+                )
+    finally:
+        await cursor.execute("SET SESSION foreign_key_checks = 1")
+    await cursor.execute(f"DROP TABLE {_PENDING_KEYS_TABLE}")
+
+
+async def _ensure_mysql_identifier_collation(conn: Any, *, directory_name: str = "migrations_mysql") -> None:
+    """Make tenant and principal identifiers compare case-sensitively.
+
+    The tables default to a case-insensitive collation, under which two
+    namespaces, owners or groups that differ only in case are one value to
+    every visibility predicate. Only the table and column pairs named by
+    migration ``0099_identifier_collation.sql`` are looked at: any other table
+    in the database belongs to someone else. Columns already on a binary
+    collation are left alone, so a migrated database runs no DDL. A binary
+    collation only separates values a unique key used to merge, so the change
+    cannot fail on existing rows.
+
+    The new definition is the column's own, with nothing but the collation
+    replaced, so its width, default, comment, visibility and checks stay as
+    they are. A column that is not a plain ``utf8mb4`` ``VARCHAR``, or that a
+    foreign key binds, is not changed, and startup is refused: these columns
+    decide who reads a row, and they have to compare exactly. The collations in
+    effect afterwards are read back from the server.
+    """
+    managed = _identifier_columns(directory_name)
+    tables = ", ".join(["%s"] * len(managed))
+    async with conn.cursor() as cursor:
+        await cursor.execute(
+            "SELECT c.TABLE_NAME, c.COLUMN_NAME, EXISTS (SELECT 1 FROM information_schema.KEY_COLUMN_USAGE k "
+            "WHERE k.TABLE_SCHEMA = c.TABLE_SCHEMA AND k.REFERENCED_TABLE_NAME IS NOT NULL "
+            "AND ((k.TABLE_NAME = c.TABLE_NAME AND k.COLUMN_NAME = c.COLUMN_NAME) "
+            "OR (k.REFERENCED_TABLE_NAME = c.TABLE_NAME AND k.REFERENCED_COLUMN_NAME = c.COLUMN_NAME))) AS bound "
+            "FROM information_schema.COLUMNS c "
+            "JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME "
+            "WHERE c.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE' "
+            f"AND c.TABLE_NAME IN ({tables}) "
+            "AND c.COLLATION_NAME IS NOT NULL AND RIGHT(c.COLLATION_NAME, 4) <> '_bin' "
+            "ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
+            tuple(managed),
+        )
+        pending: dict[str, dict[str, bool]] = {}
+        for table, column, bound in await cursor.fetchall():
+            table, column = _as_text(table), _as_text(column)
+            if column in managed.get(table, ()):
+                pending.setdefault(table, {})[column] = bool(bound)
+        resuming = await _mysql_collation_pending(cursor)
+        if pending:
+            await _refuse_open_case_variant_deletions(cursor, converted=resuming)
+            await _begin_mysql_collation_change(cursor)
+        for table, columns in pending.items():
+            await cursor.execute(f"SHOW CREATE TABLE `{table}`")
+            lines = _as_text((await cursor.fetchone())[1]).splitlines()
+            table_charset = re.search(r"DEFAULT CHARSET=(\w+)", lines[-1])
+            stated = {m.group("name"): m for m in map(_CHARACTER_COLUMN.match, lines) if m}
+            modifications = []
+            for column, bound in columns.items():
+                found = stated.get(column)
+                charset = found and (found.group("charset") or (table_charset and table_charset.group(1)))
+                if bound or charset != "utf8mb4" or " GENERATED ALWAYS " in f" {found.group('rest')} ".upper():
+                    _LOG.warning(
+                        "%s.%s was not changed: its definition is not the one migration 0099 expects",
+                        table,
+                        column,
+                    )
+                    continue
+                modifications.append(
+                    f"MODIFY COLUMN `{column}` {found.group('type')} CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+                    + found.group("rest")
+                )
+            if modifications:
+                await cursor.execute(f"ALTER TABLE `{table}` " + ", ".join(modifications))
+        if pending or resuming:
+            # The schema lock holds back other migrations only. A request made
+            # by an old process during the change is reported now.
+            await _refuse_open_case_variant_deletions(cursor, converted=True)
+            await cursor.execute(
+                "SELECT c.TABLE_NAME, c.COLUMN_NAME, EXISTS (SELECT 1 FROM information_schema.KEY_COLUMN_USAGE k "
+                "WHERE k.TABLE_SCHEMA = c.TABLE_SCHEMA AND k.REFERENCED_TABLE_NAME IS NOT NULL "
+                "AND ((k.TABLE_NAME = c.TABLE_NAME AND k.COLUMN_NAME = c.COLUMN_NAME) "
+                "OR (k.REFERENCED_TABLE_NAME = c.TABLE_NAME AND k.REFERENCED_COLUMN_NAME = c.COLUMN_NAME))) AS bound "
+                "FROM information_schema.COLUMNS c "
+                "JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME "
+                "WHERE c.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE' "
+                f"AND c.TABLE_NAME IN ({tables}) "
+                "AND c.COLLATION_NAME IS NOT NULL AND RIGHT(c.COLLATION_NAME, 4) <> '_bin' "
+                "ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
+                tuple(managed),
+            )
+            left = sorted(
+                f"{_as_text(table)}.{_as_text(column)}"
+                for table, column, _bound in await cursor.fetchall()
+                if _as_text(column) in managed.get(_as_text(table), ())
+            )
+            if left:
+                raise RuntimeError(
+                    f"identifier columns still compare case-insensitively: {', '.join(left)}. Give each a binary "
+                    "utf8mb4 collation (ALTER TABLE ... MODIFY, dropping and re-creating any foreign key that "
+                    "binds it, as in migration 0099_identifier_collation.sql), then start again"
+                )
+            if not await _stored_memory_keys(cursor):
+                await cursor.execute("DROP TABLE mnemos_pending_foreign_keys")
+
+
+def _as_text(value: Any) -> str:
+    """``information_schema`` text, which some servers return as bytes."""
+    return value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else str(value)
+
+
+async def _ensure_mysql_embedding_space_schema(conn: Any, *, directory_name: str = "migrations_mysql") -> None:
+    """Add the 0098 columns, index and triggers to a ``memory_embedding_models`` made by 0096."""
+    await _ensure_mysql_columns(
+        conn,
+        "memory_embedding_models",
+        {
+            "vector_space": "vector_space VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL",
+            "vector_dimension": "vector_dimension INT NULL",
+            "attribution": (
+                "attribution VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'recorded'"
+            ),
+        },
+    )
+    async with conn.cursor() as cursor:
+        await cursor.execute(
+            "SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() "
+            "AND TABLE_NAME = 'memory_embedding_models' AND INDEX_NAME = 'ix_memory_embedding_models_space'"
+        )
+        if not await cursor.fetchall():
+            await cursor.execute(
+                "CREATE INDEX ix_memory_embedding_models_space ON memory_embedding_models (vector_space)"
+            )
+        await cursor.execute("SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()")
+        present = {
+            str(next(iter(row.values())) if isinstance(row, dict) else row[0]) for row in await cursor.fetchall()
+        }
+        directory = Path(__file__).resolve().parents[1] / "db_migrations" / directory_name
+        sql = (directory / "0098_embedding_vector_space.sql").read_text(encoding="utf-8")
+        for statement in map(_strip_leading_comments, _split_mysql_statements(sql)):
+            match = re.match(r"CREATE TRIGGER (?:IF NOT EXISTS )?(\w+)", statement)
+            if match and match.group(1) not in present:
+                await cursor.execute(statement)
+
+
+#: Seconds one process waits for another to finish the schema.
+_SCHEMA_LOCK_TIMEOUT = 600
+
+
+@asynccontextmanager
+async def _mysql_schema_lock(conn: Any) -> AsyncIterator[None]:
+    """Let one process at a time check and repair this database's schema.
+
+    The checks and the statements that follow from them are separate, so two
+    processes starting together could both decide to add the same object.
+    ``GET_LOCK`` belongs to the session and is released on every way out.
+    """
+    name = "CONCAT('mnemos-schema:', LEFT(SHA2(DATABASE(), 256), 32))"
+    async with conn.cursor() as cursor:
+        await cursor.execute(f"SELECT GET_LOCK({name}, {_SCHEMA_LOCK_TIMEOUT}) AS acquired")
+        row = await cursor.fetchone()
+    acquired = next(iter(row.values())) if isinstance(row, dict) else row[0] if row else None
+    if acquired != 1:
+        raise RuntimeError("another process still holds the schema lock of this database; try again when it is done")
+
+    async def release() -> None:
+        async with conn.cursor() as cursor:
+            await cursor.execute(f"SELECT RELEASE_LOCK({name})")
+            await cursor.fetchall()
+
+    try:
+        yield
+    except BaseException:
+        # Report the schema error, not a release that failed because of it.
+        try:
+            await release()
+        except Exception as release_error:
+            _LOG.warning("schema lock not released after a failed check: %s", release_error)
+        raise
+    await release()
+
+
 async def _ensure_mysql_schedule_store_schema(conn: Any, *, directory_name: str = "migrations_mysql") -> None:
     """Provision the replay-safe MySQL-family schedule-store schema."""
     directory = Path(__file__).resolve().parents[1] / "db_migrations" / directory_name
@@ -3156,6 +3671,9 @@ async def _ensure_mysql_model_registry_schema(conn: Any, *, mariadb: bool = Fals
 _INIT_DDLS = [
     _DDL_MEMORIES,
     _DDL_MEMORY_TAGS,
+    _DDL_MEMORY_EMBEDDING_MODELS,
+    _DDL_EMBEDDING_STORE_CLAIM,
+    _DDL_EMBEDDING_STORE_CLAIM_SEED,
     _DDL_DELETION_REQUESTS,
     _DDL_DELETION_LOG,
     _DDL_MEMORY_ARCHIVE,
@@ -3240,69 +3758,70 @@ async def _ensure_mysql_pinakes_slug_collation(conn: Any) -> None:
                 await cursor.execute(f"ALTER TABLE `{table}` " + ", ".join(changes))
 
 
+async def _ensure_mysql_journal_tables(conn: Any) -> None:
+    """Create the journal tables before converting their keys and seeding the outbox."""
+    root = Path(__file__).resolve().parents[1] / "db_migrations"
+    base = root / "migrations_mysql" / "0062_federation_journal.sql"
+    async with conn.cursor() as cursor:
+        for raw in _split_mysql_statements(base.read_text()):
+            statement = _strip_leading_comments(raw)
+            if statement.upper().startswith("CREATE TABLE"):
+                await cursor.execute(statement)
+
+
+async def _lock_mysql_journal_memories(cursor: Any) -> None:
+    """Lock the full primary key range in the migration's repeatable-read transaction."""
+    # The default driver cursor buffers the whole result. Keep each page
+    # bounded, including a final short read that covers the end of the range.
+    await cursor.execute("SELECT id FROM memories ORDER BY id LIMIT 1024 FOR UPDATE")
+    while len(rows := await cursor.fetchall()) == 1024:
+        await cursor.execute(
+            "SELECT id FROM memories WHERE id > %s ORDER BY id LIMIT 1024 FOR UPDATE",
+            (rows[-1][0],),
+        )
+
+
 async def _ensure_mysql_federation_journal(conn: Any, *, separate_embeddings: bool = False) -> None:
     """Provision the federation journal tables and triggers inline.
 
-    MySQL nodes replay 0062 then 0068 (the narrowed update trigger); MariaDB
-    nodes (``separate_embeddings=True``) keep vectors in the
-    ``memory_embeddings`` join table, so ``memories`` has no ``embedding``
-    column and the final trigger shape comes from
-    ``migrations_mariadb/0072`` with that one comparison removed -- applied
-    here together with the ``event_kind`` column/index and the shared
-    ``memory_embeddings`` trigger helper.
-
-    Every statement is replay-safe (``IF NOT EXISTS`` / ``DROP TRIGGER IF
-    EXISTS``). The inline 0072 ALTER uses MariaDB's ``ADD COLUMN IF NOT
-    EXISTS`` (supported since 10.1.5), so replaying it on an
-    already-provisioned node is a no-op rather than a swallowed error.
+    Apply the journal tables and the current publication triggers to new
+    and existing stores. MariaDB also journals separate embedding writes.
     """
-    directory = Path(__file__).resolve().parents[1] / "db_migrations" / "migrations_mysql"
-    sql = (directory / "0062_federation_journal.sql").read_text()
-    if separate_embeddings:
-        # MariaDB validates trigger bodies when they are created, so the 0062
-        # update trigger must not mention a column memories does not have.
-        sql = sql.replace(" OR NOT (OLD.embedding <=> NEW.embedding)", "")
-        # MariaDB applies migrations_mysql/0072 only through this provisioning
-        # path (the ordered MariaDB runner ships 0074 instead), so the
-        # event_kind column and its index must be created inline -- before the
-        # triggers below that read and write them. The full 0072 shape (all
-        # three triggers) is applied so the journal carries one consistent
-        # event_kind on every write path; the ALTER inside 0072 is dropped
-        # here because it was just applied inline, and the embedding comparison
-        # is removed (memories has no such column on MariaDB). IF NOT EXISTS
-        # makes replay safe on MariaDB (supported since 10.1.5) without
-        # swallowing 1060/1061.
-        sql += (
-            "ALTER TABLE federation_changes ADD COLUMN IF NOT EXISTS event_kind VARCHAR(16) COLLATE utf8mb4_unicode_ci DEFAULT 'content';\n"
-            "CREATE INDEX IF NOT EXISTS idx_fed_changes_memory_event ON federation_changes(memory_id, event_id);\n"
-        )
-        metadata_only = (
-            Path(__file__).resolve().parents[1]
-            / "db_migrations"
-            / "migrations_mariadb"
-            / "0072_federation_journal_metadata_only.sql"
-        ).read_text()
-        metadata_only = metadata_only.replace(
-            "ALTER TABLE federation_changes ADD COLUMN event_kind VARCHAR(16) COLLATE utf8mb4_unicode_ci DEFAULT 'content';\n",
-            "",
-        )
-        metadata_only = metadata_only.replace(" OR NOT (OLD.embedding <=> NEW.embedding)", "")
-        # The 0072 column list includes embedding (it fires on vector writes
-        # on MySQL); MariaDB has no such column, so drop it from the scope.
-        metadata_only = metadata_only.replace(",embedding,", ",")
-        sql += metadata_only
-    else:
-        # F-4: 0068 re-creates fed_journal_update with the narrowed predicate
-        # (no subcategory/updated/source_*). It is replayed here, after 0062,
-        # rather than relying on an ordered migration runner -- this
-        # provisioning path is the one every MySQL/MariaDB node actually takes.
-        narrowed = (directory / "0068_federation_journal_narrow_trigger.sql").read_text()
-        sql += narrowed
-    if separate_embeddings:
-        sql += (directory.parent / "mariadb_helpers" / "federation_journal_mariadb_embeddings.sql").read_text()
+    root = Path(__file__).resolve().parents[1] / "db_migrations"
+    directory = root / ("migrations_mariadb" if separate_embeddings else "migrations_mysql")
+    metadata = (
+        "0074_federation_journal_no_embedding_compare.sql"
+        if separate_embeddings else "0072_federation_journal_metadata_only.sql"
+    )
+    # Run the index and initial population statements after key conversion.
+    # The exact NOT EXISTS check also seeds missing ids on a retry. Install only
+    # the current triggers, including the separate MariaDB embedding triggers.
+    statements = []
+    seed = []
+    for path in (root / "migrations_mysql" / "0062_federation_journal.sql", directory / metadata):
+        for raw in _split_mysql_statements(path.read_text()):
+            statement = _strip_leading_comments(raw)
+            if statement.upper().startswith("INSERT INTO FEDERATION_CHANGES"):
+                seed.append(statement)
+            elif not statement.upper().startswith(("CREATE TABLE", "DROP TRIGGER", "CREATE TRIGGER")):
+                statements.append(statement)
+    current = directory / "0105_federation_publication_scope.sql"
+    for raw in _split_mysql_statements(current.read_text()):
+        statement = _strip_leading_comments(raw)
+        statements.append(statement)
     async with conn.cursor() as cursor:
-        for statement in _split_mysql_statements(sql):
-            statement = _strip_leading_comments(statement)
+        await cursor.execute("SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()")
+        present = {row[0] for row in await cursor.fetchall()}
+        for statement in statements:
+            if statement == "SELECT id FROM memories FOR UPDATE":
+                await _lock_mysql_journal_memories(cursor)
+                for insert in seed:
+                    await cursor.execute(insert)
+                continue
+            create = re.match(r"CREATE TRIGGER IF NOT EXISTS (\w+)", statement)
+            drop = re.match(r"DROP TRIGGER IF EXISTS (\w+)", statement)
+            if (create and create[1] in present) or (drop and drop[1] not in present):
+                continue
             try:
                 await cursor.execute(statement)
             except Exception as exc:
@@ -3570,6 +4089,8 @@ class _MysqlTransaction:
         # Postgres SET LOCAL semantics): dies with the transaction so a
         # CHARON import can never leak suppression into later writes.
         self._suppress_version_snapshot = False
+        #: Restore the MariaDB session setting after a write that needs current locking reads.
+        self.restore_snapshot_isolation = False
 
     @property
     def closed(self) -> bool:
@@ -3827,13 +4348,22 @@ def _like_contains_pattern_mysql(text: str) -> str:
 # ── Memory repository ─────────────────────────────────────────────────────────
 
 
-class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository):
+class MysqlMemoryRepository(
+    EmbeddingModelMixin,
+    VersionSnapshotMixin,
+    MemoryLineagePortabilityMixin,
+    SupersessionMixin,
+    HotSearchMixin,
+    MemoryRepository,
+):
     """MySQL 9.0+ implementation of the MNEMOS memory repository.
 
     Vector search uses ``VEC_DISTANCE_COSINE`` (MySQL 9.0) and requires
     a ``VECTOR(n)`` column on the ``memories`` table.  FTS uses MySQL's
     built-in ``FULLTEXT INDEX`` with ``MATCH … AGAINST … IN BOOLEAN MODE``.
     """
+
+    _VECTOR_TEXT = "FROM_VECTOR(m.embedding)"
 
     _expected_embedding_dim: int | None = _DEFAULT_EMBEDDING_DIM
 
@@ -3877,7 +4407,7 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
         *,
         memory_id: str,
         content: str,
-        category: str,
+        category: str | None,
         subcategory: str | None,
         metadata_json: str,
         quality_rating: int,
@@ -3943,11 +4473,15 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
                         updated,
                     ),
                 )
-                return "INSERT 0 1" if cursor.rowcount else "INSERT 0 0"
+                inserted = bool(cursor.rowcount)
         except Exception as exc:
             if _is_unique_violation(exc):
                 return "INSERT 0 0"
             raise
+        if not inserted:
+            return "INSERT 0 0"
+        await self._snapshot_created_memory(tx, memory_id=memory_id, content=content)
+        return "INSERT 0 1"
 
     async def fetch_memory_by_id(self, tx: Transaction, memory_id: str) -> Row | None:
         conn = tx.conn
@@ -4017,25 +4551,18 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
             result.setdefault(row["memory_id"], []).append(row["tag"])
         return result
 
+    #: Version snapshots are written in-repository (no trigger on MySQL or
+    #: MariaDB); see ``mnemos.persistence.version_snapshot``.
+    _version_snapshot_dialect = "mysql"
+
     async def set_suppress_version_snapshot(self, tx: Transaction) -> None:
         # Tx-object scope (Postgres SET LOCAL semantics): dies with the
         # transaction, so suppression can never leak into later writes.
-        # MySQL has no version-snapshot trigger; the flag is still
-        # honoured so import flows share one contract on every engine.
+        # ``insert_memory`` and ``update_memory`` consult the flag before
+        # writing a version snapshot, so import flows share one contract
+        # on every engine.
         # Savepoint-scoped too — see ``_MysqlTransaction.savepoint``.
         tx._suppress_version_snapshot = True
-
-    async def _version_snapshot_suppressed(self, tx: Transaction) -> bool:
-        """Return True when the import path asked to skip snapshots this tx.
-
-        Mirrors the SQLite tx-object flag: only the expected shapes (a
-        non-MySQL transaction, or a transaction object without the flag)
-        default to "not suppressed". Anything else propagates.
-        """
-        try:
-            return bool(getattr(tx, "_suppress_version_snapshot", False))
-        except Exception:
-            return False
 
     async def fetch_versioned_memory_ids(self, tx: Transaction, memory_ids: Sequence[str]) -> list[Row]:
         if not memory_ids:
@@ -4061,7 +4588,8 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
                 "mv.content AS head_content "
                 "FROM memories m "
                 "LEFT JOIN memory_branches b ON b.memory_id = m.id AND b.name = 'main' "
-                "LEFT JOIN memory_versions mv ON mv.id = b.head_version_id "
+                "AND b.deleted_at IS NULL "
+                "LEFT JOIN memory_versions mv ON mv.id = b.head_version_id AND mv.memory_id = m.id "
                 "AND mv.deleted_at IS NULL "
                 f"WHERE m.id IN ({placeholders}) AND m.deleted_at IS NULL",
                 list(memory_ids),
@@ -4424,6 +4952,11 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
         else:
             set_cols = f"{set_cols}, updated = NOW(6)" if set_cols else "updated = NOW(6)"
 
+        # Version history: read the versioned columns before the write so
+        # the snapshot below is taken only when a stored value changes.
+        touched = await self._version_snapshot_gate(tx, safe_fields, fields)
+        before = await self._read_versioned_image(tx, memory_id, lock=True) if touched else None
+
         async with conn.cursor() as cursor:
             await cursor.execute(
                 f"UPDATE memories m SET {set_cols} WHERE {' AND '.join(where)}",
@@ -4431,6 +4964,12 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
             )
             if not cursor.rowcount:
                 return None
+        if touched:
+            await self._snapshot_updated_memory(tx, memory_id=memory_id, touched=touched, before=before)
+        if "namespace" in fields:
+            # The UPDATE above already checked the caller's access. The row it
+            # moved is returned as RETURNING would, wherever it is now.
+            visibility = VisibilityFilter(VisibilityScope.ROOT_BYPASS, None, (), None)
         row = await self.get_memory(tx, memory_id, visibility=visibility, include_archived="consolidated_at" in fields)
         if row is not None and "content" in safe_fields:
             # CROSS-T02: ``get_memory`` projects a fixed SELECT list that does
@@ -4527,7 +5066,7 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
         source: Sequence[str] | None = None,
     ) -> Row | None:
         _ = (requested_by, requested_at, request_kind, reason, source)
-        row = await self.get_memory(tx, memory_id, visibility=visibility)
+        row = await self.get_memory(tx, memory_id, visibility=visibility, include_archived=True)
         if row is None:
             return None
         conn = tx.conn
@@ -4557,9 +5096,24 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
         reason: str | None = None,
         source: Sequence[str] | None = None,
     ) -> Row | None:
-        row = await self.get_memory(tx, memory_id, visibility=visibility)
+        # Source tracking can establish a read view before an importing
+        # transaction releases this identity. The subsequent locking reads
+        # must see the committed row and its current referrers on MariaDB.
+        from mnemos.audit.route_helper import _is_mariadb
+
+        if _is_mariadb(tx):
+            from mnemos.persistence.worker_lifecycle import _Ops
+
+            await self._standard_snapshot_reads(tx, _Ops(tx, "mysql"))
+        await lock_memory_identities(tx, [memory_id])
+        # The deletion record is built from this image, so it is read under
+        # the row lock, as committed now, and holds until commit. A change of
+        # the memory's scope or designation either finished first, and is in
+        # the image, or waits for this transaction.
+        row = await self.get_memory(tx, memory_id, visibility=visibility, include_archived=True, for_update=True)
         if row is None:
             return None
+        source = await prepare_direct_removal(tx, memory_id, removes_row=False, source=source, image=row)
         conn = tx.conn
         vis_clause, vis_params = _render_visibility(visibility, table_alias="m")
         where = ["m.id = %s", "m.deleted_at IS NULL"]
@@ -4572,7 +5126,19 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
                 f"UPDATE memories m SET deleted_at = NOW(6) WHERE {' AND '.join(where)}",
                 params,
             )
-        return row if cursor.rowcount else None
+        if not cursor.rowcount:
+            return None
+        await release_attached_graph_rows(tx, memory_id)
+        await record_direct_deletion(
+            tx,
+            row,
+            requested_by=requested_by,
+            requested_at=requested_at,
+            request_kind=request_kind,
+            reason=reason,
+            source=source,
+        )
+        return row
 
     async def semantic_search(
         self,
@@ -4617,6 +5183,10 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
             if val is not None:
                 where.append(f"m.{col} = %s")
                 params.append(val)
+        space_condition, space_params = await self._vector_space_condition(tx, embedding)
+        if space_condition:
+            where.append(space_condition.replace("?", "%s"))
+            params.extend(space_params)
         if tags:
             placeholders = ", ".join(["%s"] * len(tags))
             where.append(
@@ -4904,7 +5474,7 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
                            0 AS rank_score
                       FROM memories m
                      WHERE {" AND ".join(like_conditions)}
-                     ORDER BY m.updated DESC, m.id ASC
+                     ORDER BY m.created DESC, m.id ASC
                      LIMIT %s
                     """,
                     like_params,
@@ -5017,15 +5587,10 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
         # Oracle/Db2/Postgres on either.
         vis = VisibilityFilter.for_caller(user)
         rows = await self.semantic_search(tx, embedding=embedding, limit=limit, visibility=vis)
-        return [{"id": row["id"], "content": row["content"], "namespace": row["namespace"]} for row in rows]
+        return [{"id": row["id"], "content": redact_recall_text(row), "namespace": row["namespace"]} for row in rows]
 
     async def assert_memory_readable(self, tx: Transaction, memory_id: str, user: UserContext) -> None:
-        # Mirror the Oracle backend: re-create the READABLE filter from the
-        # user context and delegate to get_memory (which applies _render_visibility).
-        from mnemos.core.security import is_root
-
-        namespace = None if is_root(user) else user.namespace
-        visibility = VisibilityFilter.for_read(user, namespace=namespace)
+        visibility = VisibilityFilter.for_history(user)
         row = await self.get_memory(tx, memory_id, visibility=visibility, include_archived=True)
         if row is None:
             raise PermissionError("Access denied")
@@ -5038,25 +5603,17 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
         limit: int,
         user: UserContext,
     ) -> list[Row]:
-        # Simplified vs the Postgres recursive-CTE walk, matching the Oracle
-        # backend: latest N versions on this branch, version_num DESC. Caller-side
-        # assert_memory_readable enforces handler-level visibility.
-        _ = user
-        conn = tx.conn
-        async with conn.cursor() as cursor:
+        commit_ids = await branch_commit_ids(tx, memory_id, branch)
+        if not commit_ids:
+            return []
+        scope, scope_params = _version_user_clause(user)
+        async with tx.conn.cursor() as cursor:
             await cursor.execute(
-                """
-                SELECT id, memory_id, version_num, content, commit_hash,
-                       parent_version_id, branch, snapshot_at, snapshot_by,
-                       change_type, category, subcategory, owner_id, namespace
-                  FROM memory_versions
-                 WHERE memory_id = %s AND branch = %s AND deleted_at IS NULL
-                 ORDER BY version_num DESC
-                 LIMIT %s
-                """,
-                (memory_id, branch, limit),
+                f"SELECT {LOG_COLUMNS} FROM memory_versions WHERE memory_id = %s AND deleted_at IS NULL{scope}",
+                (memory_id, *scope_params),
             )
-            return await _fetch_all_dicts(cursor)
+            rows = await _fetch_all_dicts(cursor)
+        return commits_in_walk_order(commit_ids, rows, limit)
 
     async def fetch_diff_commit_pair(
         self,
@@ -5066,16 +5623,15 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
         commit_b: str,
         user: UserContext,
     ) -> tuple[Row | None, Row | None]:
-        _ = user
-        conn = tx.conn
+        scope, scope_params = _version_user_clause(user)
         sql = (
-            "SELECT content, version_num FROM memory_versions "
-            "WHERE memory_id = %s AND commit_hash = %s AND deleted_at IS NULL"
+            "SELECT content, metadata, version_num, verbatim_content FROM memory_versions "
+            f"WHERE memory_id = %s AND commit_hash = %s AND deleted_at IS NULL{scope}"
         )
-        async with conn.cursor() as cursor:
-            await cursor.execute(sql, (memory_id, commit_a))
+        async with tx.conn.cursor() as cursor:
+            await cursor.execute(sql, (memory_id, commit_a, *scope_params))
             row_a = await _fetchone_dict(cursor)
-            await cursor.execute(sql, (memory_id, commit_b))
+            await cursor.execute(sql, (memory_id, commit_b, *scope_params))
             row_b = await _fetchone_dict(cursor)
             return row_a, row_b
 
@@ -5086,17 +5642,16 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
         commit_hash: str,
         user: UserContext,
     ) -> Row | None:
-        _ = user
-        conn = tx.conn
-        async with conn.cursor() as cursor:
+        scope, scope_params = _version_user_clause(user)
+        async with tx.conn.cursor() as cursor:
             await cursor.execute(
-                """
+                f"""
                 SELECT commit_hash, version_num, branch, category, subcategory,
-                       content, change_type, snapshot_at, snapshot_by
+                       content, metadata, change_type, snapshot_at, snapshot_by, verbatim_content
                   FROM memory_versions
-                 WHERE memory_id = %s AND commit_hash = %s AND deleted_at IS NULL
+                 WHERE memory_id = %s AND commit_hash = %s AND deleted_at IS NULL{scope}
                 """,
-                (memory_id, commit_hash),
+                (memory_id, commit_hash, *scope_params),
             )
             return await _fetchone_dict(cursor)
 
@@ -5108,45 +5663,21 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
         user: UserContext,
     ) -> list[Row]:
         # NG2-MN-020: mirror of GET /v1/memories/{id}/versions (oldest
-        # first). Same simplification as fetch_memory_log on this
-        # backend: return the branch rows and rely on the
-        # higher-level assert_memory_readable gate; per-version rows
-        # carry the same owner/namespace as the live memory.
-        from mnemos.core.security import is_root
-
-        conn = tx.conn
-        if is_root(user):
-            async with conn.cursor() as cursor:
-                await cursor.execute(
-                    """
-                    SELECT version_num, snapshot_at, snapshot_by, change_type,
-                           content, branch, commit_hash, owner_id, namespace,
-                           permission_mode, group_id
-                      FROM memory_versions
-                     WHERE memory_id = %s AND branch = %s AND deleted_at IS NULL
-                     ORDER BY version_num ASC
-                    """,
-                    (memory_id, branch),
-                )
-                return await _fetch_all_dicts(cursor)
-        vis_clause, vis_params = _version_where_nonroot(user)
-        async with conn.cursor() as cursor:
+        # first), with the same per-snapshot predicate.
+        scope, scope_params = _version_user_clause(user)
+        async with tx.conn.cursor() as cursor:
             await cursor.execute(
-                """
+                f"""
                 SELECT version_num, snapshot_at, snapshot_by, change_type,
-                       content, branch, commit_hash, owner_id, namespace,
+                       content, metadata, branch, commit_hash, owner_id, namespace, verbatim_content,
                        permission_mode, group_id
                   FROM memory_versions
-                 WHERE memory_id = %s AND branch = %s AND deleted_at IS NULL
-                """
-                f"AND {vis_clause} AND namespace = %s "
-                """
+                 WHERE memory_id = %s AND branch = %s AND deleted_at IS NULL{scope}
                  ORDER BY version_num ASC
                 """,
-                (memory_id, branch, *vis_params, user.namespace),
+                (memory_id, branch, *scope_params),
             )
-            rows = await _fetch_all_dicts(cursor)
-        return [row for row in rows if _snapshot_visible(row, user)]
+            return await _fetch_all_dicts(cursor)
 
     async def fetch_memory_version(
         self,
@@ -5157,30 +5688,10 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
         user: UserContext,
     ) -> Row | None:
         # NG2-MN-020: mirror of GET /v1/memories/{id}/versions/{n}.
-        from mnemos.core.security import is_root
-
-        conn = tx.conn
-        if is_root(user):
-            async with conn.cursor() as cursor:
-                await cursor.execute(
-                    """
-                    SELECT id, memory_id, version_num, content, category,
-                           subcategory, metadata, verbatim_content, owner_id,
-                           namespace, permission_mode, source_model,
-                           source_provider, source_session, source_agent,
-                           snapshot_at, snapshot_by, change_type, commit_hash,
-                           branch, group_id
-                      FROM memory_versions
-                     WHERE memory_id = %s AND version_num = %s AND branch = %s
-                       AND deleted_at IS NULL
-                    """,
-                    (memory_id, version_num, branch),
-                )
-                return await _fetchone_dict(cursor)
-        vis_clause, vis_params = _version_where_nonroot(user)
-        async with conn.cursor() as cursor:
+        scope, scope_params = _version_user_clause(user)
+        async with tx.conn.cursor() as cursor:
             await cursor.execute(
-                """
+                f"""
                 SELECT id, memory_id, version_num, content, category,
                        subcategory, metadata, verbatim_content, owner_id,
                        namespace, permission_mode, source_model,
@@ -5189,15 +5700,11 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
                        branch, group_id
                   FROM memory_versions
                  WHERE memory_id = %s AND version_num = %s AND branch = %s
-                   AND deleted_at IS NULL
-                """
-                f"AND {vis_clause} AND namespace = %s",
-                (memory_id, version_num, branch, *vis_params, user.namespace),
+                   AND deleted_at IS NULL{scope}
+                """,
+                (memory_id, version_num, branch, *scope_params),
             )
-            row = await _fetchone_dict(cursor)
-        if row is None or not _snapshot_visible(row, user):
-            return None
-        return row
+            return await _fetchone_dict(cursor)
 
     async def fetch_memory_export(
         self,
@@ -5215,13 +5722,13 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
         where = ["deleted_at IS NULL"]
         params: list[Any] = []
         if not include_secrets:
-            where.append("(namespace IS NULL OR namespace <> %s)")
+            where.append("(namespace IS NULL OR namespace <> CAST(%s AS BINARY))")
             params.append(VAULT_NAMESPACE)
         if effective_owner:
-            where.append("owner_id = %s")
+            where.append("owner_id = CAST(%s AS BINARY)")
             params.append(effective_owner)
         if effective_ns:
-            where.append("namespace = %s")
+            where.append("namespace = CAST(%s AS BINARY)")
             params.append(effective_ns)
         if category:
             where.append("category = %s")
@@ -5236,7 +5743,7 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
             "SELECT id, content, category, subcategory, created, updated, "
             "owner_id, group_id, namespace, permission_mode, quality_rating, "
             "source_model, source_provider, source_session, source_agent, "
-            "metadata, verbatim_content, archived_at, consolidated_into, FROM_VECTOR(embedding) AS embedding, "
+            "metadata, verbatim_content, archived_at, consolidated_into, consolidated_at, FROM_VECTOR(embedding) AS embedding, "
             "provenance AS prov_kind, morpheus_run_id, "
             "source_memories, federation_source "
             "FROM memories WHERE " + " AND ".join(where) + " "
@@ -5255,6 +5762,7 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
         effective_owner: str | None,
         effective_ns: str | None,
         include_secrets: bool = False,
+        category: str | None = None,
     ) -> set[str]:
         ids = list(memory_ids)
         if not ids:
@@ -5264,13 +5772,16 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
         conditions = [f"id IN ({placeholders})", "deleted_at IS NULL"]
         params: list[Any] = list(ids)
         if effective_owner:
-            conditions.append("owner_id = %s")
+            conditions.append("owner_id = CAST(%s AS BINARY)")
             params.append(effective_owner)
         if effective_ns:
-            conditions.append("namespace = %s")
+            conditions.append("namespace = CAST(%s AS BINARY)")
             params.append(effective_ns)
+        if category:
+            conditions.append("category = %s")
+            params.append(category)
         if not include_secrets:
-            conditions.append("(namespace IS NULL OR namespace <> %s)")
+            conditions.append("(namespace IS NULL OR namespace <> CAST(%s AS BINARY))")
             params.append(VAULT_NAMESPACE)
         async with conn.cursor() as cursor:
             await cursor.execute(
@@ -5294,30 +5805,36 @@ class MysqlMemoryRepository(SupersessionMixin, HotSearchMixin, MemoryRepository)
         export_as_of: Any = None,
         include_secrets: bool = False,
     ) -> list[Row]:
+        # The time columns are DATETIME(6) holding a UTC wall clock (the
+        # session time zone is pinned to UTC), so every bound is normalized
+        # to that domain before comparison.
         conn = tx.conn
         conditions: list[str] = []
         params: list[Any] = []
         if not include_secrets:
-            conditions.append("(namespace IS NULL OR namespace <> %s)")
+            conditions.append("(namespace IS NULL OR namespace <> CAST(%s AS BINARY))")
             params.append(VAULT_NAMESPACE)
+            conditions.append("(source IS NULL OR LOCATE(%s, CAST(source AS CHAR)) = 0)")
+            params.append(VAULT_DELETION_SOURCE)
         if effective_owner:
-            conditions.append("owner_id = %s")
+            conditions.append("owner_id = CAST(%s AS BINARY)")
             params.append(effective_owner)
         if effective_ns:
-            conditions.append("namespace = %s")
+            conditions.append("namespace = CAST(%s AS BINARY)")
             params.append(effective_ns)
         if from_executed_at:
             conditions.append("executed_at >= %s")
-            params.append(from_executed_at)
+            params.append(naive_utc_timestamp(from_executed_at))
         if to_executed_at:
             conditions.append("executed_at <= %s")
-            params.append(to_executed_at)
+            params.append(naive_utc_timestamp(to_executed_at))
         if cursor_executed_at and cursor_id:
             conditions.append("(executed_at > %s OR (executed_at = %s AND id > %s))")
-            params.extend([cursor_executed_at, cursor_executed_at, cursor_id])
+            cursor_time = naive_utc_timestamp(cursor_executed_at)
+            params.extend([cursor_time, cursor_time, cursor_id])
         if export_as_of:
             conditions.append("executed_at <= %s")
-            params.append(export_as_of)
+            params.append(naive_utc_timestamp(export_as_of))
         where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
         params.append(int(hard_limit) + 1)
         async with conn.cursor() as cursor:
@@ -5538,7 +6055,7 @@ class MysqlKGRepository(KGRepository):
         conditions: list[str] = ["deleted_at IS NULL"]
         params: list[Any] = []
         if not include_secrets:
-            conditions.append("(namespace IS NULL OR namespace <> %s)")
+            conditions.append("(namespace IS NULL OR namespace <> CAST(%s AS BINARY))")
             params.append(VAULT_NAMESPACE)
         if memory_ids:
             placeholders = ", ".join(["%s"] * len(memory_ids))
@@ -5552,10 +6069,10 @@ class MysqlKGRepository(KGRepository):
         else:
             return []
         if effective_owner:
-            conditions.append("owner_id = %s")
+            conditions.append("owner_id = CAST(%s AS BINARY)")
             params.append(effective_owner)
         if effective_ns:
-            conditions.append("namespace = %s")
+            conditions.append("namespace = CAST(%s AS BINARY)")
             params.append(effective_ns)
         params.append(hard_limit + 1)
 
@@ -5961,16 +6478,16 @@ class MysqlVersionRepository(VersionRepository):
         conditions = ["deleted_at IS NULL"]
         params: list[Any] = []
         if not include_secrets:
-            conditions.append("(namespace IS NULL OR namespace <> %s)")
+            conditions.append("(namespace IS NULL OR namespace <> CAST(%s AS BINARY))")
             params.append(VAULT_NAMESPACE)
         placeholders = ", ".join(["%s"] * len(memory_ids))
         conditions.append(f"memory_id IN ({placeholders})")
         params.extend(memory_ids)
         if effective_owner:
-            conditions.append("owner_id = %s")
+            conditions.append("owner_id = CAST(%s AS BINARY)")
             params.append(effective_owner)
         if effective_ns:
-            conditions.append("namespace = %s")
+            conditions.append("namespace = CAST(%s AS BINARY)")
             params.append(effective_ns)
         params.append(hard_limit + 1)
 
@@ -5981,7 +6498,7 @@ class MysqlVersionRepository(VersionRepository):
                 "subcategory, metadata, verbatim_content, owner_id, "
                 "namespace, permission_mode, source_model, source_provider, "
                 "source_session, source_agent, snapshot_at, snapshot_by, "
-                "change_type, commit_hash, parent_version_id, branch, merge_parents "
+                "change_type, commit_hash, parent_version_id, branch, merge_parents, group_id "
                 f"FROM memory_versions WHERE {' AND '.join(conditions)} "
                 "ORDER BY memory_id ASC, branch ASC, version_num ASC "
                 "LIMIT %s",
@@ -6023,7 +6540,7 @@ class MysqlVersionRepository(VersionRepository):
             "id, memory_id, version_num, content, category, subcategory, metadata, "
             "verbatim_content, owner_id, namespace, permission_mode, "
             "source_model, source_provider, source_session, source_agent, "
-            "snapshot_at, snapshot_by, change_type"
+            "snapshot_at, snapshot_by, change_type, commit_hash"
         )
         async with conn.cursor() as cursor:
             if is_root(user):
@@ -6084,10 +6601,14 @@ class MysqlVersionRepository(VersionRepository):
         parent_version_id: str | None,
         branch: str | None,
         merge_parents: Any,
+        group_id: str | None = None,
     ) -> str:
         # MySQL stores version JSON fields as JSON text; normalize Python
         # list/dict inputs internally so importers can pass backend-neutral
         # values just like they do for SQLite/Postgres/Oracle/Db2.
+        # A version written without a group takes the group of its memory,
+        # which is what the ``memory_versions`` insert trigger does on the
+        # other engines.
         merge_parents_json = _json_list_text(merge_parents)
         metadata_text = _json_text(metadata_json, {})
         conn = tx.conn
@@ -6101,7 +6622,7 @@ class MysqlVersionRepository(VersionRepository):
                         owner_id, namespace, permission_mode,
                         source_model, source_provider, source_session, source_agent,
                         snapshot_at, snapshot_by, change_type,
-                        commit_hash, parent_version_id, branch, merge_parents
+                        commit_hash, parent_version_id, branch, merge_parents, group_id
                     )
                     VALUES (
                         %s, %s, %s, %s,
@@ -6109,7 +6630,8 @@ class MysqlVersionRepository(VersionRepository):
                         %s, COALESCE(%s, 'default'), COALESCE(%s, 600),
                         %s, %s, %s, %s,
                         COALESCE(%s, CURRENT_TIMESTAMP(6)), %s, COALESCE(%s, 'create'),
-                        %s, %s, COALESCE(%s, 'main'), %s
+                        %s, %s, COALESCE(%s, 'main'), %s,
+                        COALESCE(%s, (SELECT m.group_id FROM memories m WHERE m.id = %s))
                     )
                     ON DUPLICATE KEY UPDATE
                         id = id
@@ -6137,6 +6659,8 @@ class MysqlVersionRepository(VersionRepository):
                         parent_version_id,
                         branch,
                         merge_parents_json,
+                        group_id,
+                        memory_id,
                     ),
                 )
                 return "INSERT 0 1" if cursor.rowcount else "INSERT 0 0"
@@ -6176,7 +6700,7 @@ class MysqlVersionRepository(VersionRepository):
         (owner / world / group / ACL + namespace pin + vault subtraction
         from ``visibility.exclude_namespaces``).
         """
-        cols = "version_num, snapshot_at, snapshot_by, change_type, content, branch"
+        cols = "version_num, snapshot_at, snapshot_by, change_type, content, branch, metadata, namespace, verbatim_content"
         conn = tx.conn
         if visibility.scope == VisibilityScope.ROOT_BYPASS:
             excl, excl_params = _version_root_exclusion(visibility)
@@ -6231,7 +6755,7 @@ class MysqlVersionRepository(VersionRepository):
             "id, memory_id, version_num, content, category, subcategory, metadata, "
             "verbatim_content, owner_id, namespace, permission_mode, "
             "source_model, source_provider, source_session, source_agent, "
-            "snapshot_at, snapshot_by, change_type"
+            "snapshot_at, snapshot_by, change_type, commit_hash"
         )
         conn = tx.conn
         if visibility.scope == VisibilityScope.ROOT_BYPASS:
@@ -6285,7 +6809,7 @@ class MysqlVersionRepository(VersionRepository):
         :meth:`list_memory_versions` — root bypass, namespace-None
         fail-closed, then the visibility clause plus the namespace pin.
         """
-        cols = "version_num, content"
+        cols = "version_num, content, metadata, namespace, verbatim_content"
         conn = tx.conn
         nums = list(version_nums)
         if not nums:
@@ -6331,7 +6855,7 @@ class MysqlVersionRepository(VersionRepository):
             return await _fetch_all_dicts(cursor)
 
 
-class MysqlBranchRepository(BranchRepository):
+class MysqlBranchRepository(BranchPortabilityMixin, BranchRepository):
     async def create_memory_branch(
         self,
         tx: Transaction,
@@ -6340,22 +6864,27 @@ class MysqlBranchRepository(BranchRepository):
         from_commit: str | None,
         user: Any,
     ) -> dict[str, Any]:
+        if not name:
+            return {"success": False, "error": "Branch name required"}
         conn = tx.conn
         async with conn.cursor() as cursor:
             if self._is_root(user):
                 await cursor.execute(
-                    "SELECT 1 FROM memories WHERE id = %s",
+                    "SELECT 1 FROM memories WHERE id = %s AND deleted_at IS NULL LOCK IN SHARE MODE",
                     (memory_id,),
                 )
             else:
                 await cursor.execute(
-                    "SELECT 1 FROM memories WHERE id = %s AND owner_id = %s AND namespace = %s",
+                    "SELECT 1 FROM memories WHERE id = %s AND deleted_at IS NULL "
+                    "AND owner_id = CAST(%s AS BINARY) AND namespace = CAST(%s AS BINARY) "
+                    f"AND {ordinary_history_sql('mysql')} LOCK IN SHARE MODE",
                     (memory_id, user.user_id, user.namespace),
                 )
             live = await cursor.fetchone()
             if not live:
                 return {"success": False, "error": f"Memory {memory_id} not found"}
 
+            # Read branch points from the same current view as the locked memory.
             if from_commit:
                 start = await self._fetch_branch_start_by_commit(cursor, memory_id, from_commit, user)
                 if not start:
@@ -6373,6 +6902,7 @@ class MysqlBranchRepository(BranchRepository):
                 """,
                 (memory_id, name, start["id"], user.user_id),
             )
+            inserted = cursor.rowcount
             existing = await self._fetch_existing_branch(cursor, memory_id, name, user)
             if existing is None:
                 return {
@@ -6389,7 +6919,7 @@ class MysqlBranchRepository(BranchRepository):
                     "branch": name,
                     "commit_hash": existing["commit_hash"],
                     "created_by": user.user_id,
-                    "idempotent": existing["head_version_id"] != start["id"],
+                    "idempotent": inserted == 0,
                 }
             return {
                 "success": False,
@@ -6407,54 +6937,31 @@ class MysqlBranchRepository(BranchRepository):
         from_commit: str,
         user: Any,
     ) -> Row | None:
-        if self._is_root(user):
-            await cursor.execute(
-                "SELECT id, commit_hash FROM memory_versions WHERE memory_id = %s AND commit_hash = %s",
-                (memory_id, from_commit),
-            )
-        else:
-            await cursor.execute(
-                """
-                SELECT id, commit_hash
-                  FROM memory_versions
-                 WHERE memory_id = %s
-                   AND commit_hash = %s
-                   AND (owner_id = %s OR MOD(permission_mode, 10) >= 4)
-                   AND namespace = %s
-                """,
-                (memory_id, from_commit, user.user_id, user.namespace),
-            )
+        scope, scope_params = _version_user_clause(user)
+        await cursor.execute(
+            "SELECT id, commit_hash FROM memory_versions "
+            f"WHERE memory_id = %s AND commit_hash = %s AND deleted_at IS NULL{scope} LOCK IN SHARE MODE",
+            (memory_id, from_commit, *scope_params),
+        )
         return await _fetchone_dict(cursor)
 
     async def _fetch_main_branch_start(self, cursor: Any, memory_id: str, user: Any) -> Row | None:
-        if self._is_root(user):
-            await cursor.execute(
-                """
-                SELECT mv.id, mv.commit_hash
-                  FROM memory_versions mv
-                  INNER JOIN memory_branches mb
-                          ON mb.memory_id = mv.memory_id
-                         AND mb.head_version_id = mv.id
-                 WHERE mv.memory_id = %s
-                   AND mb.name = 'main'
-                """,
-                (memory_id,),
-            )
-        else:
-            await cursor.execute(
-                """
-                SELECT mv.id, mv.commit_hash
-                  FROM memory_versions mv
-                  INNER JOIN memory_branches mb
-                          ON mb.memory_id = mv.memory_id
-                         AND mb.head_version_id = mv.id
-                 WHERE mv.memory_id = %s
-                   AND mb.name = 'main'
-                   AND (mv.owner_id = %s OR MOD(mv.permission_mode, 10) >= 4)
-                   AND mv.namespace = %s
-                """,
-                (memory_id, user.user_id, user.namespace),
-            )
+        scope, scope_params = _version_user_clause(user, table_alias="mv")
+        await cursor.execute(
+            f"""
+            SELECT mv.id, mv.commit_hash
+              FROM memory_versions mv
+              INNER JOIN memory_branches mb
+                      ON mb.memory_id = mv.memory_id
+                     AND mb.head_version_id = mv.id
+             WHERE mv.memory_id = %s
+               AND mb.name = 'main'
+               AND mv.deleted_at IS NULL
+               AND mb.deleted_at IS NULL{scope}
+             LOCK IN SHARE MODE
+            """,
+            (memory_id, *scope_params),
+        )
         return await _fetchone_dict(cursor)
 
     async def _fetch_existing_branch(
@@ -6464,34 +6971,22 @@ class MysqlBranchRepository(BranchRepository):
         name: str,
         user: Any,
     ) -> Row | None:
-        if self._is_root(user):
-            await cursor.execute(
-                """
-                SELECT mb.head_version_id, mv.commit_hash
-                  FROM memory_branches mb
-                  INNER JOIN memory_versions mv
-                          ON mv.id = mb.head_version_id
-                         AND mv.memory_id = mb.memory_id
-                 WHERE mb.memory_id = %s
-                   AND mb.name = %s
-                """,
-                (memory_id, name),
-            )
-        else:
-            await cursor.execute(
-                """
-                SELECT mb.head_version_id, mv.commit_hash
-                  FROM memory_branches mb
-                  INNER JOIN memory_versions mv
-                          ON mv.id = mb.head_version_id
-                         AND mv.memory_id = mb.memory_id
-                         AND (mv.owner_id = %s OR MOD(mv.permission_mode, 10) >= 4)
-                         AND mv.namespace = %s
-                 WHERE mb.memory_id = %s
-                   AND mb.name = %s
-                """,
-                (user.user_id, user.namespace, memory_id, name),
-            )
+        scope, scope_params = _version_user_clause(user, table_alias="mv")
+        await cursor.execute(
+            f"""
+            SELECT mb.head_version_id, mv.commit_hash
+              FROM memory_branches mb
+              INNER JOIN memory_versions mv
+                      ON mv.id = mb.head_version_id
+                     AND mv.memory_id = mb.memory_id
+             WHERE mb.memory_id = %s
+               AND mb.name = %s
+               AND mb.deleted_at IS NULL
+               AND mv.deleted_at IS NULL{scope}
+             LOCK IN SHARE MODE
+            """,
+            (memory_id, name, *scope_params),
+        )
         return await _fetchone_dict(cursor)
 
     async def delete_memory_branches_for_memories(self, tx: Transaction, memory_ids: Sequence[str]) -> None:
@@ -6517,7 +7012,9 @@ class MysqlBranchRepository(BranchRepository):
         params: list[Any] = list(memory_ids)
         # Exclude soft-deleted versions so a tombstoned higher version_num cannot
         # become the branch head (matches log/export/fetch paths; MariaDB inherits).
-        conditions = ["deleted_at IS NULL", f"memory_id IN ({', '.join(['%s'] * len(memory_ids))})"]
+        conditions = [
+            "deleted_at IS NULL", "version_num IS NOT NULL", f"memory_id IN ({', '.join(['%s'] * len(memory_ids))})"
+        ]
         if authorized_version_uuids is not None:
             if not authorized_version_uuids:
                 return []
@@ -6551,9 +7048,15 @@ class MysqlBranchRepository(BranchRepository):
                 """
                 INSERT INTO memory_branches (memory_id, name, head_version_id, created_by)
                 VALUES (%s, %s, %s, NULL)
-                ON DUPLICATE KEY UPDATE head_version_id = VALUES(head_version_id)
+                ON DUPLICATE KEY UPDATE
+                    head_version_id = VALUES(head_version_id),
+                    deleted_at = IF(
+                        EXISTS (SELECT 1 FROM memories m WHERE m.id = %s AND m.deleted_at IS NULL),
+                        NULL,
+                        deleted_at
+                    )
                 """,
-                (memory_id, branch, head_version_id),
+                (memory_id, branch, head_version_id, memory_id),
             )
 
 
@@ -6573,7 +7076,7 @@ class MysqlCompressionRepository(CompressionRepository):
         where = [f"memory_id IN ({placeholders})"]
         params: list[Any] = list(memory_ids)
         if effective_owner:
-            where.append("owner_id = %s")
+            where.append("owner_id = CAST(%s AS BINARY)")
             params.append(effective_owner)
         params.append(hard_limit + 1)
         async with conn.cursor() as cursor:
@@ -7219,6 +7722,8 @@ class MysqlMorpheusRepository(MorpheusRepository):
         requested_by: str,
     ) -> tuple[int, int]:
         """MySQL impl of MORPHEUS rollback — see :class:`MorpheusRepository`."""
+        # Rows this run created are removed and recorded below.
+        await lock_memory_identities(tx, None)
         conn = tx.conn
         # Step 1: delete kg_triples tagged with this run; collect memory_ids.
         async with conn.cursor() as cursor:
@@ -7261,7 +7766,18 @@ class MysqlMorpheusRepository(MorpheusRepository):
         # JSON_REMOVE for key deletion. The key path is the literal
         # string with quotes: '$.pre_consolidate_permission_mode'.
         key_path = f"$.{self._PRE_CONSOLIDATE_PERMISSION_KEY}"
+        memory_repo = MysqlMemoryRepository()
         async with conn.cursor() as cursor:
+            await cursor.execute(
+                "SELECT id FROM memories WHERE morpheus_run_id = %s AND deleted_at IS NULL "
+                "AND JSON_CONTAINS_PATH(metadata, 'one', %s) FOR UPDATE",
+                (run_id, key_path),
+            )
+            restored = await cursor.fetchall()
+            before = {
+                mid: await memory_repo._read_versioned_image(tx, mid, lock=True)
+                for (mid,) in restored
+            }
             await cursor.execute(
                 """
                 UPDATE memories
@@ -7279,6 +7795,8 @@ class MysqlMorpheusRepository(MorpheusRepository):
                 """,
                 (key_path, key_path, run_id, key_path),
             )
+        for (memory_id,) in restored:
+            await memory_repo._snapshot_consolidation_update(tx, memory_id, before[memory_id])
         # Step 5: audit-log the run-created memories about to be deleted.
         async with conn.cursor() as cursor:
             await cursor.execute(
@@ -7292,6 +7810,7 @@ class MysqlMorpheusRepository(MorpheusRepository):
                 (run_id,),
             )
             run_created = await cursor.fetchall() or []
+        designated = await vault_designated_run_ids(tx, run_id)
         for row in run_created:
             mid, _owner_id, _namespace = row[0], row[1], row[2]
             async with conn.cursor() as cursor:
@@ -7302,9 +7821,9 @@ class MysqlMorpheusRepository(MorpheusRepository):
                         requested_by, requested_at, request_kind, reason, source
                     )
                     SELECT UUID(), id,
-                           SHA2(COALESCE(content, ''), 256),
+                           'not-recorded',
                            owner_id, namespace,
-                           %s, CURRENT_TIMESTAMP, 'admin_purge', %s, JSON_OBJECT('operation', 'morpheus.rollback', 'run_id', %s)
+                           %s, CURRENT_TIMESTAMP, 'admin_purge', %s, %s
                       FROM memories
                      WHERE id = %s
                        AND provenance = 'morpheus_local'
@@ -7313,7 +7832,7 @@ class MysqlMorpheusRepository(MorpheusRepository):
                     (
                         str(requested_by),
                         f"MORPHEUS rollback {run_id}",
-                        run_id,
+                        json.dumps(rollback_source(run_id, mid in designated)),
                         mid,
                     ),
                 )
@@ -7561,6 +8080,7 @@ class MysqlMorpheusRepository(MorpheusRepository):
         memories_consolidated = 0
         clusters_consolidated = 0
         changed_memories: list[MorpheusConsolidationMemory] = []
+        memory_repo = MysqlMemoryRepository()
         for cluster in clusters:
             member_ids = [str(mid) for mid in cluster.get("member_memory_ids", []) if mid]
             if len(member_ids) < min_size:
@@ -7608,20 +8128,15 @@ class MysqlMorpheusRepository(MorpheusRepository):
                 member_id = str(row[0])
                 if member_id == canonical_id:
                     continue
+                before = await memory_repo._read_versioned_image(tx, member_id, lock=True)
                 async with conn.cursor() as cursor:
                     await cursor.execute(
                         """
                         UPDATE memories
                            SET consolidated_into = %s, consolidated_at = NOW(6),
                                permission_mode = %s, morpheus_run_id = %s,
-                               metadata = CASE
-                                   WHEN JSON_CONTAINS_PATH(
-                                       COALESCE(metadata, JSON_OBJECT()), 'one', %s)
-                                   THEN COALESCE(metadata, JSON_OBJECT())
-                                   ELSE JSON_SET(
-                                       COALESCE(metadata, JSON_OBJECT()), %s,
-                                       %s)
-                               END
+                               metadata = JSON_SET(
+                                   COALESCE(metadata, JSON_OBJECT()), %s, %s)
                          WHERE id = %s AND deleted_at IS NULL AND archived_at IS NULL
                            AND consolidated_into IS NULL AND morpheus_run_id IS NULL
                            AND (%s IS NULL OR namespace = %s)
@@ -7631,7 +8146,6 @@ class MysqlMorpheusRepository(MorpheusRepository):
                             int(consolidated_permission_mode),
                             run_id,
                             audit_path,
-                            audit_path,
                             int(row[3] or 0),
                             member_id,
                             namespace,
@@ -7640,8 +8154,9 @@ class MysqlMorpheusRepository(MorpheusRepository):
                     )
                     updated = int(cursor.rowcount or 0)
                     cluster_count += updated
-                    if updated:
-                        changed_ids_in_cluster.append(member_id)
+                if updated:
+                    await memory_repo._snapshot_consolidation_update(tx, member_id, before)
+                    changed_ids_in_cluster.append(member_id)
             if cluster_count:
                 memories_consolidated += cluster_count
                 clusters_consolidated += 1
@@ -10695,12 +11210,19 @@ class MysqlFederationRepository(FederationRepository):
         statements = (
             ("sync_log", "DELETE FROM federation_sync_log WHERE peer_id = %s", (peer_id,)),
             ("peer_cursors", "DELETE FROM federation_peer_cursors WHERE peer_id = %s", (peer_id,)),
-            ("receive_state", "DELETE FROM federation_receive_state WHERE peer_name = %s", (peer_name,)),
+            (
+                "receive_state",
+                "DELETE FROM federation_receive_state WHERE peer_name = %s",
+                (peer_name,),
+            ),
         )
         for key, sql, params in statements:
             async with tx.conn.cursor() as cursor:
                 await cursor.execute(sql, params)
                 removed[key] = int(getattr(cursor, "rowcount", 0) or 0)
+        async with tx.conn.cursor() as cursor:
+            await cursor.execute("DELETE FROM federation_receive_legacy WHERE peer_name = %s", (peer_name,))
+            removed["receive_state"] += int(cursor.rowcount or 0)
         removed["consolidation_tombstones"] = 0
         return removed
 
@@ -10767,9 +11289,9 @@ class MysqlFederationRepository(FederationRepository):
         prefer_compressed: bool,
         include_embedding: bool = False,
     ) -> list[Row]:
-        memory_where = [_eligibility.eligible_for_federation("m")]
+        memory_where = [_eligibility.eligible_for_federation("m", dialect="mysql")]
         tombstone_where = [
-            _eligibility.eligible_for_federation_tombstone("m"),
+            _eligibility.eligible_for_federation_tombstone("m", dialect='mysql'),
             "m.consolidated_at IS NOT NULL",
         ]
         # F07: explicit withdrawal branch — rows that USED TO BE federated
@@ -10778,7 +11300,7 @@ class MysqlFederationRepository(FederationRepository):
         # NATS path already handles deletion correctly; this is the HTTP
         # counterpart so a polling replica gets an actionable tombstone
         # instead of silently losing the row on the next poll.
-        withdrawal_where = [_eligibility.eligible_for_federation_withdrawal("m")]
+        withdrawal_where = [_eligibility.eligible_for_federation_withdrawal("m", dialect="mysql")]
         memory_params: list[Any] = []
         tombstone_params: list[Any] = []
         withdrawal_params: list[Any] = []
@@ -10968,7 +11490,7 @@ class MysqlFederationRepository(FederationRepository):
         namespaces: Sequence[str],
         categories: Sequence[str],
     ) -> Row | None:
-        where = [_eligibility.eligible_for_federation("m"), "m.id = %s"]
+        where = [_eligibility.eligible_for_federation("m", dialect="mysql"), "m.id = %s"]
         params: list[Any] = [memory_id]
         if namespaces:
             where.append(f"m.namespace IN ({', '.join(['%s'] * len(namespaces))})")
@@ -11350,7 +11872,7 @@ class MysqlFederationRepository(FederationRepository):
         params.append(max(1, min(int(limit), 1000)))
         async with tx.conn.cursor() as cursor:
             await cursor.execute(
-                "SELECT id AS id, content AS content, metadata AS metadata "
+                "SELECT id AS id, content AS content, metadata AS metadata, content_hash AS content_hash "
                 "FROM memories "
                 f"WHERE {' AND '.join(clauses)} "
                 "ORDER BY id LIMIT %s",
@@ -11423,7 +11945,7 @@ class MysqlFederationRepository(FederationRepository):
                 SELECT m.id, m.content, m.updated
                   FROM memories m
                  WHERE {where}
-                   AND {_eligibility.eligible_for_federation("m")}
+                   AND {_eligibility.eligible_for_federation("m", dialect="mysql")}
                  ORDER BY m.updated ASC, m.id ASC
                  LIMIT %s
                 """,
@@ -11449,7 +11971,7 @@ class MysqlFederationRepository(FederationRepository):
     async def fetch_federated_memory_marker(self, tx: Transaction, local_id: str) -> Row | None:
         async with tx.conn.cursor() as cursor:
             await cursor.execute(
-                "SELECT federation_remote_updated, deleted_at FROM memories WHERE id = %s",
+                "SELECT federation_remote_updated, deleted_at, id, federation_source FROM memories WHERE id = %s FOR UPDATE",
                 (local_id,),
             )
             return await _fetchone_dict(cursor)
@@ -11473,6 +11995,7 @@ class MysqlFederationRepository(FederationRepository):
                 """
                 UPDATE memories
                    SET content = %s,
+                       content_hash = %s,
                        verbatim_content = %s,
                        category = %s,
                        subcategory = %s,
@@ -11483,13 +12006,17 @@ class MysqlFederationRepository(FederationRepository):
                        consolidated_into = NULL,
                        consolidated_at = NULL
                  WHERE id = %s
-                   AND federation_source = %s
+                   AND federation_source = CAST(%s AS BINARY)
                    AND (deleted_at IS NOT NULL
                         OR archived_at IS NOT NULL
                         OR consolidated_into IS NOT NULL)
+                   AND (deleted_at IS NULL OR NOT EXISTS (
+                       SELECT 1 FROM deletion_log d WHERE d.memory_id = memories.id
+                   ))
                 """,
                 (
                     content,
+                    _content_hash(content),
                     verbatim_content,
                     category,
                     subcategory,
@@ -11499,7 +12026,12 @@ class MysqlFederationRepository(FederationRepository):
                     peer_name,
                 ),
             )
-            return int(getattr(cursor, "rowcount", 0) or 0) > 0
+            if int(getattr(cursor, "rowcount", 0) or 0) <= 0:
+                return False
+        from mnemos.persistence.memory_references import remove_replica_archive
+
+        await remove_replica_archive(tx, local_id)
+        return True
 
     async def insert_federated_memory(
         self,
@@ -11535,7 +12067,7 @@ class MysqlFederationRepository(FederationRepository):
                        %s, %s, 'federation', %s,
                        644, %s, %s,
                        %s, %s, %s,
-                       %s, CURRENT_TIMESTAMP(6), %s)
+                       %s, CURRENT_TIMESTAMP(6), COALESCE(%s, CURRENT_TIMESTAMP(6)))
                     """,
                     (
                         local_id,
@@ -11567,6 +12099,7 @@ class MysqlFederationRepository(FederationRepository):
         tx: Transaction,
         *,
         local_id: str,
+        peer_name: str,
         content: str,
         category: str,
         subcategory: str | None,
@@ -11589,8 +12122,9 @@ class MysqlFederationRepository(FederationRepository):
                        quality_rating = %s,
                        namespace = %s,
                        federation_remote_updated = %s,
-                       updated = %s
+                       updated = COALESCE(%s, CURRENT_TIMESTAMP(6))
                  WHERE id = %s
+                   AND federation_source = CAST(%s AS BINARY)
                    AND deleted_at IS NULL
                    AND (
                         federation_remote_updated IS NULL
@@ -11609,6 +12143,7 @@ class MysqlFederationRepository(FederationRepository):
                     remote_updated,
                     remote_updated,
                     local_id,
+                    peer_name,
                     remote_updated,
                 ),
             )
@@ -11625,11 +12160,14 @@ class MysqlFederationRepository(FederationRepository):
         canonical_remote_id: str,
         peer_name: str,
     ) -> bool:
+        memory_repo = MysqlMemoryRepository()
+        before = await memory_repo._read_versioned_image(tx, local_id, lock=True)
         async with tx.conn.cursor() as cursor:
             await cursor.execute(
                 """
                 UPDATE memories AS target
                   JOIN memories AS canonical ON canonical.id = %s AND canonical.deleted_at IS NULL
+                   AND canonical.federation_source = CAST(%s AS BINARY)
                    SET target.consolidated_into = %s,
                        target.consolidated_at = COALESCE(%s, CURRENT_TIMESTAMP(6)),
                        target.permission_mode = 400,
@@ -11643,35 +12181,38 @@ class MysqlFederationRepository(FederationRepository):
                            )
                        )
                  WHERE target.id = %s
+                   AND target.federation_source = CAST(%s AS BINARY)
                    AND target.deleted_at IS NULL
                    AND (target.consolidated_into IS NULL OR target.consolidated_into <> %s)
                 """.format(json_metadata=self._JSON_METADATA_EXPR.replace("metadata", "target.metadata")),
                 (
                     local_canonical_id,
+                    peer_name,
                     local_canonical_id,
                     consolidated_at,
                     remote_id,
                     canonical_remote_id,
                     peer_name,
                     local_id,
+                    peer_name,
                     local_canonical_id,
                 ),
             )
-            return int(cursor.rowcount or 0) > 0
+            updated = int(cursor.rowcount or 0) > 0
+        if updated:
+            await memory_repo._snapshot_consolidation_update(tx, local_id, before)
+        return updated
 
-    async def delete_federated_memory(self, tx: Transaction, peer_name: str, memory_id: str) -> int:
-        # A withdrawal owns the replica's whole lifecycle: deleting a row this
-        # node already soft-deleted is idempotent, and leaving it behind meant a
-        # ghost row that only SQLite did not have.
+    async def _delete_replica_row(self, tx: Transaction, peer_name: str, memory_id: str) -> int:
         local_id = f"fed:{peer_name}:{memory_id}"
         async with tx.conn.cursor() as cursor:
             await cursor.execute(
                 """
                 DELETE FROM memories
-                 WHERE id IN (%s, %s)
-                   AND federation_source = %s
+                 WHERE id = %s
+                   AND federation_source = CAST(%s AS BINARY)
                 """,
-                (memory_id, local_id, peer_name),
+                (local_id, peer_name),
             )
             return int(cursor.rowcount or 0)
 
@@ -11703,11 +12244,15 @@ class MysqlFederationRepository(FederationRepository):
                        SUBSTRING(m.id, CHAR_LENGTH(m.federation_source) + 6) AS remote_id,
                        m.deleted_at AS deleted_at, m.archived_at AS archived_at,
                        m.consolidated_into AS consolidated_into, m.metadata AS metadata,
-                       frs.withdrawn AS withdrawn
+                       COALESCE(frs.withdrawn, CASE WHEN pending.peer_name IS NOT NULL THEN 1 END) AS withdrawn
                   FROM memories m
                   LEFT JOIN federation_receive_state frs
                     ON frs.peer_name = m.federation_source
                    AND frs.remote_id = SUBSTRING(m.id, CHAR_LENGTH(m.federation_source) + 6)
+                  LEFT JOIN federation_receive_legacy pending
+                    ON frs.peer_name IS NULL AND pending.peer_name = m.federation_source
+                   AND pending.remote_id = CONVERT(SUBSTRING(m.id, CHAR_LENGTH(m.federation_source) + 6) USING utf8mb4)
+                       COLLATE utf8mb4_unicode_ci
                  {where}
                  ORDER BY m.id ASC
                  LIMIT %s
@@ -11753,21 +12298,6 @@ class MysqlFederationRepository(FederationRepository):
             await cursor.execute(
                 "DELETE FROM memory_archive WHERE id = %s",
                 (local_id,),
-            )
-            return int(cursor.rowcount or 0)
-
-    async def release_federation_consolidation_targets(
-        self,
-        tx: Transaction,
-        *,
-        local_id: str,
-        peer_name: str,
-    ) -> int:
-        async with tx.conn.cursor() as cursor:
-            await cursor.execute(
-                "UPDATE memories SET consolidated_into = NULL, consolidated_at = NULL "
-                "WHERE consolidated_into = %s AND federation_source = %s",
-                (local_id, peer_name),
             )
             return int(cursor.rowcount or 0)
 
@@ -11817,7 +12347,7 @@ class MysqlFederationRepository(FederationRepository):
         after_id: str | None = None,
         limit: int = 500,
     ) -> list[Row]:
-        where = [_eligibility.eligible_for_federation("m")]
+        where = [_eligibility.eligible_for_federation("m", dialect="mysql")]
         params: list[Any] = []
         if after_id is not None:
             where.append("m.id > %s")
@@ -11849,7 +12379,7 @@ class MysqlFederationRepository(FederationRepository):
         after_id: str | None = None,
         limit: int = 500,
     ) -> list[Row]:
-        where = [_eligibility.eligible_for_federation_export("m")]
+        where = [_eligibility.eligible_for_federation_export("m", dialect='mysql')]
         params: list[Any] = []
         if after_id is not None:
             where.append("m.id > %s")
@@ -11886,7 +12416,7 @@ class MysqlFederationRepository(FederationRepository):
         # ``fetch_source_export_keyset_page`` applies -- so the two pages
         # agree by construction. Its difference from the CHARON page is the
         # F-2 "exportable but unservable" population.
-        where = [_eligibility.eligible_for_federation("m")]
+        where = [_eligibility.eligible_for_federation("m", dialect="mysql")]
         params: list[Any] = []
         if after_id is not None:
             where.append("m.id > %s")
@@ -11916,7 +12446,7 @@ class MysqlFederationRepository(FederationRepository):
         namespaces: Sequence[str] = (),
         categories: Sequence[str] = (),
     ) -> int:
-        where = [_eligibility.eligible_for_federation("m")]
+        where = [_eligibility.eligible_for_federation("m", dialect="mysql")]
         params: list[Any] = []
         for column, values in (("namespace", namespaces), ("category", categories)):
             if values:
@@ -11975,6 +12505,7 @@ class MysqlFederationRepository(FederationRepository):
         return await self.update_federated_memory_if_newer(
             tx,
             local_id=local_id,
+            peer_name=peer_name,
             content=content,
             category=category,
             subcategory=subcategory,
@@ -12015,7 +12546,7 @@ class MysqlFederationRepository(FederationRepository):
         # MNEMOS_FEDERATION_FEED_INCLUDE_PRIVATE), always excludes the secret
         # vault, and always enforces the federation_source loop-guard — keeping
         # this push path consistent with feed_query/get_feed_memory.
-        where = [_eligibility.eligible_for_federation("")]
+        where = [_eligibility.eligible_for_federation("", dialect='mysql')]
         params: list[Any] = []
         if peer_name is not None:
             where.append("(federation_push_peer IS NULL OR federation_push_peer = %s)")
@@ -12202,6 +12733,11 @@ class MysqlOAuthRepository(MysqlBrowserOAuthMixin, MCPOAuthRepositoryMixin, OAut
     """Native MySQL/MariaDB OAuth persistence; identifiers compare case-sensitively."""
 
     _mcp_insert_key_suffix = " ON DUPLICATE KEY UPDATE key_id = key_id"
+    # The rotation reads, waits for the family lock and reads again. Under
+    # REPEATABLE READ, MariaDB (innodb_snapshot_isolation, on by default from
+    # 11.6) refuses the second read with error 1020 when another rotation
+    # committed in between; the loser must see that commit instead.
+    mcp_rotation_isolation = "read_committed"
     _oauth_duplicate = staticmethod(_is_unique_violation)
 
     def _mcp_timestamp(self, value: Any) -> datetime:
@@ -12925,7 +13461,7 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
         self._nats_dispatch_log_repo = MysqlNatsDispatchLogRepository()
         self._consultations_audit_repo = MysqlConsultationAuditRepository()
         self._consultations_repo = MysqlConsultationsRepository()
-        self._admin_lifecycle = AdminLifecycleRepository()
+        self._admin_lifecycle = AdminLifecycleRepository(self._memories_repo)
         self._deletion_fence = DeletionFenceAdapter()
         self._shared_lock = SharedLockRepository(self)
         self._pinakes_review = PinakesReviewAdapter()
@@ -13338,6 +13874,15 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
             else:
                 if not tx.closed:
                     await tx.commit()
+            finally:
+                # The mark names this object by id, which a later transaction may reuse.
+                clear_savepoint_fatal(tx)
+                if tx.restore_snapshot_isolation:
+                    try:
+                        async with conn.cursor() as cursor:
+                            await cursor.execute("SET SESSION innodb_snapshot_isolation = ON")
+                    except Exception:
+                        conn.close()  # the pool drops a closed connection
 
     async def fetch_server_now(self, tx: Transaction) -> datetime:
         # UTC_TIMESTAMP(6) rather than NOW(): NOW() is session-timezone
@@ -13503,6 +14048,15 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
         """
         return self._acl_repo
 
+    async def open_existing(self) -> None:
+        """Open without creating or upgrading the schema, for reports and maintenance."""
+        if self._closed or self._pool is None:
+            return
+        async with self._pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute("SELECT 1")
+                await cursor.fetchall()
+
     async def open(self) -> None:
         """Validate pool connectivity and apply UTC + init DDL.
 
@@ -13512,7 +14066,7 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
         if self._closed or self._pool is None:
             return
         try:
-            async with self._pool.acquire() as conn:
+            async with self._pool.acquire() as conn, _mysql_schema_lock(conn):
                 # PINAKES source trust: the review adapter's column list names
                 # ``source_metadata``, so a node provisioned before the column
                 # existed fails every review read until it is added. MySQL has
@@ -13543,7 +14097,7 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
                 await _ensure_mysql_oauth_schema(conn)
                 await _ensure_mysql_webhook_schema(conn)
                 await _ensure_mysql_acl_schema(conn)
-                await _ensure_mysql_federation_journal(conn)
+                await _ensure_mysql_journal_tables(conn)
                 await _ensure_mysql_federation_replica_health(conn)
                 await _ensure_mysql_federation_power_managed(conn)
                 await _ensure_mysql_model_registry_schema(conn)
@@ -13551,9 +14105,12 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
                 await _ensure_mysql_source_intake_schema(conn)
                 await _ensure_mysql_retrieval_weight_schema(conn)
                 await _ensure_mysql_schedule_store_schema(conn)
+                await _ensure_mysql_embedding_space_schema(conn)
                 await _ensure_mysql_compiled_audit_schema(conn)
                 await _ensure_mysql_audit_actor_schema(conn)
+                await _ensure_mysql_version_group_schema(conn)
                 await _ensure_mysql_pinakes_lock_schema(conn)
+                await ensure_mysql_identity_lock_schema(conn)
                 await _ensure_mysql_columns(
                     conn,
                     "memories",
@@ -13692,7 +14249,17 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
                         "cursor_after": "cursor_after TEXT COLLATE utf8mb4_unicode_ci",
                     },
                 )
-                await conn.commit()
+                # Last, so columns added above are covered too.
+                await _recover_mysql_replica_conversion(conn, self._settings)
+                await _ensure_mysql_identifier_collation(conn)
+                await _ensure_mysql_key_collation(conn)
+                await _ensure_mysql_federation_journal(conn)
+                from mnemos.persistence.mcp_audit import ensure_mysql_mcp_audit_schema
+
+                await ensure_mysql_mcp_audit_schema(conn, "migrations_mysql")
+            from mnemos.persistence.version_snapshot import backfill_initial_versions
+
+            await backfill_initial_versions(self)
         except Exception:
             _LOG.exception("MysqlBackend.open failed while provisioning the required schema")
             raise
@@ -13716,6 +14283,14 @@ class MysqlBackend:  # P14: PersistenceBackend is now a Union type alias; align 
             return True
         except Exception:
             return False
+
+    supports_mcp_audit = True
+
+    @property
+    def mcp_audit(self):
+        from mnemos.persistence.mcp_audit import MCPAuditWriter
+
+        return MCPAuditWriter(self, "mysql")
 
 
 __all__ = [

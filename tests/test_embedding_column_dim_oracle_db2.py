@@ -167,9 +167,7 @@ async def test_read_oracle_embedding_column_dim_logs_once_when_no_owned_table(ca
     assert sum("startup dimension guard is disabled" in record.getMessage() for record in caplog.records) == 1, [
         record.getMessage() for record in caplog.records
     ]
-    assert _unreadable_reasons(caplog) == ["no_table"], [
-        record.getMessage() for record in caplog.records
-    ]
+    assert _unreadable_reasons(caplog) == ["no_table"], [record.getMessage() for record in caplog.records]
 
 
 @pytest.mark.asyncio
@@ -437,12 +435,7 @@ async def test_read_oracle_embedding_column_dim_uses_embedding_not_other_vector(
     """Another vector column cannot supply the EMBEDDING width."""
     mock_conn = AsyncMock()
     mock_cursor = AsyncMock()
-    ddl_text = (
-        'CREATE TABLE "MEMORIES" (\n'
-        '  "QUERY_VECTOR" VECTOR(1024, FLOAT32),\n'
-        '  "EMBEDDING" VECTOR(8, FLOAT32)\n'
-        ")"
-    )
+    ddl_text = 'CREATE TABLE "MEMORIES" (\n  "QUERY_VECTOR" VECTOR(1024, FLOAT32),\n  "EMBEDDING" VECTOR(8, FLOAT32)\n)'
     mock_cursor.fetchall = AsyncMock(return_value=[(ddl_text,)])
     mock_cursor.close = AsyncMock()
     mock_conn.cursor = AsyncMock(return_value=mock_cursor)
@@ -499,9 +492,9 @@ async def test_oracle_probe_logs_once_when_cursor_unavailable(caplog):
     assert result is None
     # Exactly one WARNING, carrying the stable reason code — not a second
     # legacy "probe failed" line.
-    assert _unreadable_reasons(caplog) == [
-        "probe_error"
-    ], f"expected exactly one probe_error reason, got {[r.getMessage() for r in caplog.records]}"
+    assert _unreadable_reasons(caplog) == ["probe_error"], (
+        f"expected exactly one probe_error reason, got {[r.getMessage() for r in caplog.records]}"
+    )
 
 
 @pytest.mark.asyncio
@@ -560,9 +553,9 @@ async def test_read_db2_embedding_column_dim_logs_once_when_cursor_unavailable(c
     assert result is None
     # Exactly one WARNING, carrying the stable reason code — not a second
     # legacy "probe failed" line.
-    assert _unreadable_reasons(caplog) == [
-        "probe_error"
-    ], f"expected exactly one probe_error reason, got {[r.getMessage() for r in caplog.records]}"
+    assert _unreadable_reasons(caplog) == ["probe_error"], (
+        f"expected exactly one probe_error reason, got {[r.getMessage() for r in caplog.records]}"
+    )
 
 
 @pytest.mark.asyncio
@@ -1247,25 +1240,22 @@ _ORACLE_DDL_PARSE_CASES = [
     ),
     _oracle_ddl_case(
         "non_vector_embedding_then_quoted_decoy",
-        'CREATE TABLE "MEMORIES" (\n'
-        "  embedding varchar2(40) default 'x',\n"
-        '  "EMBEDDING" VECTOR(9, FLOAT32)\n'
-        ")",
+        'CREATE TABLE "MEMORIES" (\n  embedding varchar2(40) default \'x\',\n  "EMBEDDING" VECTOR(9, FLOAT32)\n)',
         9,
     ),
     _oracle_ddl_case(
         "flexible_vector_with_decoy",
-        'CREATE TABLE "MEMORIES" (\n' '  "EMBEDDING" VECTOR(*, FLOAT32),\n' '  "DECOY" VECTOR(907, FLOAT32)\n' ")",
+        'CREATE TABLE "MEMORIES" (\n  "EMBEDDING" VECTOR(*, FLOAT32),\n  "DECOY" VECTOR(907, FLOAT32)\n)',
         None,
     ),
     _oracle_ddl_case(
         "quoted_lowercase_embedding_is_not_the_column",
-        'CREATE TABLE "MEMORIES" (\n' '  "embedding" VECTOR(7, FLOAT32)\n' ")",
+        'CREATE TABLE "MEMORIES" (\n  "embedding" VECTOR(7, FLOAT32)\n)',
         None,
     ),
     _oracle_ddl_case(
         "unterminated_literal_never_yields_a_width",
-        'CREATE TABLE "MEMORIES" (\n' '  "embedding" varchar2(40) default \'x, "EMBEDDING" VECTOR(9, FLOAT32)\n' ")",
+        'CREATE TABLE "MEMORIES" (\n  "embedding" varchar2(40) default \'x, "EMBEDDING" VECTOR(9, FLOAT32)\n)',
         None,
     ),
     # Shapes the parser must keep accepting.
@@ -1456,9 +1446,7 @@ async def test_read_oracle_embedding_column_dim_rejects_a_non_vector_embedding_c
     """Live defect 2: a non-vector embedding column cannot supply a width."""
     mock_conn = AsyncMock()
     mock_cursor = AsyncMock()
-    ddl_text = (
-        'CREATE TABLE "MEMORIES" (\n' "  embedding varchar2(40) default 'x',\n" '  "EMBEDDING" VECTOR(9, FLOAT32)\n' ")"
-    )
+    ddl_text = 'CREATE TABLE "MEMORIES" (\n  embedding varchar2(40) default \'x\',\n  "EMBEDDING" VECTOR(9, FLOAT32)\n)'
     mock_cursor.fetchall = AsyncMock(return_value=[{"ddl": ddl_text}])
     mock_cursor.close = AsyncMock()
     mock_conn.cursor = AsyncMock(return_value=mock_cursor)
@@ -1473,9 +1461,7 @@ async def test_read_oracle_embedding_column_dim_rejects_flexible_with_decoy() ->
     """Live defect 3: a flexible VECTOR(*) plus a decoy is None, not the decoy."""
     mock_conn = AsyncMock()
     mock_cursor = AsyncMock()
-    ddl_text = (
-        'CREATE TABLE "MEMORIES" (\n' '  "EMBEDDING" VECTOR(*, FLOAT32),\n' '  "DECOY" VECTOR(907, FLOAT32)\n' ")"
-    )
+    ddl_text = 'CREATE TABLE "MEMORIES" (\n  "EMBEDDING" VECTOR(*, FLOAT32),\n  "DECOY" VECTOR(907, FLOAT32)\n)'
     mock_cursor.fetchall = AsyncMock(return_value=[{"ddl": ddl_text}])
     mock_cursor.close = AsyncMock()
     mock_conn.cursor = AsyncMock(return_value=mock_cursor)
@@ -1802,6 +1788,7 @@ async def _backend_width(engine: str, target: _RedactedDsnTarget, live_width: in
     """
     import mnemos.core.config as config
     import mnemos.core.lifecycle as lifecycle
+    from tests.persistence._embedding_dim import no_embedder
 
     previous_memo = config._settings
     monkeypatched = {
@@ -1815,7 +1802,8 @@ async def _backend_width(engine: str, target: _RedactedDsnTarget, live_width: in
         for name, value in monkeypatched.items():
             os.environ[name] = value
         config._settings = None
-        _, backend = await lifecycle.build_configured_persistence_backend(config.get_settings())
+        with no_embedder():
+            _, backend = await lifecycle.build_configured_persistence_backend(config.get_settings())
         try:
             async with backend.transactional(readonly=True) as tx:
                 width = await backend.memories.embedding_column_dim(tx)
@@ -2039,23 +2027,23 @@ async def test_oracle_parser_handles_flexible_vectors():
     # VECTOR(*,*)
     ddl1 = 'CREATE TABLE "MEMORIES" ("EMBEDDING" VECTOR(*, *))'
     width1, reason1 = _oracle_ddl_embedding_width(ddl1)
-    assert (
-        width1 is None and reason1 == "flexible_dimension"
-    ), f"Expected (None, 'flexible_dimension'), got ({width1}, {reason1})"
+    assert width1 is None and reason1 == "flexible_dimension", (
+        f"Expected (None, 'flexible_dimension'), got ({width1}, {reason1})"
+    )
 
     # VECTOR(*,FLOAT32)
     ddl2 = 'CREATE TABLE "MEMORIES" ("EMBEDDING" VECTOR(*, FLOAT32))'
     width2, reason2 = _oracle_ddl_embedding_width(ddl2)
-    assert (
-        width2 is None and reason2 == "flexible_dimension"
-    ), f"Expected (None, 'flexible_dimension'), got ({width2}, {reason2})"
+    assert width2 is None and reason2 == "flexible_dimension", (
+        f"Expected (None, 'flexible_dimension'), got ({width2}, {reason2})"
+    )
 
     # bare VECTOR (no parentheses)
     ddl3 = 'CREATE TABLE "MEMORIES" ("EMBEDDING" VECTOR)'
     width3, reason3 = _oracle_ddl_embedding_width(ddl3)
-    assert (
-        width3 is None and reason3 == "flexible_dimension"
-    ), f"Expected (None, 'flexible_dimension'), got ({width3}, {reason3})"
+    assert width3 is None and reason3 == "flexible_dimension", (
+        f"Expected (None, 'flexible_dimension'), got ({width3}, {reason3})"
+    )
 
 
 @pytest.mark.asyncio
@@ -3044,6 +3032,9 @@ class _FakeBackend:
                     raise outer._insert_error
                 outer.inserted.append(kwargs)
                 return "INSERT 0 1"
+
+            async def clear_memory_embedding(self, tx, memory_id):
+                return None
 
             async def delete_memory(self, tx, memory_id, **kwargs):
                 outer.deleted.append(memory_id)

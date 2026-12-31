@@ -34,15 +34,21 @@ from tests._fake_backend import install_fake_backend
 
 def _alice(namespace: str = "alice-ns") -> UserContext:
     return UserContext(
-        user_id="alice", group_ids=[], role="user",
-        namespace=namespace, authenticated=True,
+        user_id="alice",
+        group_ids=[],
+        role="user",
+        namespace=namespace,
+        authenticated=True,
     )
 
 
 def _root() -> UserContext:
     return UserContext(
-        user_id="admin", group_ids=[], role="root",
-        namespace="default", authenticated=True,
+        user_id="admin",
+        group_ids=[],
+        role="root",
+        namespace="default",
+        authenticated=True,
     )
 
 
@@ -112,9 +118,12 @@ def test_list_memories_no_namespace_filter_for_root(monkeypatch):
 
 def test_list_memories_combines_namespace_with_category(monkeypatch):
     backend = install_fake_backend(monkeypatch)
-    asyncio.run(memories_handler.list_memories(
-        category="solutions", user=_alice("alice-ns"),
-    ))
+    asyncio.run(
+        memories_handler.list_memories(
+            category="solutions",
+            user=_alice("alice-ns"),
+        )
+    )
 
     call = _last_call(backend, "list_memories")
     assert call["category"] == "solutions"
@@ -125,9 +134,12 @@ def test_list_memories_combines_namespace_with_category(monkeypatch):
 
 def test_list_memories_combines_namespace_with_subcategory(monkeypatch):
     backend = install_fake_backend(monkeypatch)
-    asyncio.run(memories_handler.list_memories(
-        subcategory="pipeline", user=_alice("alice-ns"),
-    ))
+    asyncio.run(
+        memories_handler.list_memories(
+            subcategory="pipeline",
+            user=_alice("alice-ns"),
+        )
+    )
 
     call = _last_call(backend, "list_memories")
     assert call["subcategory"] == "pipeline"
@@ -137,10 +149,13 @@ def test_list_memories_combines_namespace_with_subcategory(monkeypatch):
 
 def test_list_memories_combines_namespace_with_category_and_subcategory(monkeypatch):
     backend = install_fake_backend(monkeypatch)
-    asyncio.run(memories_handler.list_memories(
-        category="solutions", subcategory="pipeline",
-        user=_alice("alice-ns"),
-    ))
+    asyncio.run(
+        memories_handler.list_memories(
+            category="solutions",
+            subcategory="pipeline",
+            user=_alice("alice-ns"),
+        )
+    )
 
     call = _last_call(backend, "list_memories")
     assert call["category"] == "solutions"
@@ -152,18 +167,23 @@ def test_list_memories_combines_namespace_with_category_and_subcategory(monkeypa
 def test_list_memories_rejects_cross_namespace_for_non_root(monkeypatch):
     install_fake_backend(monkeypatch)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(memories_handler.list_memories(
-            namespace="bob-ns",
-            user=_alice("alice-ns"),
-        ))
+        asyncio.run(
+            memories_handler.list_memories(
+                namespace="bob-ns",
+                user=_alice("alice-ns"),
+            )
+        )
     assert exc.value.status_code == 403
 
 
 def test_list_memories_root_honors_explicit_namespace(monkeypatch):
     backend = install_fake_backend(monkeypatch)
-    asyncio.run(memories_handler.list_memories(
-        namespace="alice-ns", user=_root(),
-    ))
+    asyncio.run(
+        memories_handler.list_memories(
+            namespace="alice-ns",
+            user=_root(),
+        )
+    )
     call = _last_call(backend, "list_memories")
     vis = call["visibility"]
     # Root + explicit namespace => ROOT_BYPASS scoped to that namespace
@@ -178,12 +198,17 @@ def test_get_memory_filters_by_namespace_for_non_root(monkeypatch):
     backend = install_fake_backend(monkeypatch)
     backend.memories.configure_return("get_memory", {"id": "x"})
     monkeypatch.setattr(
-        memories_handler, "_row_to_memory",
+        memories_handler,
+        "_row_to_memory",
         lambda r, **kw: {"id": r["id"]},
     )
-    asyncio.run(memories_handler.get_memory(
-        "memory-1", request=_empty_request(), user=_alice("alice-ns"),
-    ))
+    asyncio.run(
+        memories_handler.get_memory(
+            "memory-1",
+            request=_empty_request(),
+            user=_alice("alice-ns"),
+        )
+    )
 
     call = _last_call(backend, "get_memory")
     assert call["memory_id"] == "memory-1"
@@ -197,12 +222,17 @@ def test_get_memory_no_namespace_filter_for_root(monkeypatch):
     backend = install_fake_backend(monkeypatch)
     backend.memories.configure_return("get_memory", {"id": "x"})
     monkeypatch.setattr(
-        memories_handler, "_row_to_memory",
+        memories_handler,
+        "_row_to_memory",
         lambda r, **kw: {"id": r["id"]},
     )
-    asyncio.run(memories_handler.get_memory(
-        "memory-1", request=_empty_request(), user=_root(),
-    ))
+    asyncio.run(
+        memories_handler.get_memory(
+            "memory-1",
+            request=_empty_request(),
+            user=_root(),
+        )
+    )
 
     call = _last_call(backend, "get_memory")
     vis = call["visibility"]
@@ -216,9 +246,13 @@ def test_get_memory_returns_404_when_namespace_mismatch(monkeypatch):
     backend = install_fake_backend(monkeypatch)
     backend.memories.configure_return("get_memory", None)  # repo filtered it out
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(memories_handler.get_memory(
-            "memory-1", request=_empty_request(), user=_alice("alice-ns"),
-        ))
+        asyncio.run(
+            memories_handler.get_memory(
+                "memory-1",
+                request=_empty_request(),
+                user=_alice("alice-ns"),
+            )
+        )
     assert exc.value.status_code == 404
 
 
@@ -231,12 +265,19 @@ def test_update_memory_root_has_no_namespace_pin(monkeypatch):
         "update_memory",
         _memory_row(namespace="other-ns", owner_id="other-owner"),
     )
+    # A content update reads the row first: its stored metadata is kept.
+    backend.memories.configure_return(
+        "get_memory",
+        _memory_row(namespace="other-ns", owner_id="other-owner"),
+    )
 
-    asyncio.run(memories_handler.update_memory(
-        "memory-1",
-        memories_handler.MemoryUpdateRequest(content="updated content"),
-        user=_root(),
-    ))
+    asyncio.run(
+        memories_handler.update_memory(
+            "memory-1",
+            memories_handler.MemoryUpdateRequest(content="updated content"),
+            user=_root(),
+        )
+    )
 
     call = _last_call(backend, "update_memory")
     vis = call["visibility"]
@@ -273,18 +314,38 @@ def test_delete_memory_root_dispatches_with_deleted_row_tenant(monkeypatch):
     assert call["payload"]["namespace"] == "alice-ns"
 
 
+def test_delete_webhook_uses_coordinates_from_matching_verbatim_text(monkeypatch):
+    backend = install_fake_backend(monkeypatch)
+    row = _memory_row(namespace="alice-ns", owner_id="alice-owner")
+    row.update(
+        content="a blue meadow", verbatim_content="a blue meadow",
+        metadata={"secret_redact_fields": {"verbatim_content": [[2, 13]]}},
+    )
+    backend.memories.configure_return("delete_memory", row)
+    asyncio.run(memories_handler.delete_memory("memory-1", user=_root()))
+    _, call = backend.webhooks.calls[0]
+    assert call["payload"]["content"] == "a [REDACTED]"
+
+
 def test_update_memory_non_root_is_owner_and_namespace_pinned(monkeypatch):
     backend = install_fake_backend(monkeypatch)
     backend.memories.configure_return(
         "update_memory",
         _memory_row(namespace="alice-ns", owner_id="alice"),
     )
+    # A content update reads the row first: its stored metadata is kept.
+    backend.memories.configure_return(
+        "get_memory",
+        _memory_row(namespace="alice-ns", owner_id="alice"),
+    )
 
-    asyncio.run(memories_handler.update_memory(
-        "memory-1",
-        memories_handler.MemoryUpdateRequest(content="updated content"),
-        user=_alice("alice-ns"),
-    ))
+    asyncio.run(
+        memories_handler.update_memory(
+            "memory-1",
+            memories_handler.MemoryUpdateRequest(content="updated content"),
+            user=_alice("alice-ns"),
+        )
+    )
 
     call = _last_call(backend, "update_memory")
     vis = call["visibility"]

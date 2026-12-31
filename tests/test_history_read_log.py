@@ -131,6 +131,7 @@ async def test_rest_version_read_is_recorded(sqlite_backend, monkeypatch):
 
     (entry,) = await _reads(sqlite_backend)
     assert entry["metadata"]["via"] == "rest.version"
+    assert entry["metadata"]["commit_hash"] == "aaa111"
     assert entry["metadata"]["stale"] is True
 
 

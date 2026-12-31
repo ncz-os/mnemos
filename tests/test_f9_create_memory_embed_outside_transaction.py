@@ -34,13 +34,15 @@ degrades to ``embedding=NULL`` with the row committed.
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import pytest
 from fastapi import HTTPException
 from starlette.responses import Response
 
 from mnemos.api.dependencies import UserContext
 from mnemos.api.routes import memories
-from mnemos.domain.models import MemoryCreateRequest
+from mnemos.domain.models import BulkCreateRequest, MemoryCreateRequest
 
 from tests._fake_backend import install_fake_backend
 
@@ -103,6 +105,43 @@ async def _noop_publish(*args, **kwargs):
 
 async def _noop_invalidate(*args, **kwargs):
     return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bulk", [False, True])
+async def test_create_id_conflict_precedes_tags_audit_and_publication(monkeypatch, bulk):
+    backend = install_fake_backend(monkeypatch)
+    backend.memories.configure_return("insert_memory", "INSERT 0 0")
+    audit = AsyncMock()
+    publish = AsyncMock()
+    publish_bulk = AsyncMock()
+    monkeypatch.setattr(memories, "new_memory_id", lambda: "mem_existing")
+    monkeypatch.setattr(memories, "_get_embedding", AsyncMock(return_value=[0.5, 0.6, 0.7]))
+    monkeypatch.setattr(memories, "_get_embeddings_batch", AsyncMock(return_value=[[0.5, 0.6, 0.7]]))
+    monkeypatch.setattr(memories, "_write_memory_mutation_audit_entry", audit)
+    monkeypatch.setattr(memories, "_schedule_outbox_deliveries", lambda ids: None)
+    monkeypatch.setattr(memories, "_publish_nats_with_timeout", publish)
+    monkeypatch.setattr(memories, "_publish_bulk_created_events", publish_bulk)
+    monkeypatch.setattr(memories, "_invalidate_caches_after_mutation", _noop_invalidate)
+    request = MemoryCreateRequest(content="new note", category="facts", tags=["note"])
+
+    if bulk:
+        result = await memories.bulk_create_memories(BulkCreateRequest(memories=[request]), user=_user())
+        assert result.created == 0
+        assert result.memory_ids == []
+        assert len(result.errors) == 1 and "mem_existing" in result.errors[0]
+        assert publish_bulk.await_args.args[0] == []
+    else:
+        with pytest.raises(HTTPException) as exc:
+            await memories.create_memory(request, Response(), user=_user())
+        assert exc.value.status_code == 409
+
+    called = [name for name, _ in backend.memories.calls]
+    assert called.count("insert_memory") == 1
+    assert "replace_memory_tags" not in called
+    assert "upsert_memory_embedding" not in called
+    audit.assert_not_awaited()
+    publish.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -220,7 +259,7 @@ async def test_create_memory_embedding_failure_still_commits_the_row(monkeypatch
     insert_calls = [c for c in inner.memories.calls if c[0] == "insert_memory"]
     assert len(insert_calls) == 1
     assert insert_calls[0][1]["embedding"] is None
-    assert inner.commits == 1
+    assert inner.commits == 2  # the deletion check, then the write
     assert inner.rollbacks == 0
 
 
@@ -248,5 +287,5 @@ async def test_create_memory_transaction_error_still_rolls_back(monkeypatch):
         )
 
     assert exc.value.status_code == 500
-    assert inner.commits == 0
+    assert inner.commits == 1  # the deletion check only
     assert inner.rollbacks == 1

@@ -1543,7 +1543,7 @@ def test_decode_expected_prev_head_returns_none_when_both_empty():
         ("postgres", "PostgresAuditChainRepository"),
         ("oracle", "OracleAuditChainRepository"),
         ("db2", "Db2AuditChainRepository"),
-        ("mysql", None),
+        ("mysql", "MysqlAuditChainRepository"),
     ],
 )
 async def test_transaction_audit_dispatch_all_dialects(monkeypatch, dialect, expected):

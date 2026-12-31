@@ -2,9 +2,8 @@
 
 The MCP bridge processes (`mnemos serve mcp-stdio` and
 `mnemos serve mcp-http`) run in their own Python processes, talk to
-MNEMOS via REST, and don't initialize the lifecycle Postgres pool.
-For Phase-D durable audit they POST records to this endpoint, which
-runs INSIDE the API process and owns the pool.
+MNEMOS via REST. They POST audit records to this endpoint, which writes
+through the API process's persistence backend.
 
 The endpoint is internal (not part of the public REST surface) but
 is mounted on the same FastAPI app and authenticated via the same
@@ -13,10 +12,6 @@ are derived from the auth context — the body only carries the
 MCP-specific fields (tool name, redacted parameter shape, outcome,
 optional error class).
 
-Codex round-1 of #146: prior to this endpoint the durable write
-was wired only to the in-process lifecycle pool, so audit records
-from standalone MCP bridges never landed in the table while the
-limitation doc claimed Phase-D shipped.
 """
 
 from __future__ import annotations
@@ -31,7 +26,7 @@ from pydantic import BaseModel, Field, field_validator
 from mnemos.api.dependencies import UserContext, get_current_user
 from mnemos.api.persistence_helpers import backend_or_503, require_write_allowed
 from mnemos.core.config import get_settings
-from mnemos.domain.mcp_audit_repo import VALID_OUTCOMES, insert_audit_record
+from mnemos.persistence.base import MCP_AUDIT_OUTCOMES
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1/internal", tags=["internal"])
@@ -131,8 +126,8 @@ class MCPAuditRequest(BaseModel):
     @field_validator("outcome")
     @classmethod
     def _valid_outcome(cls, v: str) -> str:
-        if v not in VALID_OUTCOMES:
-            raise ValueError(f"invalid outcome {v!r}; expected one of: {sorted(VALID_OUTCOMES)}")
+        if v not in MCP_AUDIT_OUTCOMES:
+            raise ValueError(f"invalid outcome {v!r}; expected one of: {sorted(MCP_AUDIT_OUTCOMES)}")
         return v
 
     @field_validator("parameter_shape")
@@ -200,19 +195,15 @@ async def write_mcp_audit_record(
     """
     require_write_allowed()
     backend = backend_or_503()
-    async with backend.transactional() as tx:
-        try:
-            await insert_audit_record(
-                tx.conn,
-                caller_user_id=user.user_id or "unknown",
-                role=user.role or "unknown",
-                tool=body.tool,
-                parameter_shape=body.parameter_shape,
-                outcome=body.outcome,
-                error_class=body.error_class,
-            )
-        except ValueError as exc:
-            # Repo enforces VALID_OUTCOMES too; the field validator
-            # should catch upstream, but defense-in-depth.
-            raise HTTPException(status_code=400, detail=str(exc))
+    try:
+        await backend.mcp_audit.write(
+            caller_user_id=user.user_id or "unknown",
+            role=user.role or "unknown",
+            tool=body.tool,
+            parameter_shape=body.parameter_shape,
+            outcome=body.outcome,
+            error_class=body.error_class,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return None

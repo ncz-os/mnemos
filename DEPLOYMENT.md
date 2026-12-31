@@ -1,6 +1,6 @@
 # MNEMOS Deployment & Configuration Guide
 
-**Status**: v8.0.6 current.
+**Status**: v8.1.0 current.
 
 ---
 
@@ -53,7 +53,7 @@ The API will be available at `http://localhost:5002`.
 For the no-host-Python path, run the container image:
 
 ```bash
-docker run -p 5002:5002 -v mnemos-data:/data ghcr.io/ncz-os/mnemos-enterprise:8.0.6
+docker run -p 5002:5002 -v mnemos-data:/data ghcr.io/ncz-os/mnemos-enterprise:8.1.0
 ```
 
 ---
@@ -298,6 +298,11 @@ mnemos serve --profile dev
 
 ## Docker Deployment
 
+Set `MNEMOS_API_KEY` to a REST bearer token in `.env` or export it from the
+shell. Keep your existing key, or generate one with `openssl rand -hex 32`.
+Clients send it as `Authorization: Bearer <key>`. `/health` is available to
+health probes without a token.
+
 ```bash
 # Build image
 docker build -t mnemos:latest .
@@ -306,24 +311,30 @@ docker build -t mnemos:latest .
 docker compose up -d
 ```
 
-See `docker-compose.yml` for services (PostgreSQL, `postgres-upgrade`,
-Ollama, MNEMOS). `postgres-upgrade` is a one-shot migration runner for
-existing volumes.
+The root stack runs NCZ MNEMOS with the authenticated `server` profile and
+starts Ollama when the `ollama` Compose profile is selected.
 
 ### Docker existing-volume upgrade note
 
-Postgres image init scripts under `/docker-entrypoint-initdb.d` only run
-when the data directory is first initialized. They do not re-run when an
-existing `postgres_data` volume starts with newer migration files mounted.
-For current installs, `docker-compose.yml` and `docker-compose.staging.yml`
-therefore include `postgres-upgrade`, which waits for Postgres health and
-then applies the ordered migration tail before the MNEMOS service starts.
+Keep the Compose project name and `postgres_data` volume for the existing
+deployment. Keep the embedding configuration that produced the stored vectors.
+For staging, create `.env.staging` with `MNEMOS_API_KEY` and the existing
+`POSTGRES_PASSWORD`. Rebuild and start the stack with its original Compose
+file and project name.
 
-The canonical migration order lives in `mnemos/installer/db.py`, and compose
-must mirror that loader. Fresh volumes receive the chain from the initdb
-mounts; existing volumes receive the same SQL through the one-shot
-`postgres-upgrade` service. Use the `docker-compose.yml` `postgres-upgrade`
-service block as the example for manual upgrades.
+```bash
+# Root stack
+docker compose up -d --build
+
+# Staging stack
+docker compose --env-file .env.staging -f docker-compose.staging.yml up -d --build
+```
+
+The PostgreSQL image runs its init scripts when the data directory is first
+initialized. For existing volumes, both stacks start the authenticated NCZ
+MNEMOS server after PostgreSQL is healthy. The server validates the embedding
+store before applying ordered migrations. Check `docker compose logs mnemos`
+with the same Compose options, then check `http://localhost:5002/health`.
 
 ---
 
@@ -353,7 +364,7 @@ promotion, and HAProxy/PgBouncer-style writer endpoints.
 
 ## Portability, MORPHEUS, and Compression Operations
 
-Portability uses MIF 1.0 through `GET /v1/export` and `POST /v1/import`.
+Portability uses MIF v1.5.0 through `GET /v1/export` and `POST /v1/import`.
 Use root plus `preserve_owner=true` only for authoritative restores or
 migrations; non-root imports are scoped to the caller's owner+namespace. The
 CLI helpers are available through `mnemos export`, `mnemos import`, and the
@@ -512,13 +523,8 @@ psql -U mnemos -d mnemos -c "SELECT version();"
 
 `mnemos install` is the supported way to apply the migration chain: it reads
 the canonical order from `mnemos/installer/db.py` and is idempotent, so it is
-safe to re-run against an existing database. For containerized Postgres with
-an existing data volume, use the compose one-shot instead, because initdb
-scripts do not re-run on an already-initialized volume:
-
-```bash
-docker compose up postgres-upgrade
-```
+safe to re-run against an existing database. For containerized PostgreSQL,
+follow the [existing-volume upgrade procedure](#docker-existing-volume-upgrade-note).
 
 ### 2. Environment Variables
 ```bash

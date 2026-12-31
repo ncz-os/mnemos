@@ -1068,6 +1068,7 @@ async def test_db2_live_branch_delete_for_memories() -> None:
 @pytest.mark.asyncio
 async def test_db2_live_branch_create() -> None:
     """Exercise Db2BranchRepository.create_memory_branch."""
+    from mnemos.core.auth_context import UserContext
     from mnemos.persistence.db2 import Db2Backend, create_db2_pool, _conn_from_tx, _call
 
     pool = await create_db2_pool(DB2_DSN)
@@ -1087,8 +1088,10 @@ async def test_db2_live_branch_create() -> None:
                 (mem_id, owner, ns),
             )
             await _call(cur.close)
-            result = await backend.memory_branches.create_memory_branch(tx, mem_id, branch_name, None, None)
-            assert result is not None
+            caller = UserContext(user_id=owner, group_ids=[], role="user", namespace=ns, authenticated=True)
+            result = await backend.memory_branches.create_memory_branch(tx, mem_id, branch_name, None, caller)
+            # A row written around the repository has no version to start from.
+            assert result["success"] is False
     finally:
         async with backend.transactional() as tx:
             conn = _conn_from_tx(tx)

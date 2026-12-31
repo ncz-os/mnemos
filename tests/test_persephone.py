@@ -276,13 +276,20 @@ async def test_sweep_cold_memory_is_archived():
 
 
 @pytest.mark.asyncio
-async def test_archive_then_restore_reproduces_original_content_byte_exactly():
+async def test_archive_then_restore_reproduces_original_content_byte_exactly(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from mnemos.persistence.postgres import PostgresMemoryRepository
+
+    prepare = AsyncMock(return_value=[])
+    monkeypatch.setattr(PostgresMemoryRepository, "forget_foreign_vectors", prepare)
     original = "Launch note:\n- preserve accents: cafe\n- preserve bytes: \\x00-ish text"
     conn = _Conn([_memory("m_restore", content=original, recalled_days_ago=60)])
 
     await archive_memory(conn, "m_restore", "root")
     await restore_memory(conn, "m_restore", "root")
 
+    assert prepare.await_args.kwargs["restored"]["m_restore"]["content"] == original
     assert conn.memories["m_restore"]["content"].encode("utf-8") == original.encode("utf-8")
     assert conn.memories["m_restore"]["archived_at"] is None
     assert "m_restore" not in conn.archive

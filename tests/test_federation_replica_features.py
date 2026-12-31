@@ -72,6 +72,7 @@ class FakePeerFeed:
         self.bucket_size = bucket_size
         self.digest_error = digest_error
         self.requests: list[_Req] = []
+        self.verifies_fingerprints = True  # False: a peer without the endpoint
 
     async def __call__(self, request):  # httpx.MockTransport handler
         import httpx
@@ -85,6 +86,8 @@ class FakePeerFeed:
         )
         if url.path.endswith("/v1/federation/schema"):
             return httpx.Response(200, json=self.schema)
+        if url.path.endswith("/v1/federation/fingerprint") and self.verifies_fingerprints:
+            return httpx.Response(200, json={"ok": True})
         if url.path.endswith("/v1/federation/digest"):
             if self.digest_error:
                 return httpx.Response(500, json={"detail": "digest exploded"})
@@ -381,10 +384,22 @@ class FakeReplicaBackend:
                 row = self.rows.get(local_id)
                 if row is None:
                     return None
-                return {"federation_remote_updated": row["federation_remote_updated"]}
+                return {key: row[key] for key in ("id", "federation_source", "federation_remote_updated", "deleted_at")}
 
             async def fetch_federated_memory_markers(self, tx, local_ids):
                 return {lid: await self.fetch_federated_memory_marker(tx, lid) for lid in local_ids}
+
+            async def locked_replica_revision(self, tx, peer_name, memory_id):
+                marker = await self.fetch_federated_memory_marker(tx, f"fed:{peer_name}:{memory_id}")
+                if marker and marker["federation_source"] == peer_name:
+                    return marker["federation_remote_updated"], marker["deleted_at"], None
+                return None
+
+            async def confirm_replica_withdrawal(self, tx, peer_name, memory_id):
+                if await self.locked_replica_revision(tx, peer_name, memory_id) is None:
+                    return 0
+                del self.rows[f"fed:{peer_name}:{memory_id}"]
+                return 1
 
             async def insert_federated_memory(self, tx, *, local_id, content, peer_name, remote_updated, **kwargs):
                 if local_id in self.rows:
@@ -403,10 +418,10 @@ class FakeReplicaBackend:
                 return True
 
             async def update_federated_memory_if_newer(
-                self, tx, *, local_id, content, remote_updated, namespace=None, **kwargs
+                self, tx, *, local_id, peer_name, content, remote_updated, namespace=None, **kwargs
             ):
                 row = self.rows.get(local_id)
-                if row is None:
+                if row is None or row["federation_source"] != peer_name:
                     return False
                 row["content"] = content
                 row["federation_remote_updated"] = remote_updated
@@ -482,6 +497,16 @@ class _Memories:
 
     async def upsert_memory_embedding(self, tx, memory_id, embedding):
         self._backend.federation.embeddings[memory_id] = list(embedding)
+
+    async def fetch_memory_content_revision(self, tx, memory_id):
+        row = self._backend.federation.rows.get(memory_id)
+        return None if row is None else hashlib.sha256(row["content"].encode()).hexdigest()
+
+    async def clear_memory_embedding(self, tx, memory_id):
+        self._backend.federation.embeddings.pop(memory_id, None)
+
+    async def record_embedding_model(self, tx, memory_id, record):
+        pass
 
 
 def _install_transport(monkeypatch, feed) -> None:
@@ -671,63 +696,47 @@ def _gauge_value(name: str, labelname: str) -> float:
 
 
 class TestEmbedderFingerprint:
-    def test_default_install_resolves_a_real_embed_model(self, monkeypatch):
-        """The fingerprint reads the knob the runtime loads, not a dead field.
+    @pytest.fixture(autouse=True)
+    def _fresh_embedder(self):
+        """A process-wide embedder left by an earlier test must not decide the answer."""
+        from mnemos.runtime.embedder import reset_embedder
 
-        ``providers.inference_embed_model`` is documented "retained for
-        installer compatibility only, no longer read by the runtime" and is
-        empty on a default install. Reading it made every default-configured
-        node advertise ``embed_model=None``, which fail-closes every peer
-        into a durable 412 — and could equally have matched a peer whose
-        vectors this node cannot compare.
-        """
+        reset_embedder()
+        yield
+        reset_embedder()
+
+    def test_default_gguf_fingerprint_has_width_before_loading(self, monkeypatch):
+        from mnemos.core.config import embedding_dim_env
         from mnemos.domain import federation
 
         monkeypatch.delenv("MNEMOS_EMBED_HTTP_MODEL", raising=False)
-        monkeypatch.delenv("MNEMOS_EMBED_BACKEND", raising=False)
         monkeypatch.delenv("MNEMOS_EMBED_MODEL_PATH", raising=False)
+        monkeypatch.setenv("MNEMOS_EMBED_BACKEND", "llamacpp")
         monkeypatch.setenv("INFERENCE_EMBED_MODEL", "")
 
         fingerprint = federation._local_embedding_fingerprint()
 
-        assert fingerprint["embed_model"], "a default install must not advertise an unresolved model"
-        assert fingerprint["embed_model"] != "unknown"
-        # Invariant (not a literal): a default install advertises exactly the
-        # width it is configured with. Pre-F-6 the default was a hard-coded 768
-        # while the default model (bge-m3) is 1024-D; F-6 makes the default
-        # follow the model. Asserting the invariant keeps this test correct
-        # either way — a literal here is what made the branch disagree with the
-        # merged tree. The two sides are resolved independently (this helper
-        # vs. Settings), so this catches a divergence rather than restating one.
-        from mnemos.core.config import embedding_dim_env
-
+        assert fingerprint["embed_model"] is None
         assert fingerprint["embed_dim"] == embedding_dim_env()
 
-    def test_http_backend_reports_the_http_model_name(self, monkeypatch):
+    def test_http_backend_waits_for_the_model_answer(self, monkeypatch):
         from mnemos.domain import federation
 
         monkeypatch.setenv("MNEMOS_EMBED_BACKEND", "http")
         monkeypatch.setenv("MNEMOS_EMBED_HTTP_MODEL", "bge-m3")
 
-        assert federation._local_embedding_fingerprint()["embed_model"] == "bge-m3"
+        assert federation._local_embedding_fingerprint()["embed_model"] is None
 
-    def test_http_model_describes_a_node_with_no_local_path_configured(self, monkeypatch):
-        """The GGUF default is not this node's identity.
-
-        ``embed_model_path_env()`` always returns a path, so treating it as
-        proof of a local model made every node report the default GGUF name
-        even when it embeds over HTTP — two nodes then disagreed on a model
-        neither had loaded and durably 412'd each other.
-        """
+    def test_an_exact_http_model_appears_in_the_fingerprint(self, monkeypatch):
         from mnemos.domain import federation
 
-        monkeypatch.setenv("MNEMOS_EMBED_HTTP_MODEL", "bge-m3")
+        monkeypatch.setenv("MNEMOS_EMBED_HTTP_MODEL", "bge-m3@2")
         monkeypatch.delenv("MNEMOS_EMBED_MODEL_PATH", raising=False)
-        monkeypatch.delenv("MNEMOS_EMBED_BACKEND", raising=False)
+        monkeypatch.setenv("MNEMOS_EMBED_BACKEND", "http")
 
         fingerprint = federation._local_embedding_fingerprint()
 
-        assert fingerprint["embed_model"] == "bge-m3"
+        assert fingerprint["embed_model"] == "bge-m3@2"
 
     def test_a_missing_import_surfaces_instead_of_silently_unresolving(self, monkeypatch):
         """A missing module-level import must not masquerade as "unresolved".
@@ -750,46 +759,40 @@ class TestEmbedderFingerprint:
         finally:
             federation.os = real_os
 
-    def test_explicit_local_model_path_wins_over_the_http_default(self, monkeypatch):
-        """A node that was told which GGUF to load reports that GGUF.
-
-        ``embed_model_path_env()`` falls back to a default path, so the
-        fingerprint cannot treat a non-empty value as proof of configuration.
-        Only an explicitly-set ``MNEMOS_EMBED_MODEL_PATH`` names this node's
-        weights; otherwise the HTTP model — itself defaulted — would describe
-        a backend ``auto`` never selects.
-        """
+    def test_the_loaded_local_model_appears_in_the_fingerprint(self, monkeypatch):
+        from mnemos.core.embedding_identity import VectorIdentity
         from mnemos.domain import federation
+        from mnemos.runtime import embedder
 
-        monkeypatch.delenv("MNEMOS_EMBED_BACKEND", raising=False)
+        monkeypatch.setenv("MNEMOS_EMBED_BACKEND", "llamacpp")
         monkeypatch.setenv("MNEMOS_EMBED_HTTP_MODEL", "bge-m3")
         monkeypatch.setenv("MNEMOS_EMBED_MODEL_PATH", "/opt/mnemos/models/nomic-embed-text-v1.5.Q8_0.gguf")
 
+        assert federation._local_embedding_fingerprint()["embed_model"] is None
+        monkeypatch.setattr(embedder, "producer_identity", lambda: VectorIdentity("nomic-embed-text-v1.5.Q8_0.gguf"))
         assert federation._local_embedding_fingerprint()["embed_model"] == "nomic-embed-text-v1.5.Q8_0.gguf"
 
-    def test_default_install_fingerprint_is_stable_across_calls(self, monkeypatch):
-        """Two identically-configured nodes must agree, or every sync 412s."""
+    def test_unloaded_gguf_fingerprint_is_stable_across_calls(self, monkeypatch):
         from mnemos.domain import federation
 
         monkeypatch.delenv("MNEMOS_EMBED_HTTP_MODEL", raising=False)
-        monkeypatch.delenv("MNEMOS_EMBED_BACKEND", raising=False)
+        monkeypatch.setenv("MNEMOS_EMBED_BACKEND", "llamacpp")
 
         first = federation._local_embedding_fingerprint()
         second = federation._local_embedding_fingerprint()
         assert first == second
-        assert federation.fingerprint_mismatch_reason(first, second) is None
+        assert first["embed_model"] is None
 
     @pytest.mark.asyncio
-    async def test_schema_route_serves_the_resolved_default_fingerprint(self, monkeypatch):
-        """The real handler, with no fingerprint monkeypatch: not None."""
+    async def test_schema_route_serves_the_default_width_before_gguf_load(self, monkeypatch):
         from mnemos.api.routes.federation import federation_schema
 
         monkeypatch.delenv("MNEMOS_EMBED_HTTP_MODEL", raising=False)
-        monkeypatch.delenv("MNEMOS_EMBED_BACKEND", raising=False)
+        monkeypatch.setenv("MNEMOS_EMBED_BACKEND", "llamacpp")
 
         payload = await federation_schema(None)
 
-        assert payload["embed_model"], "default nodes must advertise a resolvable embedder"
+        assert payload["embed_model"] is None
         from mnemos.core.config import embedding_dim_env
 
         assert payload["embed_dim"] == embedding_dim_env()
@@ -861,6 +864,7 @@ class TestEmbedderFingerprint:
         row = _remote_row("mem-1", t0)
         row["embedding"] = _encode_vec([0.1] * 1024)
         row["embedding_model"] = "bge-m3"
+        row["embedding_model_source"] = "recorded"
         row["embedding_dim"] = 1024
         feed = FakePeerFeed([row], schema=_schema(embed_model="bge-m3", embed_dim=1024))
         backend = FakeReplicaBackend()
@@ -875,24 +879,34 @@ class TestEmbedderFingerprint:
         assert backend.federation.lag_updates[-1]["embedding_status"] == "copy_embeddings ok"
 
     @pytest.mark.asyncio
-    async def test_peer_that_rejects_the_fingerprint_refuses_the_sync(self, monkeypatch):
-        """A peer answering 412 to the sync preflight is a durable rejection."""
+    @pytest.mark.parametrize("copy", [True, False])
+    async def test_a_rejected_fingerprint_stops_the_vectors_and_not_the_content(self, monkeypatch, copy):
         from mnemos.domain import federation
 
-        feed = FakePeerFeed([], schema=_schema(embed_model="nomic-embed-text-v1.5", embed_dim=768))
+        t0 = datetime(2026, 10, 31, 10, 0, 0, tzinfo=timezone.utc)
+        feed = FakePeerFeed(
+            [_remote_row("mem-1", t0)], schema=_schema(embed_model="nomic-embed-text-v1.5", embed_dim=768)
+        )
         backend = FakeReplicaBackend()
+        backend.federation.peer["copy_embeddings"] = copy
+        asked = []
         _install_transport(monkeypatch, feed)
         _install_local_fingerprint(monkeypatch, embed_model="bge-m3", embed_dim=1024)
 
         async def _rejecting_post(base_url, auth_token, fingerprint, *, client=None):
+            asked.append(fingerprint)
             return {"ok": False, "status": 412, "reason": "embed_dim mismatch: peer=768 local=1024"}
 
         monkeypatch.setattr(federation, "post_peer_fingerprint", _rejecting_post)
 
-        with pytest.raises(federation.FederationSchemaIncompatible, match="embed_dim mismatch"):
-            await federation.sync_peer(backend, backend.federation.peer["id"])
-        assert backend.rows == {}
-        assert "embed_dim mismatch" in (backend.federation.peer["last_error"] or "")
+        assert (await federation.sync_peer(backend, backend.federation.peer["id"]))[:2] == (1, 1)
+        assert "fed:peer:mem-1" in backend.rows
+        assert backend.federation.peer["last_error"] is None
+        pulls = [request for request in feed.requests if "/v1/federation/feed" in request.url]
+        assert pulls and not any("copy_embeddings" in request.url for request in pulls)
+        status = backend.federation.lag_updates[-1]["embedding_status"]
+        assert len(asked) == int(copy)
+        assert ("embed_dim mismatch" in status) if copy else status is None
 
     def test_replica_schema_check_rejects_mismatched_fingerprint(self):
         from mnemos.domain.federation import fingerprint_mismatch_reason

@@ -33,11 +33,9 @@ CONTRACT_NAME = "routes do not import each other's private names"
 # Keep this list identical to ``ignore_imports`` in pyproject.toml —
 # test_ignore_list_matches_contract fails otherwise.
 ALLOWED = {
-    ("dag", "_postgres_only"),
     ("entities", "_postgres_only"),
     ("morpheus", "_postgres_only"),
     ("memories", "narrate"),
-    ("versions", "dag"),
 }
 
 

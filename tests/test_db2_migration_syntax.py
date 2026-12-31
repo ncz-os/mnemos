@@ -36,6 +36,12 @@ def _read() -> str:
     return _FIXTURE.read_text()
 
 
+def test_publication_scope_uses_utc_for_triggers_and_withdrawals() -> None:
+    sql = (_FIXTURE.parent / "0105_federation_publication_scope.sql").read_text()
+    assert sql.count("CURRENT_TIMESTAMP - CURRENT_TIMEZONE") == 4
+    assert "SELECT p.memory_id, CURRENT_TIMESTAMP - CURRENT_TIMEZONE," in sql
+
+
 def test_no_varchar2_tokens() -> None:
     """No ``VARCHAR2`` should survive the rewrite — only ``VARCHAR``."""
     sql = _read()
@@ -106,13 +112,49 @@ def test_backfill_migrations_parse_with_db2_runner_splitter(basename: str, expec
     assert all(not stmt.rstrip().endswith("@") for stmt in statements)
 
 
+_DB2_MIGRATIONS = sorted((_REPO_ROOT / "mnemos" / "db_migrations" / "migrations_db2").glob("*.sql"))
+
+
+def _db2_executable_sql(path: Path) -> str:
+    """The migration without its ``--`` comment lines."""
+    return "\n".join(line for line in path.read_text().splitlines() if not line.lstrip().startswith("--"))
+
+
+@pytest.mark.parametrize("path", _DB2_MIGRATIONS, ids=lambda p: p.name)
+def test_db2_migrations_do_not_use_create_index_if_not_exists(path: Path) -> None:
+    """Db2 rejects ``CREATE INDEX IF NOT EXISTS`` (SQL0104N).
+
+    A replayed plain ``CREATE INDEX`` reports SQLSTATE 42710, which the
+    runner already treats as done.
+    """
+    assert not re.search(r"CREATE\s+(UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS", _db2_executable_sql(path), re.IGNORECASE)
+
+
+@pytest.mark.parametrize("path", _DB2_MIGRATIONS, ids=lambda p: p.name)
+def test_db2_inline_primary_key_columns_are_not_null(path: Path) -> None:
+    """Db2 refuses a primary key on a nullable column (SQL0542N)."""
+    for line in _db2_executable_sql(path).splitlines():
+        if re.search(r"^\s*\w+\s+\w.*\bPRIMARY\s+KEY\b", line, re.IGNORECASE) and not re.match(
+            r"\s*(CONSTRAINT|PRIMARY)\b", line, re.IGNORECASE
+        ):
+            assert re.search(r"\bNOT\s+NULL\b|\bAS\s+IDENTITY\b", line, re.IGNORECASE), line.strip()
+
+
+def test_schedule_store_migration_creates_tables_and_indexes() -> None:
+    path = _REPO_ROOT / "mnemos" / "db_migrations" / "migrations_db2" / "0093_pinakes_schedule_store.sql"
+    heads = [" ".join(stmt.split()[:3]).upper() for stmt in split_db2_statements(_db2_executable_sql(path))]
+    assert heads.count("CREATE TABLE IF") == 4
+    assert heads.count("CREATE INDEX IX_PINAKES_SCHEDULE_CLAIMS_EXPIRY") == 1
+    assert heads.count("CREATE INDEX IX_PINAKES_SCHEDULE_AUDIT_RECORDED") == 1
+
+
 def test_memory_versions_trigger_is_one_complete_statement() -> None:
     path = _REPO_ROOT / "mnemos" / "db_migrations" / "migrations_db2" / "0048_memory_versions_visibility.sql"
     statements = split_db2_statements(path.read_text())
 
     assert len(statements) == 3
     assert "ALTER TABLE memory_versions" in statements[0]
-    assert "UPDATE memory_versions" in statements[0]
+    assert "UPDATE memory_versions" not in statements[0]
     assert "CREATE INDEX idx_mv_group" in statements[1]
     trigger = statements[-1].upper()
     assert trigger.startswith("CREATE TRIGGER")

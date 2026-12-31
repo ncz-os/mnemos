@@ -344,21 +344,13 @@ async def test_live_mysql_recall_series_contract():
     if not dsn or not dsn.startswith("mysql://"):
         pytest.skip("MNEMOS_MYSQL_DSN not set")
 
-    from mnemos.core.config import get_settings
     from mnemos.persistence.kronos_repository import DEFAULT_RECALL_SERIES_LIMIT
+    from tests.persistence._embedding_dim import build_live_backend
 
-    settings = get_settings()
-    # A real deployment builds an aiomysql pool from the DSN; this contract is
-    # only meaningful against one, so skip when the driver/pool is unavailable.
-    try:
-        from mnemos.persistence.mysql import create_mysql_pool  # type: ignore[attr-defined]
-    except ImportError:
-        pytest.skip("aiomysql pool builder unavailable in this environment")
-
-    pool = await create_mysql_pool(dsn, settings=settings)
-    from mnemos.persistence.mysql import MysqlBackend
-
-    backend = MysqlBackend(pool, settings)
+    pytest.importorskip("aiomysql")
+    # The factory build opens the backend the way a deployment starts, so
+    # the read runs against a provisioned schema whichever test ran first.
+    backend = await build_live_backend("mysql", dsn)
     try:
         series = await backend.recall_series(
             namespace="default",
@@ -382,19 +374,13 @@ async def test_live_mariadb_recall_series_contract():
     if not dsn:
         pytest.skip("MNEMOS_MARIADB_DSN not set")
 
-    from mnemos.core.config import get_settings
     from mnemos.persistence.kronos_repository import DEFAULT_RECALL_SERIES_LIMIT
+    from tests.persistence._embedding_dim import build_live_backend
 
-    settings = get_settings()
-    try:
-        from mnemos.persistence.mysql import create_mysql_pool  # type: ignore[attr-defined]
-    except ImportError:
-        pytest.skip("aiomysql pool builder unavailable in this environment")
-
-    pool = await create_mysql_pool(dsn, settings=settings)
-    from mnemos.persistence.mariadb import MariadbBackend
-
-    backend = MariadbBackend(pool, settings)
+    pytest.importorskip("aiomysql")
+    # The factory build opens the backend the way a deployment starts, so
+    # the read runs against a provisioned schema whichever test ran first.
+    backend = await build_live_backend("mariadb", dsn)
     try:
         series = await backend.recall_series(
             namespace="default",

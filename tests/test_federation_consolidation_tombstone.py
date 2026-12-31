@@ -118,15 +118,37 @@ async def test_feed_emits_consolidation_tombstone(monkeypatch):
 class _StoreConn:
     def __init__(self):
         self.memories = {
-            "fed:peer:duplicate": {"id": "fed:peer:duplicate", "metadata": {}, "deleted_at": None},
-            "fed:peer:canonical": {"id": "fed:peer:canonical", "metadata": {}, "deleted_at": None},
+            f"fed:peer:{name}": {"metadata": {}, "permission_mode": 644, "federation_source": "peer"}
+            for name in ("duplicate", "canonical")
         }
+        self.baseline_modes = {}
+
+    async def fetchrow(self, query: str, *args):
+        assert "AS snapshot_changed" in query and query.endswith("FOR UPDATE")
+        local_id, canonical_id, remote_id, remote_canonical, peer_name = args
+        row = self.memories.get(local_id)
+        canonical = self.memories.get(canonical_id)
+        if (
+            row is None or canonical is None
+            or row.get("consolidated_into") == canonical_id
+            or row["federation_source"] != peer_name
+            or canonical["federation_source"] != peer_name
+        ):
+            return None
+        details = {"remote_id": remote_id, "remote_consolidated_into": remote_canonical, "peer": peer_name}
+        changed = row["permission_mode"] != 400 or row["metadata"].get("federation_consolidation") != details
+        return {"snapshot_changed": changed}
 
     async def execute(self, query: str, *args):
-        local_id, canonical_id, consolidated_at, remote_id, remote_canonical, peer_name = args
-        row = self.memories.get(local_id)
-        if row is None or canonical_id not in self.memories:
-            return "UPDATE 0"
+        if "INSERT INTO memory_versions" in query:
+            ids, explicit_main = args
+            assert explicit_main is False
+            for local_id in ids:
+                self.baseline_modes.setdefault(local_id, self.memories[local_id]["permission_mode"])
+            return "INSERT 0 1"
+        assert "UPDATE memories" in query
+        local_id, canonical_id, remote_id, remote_canonical, peer_name, consolidated_at = args
+        row = self.memories[local_id]
         row["consolidated_into"] = canonical_id
         row["consolidated_at"] = consolidated_at
         row["permission_mode"] = 400
@@ -165,3 +187,4 @@ async def test_peer_applies_consolidation_redirect_for_imported_duplicate():
     assert duplicate["consolidated_into"] == "fed:peer:canonical"
     assert duplicate["permission_mode"] == 400
     assert duplicate["metadata"]["federation_consolidation"]["remote_id"] == "duplicate"
+    assert conn.baseline_modes == {"fed:peer:duplicate": 644}

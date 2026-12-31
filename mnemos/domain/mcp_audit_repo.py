@@ -1,224 +1,11 @@
-"""MCP tool-call audit log repository.
-
-Phase-D durable surface for the per-call audit trail. The Python
-logger entries from `mnemos.mcp.tools._security._mcp_log_tool_audit`
-remain (text-only, ephemeral), and this repo writes the same record
-to the active backend's `mcp_audit_log` table when that backend has one.
-
-The `parameter_shape` is already redacted at the call site by
-`_mcp_parameter_shape` — only key names + value-type shape, never
-raw values. So the table is safe to retain indefinitely under
-normal data-protection policies.
-
-Postgres uses the Phase-D columns directly. Oracle and Db2 retain the
-older portable audit-table shape (tool_name/request/response), so the
-same redacted record is encoded into those JSON columns with named
-binds. SQLite installs keep the logger-only behavior.
-"""
+"""Dispatch redacted MCP tool-call records to the store or the audit endpoint."""
 
 from __future__ import annotations
 
-import json
 import logging
-from inspect import isawaitable
 from typing import Any
-from uuid import uuid4
 
 logger = logging.getLogger(__name__)
-
-VALID_OUTCOMES = {
-    "called",
-    "success",
-    "failure",
-    "error",
-    "denied",
-    "root_bypass",
-}
-
-
-def _looks_like_sqlite_conn(conn: Any) -> bool:
-    module = type(conn).__module__.lower()
-    name = type(conn).__name__.lower()
-    return "sqlite" in module or "sqlite" in name
-
-
-def _connection_identity(conn: Any) -> str:
-    return f"{type(conn).__module__}.{type(conn).__name__}".lower()
-
-
-async def _execute_oracle_compat_audit_insert(
-    conn: Any,
-    *,
-    caller_user_id: str,
-    role: str,
-    tool: str,
-    parameter_shape: dict[str, Any],
-    outcome: str,
-    error_class: str | None,
-) -> bool:
-    """Write through the Oracle/Db2 audit-table compatibility schema.
-
-    ``oracledb.AsyncConnection.execute`` accepts exactly one parameters
-    object, unlike asyncpg's ``execute(sql, *args)``.  Named binds keep the
-    call compatible with Oracle and Db2's Oracle-compat cursor adapter.
-    """
-    statement = """
-        INSERT INTO mcp_audit_log (
-            id, session_id, tool_name, request, response, duration_ms
-        )
-        VALUES (
-            :id, :session_id, :tool_name, :request, :response, :duration_ms
-        )
-    """
-    parameters = {
-        "id": str(uuid4()),
-        "session_id": None,
-        "tool_name": tool,
-        "request": json.dumps(
-            {
-                "caller_user_id": caller_user_id,
-                "role": role,
-                "parameter_shape": parameter_shape,
-            },
-            default=str,
-            separators=(",", ":"),
-        ),
-        "response": json.dumps(
-            {"outcome": outcome, "error_class": error_class},
-            default=str,
-            separators=(",", ":"),
-        ),
-        "duration_ms": None,
-    }
-
-    execute = getattr(conn, "execute", None)
-    if callable(execute):
-        await execute(statement, parameters)
-        return True
-
-    cursor_factory = getattr(conn, "cursor", None)
-    if not callable(cursor_factory):
-        return False
-    cursor = cursor_factory()
-    if isawaitable(cursor):
-        cursor = await cursor
-    try:
-        await cursor.execute(statement, parameters)
-    finally:
-        close = cursor.close()
-        if isawaitable(close):
-            await close
-    return True
-
-
-async def insert_audit_record(
-    conn: Any,
-    *,
-    caller_user_id: str,
-    role: str,
-    tool: str,
-    parameter_shape: dict[str, Any],
-    outcome: str,
-    error_class: str | None = None,
-) -> bool:
-    """Insert one audit row using the active backend's bind contract.
-
-    Returns True on a real DB write and False when the connection has no
-    supported durable audit-table path.
-    """
-    execute = getattr(conn, "execute", None)
-    if conn is None or _looks_like_sqlite_conn(conn):
-        return False
-
-    if outcome not in VALID_OUTCOMES:
-        # Defensive: callers should never pass arbitrary outcome
-        # strings — keep the table in sync with the CHECK constraint
-        # so an unexpected value doesn't surface as a generic
-        # ConstraintError later.
-        raise ValueError(f"invalid mcp_audit_log outcome {outcome!r}; expected one of: {sorted(VALID_OUTCOMES)}")
-
-    identity = _connection_identity(conn)
-    if "oracledb" in identity or "_db2asyncconnection" in identity:
-        return await _execute_oracle_compat_audit_insert(
-            conn,
-            caller_user_id=caller_user_id,
-            role=role,
-            tool=tool,
-            parameter_shape=parameter_shape,
-            outcome=outcome,
-            error_class=error_class,
-        )
-
-    if not callable(execute):
-        return False
-
-    await execute(
-        """
-        INSERT INTO mcp_audit_log (
-            caller_user_id, role, tool, parameter_shape, outcome, error_class
-        )
-        VALUES ($1, $2, $3, $4::jsonb, $5, $6)
-        """,
-        caller_user_id,
-        role,
-        tool,
-        json.dumps(parameter_shape, default=str, separators=(",", ":")),
-        outcome,
-        error_class,
-    )
-    return True
-
-
-async def persist_audit_record_via_pool(
-    *,
-    caller_user_id: str,
-    role: str,
-    tool: str,
-    parameter_shape: dict[str, Any],
-    outcome: str,
-    error_class: str | None = None,
-) -> bool:
-    """Acquire a connection from the lifecycle pool and write one row.
-
-    Fire-and-forget by contract: failures are swallowed and logged at
-    debug level. Returns True on successful write, False otherwise.
-
-    Used by the MCP dispatcher's audit hook (`_mcp_log_tool_audit`)
-    to persist the record without blocking tool dispatch on DB
-    availability.
-
-    Codex round-1 of #146: this path only fires inside the API
-    process (which initializes the lifecycle pool). Standalone MCP
-    bridges (mcp-stdio, mcp-http) don't have a pool — they fall
-    back to `persist_audit_record_via_http` instead.
-    """
-    try:
-        from mnemos.core import lifecycle as _lc
-
-        pool_mgr = _lc.get_pool_manager()
-    except Exception as exc:
-        logger.debug("mcp_audit_log persist skipped (no pool): %s", exc)
-        return False
-
-    try:
-        async with pool_mgr.acquire() as conn:
-            return await insert_audit_record(
-                conn,
-                caller_user_id=caller_user_id,
-                role=role,
-                tool=tool,
-                parameter_shape=parameter_shape,
-                outcome=outcome,
-                error_class=error_class,
-            )
-    except Exception as exc:
-        logger.debug(
-            "mcp_audit_log persist failed (caller=%s tool=%s): %s",
-            caller_user_id,
-            tool,
-            exc,
-        )
-        return False
 
 
 async def persist_audit_record_via_http(
@@ -344,30 +131,29 @@ async def persist_audit_record(
     outcome: str,
     error_class: str | None = None,
 ) -> bool:
-    """Try the in-process pool first; fall back to HTTP if no pool.
+    """Write through the in-process repository or the standalone bridge endpoint."""
+    from mnemos.core import lifecycle
 
-    Single entry point used by the dispatcher hook
-    `_mcp_log_tool_audit`. The API process (with lifecycle pool) takes
-    the fast path; standalone MCP bridges hit the HTTP fallback.
-    """
-    written = await persist_audit_record_via_pool(
-        caller_user_id=caller_user_id,
-        role=role,
-        tool=tool,
-        parameter_shape=parameter_shape,
-        outcome=outcome,
-        error_class=error_class,
-    )
-    if written:
-        return True
+    try:
+        backend = lifecycle.get_persistence_backend()
+    except Exception:
+        return await persist_audit_record_via_http(
+            tool=tool,
+            parameter_shape=parameter_shape,
+            outcome=outcome,
+            error_class=error_class,
+        )
 
-    # No pool (standalone MCP bridge process) — fall back to HTTP.
-    # caller_user_id + role are NOT sent in the body; the API
-    # endpoint derives them from auth so a bridge can't forge a
-    # different attribution.
-    return await persist_audit_record_via_http(
-        tool=tool,
-        parameter_shape=parameter_shape,
-        outcome=outcome,
-        error_class=error_class,
-    )
+    try:
+        await backend.mcp_audit.write(
+            caller_user_id=caller_user_id,
+            role=role,
+            tool=tool,
+            parameter_shape=parameter_shape,
+            outcome=outcome,
+            error_class=error_class,
+        )
+    except Exception as exc:
+        logger.debug("mcp_audit_log persist failed (tool=%s): %s", tool, type(exc).__name__)
+        return False
+    return True

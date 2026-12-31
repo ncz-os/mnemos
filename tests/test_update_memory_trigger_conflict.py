@@ -12,15 +12,13 @@ these tests now configure the fake backend to raise an asyncpg
 PostgresError with sqlstate=MN001 and assert the handler still
 translates to 409.
 
-The ``revert_memory`` test (versions handler) is left on the legacy
-mock path because that handler has not yet been converted.
+The revert test exercises the PostgreSQL repository through the route.
 """
 
 from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import asyncpg
 import pytest
@@ -36,15 +34,21 @@ from tests._fake_backend import install_fake_backend
 
 def _alice(namespace: str = "alice-ns") -> UserContext:
     return UserContext(
-        user_id="alice", group_ids=[], role="user",
-        namespace=namespace, authenticated=True,
+        user_id="alice",
+        group_ids=[],
+        role="user",
+        namespace=namespace,
+        authenticated=True,
     )
 
 
 def _root() -> UserContext:
     return UserContext(
-        user_id="admin", group_ids=[], role="root",
-        namespace="default", authenticated=True,
+        user_id="admin",
+        group_ids=[],
+        role="root",
+        namespace="default",
+        authenticated=True,
     )
 
 
@@ -62,7 +66,8 @@ def _trigger_sql() -> str:
 def _extract_update_branch(sql: str) -> str:
     try:
         return sql.split("ELSIF TG_OP = 'UPDATE' THEN", 1)[1].split(
-            "ELSIF TG_OP = 'DELETE' THEN", 1,
+            "ELSIF TG_OP = 'DELETE' THEN",
+            1,
         )[0]
     except IndexError as exc:
         raise AssertionError("could not isolate mnemos_version_snapshot UPDATE branch") from exc
@@ -71,7 +76,8 @@ def _extract_update_branch(sql: str) -> str:
 def _extract_delete_branch(sql: str) -> str:
     try:
         return sql.split("ELSIF TG_OP = 'DELETE' THEN", 1)[1].split(
-            "\n    IF TG_OP = 'DELETE' THEN", 1,
+            "\n    IF TG_OP = 'DELETE' THEN",
+            1,
         )[0]
     except IndexError as exc:
         raise AssertionError("could not isolate mnemos_version_snapshot DELETE branch") from exc
@@ -97,10 +103,7 @@ def test_trigger_update_delete_reject_missing_null_and_foreign_heads_before_inse
         assert "IF NOT _branch_exists THEN RAISE EXCEPTION" in compact
         assert "has NULL head_version_id" in compact
         assert "AND mv.memory_id = mb.memory_id" in compact
-        assert (
-            f"WHERE mb.memory_id = {row_id} AND mb.name = _branch FOR UPDATE OF mb"
-            in compact
-        )
+        assert f"WHERE mb.memory_id = {row_id} AND mb.name = _branch FOR UPDATE OF mb" in compact
         assert "points outside this memory" in compact
         assert compact.index("_branch_exists := FOUND") < insert_pos
         assert compact.index("IF NOT _branch_exists") < insert_pos
@@ -111,6 +114,11 @@ def test_trigger_update_delete_reject_missing_null_and_foreign_heads_before_inse
 def _assert_update_memory_conflict(monkeypatch, message: str) -> HTTPException:
     backend = install_fake_backend(monkeypatch)
     backend.memories.configure_raise("update_memory", _mn001_error(message))
+    # A content update reads the row first: its stored metadata is kept.
+    backend.memories.configure_return(
+        "get_memory",
+        {"id": "memory-1", "content": "old content", "verbatim_content": "old content", "metadata": {}},
+    )
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(
@@ -174,9 +182,15 @@ class _RevertConn:
         self.execute_calls.append((sql, args))
         return "OK"
 
+    async def fetch(self, sql: str, *args):
+        assert "mv.version_num = $2" in sql
+        return [await self.fetchrow("SELECT id, memory_id, version_num", *args)]
+
     async def fetchrow(self, sql: str, *args):
         self.fetchrow_calls.append((sql, args))
         compact = " ".join(sql.split())
+        if compact.startswith("SELECT head_version_id FROM memory_branches"):
+            return {"head_version_id": "version-2"}
         if compact.startswith("SELECT 1 FROM memory_versions"):
             return {"exists": 1}
         if compact.startswith("SELECT id, memory_id, version_num"):
@@ -239,41 +253,55 @@ class _RevertConn:
 
     def transaction(self):
         class _NullCtx:
-            async def __aenter__(self_): return self_
-            async def __aexit__(self_, *a): return False
+            async def __aenter__(self_):
+                return self_
+
+            async def __aexit__(self_, *a):
+                return False
+
         return _NullCtx()
 
 
-class _PoolCtx:
-    def __init__(self, conn): self.conn = conn
-    async def __aenter__(self): return self.conn
-    async def __aexit__(self, *a): return False
+def _install_revert_backend(monkeypatch, conn):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
 
-
-def _install_legacy(monkeypatch, conn):
     import mnemos.core.lifecycle as lc
-    pool = MagicMock()
-    pool.acquire = lambda: _PoolCtx(conn)
-    monkeypatch.setattr(lc, "_pool", pool)
-    monkeypatch.setattr(lc, "_rls_enabled", False)
-    monkeypatch.setattr(lc, "_cache", None)
+    from mnemos.persistence.postgres import (
+        PostgresBranchRepository, PostgresMemoryRepository, PostgresTransaction, PostgresVersionRepository,
+    )
+
+    @asynccontextmanager
+    async def transactional():
+        yield PostgresTransaction(conn, None)
+
+    monkeypatch.setattr(lc, "_persistence_backend", SimpleNamespace(
+        transactional=transactional, memories=PostgresMemoryRepository(),
+        memory_branches=PostgresBranchRepository(), memory_versions=PostgresVersionRepository(),
+    ))
 
 
 def test_revert_memory_translates_mn001_main_update_to_conflict(monkeypatch):
     conn = _RevertConn()
-    _install_legacy(monkeypatch, conn)
+    _install_revert_backend(monkeypatch, conn)
+    root = _root()
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(
             versions_handler.revert_memory(
-                "memory-1", 1, branch="main", user=_root(),
+                "memory-1",
+                1,
+                branch="main",
+                user=root,
             )
         )
 
     assert exc_info.value.status_code == 409
     assert "Reconcile memory_branches and memory_versions" in exc_info.value.detail
-    assert any(
-        sql.startswith("SELECT set_config('mnemos.current_branch', 'main', true)")
-        for sql, _args in conn.execute_calls
+    ((context_sql, context_args),) = (
+        (sql, args) for sql, args in conn.execute_calls
+        if sql.startswith("SELECT set_config('mnemos.current_branch', 'main', true)")
     )
+    assert "set_config('mnemos.current_role', $2, true)" in context_sql
+    assert context_args == (root.user_id, root.role)
     assert conn.fetchrow_calls[-1][0].startswith("UPDATE memories SET")

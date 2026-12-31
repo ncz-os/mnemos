@@ -58,6 +58,7 @@ class BackupReceipt:
     md5: str | None = None
     remote_md5: str | None = None
     pruned: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     retained: int = 0
     dry_run: bool = False
     error: str | None = None
@@ -159,6 +160,9 @@ async def run_backup(
         # ── 1. export ────────────────────────────────────────────────────
         bundle = await produce_bundle(config, bundle_dir, allow_remote_http=allow_remote_http)
         receipt.record_count = bundle.record_count
+        receipt.warnings = list(getattr(bundle, "warnings", ()))
+        for warning in receipt.warnings:
+            logger.warning("styx: %s", warning)
         logger.info(
             "styx: exported %d records from %s (%s)",
             bundle.record_count,
@@ -240,6 +244,9 @@ async def run_backup(
             weekly=config.retain_weekly,
             monthly=config.retain_monthly,
         )
+        if receipt.warnings and prune:
+            logger.warning("styx: %d older artifacts kept until the warnings above are resolved", len(prune))
+            keep, prune = [*keep, *prune], []
         for stale in prune:
             drive.delete(stale.file_id)
             receipt.pruned.append(stale.name)

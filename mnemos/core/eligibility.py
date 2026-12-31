@@ -2,9 +2,51 @@
 
 from __future__ import annotations
 
-from mnemos.core.secret_detection import VAULT_NAMESPACE
+from mnemos.core.identity_sql import identity_comparison
+from mnemos.core.secret_detection import VAULT_NAMESPACE, VAULTED_METADATA_KEY
 
 MEMORY_ELIGIBILITY_PREDICATE = "deleted_at IS NULL AND archived_at IS NULL AND consolidated_into IS NULL"
+
+
+def unmarked_vault_sql(column: str, *, dialect: str | None = None) -> str:
+    """Match the top-level marker, preserving JSON types and empty values."""
+    key = VAULTED_METADATA_KEY
+    if dialect == "postgres":
+        return (
+            f"COALESCE({column}::jsonb -> '{key}', 'null'::jsonb) IN "
+            """('null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb, '[]'::jsonb, '{}'::jsonb)"""
+        )
+    # The wrapper distinguishes the JSON boolean false from the string "false".
+    if dialect in {"oracle", "db2"}:
+        wrapper = (
+            "WITH WRAPPER NULL ON ERROR EMPTY ARRAY ON EMPTY"
+            if dialect == "oracle"
+            else "RETURNING VARCHAR(4000) WITH UNCONDITIONAL ARRAY WRAPPER EMPTY ARRAY ON EMPTY NULL ON ERROR"
+        )
+        return (
+            f"({column} IS NULL OR COALESCE(JSON_QUERY({column}, '$.{key}' {wrapper}), '[true]') "
+            """IN ('[]','[null]','[false]','[0]','[0.0]','[""]','[[]]','[{}]'))"""
+        )
+    fallback = f"COALESCE(INSTR({column}, '{key}'), 0) = 0"
+    value = f"JSON_EXTRACT({column}, '$.{key}')"
+    if dialect in {"mysql", "mariadb"}:
+        return (
+            f"(CASE WHEN JSON_VALID({column}) THEN {value} IS NULL OR "
+            f"CAST({value} AS BINARY) IN "
+            """('null','false','0','0.0','""','[]','{}') """
+            f"ELSE {fallback} END)"
+        )
+    return (
+        f"(CASE WHEN JSON_VALID({column}) THEN CASE JSON_TYPE({column}, '$.{key}') "
+        f"WHEN 'array' THEN JSON({value}) = '[]' WHEN 'object' THEN JSON({value}) = '{{}}' "
+        f"ELSE COALESCE({value}, 0) IN (0, '') END ELSE {fallback} END)"
+    )
+
+
+def ordinary_history_sql(dialect: str) -> str:
+    """Live vault exclusion for owner checks under a history write lock."""
+    outside_vault = identity_comparison("namespace", f"'{VAULT_NAMESPACE}'", dialect, operator="<>")
+    return f"{outside_vault} AND {unmarked_vault_sql('metadata', dialect=dialect)}"
 
 
 def qualify_memory_predicate(predicate: str, alias: str = "m") -> str:
@@ -89,22 +131,33 @@ def _federation_include_private(include_private: bool | None) -> bool:
         return False
 
 
-def eligible_for_federation(alias: str = "m", *, include_private: bool | None = None) -> str:
+def _world_digit(prefix: str, dialect: str | None) -> str:
+    if dialect in {"oracle", "db2", "mysql", "mariadb"}:
+        return f"MOD({prefix}permission_mode, 10)"
+    return f"({prefix}permission_mode % 10)"
+
+
+def eligible_for_federation(
+    alias: str = "m", *, include_private: bool | None = None, dialect: str | None = None
+) -> str:
     prefix = f"{alias}." if alias else ""
     vault_literal = VAULT_NAMESPACE.replace("'", "''")
     # World-read gate is opt-out on trusted feed servers (full-corpus
     # federation). The vault exclusion and federation_source loop-guard
     # below ALWAYS apply. See config.federation_feed_include_private.
-    world_read = "" if _federation_include_private(include_private) else f"AND ({prefix}permission_mode % 10) >= 4 "
+    world_read = "" if _federation_include_private(include_private) else f"AND {_world_digit(prefix, dialect)} >= 4 "
     return (
         f"{prefix}federation_source IS NULL "
         f"{world_read}"
         f"AND {eligible_memory_predicate(alias)} "
-        f"AND ({prefix}namespace IS NULL OR {prefix}namespace <> '{vault_literal}')"
+        f"AND ({prefix}namespace IS NULL OR {prefix}namespace <> '{vault_literal}') "
+        f"AND {unmarked_vault_sql(prefix + 'metadata', dialect=dialect)}"
     )
 
 
-def eligible_for_federation_export(alias: str = "m", *, include_private: bool | None = None) -> str:
+def eligible_for_federation_export(
+    alias: str = "m", *, include_private: bool | None = None, dialect: str | None = None
+) -> str:
     """DOCUMENTATION-ONLY mirror of what CHARON's export counts (F-15).
 
     ``fetch_visible_export_memory_ids`` filters ``deleted_at IS NULL``, owner,
@@ -134,11 +187,12 @@ def eligible_for_federation_export(alias: str = "m", *, include_private: bool | 
     """
     prefix = f"{alias}." if alias else ""
     vault_literal = VAULT_NAMESPACE.replace("'", "''")
-    world_read = "" if _federation_include_private(include_private) else f"AND ({prefix}permission_mode % 10) >= 4 "
+    world_read = "" if _federation_include_private(include_private) else f"AND {_world_digit(prefix, dialect)} >= 4 "
     return (
         f"{prefix}deleted_at IS NULL "
         f"{world_read}"
-        f"AND ({prefix}namespace IS NULL OR {prefix}namespace <> '{vault_literal}')"
+        f"AND ({prefix}namespace IS NULL OR {prefix}namespace <> '{vault_literal}') "
+        f"AND {unmarked_vault_sql(prefix + 'metadata', dialect=dialect)}"
     )
 
 
@@ -147,6 +201,7 @@ def eligible_for_federation_export_excluding_peer(
     *,
     peer_name: str | None = None,
     include_private: bool | None = None,
+    dialect: str | None = None,
 ) -> str:
     """CHARON's export definition, minus the rows received FROM ``peer_name``.
 
@@ -171,7 +226,7 @@ def eligible_for_federation_export_excluding_peer(
     """
     prefix = f"{alias}." if alias else ""
     vault_literal = VAULT_NAMESPACE.replace("'", "''")
-    world_read = "" if _federation_include_private(include_private) else f"AND ({prefix}permission_mode % 10) >= 4 "
+    world_read = "" if _federation_include_private(include_private) else f"AND {_world_digit(prefix, dialect)} >= 4 "
     exclude_peer = ""
     if peer_name:
         peer_literal = str(peer_name).replace("'", "''")
@@ -180,25 +235,31 @@ def eligible_for_federation_export_excluding_peer(
         f"{prefix}deleted_at IS NULL "
         f"{world_read}"
         f"{exclude_peer}"
-        f"AND ({prefix}namespace IS NULL OR {prefix}namespace <> '{vault_literal}')"
+        f"AND ({prefix}namespace IS NULL OR {prefix}namespace <> '{vault_literal}') "
+        f"AND {unmarked_vault_sql(prefix + 'metadata', dialect=dialect)}"
     )
 
 
-def eligible_for_federation_tombstone(alias: str = "m", *, include_private: bool | None = None) -> str:
+def eligible_for_federation_tombstone(
+    alias: str = "m", *, include_private: bool | None = None, dialect: str | None = None
+) -> str:
     prefix = f"{alias}." if alias else ""
     vault_literal = VAULT_NAMESPACE.replace("'", "''")
-    world_read = "" if _federation_include_private(include_private) else f"AND ({prefix}permission_mode % 10) >= 4 "
+    world_read = "" if _federation_include_private(include_private) else f"AND {_world_digit(prefix, dialect)} >= 4 "
     return (
         f"{prefix}federation_source IS NULL "
         f"{world_read}"
         f"AND {prefix}deleted_at IS NULL "
         f"AND {prefix}archived_at IS NULL "
         f"AND {prefix}consolidated_into IS NOT NULL "
-        f"AND ({prefix}namespace IS NULL OR {prefix}namespace <> '{vault_literal}')"
+        f"AND ({prefix}namespace IS NULL OR {prefix}namespace <> '{vault_literal}') "
+        f"AND {unmarked_vault_sql(prefix + 'metadata', dialect=dialect)}"
     )
 
 
-def eligible_for_federation_withdrawal(alias: str = "m", *, include_private: bool | None = None) -> str:
+def eligible_for_federation_withdrawal(
+    alias: str = "m", *, include_private: bool | None = None, dialect: str | None = None
+) -> str:
     """F07: select rows that have LEFT the live federation feed so the HTTP
     feed can emit an explicit, ordered withdrawal/tombstone event for them.
 
@@ -237,11 +298,12 @@ def eligible_for_federation_withdrawal(alias: str = "m", *, include_private: boo
     if trust_posture:
         world_read_branch = ""
     else:
-        world_read_branch = f"OR ({prefix}permission_mode % 10) < 4 "
+        world_read_branch = f"OR {_world_digit(prefix, dialect)} < 4 "
     return (
         f"{prefix}federation_source IS NULL "
         f"AND {prefix}consolidated_into IS NULL "
         f"AND ({prefix}namespace IS NULL OR {prefix}namespace <> '{vault_literal}') "
+        f"AND {unmarked_vault_sql(prefix + 'metadata', dialect=dialect)} "
         f"AND ("
         f"{prefix}deleted_at IS NOT NULL "
         f"OR {prefix}archived_at IS NOT NULL "
@@ -261,5 +323,6 @@ __all__ = [
     "eligible_memory_predicate",
     "local_sweep_predicate",
     "qualify_memory_predicate",
+    "unmarked_vault_sql",
     "with_local_sweep_predicate",
 ]

@@ -164,6 +164,16 @@ class VisibilityFilter:
         )
 
     @classmethod
+    def for_history(cls, user: UserContext) -> "VisibilityFilter":
+        """Read live memories across namespaces for root and within one for other callers."""
+        if is_root(user):
+            return cls.for_read(user, namespace=None)
+        namespace = getattr(user, "namespace", None)
+        if namespace is None:
+            raise PermissionError("Access denied: namespace required")
+        return cls.for_read(user, namespace=namespace)
+
+    @classmethod
     def for_mutation(cls, user: UserContext, *, namespace: str | None) -> "VisibilityFilter":
         """Build the mutation-path filter for a user.
 
@@ -184,6 +194,7 @@ class VisibilityFilter:
             user_id=user.user_id,
             group_ids=(),
             namespace=namespace,
+            exclude_namespaces=DEFAULT_EXCLUDED_NAMESPACES,
         )
 
     @classmethod

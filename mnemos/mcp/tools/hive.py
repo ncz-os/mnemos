@@ -51,6 +51,7 @@ Environment:
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import socket
 from typing import Any
@@ -69,7 +70,13 @@ from mnemos.core.config import (
     mcp_hive_tool_url_env,
     mcp_hive_tools_env,
 )
-from mnemos.core.safe_http import make_provider_client
+from mnemos.core.safe_http import (
+    PROVIDER_POLICY,
+    OutboundResponseTooLarge,
+    make_provider_client,
+    max_response_bytes_from_settings,
+    read_bounded_body,
+)
 
 from ._runtime import _mcp_is_root, _mcp_user_required, _tool
 
@@ -81,6 +88,7 @@ _JOB_ID_RE = re.compile(r"\A(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[
 _REPO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 _BRANCH_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z")
 _NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}\Z")
+_IDEMPOTENCY_KEY_RE = re.compile(r"\A[A-Za-z0-9._:@-]{1,200}\Z")
 _STATUS_RE = re.compile(r"\A[a-z_-]{1,32}\Z")
 _MEM_ID_RE = re.compile(r"\Amem_[A-Za-z0-9_]{1,64}\Z")
 _COMPLEXITY = ("light", "standard", "heavy", "critical")
@@ -104,6 +112,11 @@ _DEFAULT_FOOTER_RULES = (
     "Get a structured zoder APPROVE from a reviewer outside the author's model family. "
     "The orchestrator merges; do not merge."
 )
+
+
+#: Plain-text/HTML error previews are capped so a verbose 4xx/5xx body
+#: cannot bloat the MCP result.
+_ERROR_DETAIL_MAX_CHARS = 500
 
 
 def brief_footer() -> str:
@@ -203,7 +216,13 @@ async def _hive(
     params: dict[str, Any] | None = None,
     json_body: dict[str, Any] | None = None,
 ) -> tuple[int, Any]:
-    """Call the bus. Returns ``(status, body)``; raises only on transport errors."""
+    """Call the bus. Returns ``(status, body)``; raises on transport errors.
+
+    ``body`` is the parsed JSON document for a success response (``None``
+    when it is not valid JSON), and a capped plain-text preview for a 4xx
+    or 5xx response so error callers keep what the bus said. The response
+    is streamed through the bounded reader, so an oversized body raises
+    ``HiveToolError`` instead of being buffered or swallowed."""
     base = hive_url()
     if not base:
         raise HiveToolError("Hive tools are not configured (MNEMOS_HIVE_URL is not set)")
@@ -214,20 +233,46 @@ async def _hive(
     if actor:
         headers["X-Hive-Actor"] = actor
     client = await _client()
+    limit = PROVIDER_POLICY.body_limit(max_response_bytes_from_settings("mcp_hive", 16 * 1024 * 1024))
+    request = client.build_request(method, f"{base}{path}", headers=headers, params=params, json=json_body)
     try:
-        response = await client.request(method, f"{base}{path}", headers=headers, params=params, json=json_body)
+        response = await client.send(request, stream=True)
     except httpx.HTTPError as exc:
         raise HiveToolError(f"Hive bus unreachable: {type(exc).__name__}") from exc
     try:
-        body: Any = response.json() if response.content else None
+        try:
+            raw = await read_bounded_body(response, limit)
+        except OutboundResponseTooLarge as exc:
+            raise HiveToolError(f"Hive bus response too large: {exc}") from exc
+        except httpx.HTTPError as exc:
+            raise HiveToolError(f"Hive bus read error: {type(exc).__name__}") from exc
+        status = response.status_code
+    finally:
+        await response.aclose()
+    if status >= 400:
+        return status, _error_detail(raw)
+    try:
+        return status, json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return status, None
+
+
+def _error_detail(raw: bytes) -> str:
+    """A capped plain-text/JSON preview of a 4xx/5xx error response body."""
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
     except ValueError:
-        body = response.text[:500]
-    return response.status_code, body
+        return text[:_ERROR_DETAIL_MAX_CHARS]
+    detail = parsed.get("detail") if isinstance(parsed, dict) else None
+    return str(detail if detail is not None else parsed)[:_ERROR_DETAIL_MAX_CHARS]
 
 
 def _bus_error(status: int, body: Any) -> dict[str, Any]:
     detail = body.get("detail") if isinstance(body, dict) else body
-    text = str(detail if detail is not None else "")[:500]
+    text = str(detail if detail is not None else "")[:_ERROR_DETAIL_MAX_CHARS]
     return {"success": False, "error": f"Hive bus returned HTTP {status}", "detail": text}
 
 
@@ -348,9 +393,17 @@ async def _register_agent() -> str:
                 "metadata": {"name": "mnemos-mcp", "purpose": "MCP hive_job_create submitter"},
             },
         )
-        if code >= 400 or not isinstance(body, dict) or not body.get("urn"):
+        if code >= 400:
             raise HiveToolError(f"Hive agent registration failed (HTTP {code})")
-        return str(body["urn"])
+        if not isinstance(body, dict):
+            raise HiveToolError("Hive agent registration response is not an object")
+        raw_urn = body.get("urn")
+        if not isinstance(raw_urn, str):
+            raise HiveToolError("Hive agent registration response has an invalid URN")
+        urn = raw_urn.strip()
+        if not urn or len(urn) > 256 or any(ord(char) < 33 or ord(char) > 126 for char in urn):
+            raise HiveToolError("Hive agent registration response has an invalid URN")
+        return urn
 
 
 def _clean_list(value: Any, *, label: str, pattern: re.Pattern[str], max_items: int = 16) -> list[str] | None:
@@ -427,6 +480,9 @@ async def tool_hive_job_create(
         refs = _clean_list(mnemos_refs, label="mnemos_refs", pattern=_MEM_ID_RE, max_items=32)
         if complexity_tier is not None and complexity_tier not in _COMPLEXITY:
             raise ValueError("invalid complexity_tier")
+        idempotency_value = str(idempotency_key).strip() if idempotency_key is not None else ""
+        if idempotency_value and not _IDEMPOTENCY_KEY_RE.fullmatch(idempotency_value):
+            raise ValueError("invalid idempotency_key")
         if project is not None and not _REPO_RE.match(str(project)):
             raise ValueError("invalid project")
         try:
@@ -457,7 +513,7 @@ async def tool_hive_job_create(
             "depends_on": deps,
             "mnemos_refs": refs,
             "complexity_tier": complexity_tier,
-            "idempotency_key": (str(idempotency_key).strip()[:200] or None) if idempotency_key else None,
+            "idempotency_key": idempotency_value or None,
         }
         job.update({k: v for k, v in optional.items() if v})
         code, body = await _hive("POST", "/v1/jobs", actor=urn, json_body=job)

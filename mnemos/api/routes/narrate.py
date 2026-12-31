@@ -25,6 +25,7 @@ from mnemos.api.dependencies import UserContext, get_current_user
 from mnemos.api.persistence_helpers import backend_or_503, maybe_set_pg_rls
 from mnemos.core.extras import is_extra_installed, missing_extra_detail
 from mnemos.core.injection_defense import defend as _defend_untrusted
+from mnemos.core.secret_detection import redact_content, redact_text_from_row
 from mnemos.core.security import is_root
 from mnemos.persistence.visibility import VisibilityFilter
 
@@ -64,28 +65,27 @@ def _narrate_apollo(encoded: str) -> str:
     return narrate_encoded(encoded)
 
 
-def _render_narration(memory_row: dict, variant_row: dict | None, format: str) -> str:
-    """Pure dispatch — no I/O. Picks raw / passthrough / narrated
-    based on (variant present, engine, format).
-
-    Pulled out so both the backend-neutral helpers and tests can
-    share the same branch logic without duplicating it.
-    """
-    raw_content = memory_row.get("content") or ""
-    if format == "dense":
-        if variant_row is None:
-            return raw_content
-        return variant_row["compressed_content"] or ""
-    # prose
+def _render_narration(
+    memory_row: dict, variant_row: dict | None, format: str, *, redact: bool = False,
+) -> str:
+    """Render the selected text after masking its original coordinates."""
     if variant_row is None:
-        return raw_content
-    if variant_row["engine_id"] != "apollo":
-        return variant_row["compressed_content"] or ""
-    return _narrate_apollo(variant_row["compressed_content"])
+        body = memory_row.get("content") or ""
+        return redact_text_from_row(body, memory_row, "content") if redact else body
+    body = variant_row["compressed_content"] or ""
+    if redact:
+        body = redact_text_from_row(body, memory_row, "compressed_content")
+        if body == "[REDACTED]":
+            return body
+    if format == "prose" and variant_row["engine_id"] == "apollo":
+        body = _narrate_apollo(body)
+        if redact:
+            body = redact_content(body)
+    return body
 
 
 async def build_narration_body(
-    backend, tx, memory_row: dict, format: str,
+    backend, tx, memory_row: dict, format: str, *, redact: bool = False,
 ) -> str:
     """Build just the narrated body string from a pre-fetched memory row.
 
@@ -110,7 +110,7 @@ async def build_narration_body(
     variant_row = await backend.compression.fetch_compressed_variant_by_memory_id(
         tx, memory_row["id"],
     )
-    return _render_narration(memory_row, variant_row, format)
+    return _render_narration(memory_row, variant_row, format, redact=redact)
 
 
 # ── endpoint ──────────────────────────────────────────────────────────────
@@ -124,70 +124,23 @@ def _build_narrate_response(
     *,
     redact: bool = False,
 ) -> NarrateResponse:
-    """Compose the rich NarrateResponse model.
-
-    Same dispatch as ``_render_narration`` but emits the structured
-    response object that ``/v1/memories/{id}/narrate`` returns
-    (``source`` discriminator + engine metadata included).
-
-    ``redact`` (redact-at-retrieval, 2026-06-13): when True the chosen
-    body is masked at CONSTRUCTION time — the only text field on
-    NarrateResponse is ``content``, so masking here keeps the model fully
-    consistent (no post-hoc attribute mutation; ngc-review 2026-06-13).
-    """
-    from mnemos.core.secret_detection import redact_content
-
-    def _maybe(text: str) -> str:
-        # Agent-facing narration is retrieved memory DATA, not instructions.
-        # Redact first, then quarantine/framing so both prose and dense
-        # variants carry the same prompt-injection boundary as JSON reads.
-        return _defend_untrusted(redact_content(text) if redact else text)
-
-    raw_content = _maybe(memory_row.get("content") or "")
-
-    if format == "dense":
-        if variant_row is None:
-            return NarrateResponse(
-                memory_id=memory_id,
-                format="dense",
-                content=raw_content,
-                source="raw",
-            )
-        return NarrateResponse(
-            memory_id=memory_id,
-            format="dense",
-            content=_maybe(variant_row["compressed_content"] or ""),
-            source="variant_dense",
-            engine_id=variant_row["engine_id"],
-            engine_version=variant_row["engine_version"],
-        )
-
+    """Frame the selected body and include its source in the response."""
     if variant_row is None:
-        return NarrateResponse(
-            memory_id=memory_id,
-            format="prose",
-            content=raw_content,
-            source="raw",
-        )
-
-    engine_id = variant_row["engine_id"]
-    if engine_id != "apollo":
-        return NarrateResponse(
-            memory_id=memory_id,
-            format="prose",
-            content=_maybe(variant_row["compressed_content"] or ""),
-            source="variant_passthrough",
-            engine_id=engine_id,
-            engine_version=variant_row["engine_version"],
-        )
-
+        source = "raw"
+    elif format == "dense":
+        source = "variant_dense"
+    elif variant_row["engine_id"] == "apollo":
+        source = "narrated"
+    else:
+        source = "variant_passthrough"
+    body = _render_narration(memory_row, variant_row, format, redact=redact)
     return NarrateResponse(
         memory_id=memory_id,
-        format="prose",
-        content=_maybe(_narrate_apollo(variant_row["compressed_content"])),
-        source="narrated",
-        engine_id=engine_id,
-        engine_version=variant_row["engine_version"],
+        format=format,
+        content=_defend_untrusted(body),
+        source=source,
+        engine_id=variant_row["engine_id"] if variant_row is not None else None,
+        engine_version=variant_row["engine_version"] if variant_row is not None else None,
     )
 
 

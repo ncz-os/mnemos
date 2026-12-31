@@ -84,6 +84,41 @@ def test_failed_stream_preserves_existing_output_and_cleans_spool(tmp_path, fail
     assert list(tmp_path.iterdir()) == [out]
 
 
+def test_disk_flat_records_keep_the_envelope_identity():
+    data = list(pages(1))
+    data[0]["records"][0]["payload"]["id"] = None
+    memories = DiskMemories(iter(data))
+    try:
+        assert [memory["id"] for memory in memories] == ["mem_0"]
+    finally:
+        memories.close()
+    data[0]["records"][0]["payload"]["id"] = "other"
+    with pytest.raises(ValueError, match="disagree"):
+        DiskMemories(iter(data))
+
+
+def test_full_mif_command_projects_streamed_native_derivation(tmp_path, monkeypatch):
+    from mnemos.portability import charon, mif
+    from mnemos.tools import memory_export
+
+    data = list(pages(2))
+    data[0]["records"][1]["payload"]["derivation"] = {
+        "provenance": "morpheus_local",
+        "morpheus_run_id": "run-one",
+        "source_memory_ids": ["mem_0"],
+    }
+    memories = DiskMemories(iter(data))
+    monkeypatch.setattr(memory_export, "_fetch_memories_flat", lambda *_args, **_kwargs: memories)
+    memory_export.cmd_mif(SimpleNamespace(endpoint="https://example.com", api_key=None, category=None,
+                                          limit=2, out=str(tmp_path), full=True))
+    manifest = json.loads((tmp_path / charon.MANIFEST_NAME).read_text())
+    paths = {entry["mnemos_id"]: entry["path"] for entry in manifest["concepts"]}
+    rendered = mif.markdown_to_concept((tmp_path / paths["mem_1"]).read_text())
+    assert rendered["extensions"][mif.LINEAGE_KEY]["morpheus_run_id"] == "run-one"
+    assert rendered["provenance"]["wasGeneratedBy"] == "urn:mif:activity:morpheus-run-run-one"
+    assert rendered["provenance"]["wasDerivedFrom"] == [f"/{paths['mem_0']}"]
+
+
 def test_disk_flat_records_are_reiterable_and_cleanup():
     memories = DiskMemories(pages(5))
     assert all("mpf_sidecars" not in line for line in memories.path.read_text().splitlines())
@@ -282,8 +317,12 @@ async def test_live_postgres_snapshot_survives_concurrent_delete_insert_update()
             -- it also returns group_id, archived_at, consolidated_into and
             -- embedding. A throwaway schema missing them fails with
             -- UndefinedColumnError rather than silently omitting them.
-            group_id TEXT, archived_at TIMESTAMPTZ, consolidated_into TEXT,
-            embedding TEXT)""")
+            group_id TEXT, archived_at TIMESTAMPTZ, consolidated_into TEXT, consolidated_at TIMESTAMPTZ, superseded_by TEXT,
+            federation_remote_updated TIMESTAMPTZ,
+            embedding TEXT, content_hash TEXT)""")
+        await admin.execute(_VERSIONS_DDL.format(schema=schema))
+        await admin.execute(_ARCHIVE_DDL.format(schema=schema))
+        await admin.execute(f"CREATE TABLE {schema}.memory_tags (memory_id TEXT, tag TEXT)")
         await admin.execute(
             f"INSERT INTO {schema}.memories(id,content,category,created) SELECT 'mem_'||n, 'original', 'test', '2026-01-01Z'::timestamptz FROM generate_series(0,3) n"
         )
@@ -351,8 +390,18 @@ _MEMORIES_DDL = """CREATE TABLE {schema}.memories (
     -- See the sibling DDL above: the backend-neutral export projection also
     -- selects these four, so a throwaway schema without them fails with
     -- UndefinedColumnError.
-    group_id TEXT, archived_at TIMESTAMPTZ, consolidated_into TEXT,
-    embedding TEXT)"""
+    group_id TEXT, archived_at TIMESTAMPTZ, consolidated_into TEXT, consolidated_at TIMESTAMPTZ, superseded_by TEXT,
+            federation_remote_updated TIMESTAMPTZ,
+    embedding TEXT, content_hash TEXT)"""
+
+
+# A source memory is read back as stored, with its current main version.
+_VERSIONS_DDL = """CREATE TABLE {schema}.memory_versions (
+    memory_id TEXT, version_num INTEGER, branch TEXT, deleted_at TIMESTAMPTZ)"""
+
+_ARCHIVE_DDL = """CREATE TABLE {schema}.memory_archive (
+    id TEXT PRIMARY KEY, archived_at TIMESTAMPTZ, archived_by TEXT,
+    compressed_content BYTEA, compression_algo TEXT)"""
 
 
 def _flat_records(lines):
@@ -390,6 +439,9 @@ async def test_live_postgres_per_record_stream_snapshot_and_buffered_equivalence
     try:
         await admin.execute(f"CREATE SCHEMA {schema}")
         await admin.execute(_MEMORIES_DDL.format(schema=schema))
+        await admin.execute(_VERSIONS_DDL.format(schema=schema))
+        await admin.execute(_ARCHIVE_DDL.format(schema=schema))
+        await admin.execute(f"CREATE TABLE {schema}.memory_tags (memory_id TEXT, tag TEXT)")
         await admin.execute(
             f"INSERT INTO {schema}.memories(id,content,category,created) "
             f"SELECT 'mem_'||n, 'original', 'test', '2026-01-01Z'::timestamptz "
@@ -602,6 +654,9 @@ async def test_per_record_stream_holds_one_snapshot_and_releases_on_close():
         ({"include_secrets": True}, "include_secrets requires root"),
         ({"owner_id": "bob"}, "cross-owner export requires root"),
         ({"namespace": "other"}, "cross-namespace export requires root"),
+        ({"user": SimpleNamespace(role="user", user_id="", namespace="private")}, "requires an owner and namespace"),
+        ({"user": SimpleNamespace(role="user", user_id="alice", namespace="")}, "requires an owner and namespace"),
+        ({"user": SimpleNamespace(role="user", user_id="alice", namespace=None)}, "requires an owner and namespace"),
     ],
 )
 async def test_per_record_stream_enforces_export_authorization(overrides, detail):

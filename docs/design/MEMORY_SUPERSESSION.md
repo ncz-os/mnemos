@@ -18,6 +18,8 @@ version DAG. Supersession covers the two-memory case: memory B replaces memory A
 
 - Every backend has `memories.consolidated_into` and `memories.consolidated_at`
   (migration 0045 and the 0061d MORPHEUS parity migrations).
+- Oracle and Db2 migration `0107` widens the consolidation target to the full 100-character
+  memory ID width.
 - MORPHEUS consolidation and content-hash dedup set them; nothing else does.
 - The domain model exposes `superseded_by` (from `superseded_by` or
   `consolidated_into`, `mnemos/domain/models.py`).

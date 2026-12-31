@@ -439,11 +439,11 @@ async def read_compiled_records(
     ``cut`` list naming what the budget dropped, and the ``truncated``
     flag when the record window stopped before the corpus.
 
-    Lifecycle state is not the only exclusion: a record whose provenance
-    carries a source with a vault state other than open/clean is skipped as
-    well (:func:`sources_served`), the same gate the export applies before
-    it redacts such a record as ``source_vaulted``.
+    The read skips records citing a local deletion or a protected source.
+    A record marked for refresh also needs its sources to be present.
     """
+    from mnemos.domain.deletion_fence import deleted_memory_ids
+    from mnemos.domain.portability.archives import any_protected_now
     from mnemos.persistence.base import require_pinakes_records
 
     budget = _bound_budget(budget)
@@ -471,20 +471,18 @@ async def read_compiled_records(
         truncated = len(rows) >= limit
         for row in rows:
             if not _state_served(row):
-                # A repository that serves a row in a state this read does
-                # not serve (an engine whose state narrowing did not apply)
-                # is skipped, never cut — a cut names an item the budget
-                # dropped, not one the state excluded.
                 continue
             slug = str(row.get("slug") or "")
             claims = await records_repo.list_claims(tx, namespace=namespace, slug=slug)
             sources = await records_repo.list_record_sources(tx, namespace=namespace, slug=slug)
-            if not sources_served(sources):
-                # A record whose provenance carries a vault state other than
-                # open/clean is skipped here as well: the export source gate
-                # redacts it as ``source_vaulted``, so serving it live would
-                # leak exactly what that redaction protects. Skipped, never
-                # cut — a cut names an item the budget dropped.
+            named = [source.get("source_memory_id") for source in sources or ()]
+            for claim in claims:
+                named += claim.get("source_memory_ids") or ()
+            if (
+                not sources_served(sources)
+                or await deleted_memory_ids(backend, (str(mid) for mid in named if mid), tx=tx)
+                or await any_protected_now(backend, tx, named, require_live=row.get("stale_at") is not None)
+            ):
                 continue
             prepared.append(_prepare(row, claims, sources))
 

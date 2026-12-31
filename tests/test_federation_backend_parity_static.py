@@ -66,13 +66,13 @@ def test_every_backend_visibility_render_subtracts_exclude_namespaces() -> None:
     assert oracle_params["v_xns_0"] == "vault"
 
     db2_clause, db2_params = db2_render_visibility(own_only, table_alias="m", param_prefix="d")
-    assert "m.owner_id = :d_owner" in db2_clause
-    assert "m.namespace NOT IN (:d_xns_0)" in db2_clause
+    assert "HEX(m.owner_id) = HEX(CAST(:d_owner AS VARCHAR(4000)))" in db2_clause
+    assert "HEX(m.namespace) NOT IN (HEX(CAST(:d_xns_0 AS VARCHAR(4000))))" in db2_clause
     assert db2_params["d_xns_0"] == "vault"
 
     mysql_clause, mysql_params = mysql_render_visibility(readable, table_alias="m")
-    assert "m.namespace = %s" in mysql_clause
-    assert "m.namespace NOT IN (%s)" in mysql_clause
+    assert "m.namespace = CAST(%s AS BINARY)" in mysql_clause
+    assert "m.namespace NOT IN (CAST(%s AS BINARY))" in mysql_clause
     assert mysql_params[-2:] == ["default", "vault"]
 
     pg_clause, pg_params, _ = _render_postgres_visibility(readable, table_alias="m")
@@ -295,7 +295,7 @@ FEDERATION_GATE_CASES = (
         lambda calls: __import__("mnemos.persistence.mysql", fromlist=["_MysqlTransaction"])._MysqlTransaction(
             _MySqlConn(calls)
         ),
-        ("(M.PERMISSION_MODE % 10) >= 4", "M.NAMESPACE IS NULL OR M.NAMESPACE <> 'VAULT'"),
+        ("MOD(M.PERMISSION_MODE, 10) >= 4", "M.NAMESPACE IS NULL OR M.NAMESPACE <> 'VAULT'"),
         id="mysql",
     ),
     pytest.param(

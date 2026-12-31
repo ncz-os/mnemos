@@ -689,10 +689,8 @@ def test_invariants_have_at_least_one_helper_call():
     permissive — no bare shape, but also no helper usage means
     something dropped. We expect dozens of call sites post-round-60.
 
-    The floor sits at 19: the KRONOS recall-series routes read through the
-    persistence ABC (``recall_series``) instead of guarding on a Postgres
-    pool, so they no longer call ``require_postgres_pool_or_503`` — the
-    helper count is one lower than the round-60 sweep left it.
+    The remaining PostgreSQL-only routes and the shared branch-write
+    guard account for 11 calls; session ingest runs on every backend.
     """
     helper_calls = 0
     for path in ROUTES_ROOT.rglob("*.py"):
@@ -712,9 +710,9 @@ def test_invariants_have_at_least_one_helper_call():
             if name == "require_postgres_pool_or_503":
                 helper_calls += 1
 
-    assert helper_calls >= 19, (
+    assert helper_calls >= 10, (
         f"only {helper_calls} ``require_postgres_pool_or_503`` calls "
-        f"found — expected at least 19 after the round-54..60 sweep. "
+        f"found; expected at least 10. "
         f"Either the AST scanner is broken or the helper has been "
         f"reverted across many call sites."
     )

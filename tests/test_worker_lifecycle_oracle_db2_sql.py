@@ -189,40 +189,37 @@ def test_null_scope_marker_is_typed_for_each_driver():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dialect", ["oracle", "db2"])
-async def test_gdpr_identity_erasure_matches_the_oracle_db2_schema(dialect):
+@pytest.mark.parametrize("namespace", ["private", None])
+async def test_gdpr_identity_erasure_matches_the_oracle_db2_schema(dialect, namespace):
+    from mnemos.core.identity_sql import identity_comparison
+
     conn = _RecordingConn()
     ops = _Ops(SimpleNamespace(conn=conn), dialect)
+    counts = await _hard_delete_identity_rows(ops, "user-1", namespace)
 
-    counts = await _hard_delete_identity_rows(ops, "user-1", "private")
-
-    revoke_sql = conn.statements[0][0]
-    # migrations_oracle/0003_api_keys.sql:14-15 declares ``last_used_at`` and
-    # ``revoked_at``; there is no boolean ``revoked`` / ``last_used`` column on
-    # either enterprise port, so the Postgres statement raises ORA-00904.
-    assert "revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP)" in revoke_sql
-    assert "last_used_at = NULL" in revoke_sql
-    assert "revoked = TRUE" not in revoke_sql
-    assert "WHERE owner_id = " in revoke_sql
-
-    render = _Ops(SimpleNamespace(conn=None), dialect).sql
-    deletes = {sql.split()[2]: (sql, params) for sql, params in conn.statements[1:]}
-    assert set(deletes) == {"api_keys", "oauth_sessions", "oauth_identities", "user_groups"}
-    # Only api_keys carries the ``namespace`` column the enterprise ports added.
-    assert deletes["api_keys"] == (
-        render("DELETE FROM api_keys WHERE owner_id = ? AND namespace = ?"),
-        ("user-1", "private"),
-    )
-    # 0005:41 / 0006:38 / 0008:4 key these on ``user_id`` and have no namespace
-    # column, so the owner_id + namespace filter raised ORA-00904 and rolled
-    # the whole erasure back.
-    for table in ("oauth_sessions", "oauth_identities", "user_groups"):
-        assert deletes[table] == (
-            render(f"DELETE FROM {table} WHERE user_id = ?"),
-            ("user-1",),
+    updates = [(sql, params) for sql, params in conn.statements if sql.startswith("UPDATE ")]
+    deletes = {sql.split()[2]: (sql, params) for sql, params in conn.statements if sql.startswith("DELETE ")}
+    scope, params = "owner_id = ?", ("user-1",)
+    if namespace is not None:
+        scope = identity_comparison("owner_id", "?", dialect) + " AND " + identity_comparison(
+            "namespace", "?", dialect
         )
+        params += (namespace,)
+    assert updates == [(
+        ops.sql("UPDATE api_keys SET revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP), "
+                "last_used_at = NULL WHERE " + scope),
+        params,
+    )]
+    assert deletes["api_keys"] == (ops.sql("DELETE FROM api_keys WHERE " + scope), params)
+    if namespace is None:
+        assert set(deletes) == {"api_keys", "oauth_sessions", "oauth_identities", "user_groups", "users"}
+        for table in ("oauth_sessions", "oauth_identities", "user_groups"):
+            assert deletes[table] == (ops.sql(f"DELETE FROM {table} WHERE user_id = ?"), ("user-1",))
+        assert deletes["users"] == (ops.sql("DELETE FROM users WHERE id = ?"), ("user-1",))
+    else:
+        assert set(deletes) == {"api_keys"}
+        assert "users" not in counts
     assert counts["api_keys_revoked"] == 0
-    # A namespace-scoped request must not delete the account row.
-    assert "users" not in counts
 
 
 @pytest.mark.asyncio
@@ -241,19 +238,20 @@ async def test_identity_erasure_keeps_the_postgres_shape():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dialect", ["oracle", "db2"])
-async def test_identity_scope_counts_target_the_same_columns_as_the_deletes(dialect):
+@pytest.mark.parametrize("namespace", ["private", None])
+async def test_identity_scope_counts_target_the_same_columns_as_the_deletes(dialect, namespace):
     conn = _RecordingConn()
     ops = _Ops(SimpleNamespace(conn=conn), dialect)
 
-    counts = await _scope_live_counts_identity(ops, "user-1", "private")
+    counts = await _scope_live_counts_identity(ops, "user-1", namespace)
+    read_statements = [sql for sql, _ in conn.statements if sql.startswith("SELECT COUNT(*)")]
+    conn.statements.clear()
+    await _hard_delete_identity_rows(ops, "user-1", namespace)
+    delete_statements = [sql for sql, _ in conn.statements if sql.startswith("DELETE ")]
 
-    assert counts["oauth_sessions"] == 0
-    for sql, _ in conn.statements:
-        if "FROM api_keys" in sql:
-            assert "owner_id" in sql and "namespace" in sql
-        else:
-            assert "user_id" in sql
-            assert "namespace" not in sql
+    assert all(count == 0 for count in counts.values())
+    assert read_statements == [sql.replace("DELETE ", "SELECT COUNT(*) ", 1) for sql in delete_statements]
+    assert len(read_statements) == (1 if namespace is not None else 5)
 
 
 # ---------------------------------------------------------------------------

@@ -46,6 +46,8 @@ class MCPOAuthRepositoryMixin:
 
     _mcp_lock_suffix = " FOR UPDATE"
     _mcp_insert_key_suffix = " ON CONFLICT (key_id) DO NOTHING"
+    #: Isolation the refresh rotation needs when it is not the engine default.
+    mcp_rotation_isolation: str | None = None
 
     async def _mcp_fetch(self, tx: Transaction, sql: str, params: tuple = ()) -> Row | None:
         raise NotImplementedError

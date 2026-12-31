@@ -128,6 +128,7 @@ async def test_post_memory_permission_mode_999_returns_422(
 
 async def test_patch_memory_permission_mode_updates(monkeypatch: pytest.MonkeyPatch):
     backend = install_fake_backend(monkeypatch)
+    backend.memories.configure_return("get_memory", _row(memory_id="mem_patch"))
     backend.memories.configure_return(
         "update_memory",
         _row(memory_id="mem_patch", permission_mode=644),
@@ -170,8 +171,12 @@ async def test_bulk_create_uses_per_row_permission_mode(
     assert [call["permission_mode"] for call in insert_calls] == [600, 644, 404]
 
 
-async def test_non_root_cannot_patch_other_users_permission_mode(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("read_match", [False, True])
+async def test_non_root_cannot_patch_other_users_permission_mode(monkeypatch: pytest.MonkeyPatch, read_match):
     backend = install_fake_backend(monkeypatch)
+    # Exercise both the locked read and a scoped miss at the write itself.
+    if read_match:
+        backend.memories.configure_return("get_memory", _row(memory_id="mem_bob"))
     backend.memories.configure_return("update_memory", None)
 
     with pytest.raises(HTTPException) as exc:
@@ -182,8 +187,15 @@ async def test_non_root_cannot_patch_other_users_permission_mode(monkeypatch: py
         )
 
     assert exc.value.status_code == 404
-    update_calls = [payload for name, payload in backend.memories.calls if name == "update_memory"]
-    assert update_calls[0]["fields"] == {"permission_mode": 644}
-    visibility = update_calls[0]["visibility"]
+    (read,) = [payload for name, payload in backend.memories.calls if name == "get_memory"]
+    assert read["for_update"]
+    visibility = read["visibility"]
     assert visibility.scope is VisibilityScope.OWN_ONLY
     assert visibility.user_id == "alice"
+    update_calls = [payload for name, payload in backend.memories.calls if name == "update_memory"]
+    if read_match:
+        (write,) = update_calls
+        assert write["fields"] == {"permission_mode": 644}
+        assert write["visibility"] == visibility
+    else:
+        assert update_calls == []

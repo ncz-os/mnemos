@@ -257,7 +257,7 @@ async def handle_message(
 
     backend = lifecycle.get_persistence_backend()
     async with backend.transactional() as tx:
-        await _store_memories(backend.federation, tx, peer.name, memories, backend=backend)
+        await _store_memories(backend.federation, tx, peer.name, memories, backend=backend, copy_vectors=False)
 
 
 async def _fetch_authorized_memories(
@@ -558,7 +558,7 @@ def _memory_from_event(payload: Mapping[str, Any], peer_name: str, memory_id: st
         "category": payload.get("category") or "federation",
         "subcategory": payload.get("subcategory"),
         "namespace": classified.namespace,
-        "quality_rating": payload.get("quality_rating") or 75,
+        "quality_rating": 75 if payload.get("quality_rating") is None else payload["quality_rating"],
         "metadata": classified.metadata,
         "source_model": payload.get("source_model"),
         "source_provider": payload.get("source_provider"),

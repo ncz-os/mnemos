@@ -15,6 +15,7 @@ from typing import Any
 import asyncpg
 
 from mnemos.core.persisted_text_classification import classify_persisted_text_fields
+from mnemos.domain.deletion_fence import assert_no_active_deletion
 from mnemos.persistence.base import PersistenceBackend, Transaction
 
 logger = logging.getLogger(__name__)
@@ -77,8 +78,14 @@ class DocumentRepository:
         permission_mode: int,
         chunk_key: str,
         legacy_chunk_key: str,
+        check_deletion_scope: bool = True,
     ) -> ImportedDocumentChunk:
         """Insert or resolve one document-import chunk.
+
+        The scope the chunk is stored under is checked for an active deletion
+        in ``tx``, after classification has settled its namespace.
+        ``check_deletion_scope=False`` is for callers that may write to a scope
+        under deletion.
 
         Postgres preserves the historical ``import_chunk_key`` idempotency
         contract. Other backends currently fall back to the generic memory
@@ -104,7 +111,8 @@ class DocumentRepository:
         )
         metadata_json = json.dumps(classified.metadata)
         namespace = classified.namespace
-
+        if check_deletion_scope:
+            await assert_no_active_deletion(backend, owner_id=owner_id, namespace=namespace, tx=tx)
         if PostgresTransaction is not None and isinstance(tx, PostgresTransaction):
             imported = await self._import_postgres_chunk(
                 tx.conn,
@@ -120,6 +128,7 @@ class DocumentRepository:
                 legacy_chunk_key=legacy_chunk_key,
             )
             if imported.emit_created_event and imported.memory_id == memory_id:
+                tx.note_federation_insert(memory_id)
                 await _write_document_import_audit_entry(
                     backend,
                     tx,

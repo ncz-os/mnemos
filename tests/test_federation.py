@@ -914,6 +914,8 @@ class TestStoreMemoriesConcurrency:
         # fake row carries it: the replica here is live, not deleted.
         select_results = [
             {
+                "id": "fed:bus-host:mem_race",
+                "federation_source": "bus-host",
                 "federation_remote_updated": datetime(2026, 5, 1, tzinfo=timezone.utc),
                 "deleted_at": None,
             },  # post-conflict refetch
@@ -954,7 +956,7 @@ class TestStoreMemoriesConcurrency:
         ]
 
         tx = PostgresTransaction(_FakeConn(), _NoopRawTx())
-        new_n, upd_n = await _store_memories(PostgresFederationRepository(), tx, "pythia", feed)
+        new_n, upd_n = await _store_memories(PostgresFederationRepository(), tx, "bus-host", feed)
 
         assert new_n == 0, "INSERT lost the race; no row counted as new"
         assert upd_n == 1, "post-conflict refetch + update-when-newer must apply"
@@ -992,7 +994,8 @@ class TestStoreMemoriesConcurrency:
             async def fetch(self, sql, *args):
                 return [
                     {
-                        "id": "fed:pythia:mem_race",
+                        "id": "fed:bus-host:mem_race",
+                        "federation_source": "bus-host",
                         "federation_remote_updated": datetime(2026, 5, 1, 0, 0, 0, tzinfo=timezone.utc),
                         "deleted_at": None,
                     }
@@ -1002,6 +1005,8 @@ class TestStoreMemoriesConcurrency:
                 # Existing row: T0 baseline (older than both A and B).
                 # ``deleted_at`` is part of the marker contract (F-2).
                 return {
+                    "id": "fed:bus-host:mem_race",
+                    "federation_source": "bus-host",
                     "federation_remote_updated": datetime(2026, 5, 1, 0, 0, 0, tzinfo=timezone.utc),
                     "deleted_at": None,
                 }
@@ -1028,7 +1033,7 @@ class TestStoreMemoriesConcurrency:
         ]
 
         tx = PostgresTransaction(_FakeConn(), _NoopRawTx())
-        new_n, upd_n = await _store_memories(PostgresFederationRepository(), tx, "pythia", feed)
+        new_n, upd_n = await _store_memories(PostgresFederationRepository(), tx, "bus-host", feed)
 
         assert new_n == 0
         assert upd_n == 0, (

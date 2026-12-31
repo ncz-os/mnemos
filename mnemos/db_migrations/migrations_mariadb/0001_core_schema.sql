@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS memory_versions (
     parent_version_id VARCHAR(64),
     branch            VARCHAR(128)  NOT NULL DEFAULT 'main',
     merge_parents     JSON,
+    group_id          VARCHAR(256),
     deleted_at        TIMESTAMP(6) NULL,
     PRIMARY KEY (id),
     UNIQUE KEY uq_memory_versions_memory_version (memory_id, branch, version_num),

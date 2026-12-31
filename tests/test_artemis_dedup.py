@@ -161,7 +161,8 @@ def test_dedup_sweep_cli_dry_run_identifies_duplicates(monkeypatch):
         ],
     )
 
-    async def _open_backend():
+    async def _open_backend(*, provision):
+        assert not provision
         return backend, False
 
     monkeypatch.setattr(cli_main, "_open_cli_persistence_backend", _open_backend)
@@ -185,7 +186,8 @@ def test_hash_backfill_cli_dry_run_counts_null_hashes(monkeypatch):
     backend = FakeBackend()
     backend.memories.configure_return("backfill_missing_content_hashes", 8333)
 
-    async def _open_backend():
+    async def _open_backend(*, provision):
+        assert not provision
         return backend, False
 
     monkeypatch.setattr(cli_main, "_open_cli_persistence_backend", _open_backend)
@@ -251,7 +253,8 @@ def test_memory_dedup_cli_dry_run_counts_newest_keeper(monkeypatch):
     }
     backend = FakePoolBackedBackend(_Pool(state))
 
-    async def _open_backend():
+    async def _open_backend(*, provision):
+        assert not provision
         return backend, False
 
     monkeypatch.setattr(cli_main, "_open_cli_persistence_backend", _open_backend)
@@ -321,7 +324,8 @@ def test_memory_dedup_requires_exact_normalized_content_not_hash_only(monkeypatc
 
     backend = FakePoolBackedBackend(_Pool(state))
 
-    async def _open_backend():
+    async def _open_backend(*, provision):
+        assert not provision
         return backend, False
 
     monkeypatch.setattr(cli_main, "_open_cli_persistence_backend", _open_backend)
@@ -364,7 +368,8 @@ def test_hash_backfill_apply_computes_normalized_hash(monkeypatch):
 
     backend = FakePoolBackedBackend(_Pool(state))
 
-    async def _open_backend():
+    async def _open_backend(*, provision):
+        assert not provision
         return backend, False
 
     monkeypatch.setattr(cli_main, "_open_cli_persistence_backend", _open_backend)
@@ -401,7 +406,8 @@ def test_memory_dedup_cli_apply_soft_deletes_reversibly(duplicate_store, monkeyp
     backend = SqliteBackend(duplicate_store, core_config.get_settings())
     seeded = {"done": False}
 
-    async def open_backend():
+    async def open_backend(*, provision):
+        assert not provision
         await backend.open()
         async with backend.transactional() as tx:
             await _execute(
@@ -434,7 +440,8 @@ def test_dedup_sweep_cli_auto_merge_consolidates(duplicate_store, monkeypatch):
     backend = SqliteBackend(duplicate_store, core_config.get_settings())
     seeded = {"done": False}
 
-    async def open_backend():
+    async def open_backend(*, provision):
+        assert not provision
         await backend.open()
         async with backend.transactional() as tx:
             await _execute(

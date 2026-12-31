@@ -142,7 +142,12 @@ Model providers and the reasoning, routing and dispatch layers that use them.
 | `INFERENCE_EMBED_HOST` | empty | `[providers] inference_embed_host` | Embedding generation is in-process — see mnemos/runtime/embedder.py. Architectural decision mem_1779334716543_f8ebd4, operator-locked 2026-05-21. Fields below are retained for installer compatibility only and are no longer read by the runtime. New deployments should set MNEMOS_EMBED_* (model path / threads / gpu_layers) instead. |
 | `INFERENCE_EMBED_MODEL` | empty | `[providers] inference_embed_model` |  |
 | `INFERENCE_EMBED_TIMEOUT` | `10.0` | `[providers] inference_embed_timeout` |  |
-| `MNEMOS_EMBED_MODEL_PATH` | `/opt/mnemos/models/nomic-embed-text-v1.5.Q8_0.gguf` | `[providers] embed_model_path` |  |
+| `MNEMOS_EMBED_MODEL_PATH` | empty | `[providers] embed_model_path` | A model file to use in place of the downloaded one. Unset: chosen by MNEMOS_EMBED_MODEL. |
+| `MNEMOS_EMBED_MODEL` | empty | `[providers] embed_model` | The embedding model: bge-m3, nomic-embed-text-v1.5, or endpoint for one served over HTTP. Unset: bge-m3 for a new store; an existing store keeps its own. See EMBEDDING_MODEL.md. |
+| `MNEMOS_EMBED_MODEL_DIR` | empty | `[providers] embed_model_dir` | Where downloaded model files are kept. Unset: ~/.mnemos/models; the images use /data/models. |
+| `MNEMOS_EMBED_MODEL_AUTOFETCH` | `true` | `[providers] embed_model_autofetch` | Download a missing model file when the server starts. |
+| `MNEMOS_EMBED_MODEL_URL` | empty | `[providers] embed_model_url` | Another source for the model file, such as a mirror. The checksum is still verified. |
+| `MNEMOS_EMBED_MODEL_SHA256` | empty | `[providers] embed_model_sha256` | SHA-256 of the file at MNEMOS_EMBED_MODEL_URL when it is not one of the pinned files. |
 | `MNEMOS_EMBED_N_CTX` | `8192` | `[providers] embed_n_ctx` |  |
 | `MNEMOS_EMBED_THREADS` | `0` | `[providers] embed_threads` | 0 = auto (resolve to the CPU count). Kept in step with ``embed_threads_env()``, which is the reader the embedder actually uses — the two used to disagree (this field said "auto", the reader said "cpu_count"), so the same knob had two answers. |
 | `MNEMOS_EMBED_GPU_LAYERS` | `0` | `[providers] embed_gpu_layers` |  |
@@ -462,6 +467,8 @@ These are read directly by the code named beside them rather than through the ty
 | `MNEMOS_EMBED_CIX_TOKENIZER_ID` | `mnemos/core/config.py` |
 | `MNEMOS_EMBED_DIM_REFUSE` | `mnemos/installer/db.py` |
 | `MNEMOS_EMBED_HTTP_CONCURRENCY` | `mnemos/core/config.py` |
+| `MNEMOS_EMBED_HTTP_CONNECT_TIMEOUT` | `mnemos/core/config.py` |
+| `MNEMOS_EMBED_HTTP_FALLBACK_BATCH` | `mnemos/core/config.py` |
 | `MNEMOS_EMBED_HTTP_MODEL` | `mnemos/core/config.py` |
 | `MNEMOS_EMBED_HTTP_TIMEOUT` | `mnemos/core/config.py` |
 | `MNEMOS_EMBED_HTTP_URL` | `mnemos/core/config.py` |
@@ -471,7 +478,9 @@ These are read directly by the code named beside them rather than through the ty
 | `MNEMOS_EMBED_NPU_THRESHOLD_CHARS` | `mnemos/core/config.py` |
 | `MNEMOS_EMBED_OV_DEVICE` | `mnemos/core/config.py` |
 | `MNEMOS_EMBED_OV_MODEL_ID` | `mnemos/core/config.py` |
+| `MNEMOS_EMBED_SPACE_MODEL` | `mnemos/core/config.py` |
 | `MNEMOS_EMBED_TRUST_REMOTE_CODE` | `mnemos/core/config.py` |
+| `MNEMOS_EMBED_UNATTRIBUTED_ROWS` | `mnemos/core/config.py` |
 | `MNEMOS_ENV_FILE` | `mnemos/installer/service.py` |
 | `MNEMOS_EXPORT_PAGE_MAX_BYTES` | `mnemos/core/config.py` |
 | `MNEMOS_EXPORT_RECORD_BATCH` | `mnemos/domain/portability/export.py` |
@@ -491,6 +500,13 @@ These are read directly by the code named beside them rather than through the ty
 | `MNEMOS_HIVE_TOKEN` | `mnemos/core/config.py` |
 | `MNEMOS_HIVE_URL` | `mnemos/core/config.py` |
 | `MNEMOS_HOT_RS_ENABLED` | `mnemos/core/config.py` |
+| `MNEMOS_IMPORT_MAX_DEPTH` | `mnemos/portability/limits.py` |
+| `MNEMOS_IMPORT_MAX_FILE_BYTES` | `mnemos/portability/limits.py` |
+| `MNEMOS_IMPORT_MAX_RECORDS` | `mnemos/portability/limits.py` |
+| `MNEMOS_IMPORT_MAX_RECORD_BYTES` | `mnemos/portability/limits.py` |
+| `MNEMOS_IMPORT_MAX_SIDECAR_ROWS` | `mnemos/portability/limits.py` |
+| `MNEMOS_IMPORT_MAX_TOTAL_BYTES` | `mnemos/portability/limits.py` |
+| `MNEMOS_IMPORT_REQUEST_BYTES` | `mnemos/tools/memory_import.py` |
 | `MNEMOS_INSTALLER_CLAUDE_MODEL` | `mnemos/installer/agent.py` |
 | `MNEMOS_INSTALL_DOCLING` | `mnemos/installer/__main__.py` |
 | `MNEMOS_KNEMON_` | `mnemos/core/config.py` |
@@ -509,6 +525,7 @@ These are read directly by the code named beside them rather than through the ty
 | `MNEMOS_MCP_SESSION_IDLE_SECONDS` | `mnemos/core/config.py` |
 | `MNEMOS_MCP_SESSION_STARTUP_SECONDS` | `mnemos/core/config.py` |
 | `MNEMOS_MEMORY` | `mnemos/federation/nats_consumer.py` |
+| `MNEMOS_MIGRATION_TIMEOUT_SECONDS` | `mnemos/installer/db.py` |
 | `MNEMOS_MORPHEUS_ORPHAN_TIMEOUT_HOURS` | `mnemos/core/config.py` |
 | `MNEMOS_MORPHEUS_SCHEDULED_ENABLED` | `mnemos/persistence/base.py` |
 | `MNEMOS_MYSQL_CONNECT_TIMEOUT` | `mnemos/core/config.py` |

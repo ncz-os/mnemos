@@ -1,7 +1,7 @@
 # MNEMOS API Documentation
 
 **Base URL**: `http://localhost:5002`
-**Version**: v8.0.6 current
+**Version**: v8.1.0 current
 **Format**: JSON
 
 ---
@@ -63,7 +63,7 @@ Liveness + readiness check (no auth required).
   "status": "healthy",
   "timestamp": "2026-05-02T14:30:00.000Z",
   "database_connected": true,
-  "version": "8.0.6",
+  "version": "8.1.0",
   "profile": "edge",
   "distillation_worker": "idle"
 }
@@ -111,9 +111,23 @@ root users enqueue memories through `/admin/compression/enqueue` or
   "content": "Memory content (required)",
   "category": "facts|identity|preferences|projects (required)",
   "task_type": "reasoning",
-  "metadata": { "source": "import" }
+  "metadata": { "source": "import" },
+  "citations": [
+    {
+      "citationType": "paper",
+      "citationRole": "supports",
+      "title": "Attention Is All You Need",
+      "url": "https://arxiv.org/abs/1706.03762"
+    }
+  ]
 }
 ```
+
+`citations` is optional. Each entry is a MIF `Citation`: `citationType`,
+`citationRole`, `title` and `url` are required and are never filled in by the
+server (a citation without one is refused with `422`); `author`, `date`,
+`accessed`, `relevance` and `note` are optional. See
+[docs/CHARON.md](docs/CHARON.md#citations).
 
 ### GET /v1/memories/{memory_id}
 
@@ -124,6 +138,14 @@ cross-tenant existence.
 ### PATCH /v1/memories/{memory_id}
 
 Update content, category, subcategory, metadata, or verbatim content.
+A `metadata` value replaces the caller's own metadata keys as a set; an update
+without `metadata` leaves them unchanged. Keys the server maintains (`mif`,
+`origin`, `supersession`, the consolidation records and the MPF record fields)
+keep their stored value in both cases and are not written from the `metadata`
+value; `origin` is set through the `origin` field. The `secret_*` markers and
+`_provenance` are rebuilt by the server on every update.
+`citations` replaces the stored citations; an empty list removes them and
+leaving the field out keeps them. Each entry is validated as on create.
 The update is owner+namespace scoped. If the version trigger detects a
 missing, NULL, or cross-memory branch HEAD, the API returns `409` with
 manual reconciliation guidance (`handle_trigger_pgerror` in
@@ -377,7 +399,7 @@ Background sync runs every 60 seconds.
 
 ## Portability (MIF)
 
-MIF 1.0 (Modeled Information Format) is the native import/export format. A MIF
+MIF v1.5.0 (Modeled Information Format) is the native import/export format. A MIF
 bundle is a directory of canonical Markdown concept files laid out by base type
 (`<conceptType>/<uuid>.md`) plus a `mif-manifest.json` index naming the spec
 version, the schema `$id`, and every concept's id, type, path, and source. The

@@ -6,6 +6,7 @@ import json
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -319,6 +320,7 @@ async def _insert_memory(
     owner_id: str | None = None,
     namespace: str = "default",
     permission_mode: int = 600,
+    updated: datetime | str | None = None,
 ) -> str:
     memory_id = f"{case.prefix}-{suffix}-{uuid.uuid4().hex[:8]}"
     await case.backend.memories.insert_memory(
@@ -338,7 +340,7 @@ async def _insert_memory(
         source_agent=None,
         verbatim_content=content,
         created=None,
-        updated=None,
+        updated=updated,
     )
     return memory_id
 
@@ -874,7 +876,9 @@ async def test_version_merge_parents_roundtrip_from_python_list(backend_case: Ba
     merge_parents = row["merge_parents"]
     if isinstance(merge_parents, str):
         merge_parents = json.loads(merge_parents)
-    assert merge_parents == [v1]
+    # PostgreSQL keeps merge parents in a uuid[] column and returns UUID
+    # values; every other engine returns the stored JSON list of strings.
+    assert [str(parent) for parent in merge_parents] == [v1]
 
 
 @pytest.mark.asyncio
@@ -1252,7 +1256,13 @@ async def test_model_recommendation_lookup_and_available_models(backend_case: Ba
         available = await backend_case.backend.consultations_audit.fetch_available_models(tx)
         model_provider = await backend_case.backend.consultations_audit.fetch_model_provider(tx, "reasoner")
     assert required == ["reasoning"]
-    assert recommended["model_id"] == "reasoner"
+    if backend_case.name == "postgres":
+        # A migrated PostgreSQL catalog also holds the seeded provider rows,
+        # and the reasoning policy may prefer one of them over this row. The
+        # recommendation is still one of the available models.
+        assert recommended["model_id"] in {row["model_id"] for row in available}
+    else:
+        assert recommended["model_id"] == "reasoner"
     assert fallback is None
     assert provider_lookup == provider
     assert any(row["model_id"] == "reasoner" for row in available)
@@ -1392,10 +1402,13 @@ async def test_webhook_dispatch_event_writes_claimable_writer_revision(backend_c
     assert deliveries[0]["writer_revision"] == webhook_types.NEW_CODE_WRITER_REVISION
 
     if backend_case.name == "postgres":
+        # Claim through this case's own backend: the module-level backend can
+        # be one an earlier test module left installed.
         claimed = await webhook_lease._claim_delivery(
             lifecycle._pool,
-            delivery_ids[0],
+            getattr(delivery_ids[0], "delivery_id", delivery_ids[0]),
             lease_token=str(uuid.uuid4()),
+            backend=backend_case.backend,
         )
         assert claimed is not None
 
@@ -1519,17 +1532,24 @@ async def test_webhook_outbox_rolls_back_with_memory(backend_case: BackendCase):
 
 @pytest.mark.asyncio
 async def test_federation_compound_cursor_pages(backend_case: BackendCase):
+    # Start immediately before this pair even on a shared database. The
+    # timestamp tie requires the second page to use the ID part of the cursor.
+    now = datetime.now(timezone.utc)
+    stamp = now.isoformat() if backend_case.name == "sqlite" else now
     async with backend_case.backend.transactional() as tx:
-        first = await _insert_memory(backend_case, tx, suffix="fed-a", content="fed a")
-        second = await _insert_memory(backend_case, tx, suffix="fed-b", content="fed b")
-        page1 = await backend_case.backend.federation.fetch_memory_page(tx, limit=1)
+        first = await _insert_memory(backend_case, tx, suffix="fed-a", content="fed a", updated=stamp)
+        second = await _insert_memory(backend_case, tx, suffix="fed-b", content="fed b", updated=stamp)
+        page1 = await backend_case.backend.federation.fetch_memory_page(
+            tx, updated_after=stamp, id_after=backend_case.prefix, limit=1
+        )
         page2 = await backend_case.backend.federation.fetch_memory_page(
             tx,
             updated_after=page1[-1]["updated"],
             id_after=page1[-1]["id"],
             limit=10,
         )
-    assert page1[0]["id"] in {first, second}
+    assert [row["id"] for row in page1] == [first]
+    assert page2[0]["id"] == second
     assert {row["id"] for row in [*page1, *page2]} >= {first, second}
 
 

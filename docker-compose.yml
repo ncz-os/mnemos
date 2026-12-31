@@ -124,6 +124,11 @@ services:
       - ./mnemos/db_migrations/migrations/0092_retrieval_weight.sql:/docker-entrypoint-initdb.d/82-retrieval-weight.sql
       - ./mnemos/db_migrations/migrations/0093_pinakes_schedule_store.sql:/docker-entrypoint-initdb.d/83-pinakes-schedule-store.sql
       - ./mnemos/db_migrations/migrations/0094_pinakes_compiled_audit.sql:/docker-entrypoint-initdb.d/84-pinakes-compiled-audit.sql
+      - ./mnemos/db_migrations/migrations/0096_memory_embedding_models.sql:/docker-entrypoint-initdb.d/85-memory-embedding-models.sql
+      - ./mnemos/db_migrations/migrations/0098_embedding_vector_space.sql:/docker-entrypoint-initdb.d/86-embedding-vector-space.sql
+      - ./mnemos/db_migrations/migrations/0101_memory_version_groups_cleared.sql:/docker-entrypoint-initdb.d/87-memory-version-groups-cleared.sql
+      - ./mnemos/db_migrations/migrations/0102_version_snapshot_live_parent.sql:/docker-entrypoint-initdb.d/88-version-snapshot-live-parent.sql
+      - ./mnemos/db_migrations/migrations/0104_embedding_store_claim.sql:/docker-entrypoint-initdb.d/89-embedding-store-claim.sql
     ports:
       - '127.0.0.1:5432:5432'
     healthcheck:
@@ -132,161 +137,22 @@ services:
       timeout: 5s
       retries: 10
 
-  postgres-upgrade:
-    image: pgvector/pgvector:pg16
-    depends_on:
-      postgres:
-        condition: service_healthy
-    environment:
-      PGPASSWORD: ${POSTGRES_PASSWORD:-mnemos_local}
-    volumes:
-      - ./mnemos/db_migrations/migrations_v3_5_trigger_same_memory_parent.sql:/migrations/24-trigger-same-memory-parent.sql:ro
-      - ./mnemos/db_migrations/migrations_v3_5_rls_group_select_unix_bits.sql:/migrations/25-rls-group-select-unix-bits.sql:ro
-      - ./mnemos/db_migrations/migrations_v3_5_webhook_retry_terminal_state.sql:/migrations/26-webhook-retry-terminal-state.sql:ro
-      - ./mnemos/db_migrations/migrations_v3_5_webhook_attempt_lease.sql:/migrations/27-webhook-attempt-lease.sql:ro
-      - ./mnemos/db_migrations/migrations_v3_5_webhook_writer_revision.sql:/migrations/28-webhook-writer-revision.sql:ro
-      - ./mnemos/db_migrations/migrations_v3_5_webhook_status_updated_at.sql:/migrations/29-webhook-status-updated-at.sql:ro
-      - ./mnemos/db_migrations/migrations_v3_5_webhook_superseded_marker.sql:/migrations/30-webhook-superseded-marker.sql:ro
-      - ./mnemos/db_migrations/migrations_v3_5_webhook_attempt_unique.sql:/migrations/31-webhook-attempt-unique.sql:ro
-      - ./mnemos/db_migrations/migrations_v3_5_webhook_succeeded_unique.sql:/migrations/32-webhook-succeeded-unique.sql:ro
-      - ./mnemos/db_migrations/migrations_v3_5_webhook_succeeded_terminal_trigger.sql:/migrations/33-webhook-succeeded-terminal-trigger.sql:ro
-      - ./mnemos/db_migrations/migrations_v3_5_entities_namespace_unique.sql:/migrations/34-entities-namespace-unique.sql:ro
-      - ./mnemos/db_migrations/migrations_v3_5_state_journal_namespace.sql:/migrations/35-state-journal-namespace.sql:ro
-      - ./mnemos/db_migrations/migrations_v3_5_session_compression_ratio_drop.sql:/migrations/36-session-compression-ratio-drop.sql:ro
-      - ./mnemos/db_migrations/migrations_v3_5_session_compression_legacy_drop.sql:/migrations/37-session-compression-legacy-drop.sql:ro
-      - ./mnemos/db_migrations/migrations_v3_5_sessions_consultations_namespace.sql:/migrations/38-sessions-consultations-namespace.sql:ro
-      - ./mnemos/db_migrations/migrations_v4_2_users_username.sql:/migrations/39-users-username.sql:ro
-      - ./mnemos/db_migrations/migrations_v4_2_compression_candidates_nullable_tokens.sql:/migrations/40-compression-candidates-nullable-tokens.sql:ro
-      - ./mnemos/db_migrations/migrations_v4_2_state_value_text.sql:/migrations/41-state-value-text.sql:ro
-      - ./mnemos/db_migrations/migrations_v4_2_document_import_chunk_idempotency.sql:/migrations/42-document-import-chunk-idempotency.sql:ro
-      - ./mnemos/db_migrations/migrations_v4_2_deletion_requests.sql:/migrations/43-deletion-requests.sql:ro
-      - ./mnemos/db_migrations/migrations_v4_2_deletion_requests_blank_namespace_cleanup.sql:/migrations/44-deletion-requests-blank-namespace-cleanup.sql:ro
-      - ./mnemos/db_migrations/migrations_v4_2_deletion_requests_soft_delete_columns.sql:/migrations/45-deletion-requests-soft-delete-columns.sql:ro
-      - ./mnemos/db_migrations/migrations_v4_2_deletion_requests_sweep_verifying.sql:/migrations/46-deletion-requests-sweep-verifying.sql:ro
-      - ./mnemos/db_migrations/migrations_v4_2_compression_dag.sql:/migrations/47-compression-dag.sql:ro
-      - ./mnemos/db_migrations/migrations_v4_2_morpheus_consolidate.sql:/migrations/48-morpheus-consolidate.sql:ro
-      - ./mnemos/db_migrations/migrations_v4_2_morpheus_extract.sql:/migrations/49-morpheus-extract.sql:ro
-      - ./mnemos/db_migrations/migrations_v4_2_persephone.sql:/migrations/50-persephone.sql:ro
-      - ./mnemos/db_migrations/migrations_v4_2_pantheon_routing_audit.sql:/migrations/51-pantheon-routing-audit.sql:ro
-      - ./mnemos/db_migrations/migrations_v5_0_consolidated_at.sql:/migrations/52-consolidated-at.sql:ro
-      - ./mnemos/db_migrations/migrations_v5_0_morpheus_extract_run_memories.sql:/migrations/53-morpheus-extract-run-memories.sql:ro
-      - ./mnemos/db_migrations/migrations_v5_0_2_artemis_dedup.sql:/migrations/54-artemis-dedup.sql:ro
-      - ./mnemos/db_migrations/migrations_v5_0_3_timestamp_tz_upgrade.sql:/migrations/55-timestamp-tz-upgrade.sql:ro
-      - ./mnemos/db_migrations/migrations_v5_1_0_deletion_log.sql:/migrations/56-deletion-log.sql:ro
-      - ./mnemos/db_migrations/migrations_v5_2_0_nats_outbox_idempotency.sql:/migrations/57-nats-outbox-idempotency.sql:ro
-      - ./mnemos/db_migrations/migrations_v5_2_2_fts_gin_index.sql:/migrations/58-fts-gin-index.sql:ro
-      - ./mnemos/db_migrations/migrations_v5_3_3_deletion_log_export_index.sql:/migrations/59-deletion-log-export-index.sql:ro
-      - ./mnemos/db_migrations/migrations_v5_3_4_mcp_audit_log.sql:/migrations/60-mcp-audit-log.sql:ro
-      - ./mnemos/db_migrations/migrations_v5_3_5_model_registry_capabilities_gin.sql:/migrations/61-model-registry-capabilities-gin.sql:ro
-      - ./mnemos/db_migrations/migrations_v5_4_0_mcp_oauth.sql:/migrations/61a-mcp-oauth.sql:ro
-      - ./mnemos/db_migrations/migrations_v5_4_1_morpheus_extract_failures.sql:/migrations/61b-morpheus-extract-failures.sql:ro
-      - ./mnemos/db_migrations/migrations/0032_usage_ledger.sql:/migrations/62-usage-ledger.sql:ro
-      - ./mnemos/db_migrations/migrations/0033_subscription_plans.sql:/migrations/63-subscription-plans.sql:ro
-      - ./mnemos/db_migrations/migrations/0034_usage_ledger_session_tracking.sql:/migrations/64-usage-ledger-session-tracking.sql:ro
-      - ./mnemos/db_migrations/migrations/0035_subscription_plans_date_aware.sql:/migrations/65-subscription-plans-date-aware.sql:ro
-      - ./mnemos/db_migrations/migrations/0036_hive_agents_subscription_pools.sql:/migrations/66-hive-agents-subscription-pools.sql:ro
-      - ./mnemos/db_migrations/migrations/0037_deepseek_direct_provider_seed.sql:/migrations/67-deepseek-direct-provider-seed.sql:ro
-      - ./mnemos/db_migrations/migrations/0038_oauth_sessions_consultations.sql:/migrations/68-oauth-sessions-consultations.sql:ro
-      - ./mnemos/db_migrations/migrations/0039_knemon_dispatch_rule_refresh.sql:/migrations/69-knemon-dispatch-rule-refresh.sql:ro
-      - ./mnemos/db_migrations/migrations/0039_subscription_plan_current_limits.sql:/migrations/70-subscription-plan-current-limits.sql:ro
-      - ./mnemos/db_migrations/migrations/0043_memory_acl.sql:/migrations/71-memory-acl.sql:ro
-      - ./mnemos/db_migrations/migrations/0048_memory_versions_visibility.sql:/migrations/72-memory-versions-visibility.sql:ro
-      - ./mnemos/db_migrations/migrations/0054_memory_tags.sql:/migrations/73-memory-tags.sql:ro
-      - ./mnemos/db_migrations/migrations/0065_api_keys_key_prefix.sql:/migrations/74-api-keys-key-prefix.sql:ro
-      - ./mnemos/db_migrations/migrations/0067_memory_index_hygiene.sql:/migrations/75-memory-index-hygiene.sql:ro
-      - ./mnemos/db_migrations/migrations/0075_pinakes_review_lifecycle.sql:/migrations/76-pinakes-review-lifecycle.sql:ro
-      - ./mnemos/db_migrations/migrations/0082_pinakes_compiled_records.sql:/migrations/77-pinakes-compiled-records.sql:ro
-      - ./mnemos/db_migrations/migrations/0084_agent_identities.sql:/migrations/79-agent-identities.sql:ro
-      - ./mnemos/db_migrations/migrations/0090_agent_identity_agent_id_collation.sql:/migrations/80-agent-identity-agent-id-collation.sql:ro
-      - ./mnemos/db_migrations/migrations/0091_source_intake.sql:/migrations/81-source-intake.sql:ro
-      - ./mnemos/db_migrations/migrations/0092_retrieval_weight.sql:/migrations/82-retrieval-weight.sql:ro
-      - ./mnemos/db_migrations/migrations/0093_pinakes_schedule_store.sql:/migrations/83-pinakes-schedule-store.sql:ro
-      - ./mnemos/db_migrations/migrations/0094_pinakes_compiled_audit.sql:/migrations/84-pinakes-compiled-audit.sql:ro
-    command: >
-      sh -c "psql -h postgres -U mnemos_user -d mnemos
-      -v ON_ERROR_STOP=1
-      -f /migrations/24-trigger-same-memory-parent.sql
-      -f /migrations/25-rls-group-select-unix-bits.sql
-      -f /migrations/26-webhook-retry-terminal-state.sql
-      -f /migrations/27-webhook-attempt-lease.sql
-      -f /migrations/28-webhook-writer-revision.sql
-      -f /migrations/29-webhook-status-updated-at.sql
-      -f /migrations/30-webhook-superseded-marker.sql
-      -f /migrations/31-webhook-attempt-unique.sql
-      -f /migrations/32-webhook-succeeded-unique.sql
-      -f /migrations/33-webhook-succeeded-terminal-trigger.sql
-      -f /migrations/34-entities-namespace-unique.sql
-      -f /migrations/35-state-journal-namespace.sql
-      -f /migrations/36-session-compression-ratio-drop.sql
-      -f /migrations/37-session-compression-legacy-drop.sql
-      -f /migrations/38-sessions-consultations-namespace.sql
-      -f /migrations/39-users-username.sql
-      -f /migrations/40-compression-candidates-nullable-tokens.sql
-      -f /migrations/41-state-value-text.sql
-      -f /migrations/42-document-import-chunk-idempotency.sql
-      -f /migrations/43-deletion-requests.sql
-      -f /migrations/44-deletion-requests-blank-namespace-cleanup.sql
-      -f /migrations/45-deletion-requests-soft-delete-columns.sql
-      -f /migrations/46-deletion-requests-sweep-verifying.sql
-      -f /migrations/47-compression-dag.sql
-      -f /migrations/48-morpheus-consolidate.sql
-      -f /migrations/49-morpheus-extract.sql
-      -f /migrations/50-persephone.sql
-      -f /migrations/51-pantheon-routing-audit.sql
-      -f /migrations/52-consolidated-at.sql
-      -f /migrations/53-morpheus-extract-run-memories.sql
-      -f /migrations/54-artemis-dedup.sql
-      -f /migrations/55-timestamp-tz-upgrade.sql
-      -f /migrations/56-deletion-log.sql
-      -f /migrations/57-nats-outbox-idempotency.sql
-      -f /migrations/58-fts-gin-index.sql
-      -f /migrations/59-deletion-log-export-index.sql
-      -f /migrations/60-mcp-audit-log.sql
-      -f /migrations/61-model-registry-capabilities-gin.sql
-      -f /migrations/61a-mcp-oauth.sql
-      -f /migrations/61b-morpheus-extract-failures.sql
-      -f /migrations/62-usage-ledger.sql
-      -f /migrations/63-subscription-plans.sql
-      -f /migrations/64-usage-ledger-session-tracking.sql
-      -f /migrations/65-subscription-plans-date-aware.sql
-      -f /migrations/66-hive-agents-subscription-pools.sql
-      -f /migrations/67-deepseek-direct-provider-seed.sql
-      -f /migrations/68-oauth-sessions-consultations.sql
-      -f /migrations/69-knemon-dispatch-rule-refresh.sql
-      -f /migrations/70-subscription-plan-current-limits.sql
-      -f /migrations/71-memory-acl.sql
-      -f /migrations/72-memory-versions-visibility.sql
-      -f /migrations/73-memory-tags.sql
-      -f /migrations/74-api-keys-key-prefix.sql
-      -f /migrations/75-memory-index-hygiene.sql
-      -f /migrations/76-pinakes-review-lifecycle.sql
-      -f /migrations/77-pinakes-compiled-records.sql
-      -f /migrations/79-agent-identities.sql
-      -f /migrations/80-agent-identity-agent-id-collation.sql
-      -f /migrations/81-source-intake.sql
-      -f /migrations/82-retrieval-weight.sql
-      -f /migrations/83-pinakes-schedule-store.sql
-      -f /migrations/84-pinakes-compiled-audit.sql"
-    restart: "no"
-
   ollama:
     image: ollama/ollama:latest
+    profiles: ["ollama"]
     volumes:
       - ollama_data:/root/.ollama
     ports:
       - '11434:11434'
-    entrypoint: >
-      sh -c "ollama serve & sleep 5 && ollama pull nomic-embed-text && wait"
 
   mnemos:
     build:
       context: .
+    # Server startup checks the embedding store before upgrading existing volumes.
     command: ["mnemos", "serve"]
     depends_on:
       postgres:
         condition: service_healthy
-      postgres-upgrade:
-        condition: service_completed_successfully
     environment:
       PG_USER: mnemos_user
       PG_PASSWORD: ${POSTGRES_PASSWORD:-mnemos_local}
@@ -298,24 +164,39 @@ services:
       # MNEMOS_DATABASE_DSN: oracle://MNEMOS:${ORACLE_PASSWORD:-changeme}@oracle-ee:1521/ORCLPDB1
       # MNEMOS_DATABASE_DSN: db2://MNEMOS:${DB2_PASSWORD:-changeme}@db2-eap:50000/MNEMOS
       # INFERENCE_EMBED_HOST must address the `ollama` compose service
-      # below — `localhost` here is the mnemos container's own loopback,
+      # above — `localhost` here is the mnemos container's own loopback,
       # not the host running Ollama. Locked in by
       # tests/test_no_private_default_endpoints.py::test_compose_embed_host_points_at_compose_ollama_service.
+      # It is an installer compatibility setting: the server computes no
+      # embeddings with Ollama. The settings below choose the embedding model.
       INFERENCE_EMBED_HOST: http://ollama:11434
+      # Passed through from your environment or .env when set; left unset
+      # otherwise (docs/EMBEDDING_MODEL.md).
+      MNEMOS_EMBED_MODEL:
+      MNEMOS_EMBED_BACKEND:
+      MNEMOS_EMBED_HTTP_URL:
+      MNEMOS_EMBED_HTTP_URL_FALLBACK:
+      MNEMOS_EMBED_HTTP_MODEL:
+      MNEMOS_EMBED_SPACE_MODEL:
+      MNEMOS_EMBED_MODEL_PATH:
+      MNEMOS_EMBED_MODEL_URL:
+      MNEMOS_EMBED_MODEL_SHA256:
+      MNEMOS_EMBED_MODEL_AUTOFETCH:
+      MNEMOS_EMBED_UNATTRIBUTED_ROWS:
+      MNEMOS_EMBEDDING_DIM:
       # On Linux: use http://172.17.0.1:5001 or add --add-host=host.docker.internal:host-gateway
       GRAEAE_URL: ${GRAEAE_URL:-http://host.docker.internal:5001}
-      MNEMOS_PROFILE: personal
+      MNEMOS_PROFILE: server
+      MNEMOS_AUTH_ENABLED: "true"
+      MNEMOS_API_KEY: ${MNEMOS_API_KEY:?set MNEMOS_API_KEY in .env or the shell}
+    volumes:
+      - mnemos_data:/data # the downloaded embedding model
     ports:
       - '5002:5002'
       # MCP HTTP/SSE transport advertised in README is `mnemos serve mcp-http`
       # on :5004. This compose runs the default REST/MCP-stdio surface on
       # :5002 only; expose 5004 explicitly when running `mnemos serve mcp-http`.
       # - '5004:5004'
-      # MCP HTTP/SSE bearer auth follows REST auth: off in this personal
-      # profile, so no MNEMOS_MCP_TOKEN(S) are needed on a trusted LAN. Set
-      # MNEMOS_MCP_AUTH_ENABLED: "true" plus MNEMOS_MCP_TOKENS before exposing
-      # 5004 beyond the LAN (docs/INSTALL.md, "Running without tokens on a
-      # trusted LAN").
     restart: unless-stopped
 
   # ───────────────────────────────────────────────────────────────────────────
@@ -354,6 +235,7 @@ services:
   #   shm_size: '8gb'
 
 volumes:
+  mnemos_data:
   postgres_data:
   ollama_data:
   # oracle_data:

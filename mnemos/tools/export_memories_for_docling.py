@@ -30,6 +30,20 @@ def _esc(value: Any) -> str:
     return _html_escape(str(value), quote=True)
 
 
+def _readable(memories: List[Dict[str, Any]]):
+    """Each memory with its archived text as the body; these files keep no archive state."""
+    from mnemos.domain.portability.archives import concept_only_row
+    from mnemos.core.secret_detection import is_vault_designated
+    from mnemos.portability.charon import _redact_row, _redact_vault_row
+
+    for memory in memories:
+        if is_vault_designated(memory):
+            yield _redact_vault_row(memory)
+            continue
+        row = _redact_row(memory)
+        yield concept_only_row(row) or {**row, "content": "(archived; the export does not hold its text)"}
+
+
 def export_memories_markdown(memories: List[Dict[str, Any]], output_file: Path) -> None:
     """Export memories as a single Markdown document (Docling-compatible)."""
     with open(output_file, "w") as f:
@@ -38,7 +52,7 @@ def export_memories_markdown(memories: List[Dict[str, Any]], output_file: Path) 
         f.write(f"Total memories: {len(memories)}\n\n")
         f.write("---\n\n")
 
-        for mem in memories:
+        for mem in _readable(memories):
             f.write(f"## {mem.get('id', 'Unknown')}\n\n")
             f.write(f"**Category:** {mem.get('category', 'N/A')}\n\n")
             if mem.get("subcategory"):
@@ -58,7 +72,7 @@ def export_memories_plaintext(memories: List[Dict[str, Any]], output_file: Path)
         f.write(f"Total memories: {len(memories)}\n\n")
         f.write("=" * 80 + "\n\n")
 
-        for mem in memories:
+        for mem in _readable(memories):
             f.write(f"ID: {mem.get('id', 'Unknown')}\n")
             f.write(f"Category: {mem.get('category', 'N/A')}\n")
             if mem.get("subcategory"):
@@ -88,7 +102,7 @@ def export_memories_html(memories: List[Dict[str, Any]], output_file: Path) -> N
         f.write(f"<p>Exported: {_esc(datetime.now().isoformat())}</p>\n")
         f.write(f"<p>Total memories: {len(memories)}</p>\n")
 
-        for mem in memories:
+        for mem in _readable(memories):
             f.write("<div class='memory'>\n")
             f.write(f"<div class='memory-id'>{_esc(mem.get('id', 'Unknown'))}</div>\n")
             f.write("<div class='memory-meta'>\n")

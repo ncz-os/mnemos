@@ -468,6 +468,12 @@ async def test_marker_lookup_returns_the_deleted_state(
     """
     sql = " ".join((await _capture_marker(dialect, module, class_name, tx_factory)).split()).lower()
     assert "deleted_at" in sql, f"{dialect}: the marker must select deleted_at:\n{sql}"
+    selected = sql.split(" from ")[0]
+    assert "federation_source" in selected and "id" in selected.split(", ")
+    if dialect == "db2":
+        assert "keep update locks" in sql
+    elif dialect != "sqlite":
+        assert "for update" in sql
 
 
 @pytest.mark.asyncio

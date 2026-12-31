@@ -3567,28 +3567,20 @@ def test_succeeded_terminal_trigger_allows_lease_clear_update():
 
 
 def test_webhook_succeeded_terminal_trigger_migration_list_sync():
+    from mnemos.persistence.schema import postgres_migration_paths
+
     repo_root = Path(__file__).resolve().parents[1]
     migration_name = "migrations_v3_5_webhook_succeeded_terminal_trigger.sql"
-
-    for relative in (
-        "mnemos/db_migrations/postgres_manifest.txt",
-        "docker-compose.yml",
-        "docker-compose.staging.yml",
-    ):
-        text = (repo_root / relative).read_text()
-        assert migration_name in text, relative
+    manifest = repo_root / "mnemos/db_migrations/postgres_manifest.txt"
+    assert migration_name in manifest.read_text().splitlines()
+    assert migration_name in {path.name for path in postgres_migration_paths()}
 
     for compose_name in ("docker-compose.yml", "docker-compose.staging.yml"):
         text = (repo_root / compose_name).read_text()
         assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_succeeded_terminal_trigger.sql:"
+            f"./mnemos/db_migrations/{migration_name}:"
             "/docker-entrypoint-initdb.d/33-webhook-succeeded-terminal-trigger.sql"
         ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_succeeded_terminal_trigger.sql:"
-            "/migrations/33-webhook-succeeded-terminal-trigger.sql:ro"
-        ) in text, compose_name
-        assert "-f /migrations/33-webhook-succeeded-terminal-trigger.sql" in text, compose_name
 
 
 def test_dispatcher_legacy_patch_is_undone_on_the_owning_module():

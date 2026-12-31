@@ -88,6 +88,11 @@ class _FakeConn:
     def transaction(self) -> _TxCM:
         return _TxCM()
 
+    async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+        self.statements.append((sql, args))
+        assert "FROM memory_embedding_models" in sql
+        return []
+
     async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
         self.statements.append((sql, args))
         return self.rows.get(args[0]) if args else None
@@ -155,6 +160,7 @@ async def test_archive_then_restore_fake_storage(quiet_audit: None) -> None:
         }
     )
     await restore_memory(conn2, "m1", restored_by="tester")
+    assert [args for _, args in conn2.writes("FROM memory_embedding_models")] == [("m1",)]
     restores = conn2.writes("UPDATE memories")
     assert len(restores) == 1
     assert restores[0][1][1] == BODY, "restored content must be byte-identical"

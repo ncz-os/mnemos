@@ -500,13 +500,14 @@ def test_postgres_compaction_keeps_the_newest_published_event_whatever_its_age()
     sql = compaction_sql("postgres")
     db = sqlite3.connect(":memory:")
     db.execute(
-        "CREATE TABLE federation_changes(event_id INTEGER PRIMARY KEY, memory_id TEXT, seq INTEGER, changed_at INTEGER)"
+        "CREATE TABLE federation_changes(event_id INTEGER PRIMARY KEY, memory_id TEXT, seq INTEGER, changed_at INTEGER,"
+        " old_exportable INTEGER DEFAULT 0, new_exportable INTEGER DEFAULT 1)"
     )
     # One memory: an old published event and a newer, still-recent one. The
     # recent row is the newest published event -- the feed's current state.
     # Under master's rule the old event is kept because its successor is recent.
     db.executemany(
-        "INSERT INTO federation_changes VALUES(?,?,?,?)",
+        "INSERT INTO federation_changes(event_id,memory_id,seq,changed_at) VALUES(?,?,?,?)",
         [(1, "m1", 1, 10), (2, "m1", 2, 200)],
     )
 
@@ -519,7 +520,7 @@ def test_postgres_compaction_keeps_the_newest_published_event_whatever_its_age()
     # keeper, because nothing published after it exists.
     db.execute("DELETE FROM federation_changes")
     db.executemany(
-        "INSERT INTO federation_changes VALUES(?,?,?,?)",
+        "INSERT INTO federation_changes(event_id,memory_id,seq,changed_at) VALUES(?,?,?,?)",
         [(1, "m1", 1, 10), (2, "m1", 2, 10)],
     )
     db.execute(sql, (100, 100))
@@ -552,7 +553,10 @@ def test_postgres_compaction_resolves_to_the_feed_s_ordered_max_seq():
     db = sqlite3.connect(":memory:")
     # ``seq`` is not the rowid: publish order and insertion order are
     # independent on a live source, which is the case under test.
-    db.execute("CREATE TABLE federation_changes(seq INTEGER, memory_id TEXT, changed_at INTEGER)")
+    db.execute(
+        "CREATE TABLE federation_changes(seq INTEGER, memory_id TEXT, changed_at INTEGER,"
+        " old_exportable INTEGER DEFAULT 0, new_exportable INTEGER DEFAULT 1)"
+    )
     # Publish order (``seq``) is the reverse of insertion order here, which is
     # the normal case on a live source (``_publish`` assigns ``seq`` to a
     # backlog on a later poll). A survivor chosen by insertion order would

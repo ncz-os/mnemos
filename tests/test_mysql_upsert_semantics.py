@@ -96,6 +96,9 @@ async def test_mysql_insert_duplicate_id_leaves_existing_memory_unchanged():
     cursor.execute = AsyncMock(side_effect=execute)
     cursor.fetchone = AsyncMock(side_effect=fetchone)
     tx = _tx_for_cursor(cursor)
+    # Version history has its own tests (test_version_snapshot_mixin.py); it is
+    # switched off here the way an import switches it off.
+    tx._suppress_version_snapshot = True
 
     kwargs = dict(
         memory_id="mem_same",

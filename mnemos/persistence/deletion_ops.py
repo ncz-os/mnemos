@@ -330,51 +330,29 @@ _LIVE_ROW_COUNT_SQL: tuple[tuple[str, str], ...] = (
          WHERE al.deleted_at IS NULL
         """,
     ),
-    # Identity / credential tables -- must also verify zero live rows before
-    # marking a request hard_deleted, otherwise an all-namespace request could
-    # leave raw OAuth claims / active sessions / unrevoked API keys behind
-    # (audit trail for incomplete erasure).
     (
         "api_keys",
         """
-        SELECT COUNT(*)
-          FROM api_keys
-         WHERE user_id = $1
-           AND NOT revoked
+        SELECT COUNT(*) FROM api_keys ak LEFT JOIN users u ON u.id = ak.user_id
+         WHERE ak.user_id = $1 AND NOT ak.revoked
+           AND ($2::text IS NULL OR u.namespace = $2::text)
         """,
     ),
     (
         "oauth_sessions",
-        """
-        SELECT COUNT(*)
-          FROM oauth_sessions
-         WHERE user_id = $1
-        """,
+        "SELECT COUNT(*) FROM oauth_sessions WHERE user_id = $1 AND $2::text IS NULL",
     ),
     (
         "oauth_identities",
-        """
-        SELECT COUNT(*)
-          FROM oauth_identities
-         WHERE user_id = $1
-        """,
+        "SELECT COUNT(*) FROM oauth_identities WHERE user_id = $1 AND $2::text IS NULL",
     ),
     (
         "user_groups",
-        """
-        SELECT COUNT(*)
-          FROM user_groups
-         WHERE user_id = $1
-        """,
+        "SELECT COUNT(*) FROM user_groups WHERE user_id = $1 AND $2::text IS NULL",
     ),
     (
         "users",
-        """
-        SELECT COUNT(*)
-          FROM users
-         WHERE id = $1
-           AND $2::text IS NULL
-        """,
+        "SELECT COUNT(*) FROM users WHERE id = $1 AND $2::text IS NULL",
     ),
 )
 
@@ -393,7 +371,7 @@ async def invalidate_deletion_scope_caches(
     """Evict cached stat responses that may include this target.
 
     Only the ``/stats`` entries are dropped: there is no cached search
-    response to evict (``_lc._cache`` is hard-wired to ``None`` and the
+    response to evict (the runtime cache is hard-wired to ``None`` and the
     search handler reads no cache).
 
     The visibility epoch is STILL bumped so in-flight writers observe the
@@ -402,21 +380,10 @@ async def invalidate_deletion_scope_caches(
     """
     import mnemos.core.lifecycle as _lc
 
-    if _lc._cache:
-        try:
-            await _lc._cache.delete("stats:global")
-            await _lc._cache.delete("stats:global:v2")
-        except Exception:
-            logger.warning(
-                "failed to invalidate deletion caches for target_user_id=%s target_namespace=%s",
-                target_user_id,
-                target_namespace,
-                exc_info=True,
-            )
-    try:
-        await _lc._vis_epoch_get_incr()  # bump; errors silently
-    except Exception:
-        pass
+    await _lc.bump_visibility_epoch(
+        "deletion_scope target_user_id=%s target_namespace=%s" % (target_user_id, target_namespace),
+        drop_stats_keys=("stats:global", "stats:global:v2"),
+    )
 
 
 def _has_live_rows(counts: dict[str, int]) -> bool:
@@ -430,7 +397,7 @@ async def count_live_target_rows(
 ) -> dict[str, int]:
     counts: dict[str, int] = {}
     for label, sql in _LIVE_ROW_COUNT_SQL:
-        counts[label] = int(await conn.fetchval(sql, target_user_id, target_namespace) or 0)
+        counts[label] = int(await conn.fetchval(sql, *bind_args(sql, target_user_id, target_namespace)) or 0)
     return counts
 
 
@@ -453,6 +420,7 @@ async def soft_delete_target(
             target_namespace,
             "deleted_at IS NULL",
             "delete",
+            include_replicas=True,  # these statements carry no replica fence
         )
     counts: dict[str, int] = {}
     for label, _table, sql in (*_OWNER_NAMESPACE_SOFT_DELETE_SQL, *_SOFT_DELETE_SQL):
@@ -647,62 +615,6 @@ _HARD_DELETE_SQL: tuple[tuple[str, str, str], ...] = (
            AND deleted_at IS NOT NULL
         """,
     ),
-    # Identity / credential tables. These do NOT carry an ``owner_id`` /
-    # ``namespace`` / ``deleted_at`` triple like the memory graph does, so the
-    # WHERE clauses differ. The whole point of GDPR erasure is that subject-
-    # owned identity data (email, raw OAuth claims, IP addresses, user
-    # agents, active credentials) must not outlive the request -- leaving
-    # these rows means a hard-deleted user could still authenticate, get
-    # contacted by their old email, or have their raw claims recovered
-    # later. api_keys is revoked AND deleted (so any in-flight auth check
-    # that raced past this DELETE still sees ``revoked = TRUE``).
-    (
-        "api_keys",
-        "api_keys",
-        """
-        UPDATE api_keys
-           SET revoked = TRUE,
-               last_used = NULL
-         WHERE user_id = $1
-        """,
-    ),
-    (
-        "oauth_sessions",
-        "oauth_sessions",
-        """
-        DELETE FROM oauth_sessions
-         WHERE user_id = $1
-        """,
-    ),
-    (
-        "oauth_identities",
-        "oauth_identities",
-        """
-        DELETE FROM oauth_identities
-         WHERE user_id = $1
-        """,
-    ),
-    (
-        "user_groups",
-        "user_groups",
-        """
-        DELETE FROM user_groups
-         WHERE user_id = $1
-        """,
-    ),
-    # The user row itself is only removed on an all-namespace deletion. For
-    # a per-namespace deletion the same logical user may own data in other
-    # namespaces, so removing the row would orphan those references and
-    # break auth for the surviving namespaces.
-    (
-        "users",
-        "users",
-        """
-        DELETE FROM users
-         WHERE id = $1
-           AND $2::text IS NULL
-        """,
-    ),
 )
 
 
@@ -727,12 +639,34 @@ async def restore_soft_deleted_target_pg(
     target_namespace: str | None,
     soft_deleted_at: Any,
 ) -> dict[str, int]:
-    """Postgres-conn restore used by the admin lifecycle pg branch.
+    """Prepare, audit and restore one sweep in the caller's PostgreSQL transaction."""
+    from mnemos.persistence.postgres import PostgresMemoryRepository, PostgresTransaction
+    from mnemos.persistence.worker_lifecycle import _Ops, _audit_scope
 
-    Same statements as the deletion worker's restore path
-    (``SET deleted_at = NULL`` scoped to the sweep timestamp); the audit
-    sweep is handled by the caller through ``worker_lifecycle._audit_scope``.
-    """
+    returning = await conn.fetch(
+        """
+        SELECT id FROM memories
+         WHERE owner_id = $1 AND ($2::text IS NULL OR namespace = $2::text)
+           AND deleted_at = $3::timestamptz AND archived_at IS NULL
+         ORDER BY id FOR UPDATE
+        """,
+        target_user_id,
+        target_namespace,
+        soft_deleted_at,
+    )
+    tx = PostgresTransaction(conn, None)
+    await PostgresMemoryRepository().forget_foreign_vectors(tx, [str(row["id"]) for row in returning])
+    # Sign the final vector state while the deletion timestamp still
+    # identifies exactly the rows the restore statements will update.
+    await _audit_scope(
+        _Ops(tx, "postgres"),
+        target_user_id,
+        target_namespace,
+        "deleted_at = ?",
+        "update",
+        soft_deleted_at,
+        include_replicas=True,
+    )
     counts: dict[str, int] = {}
     for label, _table, sql in _RESTORE_OWNER_NAMESPACE_SQL:
         result = await conn.execute(sql, *bind_args(sql, target_user_id, target_namespace, soft_deleted_at))
@@ -759,8 +693,15 @@ async def hard_delete_target_pg(
     the caller.
     """
     from mnemos.persistence.deletion_log import log_target_memory_deletions
+    from mnemos.persistence.identity_lock import lock_all_identities_on_postgres
 
+    # Hold the same identities through reference release and removal.
+    await lock_all_identities_on_postgres(conn)
     counts: dict[str, int] = {}
+    from mnemos.persistence.memory_references import release_swept_references_on_postgres
+
+    # Before history is switched off: memories that stay keep theirs.
+    await release_swept_references_on_postgres(conn, target_user_id, target_namespace)
     await conn.execute("SET LOCAL mnemos.suppress_version_snapshot = '1'")
     await log_target_memory_deletions(
         conn,
@@ -775,4 +716,7 @@ async def hard_delete_target_pg(
     for label, _table, sql in _HARD_DELETE_SQL:
         result = await conn.execute(sql, *bind_args(sql, target_user_id, target_namespace))
         counts[label] = _parse_update_count(result)
+    from mnemos.persistence.worker_lifecycle import _Ops, _hard_delete_identity_rows
+
+    counts.update(await _hard_delete_identity_rows(_Ops(conn, "postgres"), target_user_id, target_namespace))
     return counts

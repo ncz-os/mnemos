@@ -19,15 +19,13 @@ The tests below pin all three concerns down: predicate shape,
 constant identity, and bound-parameter binding on the dag.py
 ACL disjunct.
 """
-import re
 import string
 from datetime import datetime
-from unittest.mock import MagicMock
 
 import pytest
 
 from mnemos.api.dependencies import UserContext
-from mnemos.api.routes import dag as dag_route
+from mnemos.persistence import dag_reads
 from mnemos.core.visibility import (
     ACL_READ_BIT,
     ACL_WRITE_BIT,
@@ -49,20 +47,12 @@ def test_version_predicate_honors_group_and_acl_by_memory_id():
     assert params == ["reader", ["team"], acl_principals("reader", ["team"])]
 
 
-def test_version_routes_pass_resolved_groups_to_shared_predicate():
-    # NG2-MN-018 moved list/get-version/diff SQL into
-    # PostgresVersionRepository; only the revert route keeps its inline
-    # predicate (1 call site). The moved queries render the same shared
-    # predicate inside the repository — pinned by the test below.
+def test_version_routes_use_the_version_repository():
     source = open("mnemos/api/routes/versions.py", encoding="utf-8").read()
-    # diff is still a raw-pool Postgres route, so it must keep calling the
-    # shared predicate with the caller's resolved groups (1 call site).
-    # list/get/diff are ABC-routed: the per-snapshot predicate lives in
-    # each backend's VersionRepository, reached via the facade.
-    assert source.count("user.user_id, user.group_ids, start_param_idx=") >= 1
     assert "backend.memory_versions.list_memory_versions" in source
     assert "backend.memory_versions.get_memory_version" in source
     assert "backend.memory_versions.fetch_version_contents" in source
+    assert "backend.memory_versions.revert_memory" in source
 
 
 def test_version_repository_renders_shared_predicate():
@@ -122,100 +112,29 @@ def test_acl_principals_drops_empty_ids():
 # ─────────────────────────────────────────────────────────────────────
 
 
-def test_dag_acl_query_does_not_hard_code_read_bit():
-    """The dag.py ACL disjunct must bind the bit mask as a parameter.
+def test_dag_acl_scope_binds_the_read_bit_and_principals(monkeypatch):
+    sql, params = dag_reads.snapshot_scope("postgres", _alice(["team"]))
+    assert "acl.memory_id = mv.memory_id" in sql
+    assert "acl.principal = ANY(?::text[])" in sql
+    assert "(acl.perm & ?::smallint)" in sql
+    assert params[-2:] == [["user:alice", "group:team"], ACL_READ_BIT]
 
-    A hard-coded ``(perm & 4)`` couples the SQL string to the
-    current ACL_READ_BIT value; if the constant ever changed (e.g.
-    to a single-bit mask or to support multi-bit unions), the SQL
-    would silently drift from the constant.
-    """
-    src = open("mnemos/api/routes/dag.py", encoding="utf-8").read()
-    # Strip comments so we don't false-match the explanatory comment
-    # that names the constant.
-    code_only = re.sub(r"#.*", "", src)
-    assert "(perm & 4)" not in code_only, (
-        "dag.py still contains a hard-coded `(perm & 4)`; "
-        "bind it as a parameter sourced from ACL_READ_BIT."
-    )
-    # Find the ACL disjunct inside get_memory_log
-    assert "AND (perm & $3::smallint) <> 0" in code_only
+    monkeypatch.setattr(dag_reads, "ACL_READ_BIT", ACL_WRITE_BIT)
+    changed_sql, changed_params = dag_reads.snapshot_scope("postgres", _alice(["team"]))
+    assert changed_sql == sql
+    assert changed_params == [*params[:-1], ACL_WRITE_BIT]
 
 
-def test_dag_acl_query_binds_acl_read_bit_constant():
-    """The ACL_READ_BIT constant must be the parameter source for the bit mask."""
-    src = open("mnemos/api/routes/dag.py", encoding="utf-8").read()
-    # The fetchval call site must pass ACL_READ_BIT, not a literal int.
-    # Use a tolerant whitespace regex.
-    pattern = re.compile(
-        r"memory_id,\s*principals,\s*ACL_READ_BIT,",
-        re.DOTALL,
-    )
-    assert pattern.search(src), (
-        "dag.py ACL disjunct must bind the permission bit from "
-        "ACL_READ_BIT, not a literal int."
-    )
-    # And the SQL itself must reference $3 as the bit mask.
-    assert "(perm & $3::smallint) <> 0" in src
+@pytest.mark.parametrize("size", ["below-cap", "at-cap", "above-cap"])
+def test_dag_acl_scope_preserves_principal_order_within_the_limit(size):
+    cap = dag_reads._MAX_PRINCIPALS_PER_QUERY
+    assert 64 <= cap <= 65535
+    group_count = {"below-cap": 10, "at-cap": cap - 1, "above-cap": cap * 10}[size]
+    groups = [f"g{i}" for i in range(group_count)]
+    _, params = dag_reads.snapshot_scope("postgres", _alice(groups))
+    assert params[-2] == ["user:alice", *(f"group:{value}" for value in groups[:cap - 1])]
 
 
-def test_dag_acl_query_uses_text_array_binding():
-    """Principals must be passed as a single ``text[]`` parameter (ANY).
-
-    The reviewer flagged the previous version for using ``$2`` with
-    what looked like a single-value placeholder; the correct pattern
-    is one bound parameter typed as ``text[]`` so asyncpg can pack
-    the Python list into a Postgres array. The ANY operator then
-    matches against any element.
-    """
-    src = open("mnemos/api/routes/dag.py", encoding="utf-8").read()
-    assert "principal = ANY($2::text[])" in src, (
-        "dag.py ACL disjunct must use `principal = ANY($2::text[])` "
-        "for proper array binding; do not unroll the list into N "
-        "OR'd comparisons (parameter overflow risk) and do not use "
-        "a scalar placeholder (type mismatch)."
-    )
-
-
-def test_dag_acl_query_caps_principals_list_size():
-    """An attacker (or a buggy resolver) that produces thousands of
-    principals must not blow through the SQL parameter limit or
-    silently flood the planner. The dag.py ACL disjunct must cap
-    the list defensively before binding it.
-    """
-    src = open("mnemos/api/routes/dag.py", encoding="utf-8").read()
-    assert "_MAX_PRINCIPALS_PER_QUERY" in src, (
-        "dag.py must define and enforce a max-principals cap on the "
-        "ACL disjunct input."
-    )
-    assert dag_route._MAX_PRINCIPALS_PER_QUERY >= 64, (
-        "Cap must be at least 64 to leave headroom over realistic "
-        "group-id counts (typically < 100)."
-    )
-    assert dag_route._MAX_PRINCIPALS_PER_QUERY <= 65535, (
-        "Cap must stay below PG's per-query parameter ceiling."
-    )
-
-
-def test_dag_acl_principals_truncation_under_cap():
-    """At or below the cap, principals pass through unchanged."""
-    principals = [f"group:g{i}" for i in range(10)]
-    capped = principals[: dag_route._MAX_PRINCIPALS_PER_QUERY]
-    assert len(capped) == 10
-
-
-def test_dag_acl_principals_truncation_over_cap():
-    """Above the cap, principals are truncated to the cap."""
-    cap = dag_route._MAX_PRINCIPALS_PER_QUERY
-    principals = [f"group:g{i}" for i in range(cap * 4)]
-    capped = principals[:cap]
-    assert len(capped) == cap
-    # Truncation must preserve order so existing principals still match.
-    assert capped[0] == "group:g0"
-    assert capped[-1] == f"group:g{cap - 1}"
-
-
-# ─────────────────────────────────────────────────────────────────────
 # Mismatched permission bits — guarding against drift to write/exec
 # ─────────────────────────────────────────────────────────────────────
 
@@ -266,20 +185,12 @@ def test_empty_principals_yields_empty_acl_set():
 
 
 def test_empty_principals_skips_acl_query_in_dag():
-    """dag.py short-circuits the ACL fetchrow when principals is
-    empty. This avoids a query against memory_acl for unauthenticated
-    callers and prevents the rare
-    ``principal = ANY(ARRAY[]::text[])`` from returning a row that
-    a future relaxation of the predicate could surface.
-    """
-    src = open("mnemos/api/routes/dag.py", encoding="utf-8").read()
-    assert "bool(principals) and bool(await conn.fetchrow" in src, (
-        "dag.py must gate the ACL fetchrow on a non-empty principals "
-        "list so empty principals short-circuit to acl_visible=False."
-    )
+    from dataclasses import replace
+
+    sql, _ = dag_reads.snapshot_scope("postgres", replace(_alice([]), user_id="", group_ids=[]))
+    assert "memory_acl" not in sql
 
 
-# ─────────────────────────────────────────────────────────────────────
 # Fuzzing — pathological inputs to acl_principals + predicate
 # ─────────────────────────────────────────────────────────────────────
 
@@ -419,40 +330,6 @@ def test_fuzz_version_visibility_predicate_renders_without_error(
         assert isinstance(p, str)
 
 
-def test_fuzz_principals_truncation_preserves_only_first_n():
-    """Adversarial: principals way over the cap must be truncated
-    to exactly the cap; the truncation must be order-preserving so
-    the most-relevant principals (typically the user: one) still
-    match.
-    """
-    cap = dag_route._MAX_PRINCIPALS_PER_QUERY
-    # Mix user: at index 0 with a flood of group: entries.
-    big = ["user:victim"] + [f"group:noise{i}" for i in range(cap * 10)]
-    capped = big[:cap]
-    assert capped[0] == "user:victim"
-    assert len(capped) == cap
-    # And the noise entries must be a contiguous prefix of the
-    # truncated region (no holes, no reordering).
-    for i, p in enumerate(capped[1:], start=0):
-        assert p == f"group:noise{i}"
-
-
-# ─────────────────────────────────────────────────────────────────────
-# Endpoint-level integration tests
-#
-# Exercise the actual /log, /branches, /commits/{hash}, and /versions
-# handlers against a mocked backend. These complement the predicate-
-# level unit tests above by proving that:
-#
-#   1. An ACL-only reader of a private memory sees versions via /log,
-#      /branches, /commits/{hash}, and /versions.
-#   2. A group-only reader sees versions when the snapshot's group_id
-#      matches one of the caller's groups.
-#   3. A non-granted reader sees an empty /log and 404s on /commits,
-#      /versions — never an unauthorized row.
-# ─────────────────────────────────────────────────────────────────────
-
-
 def _alice(group_ids=None) -> UserContext:
     return UserContext(
         user_id="alice",
@@ -558,107 +435,6 @@ class _MemVisibleConn:
                 group_id="team-a",
             ),
         ]
-        self._branches = [
-            {"name": "main", "commit_hash": "v3-hash", "created_at": datetime(2026, 1, 1, 10, 3, 0), "created_by": "mallory"},
-            {"name": "feature-x", "commit_hash": None, "created_at": datetime(2026, 1, 1, 11, 0, 0), "created_by": "mallory"},
-        ]
-
-    async def fetchrow(self, sql, *args):
-        self.fetch_calls.append((sql, args))
-        compact = " ".join(sql.split())
-        # Legacy shim — _assert_memory_writable in some endpoints.
-        if compact.startswith("SELECT owner_id, namespace FROM memories WHERE id = $1"):
-            return {"owner_id": "mallory", "namespace": "alice-ns"}
-        # get_commit lookup. Must come BEFORE the memory_acl check
-        # because the get_commit SQL embeds the memory_acl disjunct in
-        # an inner SELECT for the parent_hash subquery.
-        if "FROM memory_versions" in compact and "commit_hash = $2" in compact:
-            for v in self._versions:
-                if v["commit_hash"] == args[1]:
-                    return v
-            return None
-        # _assert_memory_readable uses read_visibility_predicate against
-        # memories. Mallory's row is private (mode 600, group_id null),
-        # so the predicate alone is False. The ACL EXISTS disjunct
-        # rescues it: mem-a IS ACL-granted to alice.
-        if (
-            "FROM memories WHERE id = $1" in compact
-            and "deleted_at IS NULL" in compact
-            and "memory_acl" in compact
-        ):
-            return {"existing": 1} if self.acl_visible else None
-        # ACL disjunct standalone (dag.py _snap_visible does an extra
-        # memory_acl lookup separate from the read predicate).
-        if "FROM memory_acl" in compact:
-            return {"existing": 1} if self.acl_visible else None
-        raise AssertionError(f"unexpected fetchrow SQL: {sql}")
-
-    async def fetch(self, sql, *args):
-        self.fetch_calls.append((sql, args))
-        compact = " ".join(sql.split())
-        if "WITH RECURSIVE commit_walk AS" in compact:
-            return list(self._versions)
-        if "FROM memory_branches mb" in compact and "LEFT JOIN memory_versions mv" in compact:
-            return list(self._branches)
-        if "FROM memory_versions WHERE memory_id = $1 AND branch = $2" in compact:
-            return list(self._versions)
-        if "SELECT id, memory_id, version_num, content" in compact:
-            vnum = args[1]
-            for v in self._versions:
-                if v["version_num"] == vnum:
-                    return v
-            return None
-        raise AssertionError(f"unexpected fetch SQL: {sql}")
-
-
-class _PoolCtx:
-    def __init__(self, conn):
-        self.conn = conn
-
-    async def __aenter__(self):
-        return self.conn
-
-    async def __aexit__(self, *_a):
-        return False
-
-
-def _install(monkeypatch, conn):
-    import mnemos.core.lifecycle as lc
-    from mnemos.persistence.postgres import (
-        PostgresMemoryRepository,
-        PostgresTransaction,
-        PostgresVersionRepository,
-    )
-
-    # list/get-version routes resolve the backend facade (NG2-MN-018);
-    # the fake backend serves the REAL Postgres repositories over the
-    # stub connection. A plain object (not MagicMock) has no ``pool``
-    # attribute, so the still-raw diff/revert/dag routes keep falling
-    # through to the installed ``_pool``.
-    tx = PostgresTransaction(conn, MagicMock())
-
-    class _Ctx:
-        async def __aenter__(self):
-            return tx
-
-        async def __aexit__(self, *_a):
-            return False
-
-    class _VersionsBackend:
-        def __init__(self):
-            self.memories = PostgresMemoryRepository()
-            self.memory_versions = PostgresVersionRepository()
-
-        def transactional(self):
-            return _Ctx()
-
-    monkeypatch.setattr(lc, "_persistence_backend", _VersionsBackend())
-
-    pool = MagicMock()
-    pool.acquire = lambda: _PoolCtx(conn)
-    monkeypatch.setattr(lc, "_pool", pool)
-
-
 class _FakeVersionsTx:
     async def __aenter__(self):
         return self
@@ -699,6 +475,9 @@ class _FakeVersionsBackend:
                 return v
         return None
 
+    async def omitted_main_heads(self, tx, exported):
+        return set()
+
     async def fetch_memory_branch_heads(self, tx, memory_ids, **_kwargs):
         if self._versions:
             return [{"memory_id": memory_ids[0], "branch": "main"}]
@@ -709,134 +488,6 @@ def _install_versions_backend(monkeypatch, *, versions, readable=True):
     import mnemos.core.lifecycle as lc
 
     monkeypatch.setattr(lc, "_persistence_backend", _FakeVersionsBackend(versions=versions, readable=readable))
-
-
-def test_log_endpoint_acl_reader_sees_all_snapshots(monkeypatch):
-    """An ACL-granted reader of a private memory hits /log and sees
-    every snapshot, including ones owned by a different user.
-
-    Without the slice, _snap_visible would drop Mallory's private
-    rows and Alice would get an empty list.
-    """
-    import asyncio as _asyncio
-
-    from mnemos.api.routes import dag as dag_handler
-
-    conn = _MemVisibleConn()
-    _install(monkeypatch, conn)
-
-    # Alice has no group membership but does have an ACL grant.
-    alice = _alice()
-    commits = _asyncio.run(
-        dag_handler.get_memory_log("mem-a", branch="main", user=alice)
-    )
-
-    # All three versions are visible via the ACL disjunct.
-    visible_hashes = {c.commit_hash for c in commits}
-    assert visible_hashes == {"v1-hash", "v2-hash", "v3-hash"}
-
-
-def test_log_endpoint_group_reader_sees_group_snapshots(monkeypatch):
-    """A group-only reader (no ACL grant) sees versions whose
-    group_id matches one of their groups and whose group bits allow
-    group read.
-
-    Here the snapshot has group_id='team-a' and mode 640 (group=4).
-    Alice is in team-a but has no ACL grant.
-    """
-    import asyncio as _asyncio
-
-    from mnemos.api.routes import dag as dag_handler
-
-    class _GroupOnlyConn(_MemVisibleConn):
-        def __init__(self):
-            super().__init__()
-            self.acl_visible = False  # No ACL grant.
-            # Bump group bits to 4 so group-readable.
-            for v in self._versions:
-                v["permission_mode"] = 640
-                v["group_id"] = "team-a"
-
-        async def fetchrow(self, sql, *args):
-            compact = " ".join(sql.split())
-            if compact.startswith("SELECT owner_id, namespace FROM memories WHERE id = $1"):
-                return {"owner_id": "mallory", "namespace": "alice-ns"}
-            if "FROM memories WHERE id = $1" in compact and "owner_id" in compact:
-                # Alice cannot read the live memory directly (Mallory-owned, group-readable).
-                # _assert_memory_readable should still allow Alice via group disjunct.
-                return {"existing": 1}
-            return await super().fetchrow(sql, *args)
-
-    conn = _GroupOnlyConn()
-    _install(monkeypatch, conn)
-
-    alice = _alice(group_ids=["team-a"])
-    commits = _asyncio.run(
-        dag_handler.get_memory_log("mem-a", branch="main", user=alice)
-    )
-    visible_hashes = {c.commit_hash for c in commits}
-    assert visible_hashes == {"v1-hash", "v2-hash", "v3-hash"}
-
-
-def test_log_endpoint_non_granted_reader_sees_nothing(monkeypatch):
-    """A user with no ACL grant AND no group membership sees an empty
-    /log — never an unauthorized row, even if the live memory is
-    somehow readable (which it isn't here)."""
-    import asyncio as _asyncio
-
-    from fastapi import HTTPException
-
-    from mnemos.api.routes import dag as dag_handler
-
-    class _StrangerConn(_MemVisibleConn):
-        def __init__(self):
-            super().__init__()
-            self.acl_visible = False  # No ACL grant.
-
-        async def fetchrow(self, sql, *args):
-            compact = " ".join(sql.split())
-            if compact.startswith("SELECT owner_id, namespace FROM memories WHERE id = $1"):
-                return {"owner_id": "mallory", "namespace": "alice-ns"}
-            if "FROM memories WHERE id = $1" in compact and "owner_id" in compact:
-                return None
-            return await super().fetchrow(sql, *args)
-
-    conn = _StrangerConn()
-    _install(monkeypatch, conn)
-
-    mallory = _mallory()
-    # Mallory is not Alice — different user_id. Mallory has no ACL
-    # grant and no group membership. /log should be empty (the live
-    # memory itself is unreadable to Mallory, so _assert_memory_readable
-    # raises 404 before /log returns anything).
-    with pytest.raises(HTTPException) as excinfo:
-        _asyncio.run(
-            dag_handler.get_memory_log("mem-a", branch="main", user=mallory)
-        )
-    assert excinfo.value.status_code == 404
-
-
-def test_branches_endpoint_acl_reader_sees_main(monkeypatch):
-    """ACL-granted reader can list branches and see the head commit_hash.
-
-    Without the slice, /branches would return NULL commit_hash because
-    the JOIN visibility predicate would drop the head snapshot.
-    """
-    import asyncio as _asyncio
-
-    from mnemos.api.routes import dag as dag_handler
-
-    conn = _MemVisibleConn()
-    _install(monkeypatch, conn)
-
-    alice = _alice()
-    branches = _asyncio.run(dag_handler.get_memory_branches("mem-a", user=alice))
-    by_name = {b.name: b for b in branches}
-    assert "main" in by_name
-    # The main branch's head commit_hash is v3 (Alice sees it via ACL).
-    assert by_name["main"].head_commit_hash == "v3-hash"
-    # feature-x has no head_version_id (None on the row); it's filtered.
-    assert "feature-x" not in by_name or by_name["feature-x"].head_commit_hash is None
 
 
 def test_versions_endpoint_acl_reader_sees_all(monkeypatch):
@@ -877,25 +528,3 @@ def test_versions_endpoint_non_granted_reader_sees_nothing(monkeypatch):
             versions_handler.list_versions("mem-a", branch="main", user=_mallory())
         )
     assert excinfo.value.status_code == 404
-
-
-def test_commit_endpoint_acl_reader_can_fetch(monkeypatch):
-    """ACL-granted reader hits /commits/{hash} and gets the commit.
-
-    Without the slice the parent_hash subquery would also need ACL,
-    but here the v3 commit has no visible parent edge (v2-v1 are
-    still readable via ACL — verified separately).
-    """
-    import asyncio as _asyncio
-
-    from mnemos.api.routes import dag as dag_handler
-
-    conn = _MemVisibleConn()
-    _install(monkeypatch, conn)
-
-    alice = _alice()
-    info = _asyncio.run(
-        dag_handler.get_commit("mem-a", commit_hash="v3-hash", user=alice)
-    )
-    assert info.commit_hash == "v3-hash"
-    assert info.version_num == 3

@@ -32,7 +32,7 @@ Pages referenced from the table, so a reader can go straight to them:
 | [docs/SPECIFICATION.md](SPECIFICATION.md) | Data model, invariants, REST and MCP surface |
 | [API_DOCUMENTATION.md](../API_DOCUMENTATION.md) | Core REST endpoints with examples |
 | [docs/MEMORY_ARCHITECTURE.md](MEMORY_ARCHITECTURE.md) | Memory model and lifecycle |
-| [docs/MEMORY_EXPORT_FORMAT.md](MEMORY_EXPORT_FORMAT.md) | MIF 1.0 and legacy MPF formats |
+| [docs/MEMORY_EXPORT_FORMAT.md](MEMORY_EXPORT_FORMAT.md) | MIF and legacy MPF formats |
 | [docs/COMPRESSION.md](COMPRESSION.md) | MOIRAI compression |
 | [docs/GRAEAE_FEATURES.md](GRAEAE_FEATURES.md) | GRAEAE reasoning bus |
 | [docs/PANTHEON.md](PANTHEON.md) | PANTHEON LLM facade |
@@ -161,7 +161,7 @@ invoke directly.
 | ABC-first guard | Check that raw pool access stays inside `mnemos/persistence/` | stable | `scripts/check_abc_first_guard.py` | AGENTS.md |
 | Migration parity check | Compare migration sets across backends | stable | `scripts/check_migration_parity.py` | AGENTS.md (rule reference) |
 | Cross-backend benchmark | Vector-search benchmark across PostgreSQL, Oracle, Db2, SQLite | stable | `scripts/archive/bench_v4.py` | README.md |
-| Embedding backfills | Backfill or re-encode embeddings for an existing corpus | stable | `scripts/backfill_embeddings.py`, `scripts/backfill_embeddings_http.py`, `scripts/archive/backfill_sqlite_embeddings.py` | **undocumented** |
+| Embedding backfills | Embed the memories without a vector | stable | `mnemos db backfill-embeddings`, `scripts/backfill_embeddings.py`, `scripts/backfill_embeddings_http.py` | **undocumented** |
 | Vault backfill | Backfill vault-namespace rows for an existing store | stable | `scripts/archive/vault_backfill.py` | **undocumented** |
 | Oracle ↔ PostgreSQL copy | Copy a corpus between Oracle and PostgreSQL | stable | `scripts/oracle_to_postgres_copy.py`, docs/MIGRATING-ORACLE-TO-POSTGRES.md | docs/MIGRATING-ORACLE-TO-POSTGRES.md |
 | Live proof runs | End-to-end runs against each real backend | stable | `scripts/archive/oracle_proof_run.py`, `scripts/archive/postgres_proof_run.py`, `scripts/archive/db2_proof_run.py`, `scripts/archive/sqlite_proof_run.py` | docs/BACKEND_PARITY.md (results) |
@@ -185,8 +185,13 @@ These are implemented and reachable, and have no page beyond this table:
   (`mnemos/cli/main.py`).
 - **`mnemos db ensure-schema`** — creates or updates the backend schema
   outside the installer (`mnemos/cli/main.py`).
-- **Embedding backfill scripts** — `scripts/backfill_embeddings*.py`
-  recompute stored vectors for an existing corpus.
+- **Embedding backfill** — `mnemos db backfill-embeddings` and
+  `scripts/backfill_embeddings*.py` embed the memories without a vector. The
+  archived `scripts/archive/backfill_sqlite_embeddings.py` is not supported: it
+  writes binary values that the server refuses to open. For a store it was run
+  on, back up the database, run
+  `UPDATE memories SET embedding = NULL WHERE typeof(embedding) = 'blob';`,
+  start the server and run `mnemos db backfill-embeddings --apply`.
 - **Vault backfill script** — `scripts/archive/vault_backfill.py` adds vault rows
   for a store that predates vault handling.
 

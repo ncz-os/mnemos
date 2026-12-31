@@ -477,13 +477,15 @@ async def test_oracle_branch_repository_upsert_and_fetch() -> None:
     assert any("memory_branches" in sql for sql in _sqls(cursor))
 
     # fetch: script a row.
-    cursor2 = FakeOracleCursor(rows=[("m1", "main", "v1")])
-    cursor2.description = tuple(("C",) for _ in range(3))
+    cursor2 = FakeOracleCursor(rows=[("m1", "main", "v1", 1, 1)])
+    columns = ("MEMORY_ID", "BRANCH", "HEAD_VERSION_ID", "VERSION_NUM", "HOLDERS")
+    cursor2.description = tuple((key,) for key in columns)
     heads = await repo.fetch_memory_branch_heads(
         _tx(cursor2),
         memory_ids=["m1"],
     )
     assert isinstance(heads, list)
+    assert heads == [{"memory_id": "m1", "branch": "main", "head_version_id": "v1"}]
 
 
 @pytest.mark.asyncio

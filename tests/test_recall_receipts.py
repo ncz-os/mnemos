@@ -498,26 +498,36 @@ async def test_search_receipt_for_no_hits(search_backend, root_seed_env) -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stage", "replica"),
+    [("embedding", False), ("embedding", True), ("query", False), ("empty", False), ("floor", False)],
+)
 async def test_receipt_binds_the_effective_mode_on_semantic_fallback(
-    search_backend, root_seed_env, monkeypatch
+    search_backend, root_seed_env, monkeypatch, stage, replica
 ) -> None:
     """A semantic search served by the lexical fallback binds lexical mode."""
     from mnemos.api.routes import memories as route_mod
     from mnemos.api.routes.memories import search_memories
     from mnemos.domain.models import MemorySearchRequest
 
-    async def _no_embedding(_query):
-        return None
+    async def embed(_query):
+        return None if stage == "embedding" else [1.0]
 
-    monkeypatch.setattr(route_mod, "_get_embedding", _no_embedding)
-    monkeypatch.setattr(route_mod, "is_replica", lambda: True)
+    async def semantic(*args, **kwargs):
+        if stage == "query":
+            raise RuntimeError("search unavailable")
+        if stage == "floor":
+            return [{"rank_score": None}]
+        return []
+
+    monkeypatch.setattr(route_mod, "_get_embedding", embed)
+    monkeypatch.setattr(route_mod, "is_replica", lambda: replica)
+    monkeypatch.setattr(search_backend.memories, "semantic_search", semantic)
     response = await search_memories(
-        MemorySearchRequest(query="receiptprobe", receipt=True, semantic=True), user=_User()
+        MemorySearchRequest(query="receiptprobe", receipt=True, semantic=True, min_score=0.5), user=_User()
     )
     assert response.count == 2
     assert response.receipt is not None
-    # semantic=True was asked, but without an embedding the rows came
-    # from the lexical fallback, so the receipt binds lexical mode.
     assert response.request is not None and response.request["mode"] == "lexical"
     outcome = verify_recall_receipt(
         response.receipt,

@@ -372,6 +372,19 @@ async def _cleanup_scenario(backend: Any, run_id: str, member_ids: list[str], pr
 # ── scenario 1: transaction-fatal audit errors ───────────────────────────────
 
 
+def _sqlite_deadlock() -> Exception:
+    """A driver-independent deadlock shape for the sqlite arm.
+
+    Carries the same structured attributes the production classifier
+    reads (errno 1213 / sqlstate 40001) without importing aiomysql,
+    which a sqlite-only install may not have.
+    """
+    exc = Exception("Deadlock found when trying to get lock; try restarting transaction (errno 1213)")
+    exc.errno = 1213  # type: ignore[attr-defined]
+    exc.sqlstate = "40001"  # type: ignore[attr-defined]
+    return exc
+
+
 def _mysql_errno(raised: BaseException) -> Any:
     """The MySQL error number the raised exception carries, or None.
 
@@ -605,6 +618,8 @@ def _build_bundle_dir(tmp_path: Path, tag: str, *, size: int = 6) -> Path:
     the ``extensions`` frontmatter key); the ids carry the run tag for
     exact cleanup.
     """
+    from mnemos.portability import mif
+
     src = tmp_path / f"bundle-{tag}"
     src.mkdir(parents=True, exist_ok=True)
     concepts = []
@@ -613,8 +628,8 @@ def _build_bundle_dir(tmp_path: Path, tag: str, *, size: int = 6) -> Path:
         md = f"concept-{index}.md"
         (src / md).write_text(
             f"""---
-id: urn:mif:test-{tag}-{index}
-type: fact
+id: {mif.concept_urn(mid)}
+type: semantic
 created: 2026-12-12T00:00:00+00:00
 namespace: default
 tags: [facts]

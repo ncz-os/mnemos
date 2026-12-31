@@ -51,13 +51,16 @@ def track_source_mutation(reason: str) -> Any:
         @wraps(mutate)
         async def tracked(self: MemoryRepository, tx: Transaction, memory_id: str, **kwargs: Any) -> Any:
             repo: CompiledRecordRepository | None = getattr(self, "_source_records", None)
-            if repo is None or not await repo.records_for_source(tx, source_memory_id=memory_id):
+            if repo is None:
+                return await mutate(self, tx, memory_id, **kwargs)
+            await self.lock_memory_identities(tx, [memory_id])
+            if not await repo.records_for_source(tx, source_memory_id=memory_id, current=True):
                 return await mutate(self, tx, memory_id, **kwargs)
             prior = source_snapshot(await self.fetch_memory_by_id(tx, memory_id))
             result = await mutate(self, tx, memory_id, **kwargs)
             if result is not None:
                 current = source_snapshot(await self.fetch_memory_by_id(tx, memory_id))
-                if prior != current:
+                if prior != current or (reason in {"soft-delete", "hard-delete"} and current is None):
                     await repo.mark_records_stale_for_sources(
                         tx,
                         source_memory_ids=[memory_id],

@@ -175,6 +175,7 @@ async def test_update_memory_publishes_memory_updated(
     monkeypatch: pytest.MonkeyPatch,
 ):
     backend = install_fake_backend(monkeypatch)
+    backend.memories.configure_return("get_memory", _memory_row("mem_update"))
     backend.memories.configure_return("update_memory", _memory_row("mem_update"))
 
     resp = await client.patch(

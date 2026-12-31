@@ -126,13 +126,13 @@ async def test_target_logger_defaults_kind_to_tombstone_collected_and_no_source(
 
 
 @pytest.mark.asyncio
-async def test_target_logger_hashes_content_in_sql_not_in_python() -> None:
+async def test_target_logger_records_no_content_digest() -> None:
     conn = _Conn()
 
     await deletion_log.log_target_memory_deletions(conn, "alice", None, requested_by="root")
 
     sql, _ = conn.only("execute")
-    assert "encode(digest(COALESCE(content, ''), 'sha256'), 'hex')" in _compact(sql)
+    assert "'not-recorded'" in _compact(sql) and "digest(" not in _compact(sql)
 
 
 @pytest.mark.asyncio

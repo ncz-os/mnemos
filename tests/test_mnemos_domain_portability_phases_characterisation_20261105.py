@@ -21,8 +21,7 @@ self-contained mock connection. No network, no live database, no temp state
 beyond the mock. They are a characterisation suite, not a design proposal: if
 a value changes intentionally, update the pin together with the change.
 
-One defect is pinned as ``xfail(strict=True)`` -- see
-``test_mv_conflict_absent_commit_hash_is_rejected_even_when_identical``.
+An absent commit hash matches a stored null when the other fields agree.
 """
 
 from __future__ import annotations
@@ -920,27 +919,8 @@ def test_mv_conflict_mismatched_row_failed():
     assert any("existing row doesn't match envelope claim" in e for e in stats.errors)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT: an envelope memory_version that omits commit_hash (a "
-        "non-required field) can never be idempotently re-imported. On the "
-        "INSERT 0 0 conflict path, phases.py guards with "
-        "`or (not entry.get('commit_hash') or existing['commit_hash'] != "
-        "entry['commit_hash'])`, so an ABSENT commit_hash short-circuits to "
-        "'mismatch' regardless of the stored row -- even when the row is "
-        "byte-for-byte identical (both sides NULL). The sibling tolerances "
-        "(snapshot_at / created / valid_from) explicitly allow an absent "
-        "value; commit_hash has no such tolerance. commit_hash is nullable "
-        "on the default SQLite backend (migrations_sqlite/migrations.sql "
-        "line 273), so the mismatched-idempotent-import path is reachable "
-        "there. Reproduced 2026-11-05 against phases.py@782ed312."
-    ),
-)
-def test_mv_conflict_absent_commit_hash_is_rejected_even_when_identical():
-    """EXPECTED (correct) behaviour: an envelope entry with no commit_hash
-    whose stored row is otherwise identical should be SKIPPED as an
-    idempotent match. Today it is REJECTED -- see the xfail reason."""
+def test_mv_conflict_absent_commit_hash_matches_identical_row():
+    """An omitted commit hash matches a stored null on repeat import."""
     existing = dict(_MV_EXISTING)
     existing["commit_hash"] = None
     conn = _Conn(execute_result="INSERT 0 0")
@@ -959,7 +939,6 @@ def test_mv_conflict_absent_commit_hash_is_rejected_even_when_identical():
             allowlist={"mem1": ("alice", "alice-ns")},
         )
     )
-    # Correct: identical row -> skipped. (Actual: rejected -> this fails.)
     assert stats.sidecars_skipped == {"memory_versions": 1}
     assert stats.sidecars_failed == {}
 
@@ -1197,6 +1176,73 @@ _CM_EXISTING = {
     "judge_model": None,
     "selected_at": None,
 }
+
+
+@pytest.mark.parametrize("state", ["matching", "changed", "absent"])
+def test_ordinary_repeat_compares_graph_and_compression_without_writing(state):
+    conn = _Conn()
+    if state != "absent":
+        conn.routed = {
+            "FROM kg_triples WHERE id": [{**_KG_EXISTING, "memory_id": "mem1"}],
+            _CM_FETCH_BY_MEMORY_ID_SQL: [dict(_CM_EXISTING)],
+        }
+    backend, tx = _backend(conn)
+    stats = _stats()
+    options = dict(
+        caller_user_id="alice",
+        caller_namespace="alice-ns",
+        preserve_owner=False,
+        stats=stats,
+        allowlist={"mem1": ("alice", "alice-ns")},
+        inserted_record_ids=set(),
+        existing_only_record_ids={"mem1"},
+    )
+    graph = _kg(memory_id="mem1", predicate="new" if state == "changed" else "rel")
+    compression = _cm(compressed_content="new" if state == "changed" else "hello")
+    asyncio.run(_import_kg_triples(backend, tx, [graph], **options))
+    asyncio.run(_import_compression_manifest(backend, tx, [compression], **options))
+    assert conn.executes == []
+    assert stats.sidecars_imported == {}
+    counts = {"kg_triples": 1, "compression_manifest": 1}
+    assert stats.sidecars_skipped == (counts if state == "matching" else {})
+    assert stats.sidecars_failed == ({} if state == "matching" else counts)
+
+
+@pytest.mark.parametrize("has_variant", [False, True])
+def test_cm_repeat_with_missing_winner_compares_without_a_savepoint(has_variant):
+    conn = _Conn()
+    if has_variant:
+        conn.routed = {_CM_FETCH_BY_MEMORY_ID_SQL: [dict(_CM_EXISTING)]}
+    backend, tx = _backend(conn)
+    stats = _stats()
+    winner = "11111111-1111-1111-1111-111111111111"
+    asyncio.run(
+        _import_compression_manifest(
+            backend,
+            tx,
+            [_cm(winner_contest_id=winner)],
+            caller_user_id="alice",
+            caller_namespace="alice-ns",
+            preserve_owner=False,
+            stats=stats,
+            allowlist={"mem1": ("alice", "alice-ns")},
+            existing_only_record_ids={"mem1"},
+        )
+    )
+    assert tx.savepoints == 0
+    assert conn.executes == []
+    assert stats.sidecars_imported == {}
+    assert conn.fetch_calls[0] == (_CM_FETCH_BY_MEMORY_ID_SQL, ("mem1",))
+    if has_variant:
+        assert stats.sidecars_skipped == {"compression_manifest": 1}
+        assert stats.sidecars_failed == {}
+        assert stats.errors == []
+        assert "FROM memory_compression_candidates" in conn.fetch_calls[1][0]
+    else:
+        assert stats.sidecars_failed == {"compression_manifest": 1}
+        assert stats.sidecars_skipped == {}
+        assert len(stats.errors) == len(conn.fetch_calls) == 1
+        assert "new dependent rows for it need a trusted restore" in stats.errors[0]
 
 
 def test_cm_conflict_matching_row_skipped():

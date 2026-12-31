@@ -29,13 +29,108 @@ REDACT.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, List, Sequence, Tuple
+from typing import Any, Callable, List, Mapping, Sequence, Tuple
+
+from mnemos.core.json_depth import load_stored_json, names_json_marker
+from mnemos.core.stored_metadata import UNREADABLE_METADATA, read_metadata
 
 VAULT_NAMESPACE = "vault"
+
+#: Metadata marker a vaulted memory keeps when it lives outside the vault namespace.
+VAULTED_METADATA_KEY = "secret_vaulted"
+
+
+#: The free-text columns of a history snapshot besides its body. Every history
+#: reader masks them under the same rule as the body.
+HISTORY_TEXT_FIELDS = (
+    "category",
+    "subcategory",
+    "source_model",
+    "source_provider",
+    "source_session",
+    "source_agent",
+    "snapshot_by",
+    "change_type",
+)
+
+
+def mask_history_fields(row: Mapping[str, Any], mask: Callable[[str], str]) -> dict[str, Any]:
+    """A copy of ``row`` with its history text columns passed through ``mask``."""
+    masked = dict(row)
+    for name in HISTORY_TEXT_FIELDS:
+        if isinstance(masked.get(name), str) and masked[name]:
+            masked[name] = mask(masked[name])
+    return masked
+
+
+def is_vault_designated(row: Any) -> bool:
+    """Whether a memory (or memory-shaped record) belongs to the vault.
+
+    The one predicate every import, export and conversion path uses: the vault
+    namespace, or the vault marker in the metadata, whichever form (object or
+    JSON text) the metadata travels in. A row that carries the ``archive``
+    entry of its memory is designated when either copy says so. ``row`` is a
+    mapping or a backend row.
+    """
+
+    def field(name: str) -> Any:
+        if hasattr(row, "keys"):
+            try:
+                return row[name] if name in row.keys() else None
+            except (KeyError, IndexError, TypeError):
+                return None
+        return getattr(row, name, None)
+
+    if field("namespace") == VAULT_NAMESPACE:
+        return True
+    for name in ("metadata", "metadata_json"):
+        metadata = field(name)
+        if isinstance(metadata, (bytes, bytearray)):
+            metadata = metadata.decode("utf-8", "replace")
+        if isinstance(metadata, str) and (VAULTED_METADATA_KEY in metadata or "\\u" in metadata):
+            try:
+                metadata = load_stored_json(metadata)
+            except ValueError:
+                # Unreadable text that names the marker is treated as marked.
+                if names_json_marker(metadata, VAULTED_METADATA_KEY):
+                    return True
+        if hasattr(metadata, "get") and metadata.get(VAULTED_METADATA_KEY):
+            return True
+    archive = field("archive")
+    return isinstance(archive, Mapping) and is_vault_designated(archive.get("memory"))
+
+
+def leaves_vault(source: Any, target_namespace: Any) -> bool:
+    """Whether ``source`` is vault data that a write would place in a live row outside the vault.
+
+    The one rule every path that copies an older or parallel version into the
+    live row uses (revert, merge): such a write is refused, because the live
+    row is read under its own namespace.
+    """
+    return target_namespace != VAULT_NAMESPACE and is_vault_designated(source)
+
+
+def with_vault_designation(metadata: Any, namespace: Any, *sources: Any) -> Any:
+    """``metadata`` for a row in ``namespace`` that was made from ``sources``.
+
+    The one rule every path that rewrites, merges or flattens a row uses: when
+    any source is designated as vault data and the new row would not say so,
+    the vault marker is added. Otherwise ``metadata`` is returned as it is.
+    """
+    if is_vault_designated({"namespace": namespace, "metadata": metadata}) or not any(
+        map(is_vault_designated, sources)
+    ):
+        return metadata
+    if isinstance(metadata, str):
+        try:
+            metadata = load_stored_json(metadata)
+        except ValueError:
+            metadata = {"_raw": metadata}
+    return {**(metadata if isinstance(metadata, Mapping) else {}), VAULTED_METADATA_KEY: True}
+
 
 # M6 (code-health decisions 2026-10-31): version stamp for the classifier's
 # verdicts. A CLEAN verdict recorded at ingest is only trusted at read time
@@ -1145,7 +1240,7 @@ def _status_exempt_spans(text: str) -> list[tuple[int, int]]:
     secrets still classify and vault exactly as before.
     """
     try:
-        doc = json.loads(text)
+        doc = load_stored_json(text)
     except (TypeError, ValueError):
         return []
     if not isinstance(doc, dict):
@@ -1159,7 +1254,7 @@ def _status_exempt_spans(text: str) -> list[tuple[int, int]]:
         for mo in key_re.finditer(text):
             raw = mo.group("v")
             try:
-                value = json.loads('"' + raw + '"')
+                value = load_stored_json('"' + raw + '"')
             except ValueError:
                 value = raw
             if not isinstance(value, str) or not any(r.match(value) for r in value_res):
@@ -1435,34 +1530,25 @@ def redact_content(content: str | None) -> str:
     return redact(content, finding.spans)
 
 
-def _stored_spans(metadata: Any, field_name: str) -> list[tuple[int, int]]:
-    """Extract stored secret spans for ``field_name`` from row metadata.
+def _stored_spans(metadata: Any, *fields: str) -> list[tuple[int, int]] | None:
+    """Extract recorded spans for fields that share the same coordinates.
 
-    Returns ``[]`` when no stored spans are present. Accepts dict metadata
-    or a JSON string (parsed defensively). Honors both the per-field
-    ``secret_redact_fields`` map (preferred) and the legacy content-only
-    ``secret_redact_spans`` list (back-compat for rows written before the
-    per-field map existed).
+    An empty list means no recorded spans. ``None`` means the metadata could
+    not be read within the limits.
     """
-    if metadata is None:
+    metadata = read_metadata(metadata)
+    if metadata is UNREADABLE_METADATA:
+        return None
+    if not isinstance(metadata, Mapping):
         return []
-    if isinstance(metadata, str):
-        import json
-
-        try:
-            metadata = json.loads(metadata)
-        except (TypeError, ValueError):
-            return []
-    if not isinstance(metadata, dict):
-        return []
-    fields = metadata.get("secret_redact_fields")
-    spans = fields.get(field_name) if isinstance(fields, dict) else None
-    if field_name == "content" and not (isinstance(spans, list) and spans):
-        spans = metadata.get("secret_redact_spans")
-    if not isinstance(spans, list):
-        return []
+    recorded = metadata.get("secret_redact_fields")
+    span_lists = [recorded.get(field) for field in fields] if isinstance(recorded, Mapping) else []
+    if "content" in fields:
+        span_lists.append(metadata.get("secret_redact_spans"))
     return [
         (entry[0], entry[1])
+        for spans in span_lists
+        if isinstance(spans, list)
         for entry in spans
         if isinstance(entry, (list, tuple)) and len(entry) == 2 and type(entry[0]) is int and type(entry[1]) is int
     ]
@@ -1479,42 +1565,111 @@ def private_key_spans(content: str) -> list[tuple[int, int]]:
     return [match.span() for match in _PEM_PRIVATE_RE.finditer(content)]
 
 
-def redact_field_with_stored(content: str | None, metadata: Any, field_name: str) -> str:
-    """Redact ``content`` using stored ingest spans; fall back to recompute.
+def redact_for_transfer(content: str | None, metadata: Any, *fields: str) -> str:
+    """Mask recorded and current spans together on the original text.
 
-    F2b (adversarial review 2026-06-28): prefer the spans recorded at ingest
-    classification (authoritative at the time of write) over recomputing
-    ``classify()`` at retrieval, so a later classifier relaxation or pattern
-    change cannot re-expose a secret that was caught at ingest. When no
-    stored spans are present (legacy rows, or CLEAN content with none
-    recorded), fall back to ``redact_content`` (recompute) so the
-    redact-at-retrieval backstop is never weakened.
+    Fields may share coordinates only when they contain identical text.
+    """
+    if not content:
+        return ""
+    spans = _stored_spans(metadata, *fields)
+    if spans is None:
+        return "[REDACTED]"
+    return redact(content, [*spans, *classify(content).spans])
 
-    A stored span list that masks NOTHING (``[[0, 0]]``, empty or inverted
-    spans) is treated as "no stored spans", not as an authoritative
-    verdict. Rows written before the M1 fix (2026-10-31) can still carry a
-    planted degenerate marker; trusting it would let the row opt out of
-    the recompute backstop entirely.
 
-    M6 (code-health decisions 2026-10-31): a row the SERVER recorded as CLEAN
-    at ingest under the current classifier (``secret_field_classifiers`` ->
-    ``SECRET_CLASSIFIER_VERSION``) has no spans to mask, so the recompute --
-    measured at about 0.47 ms per KB of synchronous CPU on every read -- is
-    skipped and the content passes through untouched. Stored spans still win
-    over the marker; a marker left by an older classifier version never
-    matches and falls back to the recompute, so a classifier change cannot
-    silently keep masking decisions a newer classifier would reverse.
-    The marker is server-only: caller-supplied ``secret_*`` metadata is
-    stripped on every write path (M1), so it cannot be forged.
+def redact_transfer_field(row: Mapping[str, Any], field: str) -> str:
+    """Redact a row's text field and honor spans from identical copies."""
+    return redact_text_from_row(row.get(field), row, field)
+
+
+def redact_recall_text(row: Mapping[str, Any]) -> str:
+    """Mask the chosen context text while its original fields are available."""
+    if not row.get("variant_used"):
+        return redact_transfer_field(row, "content")
+    return redact_text_from_row(
+        row["content"],
+        {
+            **dict(row),
+            "content": row["raw_content"],
+            "stored_compressed_content": row.get("stored_compressed_content"),
+        },
+        "compressed_content",
+    )
+
+
+def redact_text_from_row(value: str | None, row: Mapping[str, Any], *fields: str) -> str:
+    """Mask selected text using the coordinates of its source and identical copies.
+
+    A compression candidate has no field of its own. Like a selected variant
+    without recorded spans, it needs the parent check for derived text.
+    """
+    if not value:
+        return ""
+    stored = row["stored_compressed_content"] if "stored_compressed_content" in row else row.get("compressed_content")
+    copies = ("content", "verbatim_content", "compressed_content")
+    identical = tuple(
+        name for name in copies if name not in fields
+        and (stored if name == "compressed_content" else row.get(name)) == value
+    )
+    metadata = row.get("metadata")
+    if metadata is None:
+        metadata = row.get("metadata_json")
+    if (
+        stored != value
+        and ("compressed_content" in fields or (not fields and row.get("compressed_content") == value))
+        and _stored_spans(metadata, "compressed_content")
+    ):
+        # Recorded coordinates apply only to the stored compressed copy.
+        return "[REDACTED]"
+    if (not fields or "compressed_content" in fields) and not _stored_spans(metadata, *fields, *identical):
+        masked = redact_derived_text(str(value), row)
+        return "[REDACTED]" if masked is None else masked
+    return redact_for_transfer(str(value), metadata, *fields, *identical)
+
+
+def redact_derived_text(value: str | None, *sources: Mapping[str, Any]) -> str | None:
+    """Mask identical copies using their source coordinates and withhold other protected text."""
+    if not value:
+        return value
+    fields = ("content", "verbatim_content", "compressed_content")
+    spans = list(classify(value).spans)
+    for row in sources:
+        metadata = row.get("metadata")
+        if metadata is None:
+            metadata = row.get("metadata_json")
+        metadata = read_metadata(metadata)
+        for name in fields:
+            text = row.get(name)
+            if name == "compressed_content" and "stored_compressed_content" in row:
+                text = row["stored_compressed_content"]
+            recorded = _stored_spans(metadata, name)
+            if recorded is None:
+                return None
+            if text == value:
+                spans.extend(recorded)
+            elif recorded or (text and classify(text).spans):
+                return None
+    return redact(value, spans)
+
+
+def redact_field_with_stored(content: str | None, metadata: Any, field_name: str, *identical_fields: str) -> str:
+    """Mask recorded and current spans on the original text.
+
+    Identical copies share coordinates. Unreadable metadata yields a single
+    redaction token. A current clean marker lets a reader skip classification when
+    there are no recorded spans.
     """
     if not content:
         return content or ""
-    spans = _stored_spans(metadata, field_name)
+    metadata = read_metadata(metadata)
+    fields = (field_name, *identical_fields)
+    spans = _stored_spans(metadata, *fields)
+    if spans is None:
+        return "[REDACTED]"
     if spans and _spans_mask_anything(content, spans):
-        # redact() supplements complete private-key spans (CROSS-01), so a
-        # legacy header-only stored span still masks the whole block.
-        return redact(content, spans)
-    if is_clean_under_current_classifier(metadata, field_name):
+        return redact(content, [*spans, *classify(content).spans])
+    if all(is_clean_under_current_classifier(metadata, field) for field in fields):
         return content
     return redact_content(content)
 
@@ -1539,16 +1694,8 @@ def is_clean_under_current_classifier(metadata: Any, field_name: str) -> bool:
     classifier version, or an unparsable metadata blob all return False, so
     the caller recomputes rather than trusting an unknown verdict.
     """
-    if metadata is None:
-        return False
-    if isinstance(metadata, str):
-        import json
-
-        try:
-            metadata = json.loads(metadata)
-        except (TypeError, ValueError):
-            return False
-    if not isinstance(metadata, dict):
+    metadata = read_metadata(metadata)
+    if not isinstance(metadata, Mapping):
         return False
     marker = metadata.get(SECRET_CLEAN_MARKER_KEY)
     if not isinstance(marker, dict):

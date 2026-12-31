@@ -71,8 +71,10 @@ async def test_sqlite_consolidation_writes_one_audit_entry_per_changed_memory(tm
     """SQLite: consolidation writes exactly one audit entry per changed memory."""
     import mnemos.core.config as config
     import mnemos.core.lifecycle as lc
+    from mnemos.audit.lineage import verify_memory_lineage
     from mnemos.domain.morpheus import runner
     from mnemos.persistence import SqliteBackend
+    from mnemos.persistence.visibility import VisibilityFilter, VisibilityScope
     from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
 
     monkeypatch.setenv("MNEMOS_EMBEDDING_DIM", "3")
@@ -115,6 +117,14 @@ async def test_sqlite_consolidation_writes_one_audit_entry_per_changed_memory(tm
             assert len(rows) == 4
             assert {row["op"] for row in rows} == {"update"}
             assert {row["writer_id"] for row in rows} == {"morpheus_runner"}
+            root = VisibilityFilter(VisibilityScope.ROOT_BYPASS, None, (), None)
+            async with backend.transactional() as tx:
+                ops = _Ops(tx, transaction_dialect(tx))
+                changed = await ops.fetchall("SELECT id FROM memories WHERE consolidated_into IS NOT NULL")
+                assert len(changed) == 4
+                for row in changed:
+                    report = await verify_memory_lineage(backend, tx, memory_id=row["id"], visibility=root)
+                    assert report["current_state"]["status"] == "matches_head"
         else:
             assert rows == []
     finally:
@@ -237,8 +247,9 @@ class _FakeMysqlCursor:
         store.pending_params = tuple(params or ())
         flat = _flat(sql)
         upper = flat.upper()
-        self._fetch_result = ()
+        self._fetch_result = None
         self.description = ()
+        self._rowcount = 0
         if upper.startswith("SELECT CONFIG, CLUSTER_MIN_SIZE, NAMESPACE FROM MORPHEUS_RUNS"):
             run = store.runs.get(params[0])
             self._fetch_result = (json.dumps(run["config"]), run["cluster_min_size"], run["namespace"]) if run else None
@@ -271,16 +282,35 @@ class _FakeMysqlCursor:
             # Already-consolidated prior count: the fake starts every row
             # unconsolidated, so the count is zero.
             self._fetch_result = (0,)
+        elif upper.startswith("SELECT CATEGORY, SUBCATEGORY, PERMISSION_MODE,"):
+            columns = flat.removeprefix("SELECT ").partition(" FROM memories ")[0].split(", ")
+            row = store.memories[params[0]]
+            self._fetch_result = {column: getattr(row, column, None) for column in columns}
+        elif upper.startswith("SELECT ID FROM MEMORY_VERSIONS"):
+            self._fetch_result = (f"{params[0]}-initial",)
+            self.description = (("id",),)
+        elif upper.startswith("SELECT ID, VERSION_NUM FROM MEMORY_VERSIONS"):
+            self._fetch_result = (f"{params[0]}-initial", 1)
+            self.description = (("id",), ("version_num",))
+        elif upper.startswith("SELECT V.ID FROM MEMORY_VERSIONS"):
+            self._fetch_result = (f"{params[1]}-initial",)
+            self.description = (("id",),)
+        elif upper.startswith("INSERT INTO MEMORY_VERSIONS"):
+            self._rowcount = 1
+        elif upper.startswith("INSERT INTO MEMORY_BRANCHES"):
+            self._rowcount = 1
         elif upper.startswith("UPDATE MEMORIES"):
-            # (canonical, permission_mode, run_id, audit_path, audit_path,
-            #  old_mode, member_id, namespace, namespace)
-            member_id = params[6]
+            # (canonical, permission_mode, run_id, audit_path, old_mode,
+            #  member_id, namespace, namespace)
+            member_id = params[5]
             canonical = params[0]
             run_id = params[2]
             row = store.memories.get(member_id)
             if row is not None and row.consolidated_into is None and row.morpheus_run_id is None:
                 row.consolidated_into = canonical
                 row.morpheus_run_id = run_id
+                row.permission_mode = params[1]
+                row.metadata = json.dumps({"pre_consolidate_permission_mode": params[4]})
                 self._rowcount = 1
             else:
                 self._rowcount = 0
@@ -340,6 +370,18 @@ async def test_mysql_consolidation_returns_changed_memories() -> None:
     # The canonical (highest recall_count, then earliest created, then id)
     # of each owner partition is never consolidated; the other two are.
     assert changed_ids == {"a-1", "a-2", "b-1", "b-2"}
+    snapshots = {
+        (params[-1], params[1], params[5])
+        for sql, params in store.executed
+        if sql.lower().startswith("insert into memory_versions")
+    }
+    assert snapshots == {(mid, 2, f"{mid}-initial") for mid in changed_ids}
+    branch_heads = {
+        params[0]: params[2] for sql, params in store.executed if sql.startswith("INSERT INTO memory_branches")
+    }
+    assert branch_heads == {
+        params[-1]: params[0] for sql, params in store.executed if sql.startswith("INSERT INTO memory_versions")
+    }
     for mem in result.changed_memories:
         assert isinstance(mem, MorpheusConsolidationMemory)
         assert mem.content.startswith("content for ")
@@ -486,6 +528,11 @@ class _ScriptedOracleCursor:
         elif "SELECT METADATA FROM MEMORIES" in upper:
             # Already-consolidated prior read: the fake starts unconsolidated.
             self.description = (("METADATA",),)
+        elif upper.startswith("SELECT CONTENT FROM MEMORIES"):
+            self._rows = [(store.memories[params[0]].content,)]
+            self.description = (("CONTENT",),)
+        elif upper.startswith("INSERT INTO MEMORY_VERSIONS"):
+            self.rowcount = 1
         elif upper.startswith("UPDATE MEMORIES"):
             member_id = params["id"]
             row = store.memories.get(member_id)

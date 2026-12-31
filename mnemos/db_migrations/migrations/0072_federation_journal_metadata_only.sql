@@ -1,3 +1,4 @@
+
 -- 0072: do not journal writes that cannot change federated content.
 --
 -- MEASURED (2026-11-06, production source): 2,382,263 journal events for 31,730 live
@@ -50,6 +51,7 @@ ALTER TABLE federation_changes ALTER COLUMN event_kind SET DEFAULT 'content';
 -- below; idx_fed_changes_memory_seq is keyed the wrong way round for it.
 CREATE INDEX IF NOT EXISTS idx_fed_changes_memory_event ON federation_changes(memory_id, event_id);
 
+BEGIN;
 CREATE OR REPLACE FUNCTION fed_journal_insert_fn() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF (NEW.federation_source IS NULL AND (NEW.namespace IS NULL OR NEW.namespace<>'vault')) THEN
@@ -94,3 +96,4 @@ DROP TRIGGER IF EXISTS fed_journal_update ON memories;
 CREATE TRIGGER fed_journal_update AFTER UPDATE ON memories FOR EACH ROW EXECUTE FUNCTION fed_journal_update_fn();
 DROP TRIGGER IF EXISTS fed_journal_delete ON memories;
 CREATE TRIGGER fed_journal_delete AFTER DELETE ON memories FOR EACH ROW EXECUTE FUNCTION fed_journal_delete_fn();
+COMMIT;

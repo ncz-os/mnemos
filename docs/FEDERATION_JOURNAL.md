@@ -10,15 +10,136 @@ Each page resolves current memory data and its latest published source sequence 
 
 Receivers persist last-seen versions, including withdrawals, separately from memories. A delayed delete cannot remove a newer replica; a delayed upsert cannot resurrect a withdrawn one. Changes sharing a timestamp are ordered by sequence. NATS notifications are nudges: the production consumer fetches the current authorized item or retained withdrawal over HTTP before applying it. Existing unsequenced peers retain timestamp ordering; unsequenced events cannot overwrite a replica after it has accepted a source sequence.
 
+Direct PostgreSQL NATS publishers send the final upsert and a content-free
+scope notice when a published memory changes namespace or category. The
+notice goes to the old namespace. A direct subscriber keeps its replica when
+its subjects and filters include the destination, and withdraws it otherwise.
+Direct delivery uses the source update timestamp. A withdrawal takes
+precedence at the same timestamp and a later upsert can restore the copy.
+See [NATS Operations](NATS_OPERATIONS.md#upgrading-direct-federation) for the
+broker and worker upgrade order.
+
 Deployment considerations:
 
 - Apply migrations before serving the new feed. SQLite/PostgreSQL/MySQL/MariaDB migration and mutation behavior have live integration tests (`test:journal-sql` runs `test_federation_journal.py` against real MySQL 9.1 and MariaDB 12.3 containers on every branch). Oracle/Db2 definitions require their own live engine validation before deployment — no standing CI job covers them yet.
 - Bootstrap covers rows present at migration. Deletions that happened before journaling cannot be reconstructed from missing rows. Rebuild an old replica once if it may already contain historical stale copies.
-- Journal retention is bounded by supersession, not by age alone. A published event contributes nothing once a later published event exists for the same memory: the feed always resolves a memory through its newest published sequence, so every earlier event has already been served to every cursor that will ever need it. `mnemos db compact-federation-journal` and the optional schedule (`MNEMOS_FEDERATION_JOURNAL_COMPACTION_INTERVAL_SECONDS`) remove those superseded events, keeping exactly the newest published event per memory -- however old it is, because dropping it would hide the memory from a consumer that has not caught up -- and never touching an unpublished event. The retention window (`older_than_days`) applies only to the rows being removed, so a recent write retires its own predecessors immediately instead of letting the outbox grow one row per write until the newest ages out. Each batch is its own transaction bounded by `journal_compaction_batch`, so a large backlog drains as a series of short transactions. Receiver tombstone retention is still deliberately unbounded: do not prune it without a peer acknowledgement/retention protocol.
+- `mnemos db compact-federation-journal` and scheduled compaction preserve unpublished events, the newest published event per memory and transitions from exportable to ineligible. These transitions retain the audience for consolidations and withdrawals. Other published events qualify for removal once both the event and a published successor for the same memory are older than the cutoff. Receiver tombstones have no expiration.
 - Treat changes to the private-export posture, peer scope filters, source identity, or restoration of an older source database as replication reconfiguration. Rebuild affected replicas and reset their cursor/version state; ordinary incremental polling is not a safe full-membership reconciliation for these changes.
 - The journal retains identifiers and scope metadata, never deleted content or credentials. It is a replication mechanism, separate from the signed audit chain.
 
 PostgreSQL migration `0063_version_recreation.sql` allows a stable federated ID to be withdrawn and re-created without colliding with its retained version history. New incarnations extend the previous version counter and predecessor.
+
+## Upgrading existing replicas
+
+NCZ MNEMOS migration `0105` queues withdrawals for metadata-designated vault
+memories with a sequenced publication audience. Poll through the last page,
+including empty pages with `has_more`. Direct subscribers to
+`mnemos.federation.memory.>` receive live events only. An older source that
+already compacted away the last eligible scope also needs a receiver check.
+Perform this one-time reconciliation for each affected peer.
+
+1. Pause source writes and receiver access. Drain pending deliveries through
+   the last pre-upgrade message and record the durable consumer's acknowledged
+   position. Stop ingestion, upgrade both nodes and keep the receiver offline
+   to clients while checking its copies.
+2. Inventory existing receiver rows with the exact `federation_source` peer
+   name and matching `fed:<peer>:` ID prefix. Include archived, deleted and
+   consolidated rows. Remove the prefix once to obtain the remote ID.
+3. Check those IDs on the source with the peer's authorized
+   `GET /v1/federation/memory/{memory_id}` and its normal `namespace` and
+   `category` filters. Keep current content and confirmed consolidations.
+   Record withdrawals. For a 404, have the source operator confirm the
+   identity and retirement or vault designation. Resolve connection,
+   authorization and identity errors before continuing.
+4. For each confirmed obsolete copy still present after polling, use the
+   receiver's maintenance process with its normal audit configuration.
+   Pass the remote ID to the repository inside a transaction.
+
+   ```python
+   async with backend.transactional() as tx:
+       removed = await backend.federation.confirm_replica_withdrawal(tx, peer_name, remote_id)
+   ```
+
+   Expect one removal or zero for an already absent replica. Check any
+   mismatch against the inventory. The operation includes archive cleanup,
+   reference updates and the configured audit chain. It records the withdrawal
+   in the same transaction and preserves the existing receive sequence or
+   timestamp.
+5. Verify each retired local ID and archive is absent, each retired remote ID
+   has `withdrawn = 1` in receive state, and the retained inventory matches
+   the source. Resume the same durable consumer after
+   its recorded position, then resume source writes and client access.
+   Keep the existing receive sequences and peer cursors.
+
+### MySQL and MariaDB receivers
+
+Stop all earlier writers and federation workers before converting the keys.
+Back up the database and allow space for a second copy of the receive state
+during the upgrade. The receiver moves each case-insensitive group and its
+checkpoint into `federation_receive_legacy`, retaining the original peer name
+and ID. The first pull checks the source clock against
+the previous checkpoint and recorded sequences before replaying from the
+beginning. Replay refreshes the exact replica and retires copies the source
+has withdrawn. An interrupted pull can repeat pages until it reaches the
+saved position.
+
+If startup reports a tagged receive group from an earlier release candidate
+with a matching peer name, restore the matching pre-conversion backup
+and upgrade it with the current build. Preserve the database from the
+interrupted upgrade and account for later writes before restoring.
+
+The receiver keeps each group until replay identifies the checkpoint's
+exact ID and establishes receive state for the old key's spelling. The feed
+carries the original journal position in `federation_event_sequence` and the
+current revision in `federation_sequence`. This lets replay identify a
+checkpoint after the source has published a later revision. Replay records
+withdrawals under their own IDs, even when they precede another spelling's
+checkpoint. Trusted imports wait for exact receive state before
+restoring an ID covered by a pending group. Records with known literal
+identities outside the groups can be imported during replay. Opaque concepts
+whose source IDs are unavailable require the groups to be resolved.
+
+After polling through the final page, check for pending groups.
+
+```sql
+SELECT peer_name, remote_id, last_sequence, remote_updated
+  FROM federation_receive_legacy
+ ORDER BY peer_name, remote_id;
+```
+
+If a source reports an earlier checkpoint, stop synchronization and verify
+the source database and its journal. Restore the matching source backup or
+rebuild the replica from verified current state as a new replication setup.
+Keep the receive records throughout ordinary retries. To finish a group
+whose saved event was superseded, compacted or unsequenced:
+
+1. Use the inventory procedure above with the source operator. Account for
+   all source spellings in the group, including retired IDs and the saved
+   spelling in `federation_receive_legacy`. Establish the exact ID the saved
+   revision belongs to from the source inventory and available history.
+   For a group verified to have had only one ID, use that ID as the checkpoint ID.
+2. Pull the current publication for every active ID and confirm each absent
+   ID's withdrawal using the repository call above. These operations establish
+   exact receive records. If an active spelling has a revision below the
+   saved group position and still has no exact record, redispatch it on
+   the source and pull again. For a locally deleted replica, replay or the
+   verified command below can restore its saved checkpoint without applying
+   a later publication. A logged local deletion stays in effect when the
+   same revision is replayed. A soft-deleted copy with a different verified
+   spelling keeps no sequence until a publication is applied to it.
+3. From the receiver's configured maintenance environment, reconcile the
+   verified group. Repeat `--remote-id` for any other spellings from the inventory.
+
+   ```sh
+   mnemos db reconcile-federation-receive-group PEER SAVED_ID CHECKPOINT_ID --remote-id OTHER_ID
+   ```
+
+   The command checks the exact receive records and transfers the saved
+   revision fence to the checkpoint ID when that ID is retired. It removes
+   the group in the same transaction. If the source history and inventory
+   cannot establish which ID owns the revision, retain the group until the
+   source operator can verify it from a matching backup or rebuild the peer
+   as a new replication setup.
 
 ## Replica parity and reconcile (F-15)
 

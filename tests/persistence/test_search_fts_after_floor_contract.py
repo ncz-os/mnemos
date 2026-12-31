@@ -242,10 +242,8 @@ async def _open_live(name: str, monkeypatch: pytest.MonkeyPatch) -> Any:
     The factory reads the deployment configuration (DSN scheme, pool knobs,
     embedding width) from the environment, so the backend's configured width
     and its dimension guards match what the engine was provisioned with.
-    Only ``MNEMOS_DATABASE_DSN`` is set here: the arm's DSN names the server,
-    and every other knob (including ``MNEMOS_EMBEDDING_DIM``) stays exactly
-    as the operator provisioned it. Overriding the width against an already
-    provisioned database is the drift the M8 startup check refuses.
+    The search fixture supplies its own vectors and opens the shared store
+    without assigning the server's default model to other tests' vectors.
 
     The caller's ``monkeypatch`` fixture owns every env change and the
     settings-singleton reset, so cleanup is guaranteed by pytest's fixture
@@ -254,6 +252,7 @@ async def _open_live(name: str, monkeypatch: pytest.MonkeyPatch) -> Any:
     and nothing here leaks or half-applies.
     """
     from mnemos.core import config, lifecycle
+    from tests.persistence._embedding_dim import no_embedder, selection_extra_env
 
     env_var = _DSN_ENVS[name]
     dsn = os.environ[env_var]
@@ -262,9 +261,11 @@ async def _open_live(name: str, monkeypatch: pytest.MonkeyPatch) -> Any:
     # Both mutations ride on the fixture's monkeypatch, which pytest undoes
     # after the test regardless of whether the factory raised.
     monkeypatch.setenv("MNEMOS_DATABASE_DSN", dsn)
+    for key, value in (selection_extra_env(name, dsn) or {}).items():
+        monkeypatch.setenv(key, value)
     monkeypatch.setattr(config, "_settings", None, raising=False)
-    settings = config.get_settings()
-    backend_type, backend = await lifecycle.build_configured_persistence_backend(settings)
+    with no_embedder():
+        backend_type, backend = await lifecycle.build_configured_persistence_backend(config.get_settings())
     if backend_type != name:
         pytest.skip(f"{name}: lifecycle selected backend {backend_type!r} for {env_var}")
     return backend

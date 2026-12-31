@@ -16,7 +16,13 @@ async def test_memory_writer_inserts_validated_origin_through_memory_repository(
         async def insert_memory(self, tx, **kwargs):
             calls.append((tx, kwargs))
 
-    writer = IntakeWriters(SimpleNamespace(memories=Memories()))
+    checked = []
+
+    class Fence:
+        async def active_for_scope(self, tx, **scope):
+            checked.append((tx, scope))
+
+    writer = IntakeWriters(SimpleNamespace(memories=Memories(), deletion_fence=Fence()))
     origin = {
         "kind": "document",
         "ref": "notes/a.md",
@@ -28,6 +34,7 @@ async def test_memory_writer_inserts_validated_origin_through_memory_repository(
         "tx", memory_id=b"mem_intake_1", content="hello\n", namespace="docs", owner_id="owner", origin=origin
     )
 
+    assert checked == [("tx", {"target_user_id": "owner", "target_namespace": "docs"})]
     tx, values = calls[0]
     assert tx == "tx"
     assert values["memory_id"] == "mem_intake_1"

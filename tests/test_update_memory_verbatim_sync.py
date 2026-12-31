@@ -103,7 +103,7 @@ def _run_update(monkeypatch, request: MemoryUpdateRequest, user=None):
 
     # The metadata-only PATCH reclassification path reads the existing row
     # through get_memory. Provide a fake row so the handler can proceed.
-    async def _fake_get_memory(tx, memory_id, *, visibility, include_archived=False):
+    async def _fake_get_memory(tx, memory_id, *, visibility, include_archived=False, for_update=False):
         backend.memories.calls.append(
             ("get_memory", {"memory_id": memory_id, "visibility": visibility, "include_archived": include_archived})
         )

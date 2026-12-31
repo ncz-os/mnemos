@@ -16,10 +16,11 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import replace
+from fastapi import HTTPException
 import json
 import logging
 import math
-from typing import Any, AsyncIterator, List, Optional, Tuple
+from typing import Any, AsyncIterator, List, Literal, Optional, Tuple
 from uuid import UUID, uuid4
 
 # asyncpg is still referenced for the ``pool: asyncpg.Pool`` type hints
@@ -87,15 +88,11 @@ async def _write_morpheus_audit_entry(
     backend: AuditPersistence,
     tx: Transaction,
     *,
-    op: str,
+    op: Literal["create", "update"],
     memory_id: str,
-    content: str,
-    category: str,
-    subcategory: str | None,
-    metadata: dict[str, Any] | None,
     writer_id: str,
 ) -> None:
-    """Write one audit entry for a MORPHEUS phase mutation.
+    """Sign a stored MORPHEUS mutation in the phase transaction.
 
     Mirrors the MPF/CHARON import audit contract: audit write happens inside
     the caller's transaction so a chain failure rolls back the memory mutation.
@@ -109,9 +106,8 @@ async def _write_morpheus_audit_entry(
     """
     if getattr(backend, "audit_chain", None) is None:
         return
-    from mnemos.audit import write_audit_entry
-    from mnemos.core.config import audit_chain_required_flag, get_settings
-    from mnemos.core.config import audit_chain_enabled_flag
+    from mnemos.audit.route_helper import fetch_audit_snapshot, write_snapshot_audit_entry
+    from mnemos.core.config import audit_chain_enabled_flag, audit_chain_required_flag, get_settings
 
     if not audit_chain_enabled_flag():
         return
@@ -126,18 +122,15 @@ async def _write_morpheus_audit_entry(
     try:
         async with tx.savepoint():
             try:
-                await write_audit_entry(
+                await write_snapshot_audit_entry(
                     backend,
                     tx,
                     op=op,
                     memory_id_str=memory_id,
-                    content=content,
-                    category=category,
-                    subcategory=subcategory,
-                    metadata=metadata,
-                    embedding=None,
+                    snapshot=await fetch_audit_snapshot(tx, memory_id, lock=False),
                     writer_id=writer_id,
                     session_secret=session_secret,
+                    required=required,
                     enforce_continuity=True,
                 )
             except Exception as exc:
@@ -765,6 +758,26 @@ async def phase_replay(pool: asyncpg.Pool, run_id: str) -> int:
     return int(n or 0)
 
 
+async def _candidate_spaces(backend: Any, tx: Any, ctx: Any) -> dict[str, str | None]:
+    """The vector space of each candidate, for keeping clusters inside one space.
+
+    Vectors without a recorded model are taken to share the only recorded
+    space when there is just one; when there are several they are kept to
+    themselves.
+    """
+    fetch = getattr(getattr(backend, "memories", None), "fetch_embedding_models", None)
+    if ctx is None or fetch is None:
+        return {}
+    ids = [memory_id for memory_id, _ in ctx.candidates]
+    records = await fetch(tx, ids)
+    known = {str(memory_id): record.get("vector_space") for memory_id, record in records.items()}
+    recorded = {space for space in known.values() if space}
+    if len(recorded) <= 1:
+        return {}
+    logger.warning("[MORPHEUS] candidates come from %d embedding models; clustering each on its own", len(recorded))
+    return {memory_id: known.get(str(memory_id)) for memory_id in ids}
+
+
 async def phase_cluster(pool: asyncpg.Pool, run_id: str) -> int:
     """Cosine-cluster the replayed memories. Returns cluster count.
 
@@ -812,6 +825,7 @@ async def phase_cluster(pool: asyncpg.Pool, run_id: str) -> int:
             run_id=run_id,
             max_input_count=int(max_input_count),
         )
+        spaces = await _candidate_spaces(backend, tx, ctx)
     if ctx is None:
         await update_counters(backend, run_id, clusters_found=0)
         return 0
@@ -823,10 +837,13 @@ async def phase_cluster(pool: asyncpg.Pool, run_id: str) -> int:
     for memory_id, vec_list in ctx.candidates:
         rows_seen += 1
         vec = np.asarray(vec_list, dtype=np.float32)
-        if not clusters:
-            clusters.append({"centroid": vec.copy(), "members": [memory_id]})
+        space = spaces.get(memory_id)
+        # Only clusters of the same model's vectors are comparable.
+        comparable = [cl for cl in clusters if cl["space"] == space]
+        if not comparable:
+            clusters.append({"centroid": vec.copy(), "members": [memory_id], "space": space})
             continue
-        scores = _cosine_similarities(vec, [cl["centroid"] for cl in clusters])
+        scores = _cosine_similarities(vec, [cl["centroid"] for cl in comparable])
         best_idx = -1
         best_sim = -1.0
         for i, sim in enumerate(scores):
@@ -834,14 +851,14 @@ async def phase_cluster(pool: asyncpg.Pool, run_id: str) -> int:
                 best_sim = sim
                 best_idx = i
         if best_idx >= 0 and best_sim >= threshold:
-            cl = clusters[best_idx]
+            cl = comparable[best_idx]
             n = len(cl["members"])
             # Running mean update of the centroid (not the more accurate
             # but more expensive per-step recompute — clusters are small).
             cl["centroid"] = (cl["centroid"] * n + vec) / (n + 1)
             cl["members"].append(memory_id)
         else:
-            clusters.append({"centroid": vec.copy(), "members": [memory_id]})
+            clusters.append({"centroid": vec.copy(), "members": [memory_id], "space": space})
 
     if rows_seen == 0:
         await update_counters(backend, run_id, clusters_found=0)
@@ -889,29 +906,11 @@ async def phase_consolidate(pool: asyncpg.Pool, run_id: str) -> int:
             run_id=run_id,
             consolidated_permission_mode=_CONSOLIDATED_PERMISSION_MODE,
         )
-        # Write per-memory audit entries for each changed memory inside the same transaction.
-        # Bounded batching prevents memory exhaustion on large runs.
-        if result is not None and result.memories_consolidated > 0:
-            changed = result.changed_memories or ()
-            batch_size = 500
-            for i in range(0, len(changed), batch_size):
-                batch = changed[i : i + batch_size]
-                for mem in batch:
-                    await _write_morpheus_audit_entry(
-                        backend,
-                        tx,
-                        op="update",
-                        memory_id=mem.id,
-                        content=mem.content,
-                        category=mem.category or "morpheus",
-                        subcategory=mem.subcategory or "consolidate",
-                        metadata={
-                            "morpheus_run_id": run_id,
-                            "consolidated_into": True,
-                        }
-                        | (mem.metadata or {}),
-                        writer_id="morpheus_runner",
-                    )
+        if result is not None:
+            for mem in result.changed_memories:
+                await _write_morpheus_audit_entry(
+                    backend, tx, op="update", memory_id=mem.id, writer_id="morpheus_runner"
+                )
     if result is None:
         return 0
     logger.info(
@@ -1023,10 +1022,6 @@ async def phase_synthesise(pool: asyncpg.Pool, run_id: str) -> int:
                     tx,
                     op="create",
                     memory_id=memory_id,
-                    content=summary,
-                    category=category,
-                    subcategory=None,
-                    metadata=metadata,
                     writer_id=owner_id,
                 )
             n_created += 1
@@ -1049,7 +1044,8 @@ async def phase_extract(pool: asyncpg.Pool, run_id: str) -> int:
     Candidate reads, retry upserts, source claiming, triple inserts, and
     counters are backend-owned as of item 11c.  Extraction and verification
     calls remain outside transactions; one source's successful database
-    effects still commit atomically.
+    effects still commit atomically. An active deletion fence skips only
+    its fenced candidate; an unavailable fence remains retryable.
     """
     _ = pool
     settings = get_settings().morpheus
@@ -1145,6 +1141,16 @@ async def phase_extract(pool: asyncpg.Pool, run_id: str) -> int:
                         candidate.namespace,
                     )
                     continue
+                except HTTPException as exc:
+                    if exc.status_code == 409:
+                        logger.info(
+                            "[MORPHEUS] deletion fence active for memory %s (scope %s/%s); skipping candidate",
+                            candidate.id,
+                            candidate.owner_id,
+                            candidate.namespace,
+                        )
+                        continue
+                    raise
             claimed = await backend.morpheus.phase_extract_store(
                 tx,
                 run_id=run_id,

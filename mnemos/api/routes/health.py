@@ -81,7 +81,10 @@ async def health_check(response: Response) -> HealthResponse:
             max_silence_seconds=max(5.0, settings.persephone.check_interval_seconds * 2 + 5.0),
         )
 
-    healthy = db_ok and not critical_worker_failed
+    deletion_times_ok = getattr(backend, "deletion_log_times_verified", True) is not False
+    if not deletion_times_ok:
+        backend_capability_details.append("deletion_log_times_unverified")
+    healthy = db_ok and deletion_times_ok and not critical_worker_failed
     if not healthy:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
 
@@ -90,11 +93,12 @@ async def health_check(response: Response) -> HealthResponse:
         replay_lag = await replay_lag_seconds(backend)
 
     try:
-        from mnemos.runtime.embedding_contract import embedding_identity_from_settings
+        from mnemos.core.config import embed_model_name
 
-        embedding_model = embedding_identity_from_settings(settings).model or None
+        embedding_model = embed_model_name()
     except Exception:
         embedding_model = None
+    from mnemos.runtime.embed_model_fetch import model_state
 
     return HealthResponse(
         status="healthy" if healthy else "degraded",
@@ -113,6 +117,7 @@ async def health_check(response: Response) -> HealthResponse:
         role="replica" if replica else "primary",
         replay_lag_seconds=replay_lag,
         embedding_model=embedding_model,
+        embedding_model_state=model_state(),
     )
 
 
@@ -124,14 +129,10 @@ async def get_stats(_user: UserContext = Depends(require_root_or_monitor)) -> St
     # forces clients to recompute against the new schema.
     cache_key = "stats:global:v2"
 
-    if _lc._cache:
-        try:
-            cached = await _lc._cache.get(cache_key)
-            if cached:
-                logger.debug("[CACHE] /stats hit")
-                return StatsResponse(**json.loads(cached))
-        except Exception as e:
-            logger.warning(f"[CACHE] /stats read error: {e}")
+    cached = await _lc.stats_cache_get(cache_key)
+    if cached:
+        logger.debug("[CACHE] /stats hit")
+        return StatsResponse(**json.loads(cached))
 
     backend = _lc._persistence_backend
     if backend is None:
@@ -143,9 +144,9 @@ async def get_stats(_user: UserContext = Depends(require_root_or_monitor)) -> St
     else:
         replay_lag = None
     try:
-        from mnemos.runtime.embedding_contract import embedding_identity_from_settings
+        from mnemos.core.config import embed_model_name
 
-        embedding_model = embedding_identity_from_settings(get_settings()).model or None
+        embedding_model = embed_model_name()
     except Exception:
         embedding_model = None
 
@@ -177,11 +178,7 @@ async def get_stats(_user: UserContext = Depends(require_root_or_monitor)) -> St
             embedding_model=embedding_model,
         )
 
-        if _lc._cache:
-            try:
-                await _lc._cache.setex(cache_key, 60, result.model_dump_json())
-            except Exception as e:
-                logger.warning(f"[CACHE] /stats write error: {e}")
+        await _lc.stats_cache_setex(cache_key, 60, result.model_dump_json())
 
         return result
 

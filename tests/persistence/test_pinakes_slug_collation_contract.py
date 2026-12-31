@@ -165,6 +165,8 @@ class _OpenCursor:
     async def fetchone(self):
         if "SELECT COLLATION_NAME" in self.statements[-1]:
             return (self.collation, self.collation)
+        if "GET_LOCK" in self.statements[-1]:
+            return (1,)
         return None
 
 
@@ -316,3 +318,11 @@ def test_namespace_migrations(engine):
         body = fresh.split(f"CREATE TABLE IF NOT EXISTS {table} (")[1].split(";")[0]
         assert "namespace " + declaration in " ".join(body.split())
         assert f"ALTER TABLE {table} MODIFY COLUMN namespace {declaration}" in upgrade
+
+
+@pytest.fixture(autouse=True)
+def _no_history_backfill(monkeypatch):
+    """These tests drive ``open()`` with fake connections; the backfill has live tests."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("mnemos.persistence.version_snapshot.backfill_initial_versions", AsyncMock())

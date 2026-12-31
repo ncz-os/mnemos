@@ -148,9 +148,9 @@ async def test_mysql_live_visibility_honors_acl_inside_namespace() -> None:
 
     assert "EXISTS (SELECT 1 FROM memory_acl macl" in sql
     assert "macl.memory_id = m.id" in sql
-    assert "macl.principal IN (%s, %s)" in sql
+    assert "macl.principal IN (CAST(%s AS BINARY), CAST(%s AS BINARY))" in sql
     assert "macl.perm & 4" in sql
-    assert "m.namespace = %s" in sql
+    assert "m.namespace = CAST(%s AS BINARY)" in sql
     assert sql.count("%s") == len(params) == 5
     assert params == ["alice", "team", "user:alice", "group:team", "tenant-a"]
 

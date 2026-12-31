@@ -6,11 +6,13 @@ import base64
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Mapping, Any, Dict, List, Optional
 
 from fastapi import HTTPException
+from mnemos.core.secret_detection import is_vault_designated
 from mnemos.core.config import runtime_env_value_stripped
 from mnemos.core.security import is_root
+from mnemos.persistence.memory_references import is_vault_deletion
 
 
 def _encode_deletion_log_cursor(
@@ -75,14 +77,44 @@ def _encode_deletion_log_cursor(
 
 
 def _validate_cursor_uuid(value: str) -> str:
-    """Strict UUID validation. Raises ValueError on malformed input."""
+    """Validate a deletion-log row id and return it exactly as supplied.
+
+    Backends key the table differently: a UUID (hyphenated or compact) or a
+    numeric identity. The keyset comparison runs against the stored key, so
+    the value is validated but never re-spelled. Raises ValueError otherwise.
+    """
     import uuid as _uuid
 
     if not isinstance(value, str) or not value:
-        raise ValueError("cursor id must be a non-empty UUID string")
+        raise ValueError("cursor id must be a non-empty row id string")
+    if value.isascii() and value.isdigit() and len(value) <= 19:
+        return value
     # uuid.UUID() raises on malformed inputs.
-    parsed = _uuid.UUID(value)
-    return str(parsed)
+    _uuid.UUID(value)
+    if len(value) not in (32, 36):
+        raise ValueError("cursor id must be a UUID or a numeric row id")
+    return value
+
+
+def _cursor_timestamp(value: Any) -> str:
+    """Spell a stored deletion time as an offset-carrying UTC ISO string.
+
+    Backends hand the column back as an aware datetime, a naive UTC
+    datetime, or text in either an ISO or a ``YYYY-MM-DD HH:MM:SS`` shape
+    with or without an offset. The cursor always carries one spelling, so a
+    token built from any of them decodes again. A value with no offset is
+    UTC already.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = str(value).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
 
 
 def _validate_cursor_iso_datetime(value: str) -> str:
@@ -184,14 +216,16 @@ from .schemas import (
     SOURCE_VERSION,
     MPFEnvelope,
 )
+from .archives import attach_archives, attach_restore_state, visible_memory_ids
 from .serializers import (
     _compression_variant_to_entry,
     _deletion_log_to_entry,
     _kg_triple_to_entry,
     _memory_to_record,
     _memory_version_to_entry,
+    redact_compression_variants,
 )
-from .version_topology import _topo_sort_versions
+from .version_topology import _topo_sort_versions, declare_omitted_parents, mark_current_head_cuts
 
 _EXPORT_HARD_LIMIT = 10_000
 _EXPORT_SIDECAR_HARD_LIMIT = 50_000
@@ -301,6 +335,9 @@ def _resolve_export_scope(
         )
     if is_root(user):
         return owner_id, namespace, not include_secrets
+    # The repositories use empty scope values for unbounded exports.
+    if not user.user_id or not user.namespace:
+        raise HTTPException(status_code=403, detail="export requires an owner and namespace")
     if owner_id and owner_id != user.user_id:
         raise HTTPException(status_code=403, detail="cross-owner export requires root")
     if namespace and namespace != user.namespace:
@@ -336,6 +373,8 @@ async def _scope_record_provenance(
     effective_owner: Optional[str],
     effective_ns: Optional[str],
     include_secrets: bool,
+    category: Optional[str] = None,
+    selected_ids: set[str] | None = None,
 ) -> None:
     """Drop wasInfluencedBy targets the caller may not see.
 
@@ -358,16 +397,41 @@ async def _scope_record_provenance(
         for infl in (rec.provenance or {}).get("wasInfluencedBy", [])
         if infl.get("type") == "memory" and isinstance(infl.get("id"), str)
     } - in_scope_ids
+    # The row state for a trusted restore names memories too. A complete export
+    # keeps it as stored; a scoped or ordinary one follows the rule above.
+    limited = effective_owner is not None or effective_ns is not None or not include_secrets
+    if limited:
+        references |= {item for rec in records for item in _restore_references(rec.payload)} - in_scope_ids
     if references:
         in_scope_ids.update(
-            await backend.memories.fetch_visible_export_memory_ids(
+            await visible_memory_ids(
+                backend,
                 tx,
-                memory_ids=sorted(references),
+                sorted(references),
                 effective_owner=effective_owner,
                 effective_ns=effective_ns,
                 include_secrets=include_secrets,
             )
         )
+    consolidation_ids = in_scope_ids
+    if selected_ids is not None:
+        consolidation_ids = selected_ids
+    elif category:
+        consolidation_ids = {rec.id for rec in records}
+        targets = {
+            rec.payload["consolidated_into"] for rec in records
+            if rec.payload.get("consolidated_into") is not None
+        } - consolidation_ids
+        if targets:
+            consolidation_ids.update(await visible_memory_ids(
+                backend,
+                tx,
+                sorted(targets),
+                effective_owner=effective_owner,
+                effective_ns=effective_ns,
+                include_secrets=include_secrets,
+                category=category,
+            ))
     for rec in records:
         if rec.provenance and "wasInfluencedBy" in rec.provenance:
             filtered = [
@@ -379,6 +443,38 @@ async def _scope_record_provenance(
                 rec.provenance["wasInfluencedBy"] = filtered
             else:
                 rec.provenance.pop("wasInfluencedBy", None)
+        target = rec.payload.get("consolidated_into")
+        if (limited or category or selected_ids is not None) and target is not None and target not in consolidation_ids:
+            rec.payload.pop("consolidated_into")
+            rec.payload.pop("consolidated_at", None)
+            rec.payload["consolidation_omitted"] = True
+        if limited:
+            _keep_restore_references(rec.payload, in_scope_ids)
+
+
+def _restore_references(payload: Mapping[str, Any]) -> list[str]:
+    """The memory ids the restore state of a payload names."""
+    derivation = payload.get("derivation") or {}
+    named = [*(derivation.get("source_memory_ids") or ()), payload.get("consolidated_into")]
+    return [item for item in named if isinstance(item, str)]
+
+
+def _keep_restore_references(payload: dict[str, Any], visible: set[str]) -> None:
+    """Drop lineage references to memories outside ``visible``."""
+    derivation = payload.get("derivation")
+    if derivation and derivation.get("source_memory_ids"):
+        kept = [item for item in derivation["source_memory_ids"] if item in visible]
+        derivation = {key: value for key, value in derivation.items() if key != "source_memory_ids"}
+        if kept:
+            derivation["source_memory_ids"] = kept
+        if derivation:
+            payload["derivation"] = derivation
+        else:
+            payload.pop("derivation")
+
+
+#: How many rows one query reads while records before the offset are counted off.
+_SKIP_BATCH = 500
 
 
 async def _iter_page_records(
@@ -418,10 +514,12 @@ async def _iter_page_records(
       strictly after the last row returned. Successive sub-batches therefore
       partition the identical ordered result set into contiguous, gap-free,
       overlap-free chunks; concatenating them reproduces the single fetch.
-    * `offset` applies to the first sub-batch only. OFFSET skips the first N
-      rows of the ordered set; the keyset then continues from the last row
-      actually returned, so re-applying OFFSET to a later sub-batch would skip
-      rows a second time. That bug is why subsequent batches pass offset=0.
+    * `offset` counts the records a caller can receive. With the vault
+      included that is every row, so the first sub-batch passes it to the
+      query and later ones pass 0 (re-applying it would skip rows twice).
+      Without the vault, a row can be left out for a marker in its metadata
+      that the query does not see, so the skipped records are counted here
+      after that filter; a page then starts exactly where the previous ended.
 
     Crucially, the SQL itself is never reimplemented here: every sub-batch
     goes through `backend.memories.fetch_memory_export`, so the WHERE clause,
@@ -437,9 +535,12 @@ async def _iter_page_records(
     stride = limit if batch_size is None else max(1, min(batch_size, limit))
     emitted = 0
     cursor = record_cursor
-    batch_offset = offset
+    batch_offset = offset if include_secrets else 0
+    to_skip = 0 if include_secrets else max(0, offset)
     while emitted < limit:
         want = min(stride, limit - emitted)
+        if to_skip:
+            want = min(want + to_skip, max(want, _SKIP_BATCH))
         rows = await backend.memories.fetch_memory_export(
             tx,
             effective_owner=effective_owner,
@@ -454,8 +555,21 @@ async def _iter_page_records(
         del rows
         if not row_dicts:
             return
+        fetched = len(row_dicts)
+        last_row = row_dicts[-1]
+        await attach_archives(backend, tx, row_dicts)
+        if not include_secrets:
+            # The query filters by namespace; a row can also carry the vault
+            # marker in its metadata or in its archive entry. The page is filled
+            # up from later rows.
+            row_dicts = [row for row in row_dicts if not is_vault_designated(row)]
+            skipped = min(to_skip, len(row_dicts))
+            row_dicts = row_dicts[skipped:]
+            to_skip -= skipped
+        await attach_restore_state(backend, tx, row_dicts)
         records = [_memory_to_record(r, mpf_version=emit_version, redact_secrets=redact_secrets) for r in row_dicts]
-        if emit_version.startswith(("0.2", "0.3")):
+        # 0.2 and 0.3 records carry provenance; restore state travels in every version.
+        if emit_version.startswith(("0.2", "0.3")) or any(_restore_references(rec.payload) for rec in records):
             await _scope_record_provenance(
                 backend,
                 tx,
@@ -463,17 +577,18 @@ async def _iter_page_records(
                 effective_owner=effective_owner,
                 effective_ns=effective_ns,
                 include_secrets=include_secrets,
+                category=category,
             )
         for row, record in zip(row_dicts, records):
             yield record, row["created"]
         emitted += len(row_dicts)
-        if len(row_dicts) < want:
+        if fetched < want:
             return
         # Advance the keyset from the RAW row rather than the serialized
         # payload: re-parsing an ISO string would reintroduce whatever
         # precision the serializer dropped, and a keyset that is even a
         # microsecond off either re-emits or skips rows.
-        cursor = (row_dicts[-1]["created"], row_dicts[-1]["id"])
+        cursor = (last_row["created"], last_row["id"])
         batch_offset = 0
 
 
@@ -584,6 +699,29 @@ def _resolve_deletion_log_cursor(
     }
 
 
+def _bound_ancestry(entries: List[Dict[str, Any]]) -> None:
+    """Drop references to parents this export leaves out.
+
+    A limited export holds part of a memory's history. The history it holds
+    starts where its first version does, so it can be restored on its own.
+    """
+    held = {str((entry.get("payload") or entry).get("id") or entry.get("id")) for entry in entries}
+    dropped = 0
+    for entry in entries:
+        body = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
+        parent = body.get("parent_version_id")
+        if parent is not None and str(parent) not in held:
+            body["parent_version_id"] = None
+            dropped += 1
+        merged = body.get("merge_parents")
+        if merged:
+            kept = [item for item in merged if str(item) in held]
+            dropped += len(merged) - len(kept)
+            body["merge_parents"] = kept or None
+    if dropped:
+        logger.info("export: %d references to versions outside this export were left out", dropped)
+
+
 async def _build_export_sidecars(
     backend,
     tx,
@@ -604,6 +742,7 @@ async def _build_export_sidecars(
     cursor_row_id: Optional[str],
     deletion_log_from: Optional[str],
     deletion_log_to: Optional[str],
+    exported_memories: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Build the page-level sidecar surfaces for an already-selected page.
 
@@ -655,16 +794,27 @@ async def _build_export_sidecars(
             include_secrets=include_secrets,
         )
         _enforce_sidecar_cap(mv_rows, "memory_versions")
-        memory_versions_out = _topo_sort_versions(
-            [
-                _memory_version_to_entry(
-                    dict(r),
-                    mpf_version=emit_version,
-                    redact_secrets=redact_secrets,
-                )
-                for r in mv_rows
-            ]
-        )
+        # Unnumbered legacy versions are not listed, so they do not travel.
+        travelling = [
+            dict(r)
+            for r in mv_rows
+            if dict(r).get("version_num") is not None and (include_secrets or not is_vault_designated(dict(r)))
+        ]
+        entries = [
+            _memory_version_to_entry(r, mpf_version=emit_version, redact_secrets=redact_secrets) for r in travelling
+        ]
+        if entries:
+            def project_memory(row):
+                return _memory_to_record(row, mpf_version=emit_version, redact_secrets=redact_secrets).payload
+
+            await mark_current_head_cuts(
+                backend, tx, entries, project_memory=project_memory, exported_memories=exported_memories,
+            )
+        if effective_owner or effective_ns or len(travelling) != len(mv_rows):
+            _bound_ancestry(entries)
+        # History left out by the vault filter alone is stated as such.
+        declare_omitted_parents(entries)
+        memory_versions_out = _topo_sort_versions(entries)
         del mv_rows
 
         cv_rows = await backend.compression.fetch_compressed_variants_for_export(
@@ -674,6 +824,8 @@ async def _build_export_sidecars(
             hard_limit=_EXPORT_SIDECAR_HARD_LIMIT,
         )
         _enforce_sidecar_cap(cv_rows, "compression_manifest")
+        if redact_secrets:
+            cv_rows = await redact_compression_variants(backend, tx, cv_rows)
         compression_manifest_out = [
             _compression_variant_to_entry(
                 dict(r),
@@ -735,10 +887,8 @@ async def _build_export_sidecars(
                     # raise 413 with the standard message rather than
                     # silently emit a partial page.
                     _enforce_sidecar_cap(dl_rows, "deletion_log")
-                if hasattr(last_executed_at, "isoformat"):
-                    last_executed_at = last_executed_at.isoformat()
                 deletion_log_next_cursor = _encode_deletion_log_cursor(
-                    str(last_executed_at),
+                    _cursor_timestamp(last_executed_at),
                     str(last_id),
                     export_as_of=export_as_of,
                     deletion_log_from=effective_dl_from,
@@ -761,6 +911,7 @@ async def _build_export_sidecars(
                         redact_secrets=redact_secrets,
                     )
                     for r in dl_rows
+                    if include_secrets or not is_vault_deletion(dict(r))
                 )
                 if entry and entry.get("deleted_at")
             ]
@@ -915,6 +1066,7 @@ async def export_memories(
         backend,
         tx,
         memory_ids=memory_ids,
+        exported_memories={record.id: record.payload for record in records},
         include_sidecars=include_sidecars,
         include_unattached_kg=include_unattached_kg,
         include_secrets=include_secrets,

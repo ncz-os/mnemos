@@ -40,9 +40,15 @@ persistence layer and handed in.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping
+
+from mnemos.core.embedding_identity import (  # noqa: F401 - re-exported
+    _DIM_IN_NAME_RE,
+    KNOWN_MODEL_WIDTHS,
+    known_width,
+    normalize_model_name as _normalize_model_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,112 +57,6 @@ FLEET_EMBEDDING_MODEL = "bge-m3"
 
 #: The fleet standard embedding width, in dimensions.
 FLEET_EMBEDDING_DIM = 1024
-
-#: Output width per KNOWN embedding model, keyed by the canonical model
-#: family. The fleet writes ``bge-m3`` four different ways
-#: (``bge-m3``, ``BAAI/bge-m3``, ``/models/bge-m3.gguf``,
-#: ``bge-m3-Q8_0.gguf``) and pins a tag (``bge-m3:latest``); all of them
-#: name the same 1024-dimensional model, so the lookup normalizes the
-#: spelling rather than requiring one canonical string at every call site.
-#:
-#: An UNKNOWN model returns ``None`` — never a guess. A wrong guess would
-#: size a vector column for a model that cannot produce it, which is the
-#: exact failure this contract exists to prevent.
-KNOWN_MODEL_WIDTHS: dict[str, int] = {
-    "bge-m3": 1024,
-    "bge-large-en-v1.5": 1024,
-    "bge-large-zh-v1.5": 1024,
-    "nomic-embed-text": 768,
-    "bge-base-en-v1.5": 768,
-    "bge-base-zh-v1.5": 768,
-    "bge-small-en-v1.5": 384,
-    "bge-small-zh-v1.5": 512,
-    "e5-base-v2": 768,
-    "e5-small-v2": 384,
-    "all-minilm-l6-v2": 384,
-    "all-mpnet-base-v2": 768,
-    "text-embedding-3-small": 1536,
-    "text-embedding-3-large": 3072,
-    "gte-large": 1024,
-    "gte-base": 768,
-    "gte-small": 384,
-    "mxbai-embed-large": 1024,
-}
-
-#: Model names that carry a dimension in their spelling (``...-768``).
-#:
-#: The width group must NOT start with a zero. A leading zero marks a
-#: VERSION, not a width: OpenAI's ``text-embedding-ada-002`` ends in
-#: ``-002``, and reading that as a dimension made the contract resolve a
-#: 1536-dimensional model to 2 dimensions — a column sized for two
-#: dimensions, which every write then fails against. No real embedding
-#: width has a leading zero (the fleet's are 384/512/768/1024/1536/3072),
-#: so requiring a non-zero first digit separates a width from a version
-#: without a table of exceptions.
-_DIM_IN_NAME_RE = re.compile(r"^(?P<stem>.+?)-(?P<dim>[1-9]\d{2,3})$")
-
-#: Quantization/precision suffixes the fleet writes after a model name.
-_QUANT_SUFFIXES = (
-    "-q8_0",
-    "-q5_0",
-    "-q4_0",
-    "-q4_k_m",
-    "-f16",
-    "-f32",
-    "-iq2_xxs",
-    "-iq3_xxs",
-    "-iq4_xs",
-    "-iq4_nl",
-    "-q3_k_l",
-    "-q2_k",
-)
-
-
-def _normalize_model_name(model: str | None) -> str:
-    """Reduce a model reference to the bare family name.
-
-    Strips a registry/org prefix (``BAAI/bge-m3`` -> ``bge-m3``), a path
-    (``/models/bge-m3.gguf`` -> ``bge-m3``), a file extension, a
-    quantization suffix (``bge-m3-Q8_0`` -> ``bge-m3``), a container tag
-    (``bge-m3:latest`` -> ``bge-m3``) and a trailing ``-768``-style width
-    (``bge-base-en-v1.5-768`` -> ``bge-base-en-v1.5``).
-    """
-    if not model:
-        return ""
-    name = str(model).strip().lower()
-    if not name:
-        return ""
-    # A path or a bare filename: keep the last component.
-    name = name.replace("\\", "/").rsplit("/", 1)[-1]
-    # A container tag is not part of the model identity.
-    name = name.split(":", 1)[0]
-    # A file extension is not part of it either.
-    for suffix in (".gguf", ".onnx", ".safetensors", ".bin", ".pt"):
-        if name.endswith(suffix):
-            name = name[: -len(suffix)]
-            break
-    # An org/registry prefix.
-    name = name.rsplit("/", 1)[-1]
-    # A quantization/precision suffix (longest first, so ``-q4_k_m`` wins
-    # over ``-q4_0``-style prefixes).
-    for suffix in sorted(_QUANT_SUFFIXES, key=len, reverse=True):
-        if name.endswith(suffix):
-            name = name[: -len(suffix)]
-            break
-    # A width baked into the name (``bge-base-en-v1.5-768``) is redundant
-    # once the family is known, but only strip it when what remains is
-    # itself a known model — otherwise the width is the only information
-    # the name carries and dropping it would lose the answer.
-    match = _DIM_IN_NAME_RE.match(name)
-    if match:
-        stem = match.group("stem")
-        if stem in KNOWN_MODEL_WIDTHS:
-            name = stem
-        else:
-            # An unknown family with an explicit width: the width IS the
-            # model's output width.
-            return f"{stem}-{match.group('dim')}"
-    return name
 
 
 def known_model_width(model: str | None = None) -> int | None:
@@ -173,20 +73,7 @@ def known_model_width(model: str | None = None) -> int | None:
         from mnemos.core.config import embed_http_model_env
 
         model = embed_http_model_env()
-    name = _normalize_model_name(model)
-    if not name:
-        return None
-    if name in KNOWN_MODEL_WIDTHS:
-        return KNOWN_MODEL_WIDTHS[name]
-    # An unknown family that still carries an explicit width.
-    match = _DIM_IN_NAME_RE.match(name)
-    if match:
-        try:
-            width = int(match.group("dim"))
-        except ValueError:  # pragma: no cover - the regex only admits digits
-            return None
-        return width if width > 0 else None
-    return None
+    return known_width(model)
 
 
 @dataclass(frozen=True)
@@ -493,7 +380,10 @@ async def verify_startup_embedding_contract(
     database = getattr(settings, "database", None)
     if database is not None:
         configured_dim = getattr(database, "embedding_dim", None)
-    identity = embedding_identity_from_settings(settings)
+    from mnemos.core.config import embed_producer_model_env
+
+    # Name the model that produces the vectors, not an unused HTTP setting.
+    model = embed_producer_model_env() or embedding_identity_from_settings(settings).model
 
     if probe is None:
         probe = _default_probe
@@ -501,7 +391,7 @@ async def verify_startup_embedding_contract(
     return await check_embedding_contract(
         probe=probe,
         configured_dim=configured_dim,
-        model=identity.model,
+        model=model.replace("\\", "/").rstrip("/").rpartition("/")[2] or model,
         backend=backend,
     )
 
@@ -524,10 +414,11 @@ async def _default_probe() -> int | None:
     ``TypeError`` from a wrong call) is NOT a transport failure, and it
     must not be allowed to masquerade as "the embedder is unreachable".
     """
-    from mnemos.core.config import embed_http_model_env
+    from mnemos.core.config import embed_http_model_env, embed_producer_model_env, embed_space_model_env
 
-    model = embed_http_model_env()
-    known = known_model_width(model)
+    producer = embed_producer_model_env()
+    known = known_width(embed_space_model_env()) or known_width(producer or embed_http_model_env())
+    embedder = None
     try:
         from mnemos.runtime.embedder import get_embedder
 
@@ -548,6 +439,10 @@ async def _default_probe() -> int | None:
         )
         return known
     if not vector:
+        # A width the embedder refused is still a measurement.
+        measured = getattr(embedder, "embed_dim", None)
+        if isinstance(measured, int) and measured > 0:
+            return measured
         logger.warning(
             "[EMBED] the embedder returned no vector for the dimension probe; "
             "falling back to the model's known width %s",

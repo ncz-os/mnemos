@@ -71,6 +71,7 @@ HEALTH_FIELDS = {
     # Replica mode (2026-11-22): see STATS_FIELDS.
     "role",
     "replay_lag_seconds",
+    "embedding_model_state",
     "embedding_model",
 }
 

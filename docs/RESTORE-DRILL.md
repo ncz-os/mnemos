@@ -81,8 +81,9 @@ ids, owner_ids, namespaces, and timestamps verbatim (no rewrite-on-
 import). Without it, the importer treats the data as new memories
 written by the calling user.
 
-The CLI batches through `/v1/import` in groups of 200, so 21 MB
-exports become 50 batched requests, each well under the 5 MB body cap.
+The CLI batches records through `/v1/import`. A file that carries history,
+graph, compression or deletion rows is split by memory into requests of at
+most 4 MiB (`MNEMOS_IMPORT_REQUEST_BYTES`), under the server's 5 MiB body cap.
 
 ### 4. Verify counts
 

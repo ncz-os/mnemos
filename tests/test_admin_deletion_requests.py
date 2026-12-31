@@ -757,6 +757,8 @@ async def test_force_purge_deletion_request_hard_deletes_before_restore_by(monke
                 soft_deleted_at=soft_deleted_at,
                 restore_by=restore_by,
             ),
+            # The account namespace, read before erasing its API keys.
+            {"namespace": "tenant-a"},
             _row(
                 id="00000000-0000-0000-0000-000000000001",
                 target_user_id="alice",

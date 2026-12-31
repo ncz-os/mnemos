@@ -418,6 +418,7 @@ def test_configured_embedding_dim_restores_in_finally(monkeypatch: pytest.Monkey
 
 def test_provisioned_settings_mirrors_width(monkeypatch: pytest.MonkeyPatch) -> None:
     """The settings shape mirrors the provisioned width and keeps extra attributes."""
+    from mnemos.core.config import FLEET_EMBEDDING_DIM
     from tests.persistence import _embedding_dim
 
     settings = _embedding_dim.provisioned_settings(1024, db2_dialect="compat")
@@ -428,11 +429,26 @@ def test_provisioned_settings_mirrors_width(monkeypatch: pytest.MonkeyPatch) -> 
     # with no vector column has nothing to disagree with).
     settings = _embedding_dim.provisioned_settings(None)
     assert settings.database.embedding_dim == _embedding_dim.DEFAULT_LOCAL_DIM
+    assert settings.database.embedding_dim == FLEET_EMBEDDING_DIM
 
     # Only None falls back: 0 is a width like any other and is mirrored
     # verbatim, so a None-vs-0 confusion can never masquerade as "missing".
     settings = _embedding_dim.provisioned_settings(0)
     assert settings.database.embedding_dim == 0
+
+
+def test_no_embedder_leaves_the_provisioned_width_in_charge(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mnemos.core import config
+    from tests.persistence import _embedding_dim
+
+    monkeypatch.setenv("MNEMOS_EMBED_BACKEND", "http")
+    monkeypatch.setenv("MNEMOS_EMBED_HTTP_MODEL", "bge-m3")
+    with _embedding_dim.configured_embedding_dim(8), _embedding_dim.no_embedder():
+        assert config.embed_producer_model_env() is None
+        assert config.embed_model_choice_error() is None
+        assert config.embed_historical_producer_known(8)
+        assert config.get_settings().database.embedding_dim == 8
+    assert config.embed_producer_model_env() == "bge-m3"
 
 
 def test_selection_extra_env_names_the_shortcut_per_engine() -> None:

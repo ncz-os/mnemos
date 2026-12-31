@@ -71,7 +71,7 @@ def test_mismatched_dim_raises_value_error() -> None:
 
 def test_matched_dim_returns_literal() -> None:
     literal = _validate_and_format_vector([0.1, 0.2, 0.3], expected_dim=3)
-    assert literal == "[0.1000000,0.2000000,0.3000000]"
+    assert literal == "[0.100000001,0.200000003,0.300000012]"
 
 
 def test_exceeds_dim_cap_raises_value_error() -> None:
@@ -85,14 +85,14 @@ def test_exceeds_dim_cap_raises_value_error() -> None:
 def test_at_dim_cap_returns_literal() -> None:
     with _env("MNEMOS_VECTOR_DIM_MAX", "3"):
         literal = _validate_and_format_vector([0.1, 0.2, 0.3])
-        assert literal == "[0.1000000,0.2000000,0.3000000]"
+        assert literal == "[0.100000001,0.200000003,0.300000012]"
 
 
 def test_valid_embedding_returns_expected_format() -> None:
     literal = _validate_and_format_vector([1.0, -0.5, 0.25])
     assert literal.startswith("[")
     assert literal.endswith("]")
-    assert literal == "[1.0000000,-0.5000000,0.2500000]"
+    assert literal == "[1,-0.5,0.25]"
 
 
 def test_non_float_convertible_element_raises_value_error() -> None:

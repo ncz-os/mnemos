@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import json
 import os
 from typing import Any
+from uuid import uuid4
 
 import pytest
+import pytest_asyncio
 
+from mnemos.core import config
 from mnemos.nats import client as nats_client
 from mnemos.persistence import nats_events
 from mnemos.workers import federation_memory_nats_consumer as federation_consumer
@@ -37,28 +41,62 @@ async def _add_test_stream(js: Any, stream_name: str, subject: str) -> None:
     )
 
 
+@pytest_asyncio.fixture
+async def subscribe_live_subject(js, stream_cleanup):
+    from nats.js.api import ConsumerConfig, DeliverPolicy
+    from nats.js.errors import NotFoundError
+
+    stream = None
+    subscription = None
+    durable = f"v52_{stream_cleanup.lower()}"
+
+    async def subscribe(subject):
+        nonlocal stream, subscription
+        try:
+            # A provisioned test broker can already have a wildcard stream.
+            stream = await js.find_stream_name_by_subject(subject)
+        except NotFoundError:
+            await _add_test_stream(js, stream_cleanup, subject)
+            stream = stream_cleanup
+        subscription = await js.subscribe(
+            subject, stream=stream, durable=durable,
+            config=ConsumerConfig(deliver_policy=DeliverPolicy.NEW),
+        )
+        return subscription
+
+    try:
+        yield subscribe
+    finally:
+        try:
+            if subscription is not None:
+                await subscription.unsubscribe()
+        finally:
+            if stream is not None:
+                try:
+                    await js.delete_consumer(stream, durable)
+                except NotFoundError:
+                    pass
+
+
 async def test_webhooks_outbox_v03_publish_and_consume(
     js,
-    stream_cleanup: str,
+    subscribe_live_subject,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    tenant = f"tenant_{stream_cleanup.lower()}"
-    subject = nats_events.webhook_outbox_subject(tenant=tenant, event_type="memory.created")
-    await _add_test_stream(js, stream_cleanup, subject)
+    tenant = f"tenant-{uuid4().hex}"
+    delivery_id = str(uuid4())
+    subject = f"mnemos.webhooks.outbox.{tenant}.memory.created"
     monkeypatch.setenv("MNEMOS_NATS_WEBHOOKS_ENABLED", "true")
+    monkeypatch.setattr(config, "_settings", None)
     monkeypatch.setattr(nats_client, "_jetstream", js)
     monkeypatch.setattr(nats_events.nats_client, "get_node_name", lambda: "publisher-node")
     monkeypatch.setattr(webhook_consumer, "get_node_name", lambda: "consumer-node")
 
-    sub = await js.subscribe(
-        subject,
-        durable=f"webhooks_v52_{stream_cleanup.lower()}",
-        stream=stream_cleanup,
-    )
+    sub = await subscribe_live_subject(subject)
 
     await nats_events.publish_webhook_outbox_insert(
-        delivery_id="11111111-1111-4111-8111-111111111111",
-        subscription_id="22222222-2222-4222-8222-222222222222",
+        delivery_id=delivery_id,
+        subscription_id=str(uuid4()),
         event_type="memory.created",
         url="https://hooks.example.com/mnemos",
         payload_hash="abc123",
@@ -75,7 +113,7 @@ async def test_webhooks_outbox_v03_publish_and_consume(
         recorded.append((event_id, msg_subject))
         return True
 
-    async def attempt(delivery_id: str, *, pool) -> bool:
+    async def attempt(delivery_id: str, *, backend) -> bool:
         attempted.append(delivery_id)
         return True
 
@@ -95,55 +133,58 @@ async def test_webhooks_outbox_v03_publish_and_consume(
     await msg.ack()
 
     assert msg.subject == subject
-    assert recorded == [("11111111-1111-4111-8111-111111111111", subject)]
-    assert attempted == ["11111111-1111-4111-8111-111111111111"]
+    assert recorded == [(delivery_id, subject)]
+    assert attempted == [delivery_id]
 
 
+@pytest.mark.parametrize("event_type", ["upsert", "scope_change", "withdrawal"])
 async def test_federation_memory_v03_publish_and_consume(
     js,
     nats_url: str,
-    stream_cleanup: str,
+    subscribe_live_subject,
     monkeypatch: pytest.MonkeyPatch,
+    event_type: str,
 ) -> None:
-    namespace = f"ns_{stream_cleanup.lower()}"
-    subject = nats_events.federation_memory_subject(namespace)
-    await _add_test_stream(js, stream_cleanup, subject)
+    namespace = f"ns-{uuid4().hex}"
+    memory_id = f"mem_{uuid4().hex}"
+    family = "memory" if event_type == "upsert" else "state"
+    subject = f"mnemos.federation.{family}.{namespace}"
     monkeypatch.setenv("MNEMOS_NATS_FEDERATION_ENABLED", "true")
+    monkeypatch.setattr(config, "_settings", None)
     monkeypatch.setattr(nats_client, "_jetstream", js)
     monkeypatch.setattr(nats_events.nats_client, "get_node_name", lambda: "upstream-node")
     monkeypatch.setattr(federation_consumer, "get_node_name", lambda: "local-node")
 
-    sub = await js.subscribe(
-        subject,
-        durable=f"federation_v52_{stream_cleanup.lower()}",
-        stream=stream_cleanup,
-    )
+    sub = await subscribe_live_subject(subject)
 
     updated = datetime(2026, 5, 4, 12, 0, tzinfo=timezone.utc)
-    event = nats_events.federation_memory_upsert_event(
-        {
-            "id": "mem_live_nats",
-            "content": "remote memory body",
-            "verbatim_content": "remote memory body",
-            "category": "facts",
-            "subcategory": None,
-            "metadata": {"k": "v"},
-            "quality_rating": 88,
-            "owner_id": "alice",
-            "namespace": namespace,
-            "permission_mode": 604,
-            "source_model": None,
-            "source_provider": None,
-            "source_session": None,
-            "source_agent": "test",
-            "created": updated,
-            "updated": updated,
-            "archived_at": None,
-            "federation_source": None,
-            "deleted_at": None,
-            "consolidated_into": None,
-        }
-    )
+    row = {
+        "id": memory_id,
+        "content": "remote memory body",
+        "verbatim_content": "remote memory body",
+        "category": "facts",
+        "metadata": {"k": "v"},
+        "quality_rating": 88,
+        "owner_id": "alice",
+        "namespace": namespace,
+        "permission_mode": 604,
+        "source_agent": "test",
+        "created": updated,
+        "updated": updated,
+    }
+    state_keys = {"schema_version", "event_id", "event_type", "memory_id", "namespace", "updated", "source_node"}
+    if event_type == "scope_change":
+        moved = nats_events.federation_memory_upsert_event({**row, "namespace": f"moved-{uuid4().hex}"})
+        assert moved is not None
+        event = nats_events.federation_memory_scope_change_event(moved, old_namespace=namespace)
+        assert event["event_type"] == "memory.scope_change"
+        assert set(event) == state_keys | {"new_namespace_sha256", "new_category_sha256"}
+    elif event_type == "withdrawal":
+        event = nats_events.federation_memory_withdrawal_event({**row, "deleted_at": updated}, namespace=namespace)
+        assert event is not None and event["event_type"] == "memory.withdraw"
+        assert set(event) == state_keys | {"id"}
+    else:
+        event = nats_events.federation_memory_upsert_event(row)
     assert event is not None
     await nats_events.publish_federation_memory_upsert_event(event)
 
@@ -174,7 +215,13 @@ async def test_federation_memory_v03_publish_and_consume(
     await msg.ack()
 
     assert msg.subject == subject
+    assert json.loads(msg.data) == event
     assert recorded == [(event["event_id"], subject)]
-    assert stored[0]["id"] == "mem_live_nats"
-    assert stored[0]["content"] == "remote memory body"
-    assert stored[0]["namespace"] == namespace
+    (received,) = stored
+    assert received["id"] == memory_id
+    if event_type == "upsert":
+        assert received["content"] == "remote memory body"
+        assert received["namespace"] == namespace
+    else:
+        assert received["type"] == "withdrawal"
+        assert received["withdrawn_at"] == event["updated"]

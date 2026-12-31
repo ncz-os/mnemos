@@ -360,7 +360,8 @@ class _FakeMemoryRepo:
         self.rows = dict(rows or {})
 
     async def fetch_memory_by_id(self, tx: Any, memory_id: str) -> dict[str, Any] | None:
-        return self.rows.get(memory_id)
+        row = self.rows.get(memory_id)
+        return {"archived_at": None, **row} if row is not None else None
 
 
 class _FakeRecordRepo:

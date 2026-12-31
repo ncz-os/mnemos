@@ -508,13 +508,23 @@ async def _open_backend(engine: str, dsn: str):
     if engine == "oracle":
         from mnemos.persistence.oracle import OracleBackend, create_oracle_pool
 
-        backend = OracleBackend(await create_oracle_pool(dsn, min_size=1, max_size=2, settings=settings), settings)
+        from tests.persistence._embedding_dim import live_settings
+
+        pool = await create_oracle_pool(dsn, min_size=1, max_size=2, settings=settings)
+        # Oracle has no scratch database: the schema is shared, so the
+        # settings mirror the width its column already has.
+        settings = await live_settings("oracle", pool, db2_dialect="compat")
+        backend = OracleBackend(pool, settings)
         await backend.open()
         return backend
     if engine == "db2":
         from mnemos.persistence.db2 import Db2BackendNative, create_db2_native_pool
 
-        backend = Db2BackendNative(await create_db2_native_pool(dsn, min_size=1, max_size=2), settings)
+        from tests.persistence._embedding_dim import live_settings
+
+        pool = await create_db2_native_pool(dsn, min_size=1, max_size=2)
+        settings = await live_settings("db2", pool, db2_dialect="compat")
+        backend = Db2BackendNative(pool, settings)
         await backend.open()
         return backend
     raise AssertionError(f"unknown engine {engine}")

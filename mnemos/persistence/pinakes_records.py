@@ -61,8 +61,13 @@ from mnemos.persistence.base import (
     StaleContentHash,
     Transaction,
 )
-from mnemos.persistence.pinakes_compiled_audit import CompiledAuditMixin
+from mnemos.persistence.pinakes_compiled_audit import (
+    CompiledAuditMixin,
+    lock_source_chain_heads_before_reads,
+    recorded_vault_state,
+)
 from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
+from mnemos.persistence.duplicate_errors import is_mysql_unique_violation
 from mnemos.persistence.duplicate_errors import is_oracle_db2_unique_violation as _is_unique_violation
 
 _RECORD_TABLE = "pinakes_records"
@@ -83,11 +88,6 @@ _SOURCE_COLUMNS = (
     "namespace, slug, source_memory_id, source_version, content_hash, permission, vault_state, compiled_at"
 )
 
-# Engines that take ``INSERT IGNORE`` instead of the standard
-# ``ON CONFLICT DO NOTHING`` clause (the MySQL family has no ``ON CONFLICT``;
-# ``INSERT IGNORE`` turns the duplicate-key write into a zero-row statement
-# so the lost-race outcome is decided by the rowcount, not an exception).
-_IGNORE_INSERT_DIALECTS = frozenset({"mysql"})
 _RECORD_INSERT_COLUMNS = (
     "namespace, slug, subject, gist, body, entities, valid_from, valid_until, "
     "confidence, state, stale_at, revision, content_hash, permission, "
@@ -118,28 +118,14 @@ _JSON_COLUMNS = ("entities", "permission", "source_memory_ids", "source_hashes")
 
 
 def _conflict_safe_insert(ops: _Ops, insert_sql: str) -> str:
-    """Render ``insert_sql`` so a duplicate key inserts nothing, per dialect.
+    """Render the first-write claim for each dialect.
 
-    ``insert_sql`` is the neutral ``?`` template *with* its ``VALUES`` list.
-    The insert is the first-write claim; making the duplicate a no-op in the
-    statement itself keeps the outcome a single, atomic decision. It also
-    avoids the raise-then-query shape, which aborts a Postgres transaction and
-    needs a broad integrity-error catch that cannot tell a duplicate key from
-    any other constraint violation.
-
-    * Postgres and SQLite: ``ON CONFLICT (namespace, slug) DO NOTHING``.
-      Naming the target scopes the no-op to the row-key race this insert
-      exists to resolve, so a different uniqueness bug still surfaces.
-    * MySQL family: ``INSERT IGNORE`` in place of the leading ``INSERT``
-      (mirrors ``pinakes_review._conflict_safe_insert``; MySQL has no
-      ``ON CONFLICT``). The caller reads the lost race from the zero
-      rowcount, unchanged — but only on a pool without the CLIENT_FOUND_ROWS
-      flag, which would report a matched-but-unwritten row as affected.
+    PostgreSQL and SQLite handle a duplicate key in the statement. MySQL
+    and MariaDB keep normal column validation and report a duplicate key
+    to the caller, which translates it to the same lost claim.
     """
-    if ops.dialect in _IGNORE_INSERT_DIALECTS:
-        prefix = "INSERT INTO "
-        assert insert_sql.startswith(prefix), insert_sql
-        return "INSERT IGNORE INTO " + insert_sql[len(prefix) :]
+    if ops.dialect == "mysql":
+        return insert_sql
     if ops.dialect in {"postgres", "sqlite"}:
         return f"{insert_sql} ON CONFLICT ({_CONFLICT_TARGET}) DO NOTHING"
     if ops.dialect in {"oracle", "db2"}:
@@ -488,7 +474,7 @@ class CompiledRecordAdapter(CompiledAuditMixin, _CompiledRecordABC):
         return [_materialize_source(row) for row in rows]
 
     async def records_for_source(
-        self, tx: Transaction, *, source_memory_id: str, namespace: str | None = None
+        self, tx: Transaction, *, source_memory_id: str, namespace: str | None = None, current: bool = False
     ) -> list[dict[str, Any]]:
         ops = self._ops(tx)
         sql = f"SELECT namespace, slug, source_version, content_hash FROM {_SOURCE_TABLE} WHERE source_memory_id = ?"
@@ -497,6 +483,8 @@ class CompiledRecordAdapter(CompiledAuditMixin, _CompiledRecordABC):
             sql += " AND namespace = ?"
             params.append(namespace)
         sql += " ORDER BY namespace, slug"
+        if current and ops.dialect == "mysql":
+            sql += " LOCK IN SHARE MODE"
         rows = await ops.fetchall(sql, *params)
         # The projection carries no permission column, so the reverse-index
         # rows are normalized by hand: adding a ``permission: None`` key
@@ -545,6 +533,8 @@ class CompiledRecordAdapter(CompiledAuditMixin, _CompiledRecordABC):
         # duplicate provenance id must be refused without a partial record
         # behind it. The insert helpers re-check the same invariants, so a
         # future call path that bypasses this gate still cannot half-write.
+        # Validation, storage and signing share one snapshot on every engine.
+        sources = [{**source, "vault_state": recorded_vault_state(source.get("vault_state"))} for source in sources]
         _validate_write_inputs(claims, sources, namespace=namespace)
         now = compiled_at if compiled_at is not None else _now()
 
@@ -625,6 +615,7 @@ class CompiledRecordAdapter(CompiledAuditMixin, _CompiledRecordABC):
             audit=audit,
             prior_content_hash=prior.get("content_hash") if prior else None,
             stale=bool(prior and prior.get("stale_at") is not None),
+            state=state,
         )
 
         row = await self.get_record(tx, namespace=namespace, slug=slug)
@@ -654,10 +645,7 @@ class CompiledRecordAdapter(CompiledAuditMixin, _CompiledRecordABC):
     ) -> None:
         """Create the record row if, and only if, none exists.
 
-        The insert is conflict-safe per dialect, so a concurrent creator is
-        a no-op statement rather than an exception: the outcome is decided by
-        the database atomically and the transaction is never aborted. Zero
-        rows inserted means the row already exists — a lost first-compile
+        Zero rows inserted or a duplicate key signals a lost first-compile
         claim, refused as :class:`StaleContentHash`.
         """
         values = "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, ?, ?, ?"
@@ -685,6 +673,8 @@ class CompiledRecordAdapter(CompiledAuditMixin, _CompiledRecordABC):
         try:
             inserted = await ops.execute(sql, *params)
         except Exception as exc:
+            if ops.dialect == "mysql" and is_mysql_unique_violation(exc):
+                raise StaleContentHash() from exc
             if ops.dialect in {"oracle", "db2"} and _is_unique_violation(exc):
                 # A concurrent creator won the race between the guard and the insert.
                 raise StaleContentHash() from exc
@@ -879,6 +869,8 @@ class CompiledRecordAdapter(CompiledAuditMixin, _CompiledRecordABC):
         ids = list(dict.fromkeys(str(source_id) for source_id in source_memory_ids))
         if not ids:
             return 0
+        if self._audit_enabled():
+            await lock_source_chain_heads_before_reads(tx, [f"pinakes/source/{source_id}" for source_id in ids])
         stamp = stale_at if stale_at is not None else _now()
         # Which records will THIS call stamp? Read the unstale dependants
         # before the UPDATE moves them: the audit records only the records

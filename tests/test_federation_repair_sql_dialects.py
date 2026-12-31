@@ -113,7 +113,7 @@ def _statements(dialect: str, tx):
 @pytest.mark.parametrize("dialect", ["postgres", "mysql", "oracle"])
 async def test_fenced_scan_selects_only_damaged_replicas_of_the_peer(dialect):
     repo, tx = _repo_tx(dialect)
-    await repo.fetch_fenced_damaged_replicas(tx, peer_name="pythia", after_id="fed:pythia:a")
+    await repo.fetch_fenced_damaged_replicas(tx, peer_name="bus-host", after_id="fed:bus-host:a")
     [(sql, params)] = _statements(dialect, tx)
     assert "m.federation_source" in sql
     assert "m.deleted_at IS NOT NULL" in sql
@@ -122,15 +122,19 @@ async def test_fenced_scan_selects_only_damaged_replicas_of_the_peer(dialect):
     assert "federation_receive_state" in sql
     assert "ORDER BY m.id ASC" in sql
     bound = list(params.values()) if isinstance(params, dict) else list(params)
-    assert "pythia" in bound
-    assert "fed:pythia:a" in bound
+    assert "bus-host" in bound
+    assert "fed:bus-host:a" in bound
+    if dialect == "mysql":
+        assert "LEFT JOIN federation_receive_legacy pending" in sql
+        assert "COALESCE(frs.withdrawn, CASE WHEN pending.peer_name IS NOT NULL THEN 1 END)" in sql
+        assert bound[0] == "bus-host"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dialect", ["postgres", "mysql", "oracle"])
 async def test_fenced_scan_uses_the_dialect_row_limiter(dialect):
     repo, tx = _repo_tx(dialect)
-    await repo.fetch_fenced_damaged_replicas(tx, peer_name="pythia")
+    await repo.fetch_fenced_damaged_replicas(tx, peer_name="bus-host")
     [(sql, _)] = _statements(dialect, tx)
     if dialect == "oracle":
         assert "FETCH FIRST" in sql
@@ -143,9 +147,9 @@ async def test_fenced_scan_uses_the_dialect_row_limiter(dialect):
 @pytest.mark.parametrize("dialect", ["postgres", "mysql", "oracle"])
 async def test_repair_writes_delete_fence_cursors_and_archive_blob(dialect):
     repo, tx = _repo_tx(dialect)
-    await repo.clear_federation_receive_fence(tx, peer_name="pythia", remote_id="old")
+    await repo.clear_federation_receive_fence(tx, peer_name="bus-host", remote_id="old")
     await repo.clear_federation_peer_cursors(tx, peer_id="peer-id")
-    await repo.delete_federated_archive_blob(tx, local_id="fed:pythia:old")
+    await repo.delete_federated_archive_blob(tx, local_id="fed:bus-host:old")
     statements = _statements(dialect, tx)
     assert len(statements) == 3
     assert statements[0][0].startswith("DELETE FROM federation_receive_state")
@@ -157,7 +161,7 @@ async def test_repair_writes_delete_fence_cursors_and_archive_blob(dialect):
 
     assert "old" in _bound(statements[0][1])
     assert "peer-id" in _bound(statements[1][1])
-    assert "fed:pythia:old" in _bound(statements[2][1])
+    assert "fed:bus-host:old" in _bound(statements[2][1])
     if dialect == "postgres":
         # F1: federation_peer_cursors.peer_id is TEXT, not UUID -- the
         # placeholder must carry no ::uuid cast.
@@ -178,20 +182,15 @@ async def test_postgres_peer_cursor_delete_carries_no_uuid_cast():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dialect", ["postgres", "mysql", "oracle"])
-async def test_release_consolidation_targets_clears_the_pointer(dialect):
-    """The FK release uses each dialect's own placeholder style.
-
-    ``memories.consolidated_into`` references ``memories(id)``: a row that
-    still points at the target blocks the target's DELETE with a FOREIGN
-    KEY error. The repair releases the pointer first, so this statement
-    has to bind ``local_id`` in the dialect's own style ($1 / %s / :name)
-    and clear BOTH consolidation columns.
-    """
+async def test_release_consolidation_targets_locks_the_peer_rows(dialect):
+    """The scoped read locks the rows before the audited update."""
     repo, tx = _repo_tx(dialect)
-    await repo.release_federation_consolidation_targets(tx, local_id="fed:pythia:old", peer_name="pythia")
+    if dialect != "postgres":
+        tx = type(f"{dialect.title()}Transaction", (), {"conn": tx.conn})()
+    await repo.release_federation_consolidation_targets(tx, local_id="fed:bus-host:old", peer_name="bus-host")
     [(sql, params)] = _statements(dialect, tx)
-    assert sql.startswith("UPDATE memories SET consolidated_into = NULL")
-    assert "consolidated_at = NULL" in sql
+    assert sql.startswith("SELECT id, content")
+    assert sql.endswith("FOR UPDATE")
     assert "WHERE consolidated_into =" in sql
     # F2: the detach is scoped to same-peer replicas -- a local row's
     # pointer must never be touched.
@@ -200,13 +199,13 @@ async def test_release_consolidation_targets_clears_the_pointer(dialect):
     def _bound(params):
         return list(params.values()) if isinstance(params, dict) else list(params)
 
-    assert "fed:pythia:old" in _bound(params)
-    assert "pythia" in _bound(params)
+    assert "fed:bus-host:old" in _bound(params)
+    assert "bus-host" in _bound(params)
     if dialect == "postgres":
         assert "= $1" in sql
         assert "= $2" in sql
     elif dialect == "mysql":
         assert sql.count("= %s") == 2
     else:
-        assert "= :lid" in sql
-        assert "= :peer" in sql
+        assert "= :1" in sql
+        assert "= :2" in sql

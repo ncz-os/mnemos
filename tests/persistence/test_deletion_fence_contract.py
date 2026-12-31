@@ -455,3 +455,99 @@ async def test_session_turn_fences_each_write_transaction(live_backend, monkeypa
     finally:
         await _delete_seeded_request(backend, owner, "chat")
         await _purge_write_contract(backend, owner)
+
+
+async def _live(backend: Any, table: str, column: str, memory_id: str) -> tuple[int, int]:
+    """(rows, rows without ``deleted_at``) of one memory in one table."""
+    from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
+
+    async with backend.transactional() as tx:
+        ops = _Ops(tx, transaction_dialect(tx))
+        total = await ops.scalar(f"SELECT COUNT(*) FROM {table} WHERE {column} = ?", memory_id)
+        live = await ops.scalar(
+            f"SELECT COUNT(*) FROM {table} WHERE {column} = ? AND deleted_at IS NULL", memory_id
+        )
+    return int(total or 0), int(live or 0)
+
+
+@pytest.mark.asyncio
+async def test_a_request_over_replicas_covers_only_local_rows(live_backend: Any, monkeypatch: Any) -> None:
+    """The audit, the sweep and the verification agree on which rows a request covers."""
+    from mnemos.persistence import worker_lifecycle as wl
+
+    audited: list[tuple[str, str]] = []
+
+    async def record(tx: Any, *, op: str, memory_id_str: str, **_: Any) -> None:
+        audited.append((op, str(memory_id_str)))
+
+    monkeypatch.delenv("MNEMOS_FEDERATION_REPLICA_FENCE", raising=False)
+    monkeypatch.setattr("mnemos.core.config.audit_chain_enabled_flag", lambda: True)
+    monkeypatch.setattr("mnemos.audit.route_helper.write_transaction_audit", record)
+    tag = uuid.uuid4().hex[:10]
+    owner, local, replica = f"fed-{tag}", f"mem_local_{tag}", f"fed:peer:{tag}"
+    async with live_backend.transactional() as tx:
+        ops = wl._Ops(tx, wl.transaction_dialect(tx))
+        for memory_id in (local, replica):
+            await live_backend.memories.insert_memory(
+                tx,
+                memory_id=memory_id,
+                content=f"plain text {memory_id}",
+                category="facts",
+                subcategory=None,
+                metadata_json="{}",
+                quality_rating=75,
+                owner_id=owner,
+                namespace="shared",
+                permission_mode=600,
+                source_model=None,
+                source_provider=None,
+                source_session=None,
+                source_agent=None,
+                verbatim_content=None,
+                created=None,
+                updated=None,
+            )
+        await ops.execute("UPDATE memories SET federation_source = ? WHERE id = ?", "peer", replica)
+        request_id = _request_id_for_dialect(ops.dialect)
+        await ops.execute(
+            "INSERT INTO deletion_requests (id, target_user_id, target_namespace, requested_by, status, confirmed_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            request_id,
+            owner,
+            "shared",
+            "root",
+            "confirmed",
+            _ts("2001-01-01 00:00:00", dialect=ops.dialect),
+        )
+    before = {
+        table: await _live(live_backend, table, column, replica)
+        for table, column in (("memories", "id"), ("memory_versions", "memory_id"), ("memory_branches", "memory_id"))
+    }
+    assert before["memories"] == (1, 1)
+    try:
+        result = await wl.process_one_deletion_request(live_backend, verify_attempts=2, restore_days=30)
+        assert result is not None and result["request_id"] == request_id
+        # A replica left in place does not hold the request back.
+        assert (result["status"], result["verification_attempts"]) == ("soft_deleted", 1)
+        assert result["row_counts"]["memories"] == 1
+        assert audited == [("delete", local)]
+        assert await _live(live_backend, "memories", "id", local) == (1, 0)
+
+        audited.clear()
+        async with live_backend.transactional() as tx:
+            await wl.hard_delete_target(
+                tx, {"id": request_id, "target_user_id": owner, "target_namespace": "shared", "requested_by": "root"}
+            )
+        assert audited == [("delete", local)]
+        assert await _live(live_backend, "memories", "id", local) == (0, 0)
+        for table, column in (("memories", "id"), ("memory_versions", "memory_id"), ("memory_branches", "memory_id")):
+            assert await _live(live_backend, table, column, replica) == before[table], table
+    finally:
+        async with live_backend.transactional() as tx:
+            ops = wl._Ops(tx, wl.transaction_dialect(tx))
+            await ops.execute("DELETE FROM deletion_requests WHERE target_user_id = ?", owner)
+            await ops.execute("DELETE FROM deletion_log WHERE owner_id = ?", owner)
+            for table in ("memory_branches", "memory_versions"):
+                await ops.execute(f"DELETE FROM {table} WHERE memory_id IN (?, ?)", local, replica)
+            await ops.execute("DELETE FROM memories WHERE owner_id = ?", owner)
+            await ops.execute("DELETE FROM memory_versions WHERE memory_id IN (?, ?)", local, replica)

@@ -112,34 +112,72 @@ async def test_db2_migration_set_applies_in_fresh_schema_with_other_schemas_pres
         await _drop_test_schema(dsn, rival)
 
 
+async def _count(cursor, sql: str, *params: str) -> int:
+    await cursor.execute(sql, params)
+    (value,) = await cursor.fetchone()
+    return value
+
+
 async def _drop_test_schema(dsn: str, schema: str) -> None:
-    """Drop the scratch schema from a fresh connection.
+    """Drop the scratch schema from fresh connections.
 
     The connection that ran the migrations still holds the packages of its
     compound statements, which blocks DROP SCHEMA, so cleanup uses its own
     pool. ADMIN_DROP_SCHEMA drops every object in the schema (tables,
     triggers, sequences, routines); its error-table arguments are INOUT,
     which execute() cannot bind, so it goes through the driver callproc.
+    It needs SYSTOOLSPACE, which a new database does not have.
+
+    The connection that calls the procedure in turn holds a few packages
+    until it closes, so the procedure's own last step, DROP SCHEMA, can fail
+    with SQL0478N. A second connection then finishes the drop.
     """
     from mnemos.persistence.db2 import create_db2_pool
 
+    error_table = f"{schema}_ERR"
     pool = await create_db2_pool(dsn, min_size=1, max_size=1)
     try:
         async with pool.acquire() as conn:
             cursor = conn.cursor()
+            if not await _count(cursor, "SELECT COUNT(*) FROM SYSCAT.TABLESPACES WHERE TBSPACE = 'SYSTOOLSPACE'"):
+                await cursor.execute(
+                    "CREATE TABLESPACE SYSTOOLSPACE IN IBMCATGROUP MANAGED BY AUTOMATIC STORAGE EXTENTSIZE 4"
+                )
+                await conn.commit()
             await cursor.execute("SELECT USER FROM SYSIBM.SYSDUMMY1")
             (owner,) = await cursor.fetchone()
+            owner = owner.strip()
             await asyncio.to_thread(
                 cursor._cur.callproc,
                 "SYSPROC.ADMIN_DROP_SCHEMA",
-                (schema, None, owner.strip(), f"{schema}_ERR"),
+                (schema, None, owner, error_table),
             )
             await conn.commit()
-            await cursor.execute(
-                "SELECT COUNT(*) FROM SYSCAT.SCHEMATA WHERE SCHEMANAME = ?",
-                (schema,),
-            )
-            (remaining,) = await cursor.fetchone()
-            assert remaining == 0, f"test schema {schema} was not dropped"
+    finally:
+        await pool.close()
+
+    in_catalog = "SELECT COUNT(*) FROM SYSCAT.SCHEMATA WHERE SCHEMANAME = ?"
+    is_table = "SELECT COUNT(*) FROM SYSCAT.TABLES WHERE TABSCHEMA = ? AND TABNAME = ?"
+    pool = await create_db2_pool(dsn, min_size=1, max_size=1)
+    try:
+        async with pool.acquire() as conn:
+            cursor = conn.cursor()
+            if await _count(cursor, in_catalog, schema):
+                await cursor.execute("SELECT pkgname FROM syscat.packages WHERE pkgschema = ?", (schema,))
+                for (package,) in await cursor.fetchall():
+                    # The packages of compound statements are removed by the
+                    # server on its own schedule, so one listed above can be
+                    # gone already (SQL0805N).
+                    try:
+                        await cursor.execute(f'DROP PACKAGE "{schema}"."{package}"')
+                    except Exception as exc:
+                        if "SQL0805N" not in str(exc):
+                            raise
+                await conn.commit()
+                await cursor.execute(f'DROP SCHEMA "{schema}" RESTRICT')
+            if await _count(cursor, is_table, owner, error_table):
+                await cursor.execute(f'DROP TABLE "{owner}"."{error_table}"')
+            await conn.commit()
+            assert await _count(cursor, in_catalog, schema) == 0, f"test schema {schema} was not dropped"
     finally:
         await pool.close()

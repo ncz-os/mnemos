@@ -1,6 +1,6 @@
-# Memory Portability — MIF 1.0 (primary) and MPF (legacy)
+# Memory Portability — MIF v1.5.0 (primary) and MPF (legacy)
 
-> **The native portability format is now MIF 1.0 — the
+> **The native portability format is now MIF v1.5.0 — the
 > [Memory Interchange Format](https://mif-spec.dev).** Export and import a MIF
 > bundle (a directory of `<conceptType>/<uuid>.md` concept files plus a
 > `mif-manifest.json`) with `mnemos export --format mif <dir>` and

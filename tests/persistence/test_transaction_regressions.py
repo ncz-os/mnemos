@@ -49,8 +49,9 @@ async def test_db2_native_export():
         tx, effective_owner="owner", effective_ns=None, hard_limit=1
     )
     sql, params = cursor.execute.call_args.args
-    assert sql.count("?") == len(params) == 2
-    assert params[1] == "owner"
+    # Vault namespace, vault source marker, owner.
+    assert sql.count("?") == len(params) == 3
+    assert params[2] == "owner"
     assert rows == [{"id": "a"}]
 
 
@@ -143,6 +144,9 @@ async def test_oracle_memory(mode):
     backend = oracle.OracleBackend(pool, SimpleNamespace())
     if mode == "transaction":
         async with backend.transactional() as tx:
+            # Version history has its own tests; it is switched off here the
+            # way an import switches it off.
+            tx._suppress_version_snapshot = True
             result = await backend.memories.insert_memory(
                 tx,
                 memory_id="a",
@@ -166,6 +170,7 @@ async def test_oracle_memory(mode):
         assert pool.acquires == 1
     else:
         tx = SimpleNamespace(conn=conn) if mode == "wrapper" else conn
+        tx._suppress_version_snapshot = True
         result = await repo.insert_memory(
             tx,
             memory_id="a",

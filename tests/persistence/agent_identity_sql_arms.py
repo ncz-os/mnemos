@@ -1137,6 +1137,11 @@ async def open_db2_repo(**limits: Any) -> Db2ArmRepository:
                 with contextlib.suppress(Exception):
                     await cur.execute(f"DROP TABLE {schema}.{table}")
             await conn.commit()
+            # Db2 keeps the package of each compound statement a migration ran.
+            await cur.execute("SELECT pkgname FROM syscat.packages WHERE pkgschema = ?", (schema,))
+            for (package,) in await cur.fetchall():
+                await cur.execute(f"DROP PACKAGE {schema}.{package}")
+            await conn.commit()
             await cur.execute(f"DROP SCHEMA {schema} RESTRICT")
             await conn.commit()
             await cur.execute("SELECT COUNT(*) FROM syscat.schemata WHERE schemaname = ?", (schema,))

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -128,10 +130,22 @@ async def test_ingest_session_stamps_owner_namespace_and_emits_webhooks(pg_app: 
         await _cleanup(pg_app)
 
 
-async def test_ingest_session_honors_explicit_permission_mode(pg_app: NamespaceHarness, monkeypatch):
+async def test_ingest_session_publishes_a_public_memory_after_commit(pg_app: NamespaceHarness, monkeypatch):
     import mnemos.core.lifecycle as lc
+    from mnemos.persistence import nats_events
 
     monkeypatch.setattr(lc, "_schedule_delivery_attempt", lambda coro: coro.close())
+    monkeypatch.setattr(lc, "_rls_enabled", True)
+    monkeypatch.setattr(nats_events, "federation_nats_enabled", lambda: True)
+    monkeypatch.setattr(nats_events, "federation_feed_include_private", lambda: False)
+    published = []
+
+    async def publish(event):
+        async with pg_app.pool.acquire() as conn:
+            committed_mode = await conn.fetchval("SELECT permission_mode FROM memories WHERE id = $1", event["id"])
+        published.append((event, committed_mode))
+
+    monkeypatch.setattr(nats_events, "publish_federation_memory_upsert_event", publish)
 
     try:
         resp = await pg_app.client.post(
@@ -148,12 +162,11 @@ async def test_ingest_session_honors_explicit_permission_mode(pg_app: NamespaceH
         assert resp.status_code == 200, resp.text
         memory_id = resp.json()["memory_ids"][0]
 
-        async with pg_app.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT permission_mode FROM memories WHERE id = $1",
-                memory_id,
-            )
-        assert row["permission_mode"] == 644
+        ((event, committed_mode),) = published
+        assert committed_mode == 644
+        assert event["event_type"] == "memory.upsert"
+        assert event["memory_id"] == memory_id
+        assert event["namespace"] == pg_app.alice.namespace
     finally:
         await _cleanup(pg_app)
 
@@ -176,10 +189,15 @@ async def test_ingest_session_rejects_invalid_permission_mode(pg_app: NamespaceH
 async def test_ingest_session_rolls_back_webhook_when_memory_insert_fails(pg_app: NamespaceHarness, monkeypatch):
     import mnemos.core.lifecycle as lc
     from mnemos.api.routes import ingest as ingest_routes
+    from mnemos.persistence import nats_events
 
     monkeypatch.setattr(lc, "_schedule_delivery_attempt", lambda coro: coro.close())
 
-    monkeypatch.setattr(ingest_routes, "new_memory_id", lambda: "sameid000000000000000000000000")
+    memory_id = uuid4().hex[:24]
+    monkeypatch.setattr(ingest_routes, "new_memory_id", lambda: memory_id)
+    monkeypatch.setattr(nats_events, "federation_nats_enabled", lambda: True)
+    publish = AsyncMock()
+    monkeypatch.setattr(nats_events, "publish_federation_memory_upsert_event", publish)
 
     try:
         async with pg_app.pool.acquire() as conn:
@@ -191,6 +209,7 @@ async def test_ingest_session_rolls_back_webhook_when_memory_insert_fails(pg_app
             json={
                 "session_id": f"{pg_app.prefix}-rollback-session",
                 "source": "claude-code",
+                "permission_mode": 644,
                 "raw_data": {
                     "messages": [{"role": "user", "content": "first insert"}],
                     "code_blocks": [{"text": "duplicate id insert"}],
@@ -218,5 +237,6 @@ async def test_ingest_session_rolls_back_webhook_when_memory_insert_fails(pg_app
 
         assert memory_count == 0
         assert delivery_count == 0
+        publish.assert_not_awaited()
     finally:
         await _cleanup(pg_app)

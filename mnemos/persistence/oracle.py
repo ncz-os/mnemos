@@ -20,10 +20,37 @@ from __future__ import annotations
 
 import hashlib
 
+from mnemos.core.identity_sql import identity_comparison as _identity_match
+from mnemos.persistence.base import require_one_per_number
+from mnemos.core.eligibility import unmarked_vault_sql
+from mnemos.core.embedding_identity import float32_text
+from mnemos.persistence.branch_log import LOG_COLUMNS, branch_commit_ids, checked_branch_heads, commits_in_walk_order
+from mnemos.persistence.deletion_log import CONTENT_NOT_RECORDED, naive_utc_timestamp, record_direct_deletion
+from mnemos.persistence.embedding_models import EmbeddingModelMixin
+from mnemos.persistence.memory_references import (
+    VAULT_DELETION_SOURCE,
+    prepare_direct_removal,
+    release_attached_graph_rows,
+    rollback_source,
+    vault_designated_run_ids,
+)
+from mnemos.persistence.portability_state import BranchPortabilityMixin, MemoryLineagePortabilityMixin
 from mnemos.persistence.pinakes_source_impact import track_source_mutation
+from mnemos.persistence.identity_lock import ensure_dbapi_identity_lock_schema, lock_memory_identities
 from mnemos.persistence.supersession import SupersessionMixin
+from mnemos.persistence.version_snapshot import (
+    MISSING_CONTENT,
+    UNRESOLVED_IDENTITY,
+    _ROW_LOCK,
+    VersionSnapshotMixin,
+    branch_row_id,
+    report_repeated_version_numbers,
+    resolved_version_scope,
+)
+from mnemos.persistence.worker_lifecycle import _Ops
 from mnemos.persistence.oracle_helpers import (
     _call,
+    clob_filter_value,
     _conn_from_tx,
     _materialize_value,
     _row_to_dict,
@@ -144,7 +171,7 @@ from mnemos.persistence.types import (
     normalize_metadata_eq,
 )
 from mnemos.persistence.visibility import VisibilityFilter, VisibilityScope
-from mnemos.core.secret_detection import VAULT_NAMESPACE
+from mnemos.core.secret_detection import VAULT_NAMESPACE, redact_recall_text
 from mnemos.persistence.schema import ensure_oracle_schema, resolve_embedding_dim
 
 _LOG = logging.getLogger(__name__)
@@ -209,7 +236,7 @@ def _validate_and_format_vector(
             raise ValueError(f"embedding[{idx}] is not float-convertible: {value!r}") from exc
         if not math.isfinite(num):
             raise ValueError(f"embedding[{idx}] is non-finite ({num!r}); NaN and Inf are rejected.")
-        formatted.append(f"{num:.7f}")
+        formatted.append(float32_text(num))
     return "[" + ",".join(formatted) + "]"
 
 
@@ -220,6 +247,25 @@ def _rank_score_sort_key(row: Row) -> float:
     except (TypeError, ValueError):
         return math.inf
     return score if math.isfinite(score) else math.inf
+
+
+def _timestamp_tz_bind(cursor: Any, value: Any) -> Any:
+    """Bind a datetime for a TIMESTAMP WITH TIME ZONE column at full precision.
+
+    The driver sends an untyped datetime as DATE, which has whole seconds, so
+    a restored ``created`` or ``updated`` lost its fraction. A typed bind
+    keeps it. An aware value is sent as its UTC instant; a naive value and
+    anything that is not a datetime are bound as before.
+    """
+    if not isinstance(value, datetime):
+        return value
+    import oracledb
+
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc)
+    bind = cursor.var(oracledb.DB_TYPE_TIMESTAMP_TZ)
+    bind.setvalue(0, value)
+    return bind
 
 
 def _export_cursor_instant(value: Any) -> Any:
@@ -308,6 +354,9 @@ def _boosted_rank_supersession_sort_key(row: Row, *, today: date, recency_weight
 #: ``ValueError`` rather than being spliced into a query string.
 _TABLE_ALIAS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+#: Named binds (``:name``) in a rendered predicate, in order of appearance.
+_NAMED_BIND_RE = re.compile(r":([A-Za-z_][A-Za-z0-9_]*)")
+
 
 def _version_visibility_clause(
     user_id: str | None,
@@ -354,7 +403,7 @@ def _version_visibility_clause(
     else:
         excl_clause = ""
     params[f"{param_prefix}_ns"] = namespace
-    ns_clause = f"{p}namespace = :{param_prefix}_ns"
+    ns_clause = f"{p}namespace = :{param_prefix}_ns AND {unmarked_vault_sql(p + 'metadata', dialect='oracle')}"
     if excl_clause:
         ns_clause = f"{ns_clause} AND {excl_clause}"
 
@@ -386,15 +435,17 @@ def _version_visibility_clause(
     # ``COALESCE(..., 0)`` to match the Db2 / MySQL / SQLite builders:
     # a snapshot with NULL ``permission_mode`` evaluates the world/group
     # bits as 0, so it is reachable through the owner / ACL disjuncts but
-    # never through a NULL arithmetic comparison.
+    # never through a NULL arithmetic comparison. Oracle has no ``%``
+    # operator and ``/`` is not integer division, so the digits are taken
+    # with ``MOD`` / ``TRUNC`` as ``_render_visibility`` does.
     clause = (
         "("
         f"{owner_clause}"
-        f" OR COALESCE({p}permission_mode, 0) % 10 >= 4"
-        f" OR (COALESCE({p}permission_mode, 0) / 10 % 10 >= 4 "
+        f" OR MOD(COALESCE({p}permission_mode, 0), 10) >= 4"
+        f" OR (MOD(TRUNC(COALESCE({p}permission_mode, 0) / 10), 10) >= 4 "
         f"AND {p}group_id IS NOT NULL AND {group_clause})"
         f"{acl_clause})"
-        f" AND {ns_clause}"
+        f" AND {ns_clause} AND {resolved_version_scope(p)}"
     )
     return clause, params
 
@@ -438,7 +489,7 @@ def _version_root_exclusion(
 ) -> tuple[str, dict[str, Any]]:
     """Root-bypass vault subtraction for version-history reads (Oracle / Db2).
 
-    Root skips the tenancy predicate but still honours an explicit
+    Root skips the tenancy predicate but still honors an explicit
     ``namespace`` pin and ``exclude_namespaces``: version history never
     unlocks a vault snapshot through the root bypass.
 
@@ -456,15 +507,49 @@ def _version_root_exclusion(
         parts.append(f"namespace = :{param_prefix}_ns")
         params[f"{param_prefix}_ns"] = visibility.namespace
     excl = tuple(visibility.exclude_namespaces or ())
-    # An explicit pin to an otherwise-excluded namespace (the root-only
-    # vault opt-in) makes it visible; subtracting it too would render an
-    # empty read.
-    if excl and visibility.namespace not in excl:
+    # A namespace pin narrows the read independently of the exclusions.
+    # A row must satisfy both when they are present. Explicit vault reads
+    # clear the vault exclusion before reaching this predicate.
+    if excl:
         placeholders = ",".join(f":{param_prefix}_xns{i}" for i in range(len(excl)))
         for i, ns in enumerate(excl):
             params[f"{param_prefix}_xns{i}"] = ns
         parts.append(f"(namespace IS NULL OR namespace NOT IN ({placeholders}))")
+        if VAULT_NAMESPACE in excl:
+            parts.append(unmarked_vault_sql("metadata", dialect='oracle'))
     return " AND ".join(parts), params
+
+
+def _version_user_clause(user: Any) -> tuple[str, dict[str, Any]]:
+    """`` AND …`` fragment scoping one ``memory_versions`` read to ``user``.
+
+    Empty for root, which reads every undeleted snapshot. Everyone else is
+    limited to the snapshots their own tenancy admits, never the vault, and a
+    caller without a namespace reads nothing.
+    """
+    from mnemos.core.security import is_root
+
+    if is_root(user):
+        return "", {}
+    namespace = getattr(user, "namespace", None)
+    if namespace is None:
+        return " AND 0=1", {}
+    visibility = VisibilityFilter.for_read(user, namespace=namespace)
+    clause, params = _version_visibility_clause(
+        visibility.user_id,
+        visibility.group_ids,
+        namespace=namespace,
+        exclude_namespaces=visibility.exclude_namespaces,
+    )
+    return f" AND {clause}", params
+
+
+def _identity_in(column: str, binds: Sequence[str], dialect: str, *, exclude: bool = False) -> str:
+    if dialect == "db2":
+        column = f"HEX({column})"
+        binds = [f"HEX(CAST({bind} AS VARCHAR(4000)))" for bind in binds]
+    operator = "NOT IN" if exclude else "IN"
+    return f"{column} {operator} ({','.join(binds)})"
 
 
 def _render_visibility(
@@ -472,6 +557,7 @@ def _render_visibility(
     *,
     table_alias: str = "",
     param_prefix: str = "vis",
+    dialect: str = "oracle",
 ) -> tuple[str, dict[str, Any]]:
     """Render a :class:`VisibilityFilter` into an Oracle WHERE clause.
 
@@ -487,7 +573,9 @@ def _render_visibility(
     it applies even to ROOT_BYPASS (which otherwise yields no tenancy
     filter and would expose vault rows to the root token).
     """
-    clause, params = _render_visibility_core(visibility, table_alias=table_alias, param_prefix=param_prefix)
+    clause, params = _render_visibility_core(
+        visibility, table_alias=table_alias, param_prefix=param_prefix, dialect=dialect
+    )
     excl = tuple(visibility.exclude_namespaces or ())
     if excl:
         p = f"{table_alias}." if table_alias else ""
@@ -502,7 +590,11 @@ def _render_visibility(
         # memories from default/root search. Vault rows always carry a
         # non-NULL namespace ("vault"), so NULL is never a secret —
         # preserve it explicitly. (release-blocking 2026-06-13)
-        excl_clause = f"({p}namespace IS NULL OR {p}namespace NOT IN ({', '.join(names)}))"
+        excluded = _identity_in(p + "namespace", names, dialect, exclude=True)
+        excl_clause = f"({p}namespace IS NULL OR {excluded})"
+        if VAULT_NAMESPACE in excl:
+            # The vault is the namespace or the marker; both are left out together.
+            excl_clause = f"({excl_clause} AND {unmarked_vault_sql(p + 'metadata', dialect=dialect)})"
         clause = f"({clause}) AND {excl_clause}" if clause else excl_clause
     return clause, params
 
@@ -512,21 +604,24 @@ def _render_visibility_core(
     *,
     table_alias: str = "",
     param_prefix: str = "vis",
+    dialect: str = "oracle",
 ) -> tuple[str, dict[str, Any]]:
     """Tenancy-only render (no vault subtraction); see _render_visibility."""
     p = f"{table_alias}." if table_alias else ""
 
+    ns = _identity_match(p + "namespace", f":{param_prefix}_ns", dialect)
+    owner = _identity_match(p + "owner_id", f":{param_prefix}_owner", dialect)
     if visibility.scope == VisibilityScope.ROOT_BYPASS:
         if visibility.namespace is None:
             return "", {}
-        return f"{p}namespace = :{param_prefix}_ns", {f"{param_prefix}_ns": visibility.namespace}
+        return ns, {f"{param_prefix}_ns": visibility.namespace}
 
     if visibility.namespace is None:
         return "1=0", {}
 
     if visibility.scope == VisibilityScope.OWN_ONLY:
         return (
-            f"{p}owner_id = :{param_prefix}_owner AND {p}namespace = :{param_prefix}_ns",
+            f"{owner} AND {ns}",
             {
                 f"{param_prefix}_owner": visibility.user_id,
                 f"{param_prefix}_ns": visibility.namespace,
@@ -540,7 +635,7 @@ def _render_visibility_core(
     }
     if group_ids:
         group_placeholders, group_params = _in_placeholders(group_ids, f"{param_prefix}_group")
-        group_clause = f"{p}group_id IN ({group_placeholders})"
+        group_clause = _identity_in(p + "group_id", group_placeholders.split(","), dialect)
         params.update(group_params)
     else:
         group_clause = "0=1"
@@ -550,22 +645,23 @@ def _render_visibility_core(
     if principals:
         acl_placeholders, acl_params = _in_placeholders(principals, f"{param_prefix}_acl")
         params.update(acl_params)
+        principal_clause = _identity_in("macl.principal", acl_placeholders.split(","), dialect)
         acl_clause = (
             f" OR EXISTS (SELECT 1 FROM memory_acl macl "
             f"WHERE macl.memory_id = {p}id "
-            f"AND macl.principal IN ({acl_placeholders}) "
+            f"AND {principal_clause} "
             f"AND BITAND(macl.perm, {ACL_READ_BIT}) > 0)"
         )
 
     return (
         "("
-        f"{p}owner_id = :{param_prefix}_owner"
+        f"{owner}"
         f" OR {p}federation_source IS NOT NULL"
         f" OR MOD(NVL({p}permission_mode, 0), 10) >= 4"
         f" OR (MOD(TRUNC(NVL({p}permission_mode, 0) / 10), 10) >= 4 "
         f"AND {p}group_id IS NOT NULL AND {group_clause})"
         f"{acl_clause}"
-        f") AND {p}namespace = :{param_prefix}_ns",
+        f") AND {ns}",
         params,
     )
 
@@ -1035,39 +1131,41 @@ class OracleKGRepository(KGRepository):
         cursor = await _call(conn.cursor)
         affected = 0
         try:
+            import oracledb
+
+            cursor.setinputsizes(object=oracledb.DB_TYPE_CLOB)
             await _call(
                 cursor.execute,
                 """
                 INSERT INTO kg_triples (
-                    id, subject, predicate, object, subject_type, object_type,
+                    id, subject, predicate, subject_type, object_type,
                     valid_from, valid_until, memory_id, confidence, created,
-                    owner_id, namespace
+                    owner_id, namespace, object
                 )
-                SELECT
-                    :id, :subject, :predicate, :object, :subject_type, :object_type,
+                VALUES (
+                    :id, :subject, :predicate, :subject_type, :object_type,
                     NVL(CAST(:valid_from AS TIMESTAMP WITH TIME ZONE), SYSTIMESTAMP),
                     CAST(:valid_until AS TIMESTAMP WITH TIME ZONE),
                     :memory_id,
                     NVL(CAST(:confidence AS NUMBER), 1.0),
                     NVL(CAST(:created AS DATE), SYSDATE),
-                    :owner_id, NVL(:namespace, 'default')
-                FROM dual
-                WHERE NOT EXISTS (SELECT 1 FROM kg_triples WHERE id = :id)
+                    :owner_id, NVL(:namespace, 'default'), :object
+                )
                 """,
                 {
                     "id": triple_id,
                     "subject": subject,
                     "predicate": predicate,
-                    "object": obj,
                     "subject_type": subject_type,
                     "object_type": object_type,
-                    "valid_from": valid_from,
-                    "valid_until": valid_until,
+                    "valid_from": _timestamp_tz_bind(cursor, valid_from),
+                    "valid_until": _timestamp_tz_bind(cursor, valid_until),
                     "memory_id": memory_id,
                     "confidence": confidence,
                     "created": created,
                     "owner_id": owner_id,
                     "namespace": namespace,
+                    "object": obj,
                 },
             )
             affected = int(getattr(cursor, "rowcount", 0) or 0)
@@ -1121,9 +1219,6 @@ class OracleKGRepository(KGRepository):
             if subject is not None:
                 where.append("subject = :subject")
                 params["subject"] = subject
-            if obj is not None:
-                where.append("DBMS_LOB.COMPARE(object, :obj) = 0")
-                params["obj"] = obj
             if predicates:
                 placeholders, pred_params = _in_placeholders(list(predicates), "pred")
                 where.append(f"predicate IN ({placeholders})")
@@ -1134,6 +1229,12 @@ class OracleKGRepository(KGRepository):
             if owner_id is not None:
                 where.append("owner_id = :owner_id")
                 params["owner_id"] = owner_id
+            if obj is not None:
+                import oracledb
+
+                cursor.setinputsizes(obj=oracledb.DB_TYPE_CLOB)
+                where.append("DBMS_LOB.COMPARE(object, :obj) = 0")
+                params["obj"] = await clob_filter_value(conn, obj)
             where_sql = " AND ".join(where)
             await _call(
                 cursor.execute,
@@ -1143,6 +1244,9 @@ class OracleKGRepository(KGRepository):
             row = await _call(cursor.fetchone)
             total = int(row[0]) if row else 0
             page_params = dict(params, limit=limit, offset=offset)
+            if obj is not None:
+                # The page query is a different statement: declare the bind again.
+                cursor.setinputsizes(obj=oracledb.DB_TYPE_CLOB)
             await _call(
                 cursor.execute,
                 f"SELECT id, subject, predicate, object, subject_type, object_type, "
@@ -1234,6 +1338,7 @@ class OracleVersionRepository(VersionRepository):
         parent_version_id: str | None,
         branch: str | None,
         merge_parents: Any,
+        group_id: str | None = None,
     ) -> str:
         # Repository contract: callers pass JSON-like values (for example a
         # Python list for merge_parents). Oracle stores this column as JSON
@@ -1244,55 +1349,76 @@ class OracleVersionRepository(VersionRepository):
         cursor = await _call(conn.cursor)
         affected = 0
         try:
+            # Automatic snapshots number a branch under the memory's row lock.
+            # An explicit write takes the same lock, so the two cannot settle
+            # on one number, and a number already in use is not written twice.
+            await _call(
+                cursor.execute,
+                "SELECT id FROM memories WHERE id = :memory_id" + _ROW_LOCK["oracle"],
+                {"memory_id": memory_id},
+            )
+            await _call(cursor.fetchone)
+            await _call(
+                cursor.execute,
+                """
+                SELECT 1 FROM memory_versions
+                 WHERE id = :id
+                    OR (memory_id = :memory_id AND branch = NVL(:branch, 'main') AND version_num = :version_num)
+                 FETCH FIRST 1 ROWS ONLY
+                """,
+                {"id": version_id, "memory_id": memory_id, "branch": branch, "version_num": version_num},
+            )
+            if await _call(cursor.fetchone) is not None:
+                return "INSERT 0 0"
+            # Plain VALUES with the CLOB columns bound last, for the reasons
+            # given in ``insert_memory``: long text cannot be selected from
+            # dual, and no other bind may follow it.
             await _call(
                 cursor.execute,
                 """
                 INSERT INTO memory_versions (
-                    id, memory_id, version_num, content, category, subcategory,
-                    metadata, verbatim_content, owner_id, namespace,
-                    permission_mode, source_model, source_provider, source_session,
-                    source_agent, snapshot_at, snapshot_by, change_type,
-                    commit_hash, parent_version_id, branch, merge_parents
+                    id, memory_id, version_num, category, subcategory,
+                    owner_id, namespace, permission_mode,
+                    source_model, source_provider, source_session, source_agent,
+                    snapshot_at, snapshot_by, change_type,
+                    commit_hash, parent_version_id, branch, group_id,
+                    content, metadata, verbatim_content, merge_parents
                 )
-                SELECT
-                    :id, :memory_id, :version_num, :content, :category, :subcategory,
-                    :metadata, :verbatim_content, :owner_id,
-                    NVL(:namespace, 'default'),
+                VALUES (
+                    :id, :memory_id, :version_num, :category, :subcategory,
+                    :owner_id, :namespace,
                     NVL(CAST(:permission_mode AS NUMBER), 600),
-                    :source_model, :source_provider,
-                    :source_session, :source_agent,
+                    :source_model, :source_provider, :source_session, :source_agent,
                     NVL(CAST(:snapshot_at AS TIMESTAMP WITH TIME ZONE), SYSTIMESTAMP),
-                    :snapshot_by,
-                    NVL(:change_type, 'create'),
-                    :commit_hash, :parent_version_id,
-                    NVL(:branch, 'main'),
-                    :merge_parents
-                FROM dual
-                WHERE NOT EXISTS (SELECT 1 FROM memory_versions WHERE id = :id)
+                    :snapshot_by, NVL(:change_type, 'create'),
+                    :commit_hash, :parent_version_id, NVL(:branch, 'main'), :group_id,
+                    :content, :metadata, :verbatim_content, :merge_parents
+                )
                 """,
                 {
                     "id": version_id,
                     "memory_id": memory_id,
                     "version_num": version_num,
-                    "content": content,
+                    "content": MISSING_CONTENT if content is None else content,
                     "category": category,
                     "subcategory": subcategory,
                     "metadata": metadata_text,
                     "verbatim_content": verbatim_content,
-                    "owner_id": owner_id,
-                    "namespace": namespace,
+                    "owner_id": owner_id or UNRESOLVED_IDENTITY,
+                    "namespace": namespace or UNRESOLVED_IDENTITY,
                     "permission_mode": permission_mode,
                     "source_model": source_model,
                     "source_provider": source_provider,
                     "source_session": source_session,
                     "source_agent": source_agent,
-                    "snapshot_at": snapshot_at,
+                    "snapshot_at": _timestamp_tz_bind(cursor, snapshot_at),
                     "snapshot_by": snapshot_by,
                     "change_type": change_type,
                     "commit_hash": commit_hash,
                     "parent_version_id": parent_version_id,
                     "branch": branch,
                     "merge_parents": merge_parents_json,
+                    "group_id": group_id,
                 },
             )
             affected = int(getattr(cursor, "rowcount", 0) or 0)
@@ -1422,7 +1548,7 @@ class OracleVersionRepository(VersionRepository):
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
         try:
-            cols = "version_num, content"
+            cols = "version_num, content, metadata, namespace, verbatim_content"
             nums = list(version_nums)
             if not nums:
                 return []
@@ -1453,12 +1579,11 @@ class OracleVersionRepository(VersionRepository):
                     # boundary (`_visibility_to_user`). No default-namespace
                     # widening is ever applied.
                     return []
-                vis = VisibilityFilter.for_read(user, namespace=ns)
                 clause, vis_params = _version_visibility_clause(
-                    vis.user_id,
-                    vis.group_ids,
+                    visibility.user_id,
+                    visibility.group_ids,
                     namespace=ns,
-                    exclude_namespaces=vis.exclude_namespaces,
+                    exclude_namespaces=tuple(dict.fromkeys((*visibility.exclude_namespaces, VAULT_NAMESPACE))),
                 )
                 if clause:
                     params.update(vis_params)
@@ -1471,7 +1596,7 @@ class OracleVersionRepository(VersionRepository):
                 + " ORDER BY version_num ASC",
                 params,
             )
-            return _vault_backstop_many(await _fetch_all_dicts(cursor), user)
+            return _vault_backstop_many(require_one_per_number(await _fetch_all_dicts(cursor), memory_id, branch), user)
         finally:
             await _call(cursor.close)
 
@@ -1491,7 +1616,7 @@ class OracleVersionRepository(VersionRepository):
         cursor = await _call(conn.cursor)
         try:
             placeholders, params = _in_placeholders(memory_ids, "mid")
-            where = ["deleted_at IS NULL", f"memory_id IN ({placeholders})"]
+            where = ["deleted_at IS NULL", resolved_version_scope(), f"memory_id IN ({placeholders})"]
             if not include_secrets:
                 where.append("(namespace IS NULL OR namespace <> :vault_ns)")
                 params["vault_ns"] = VAULT_NAMESPACE
@@ -1506,7 +1631,7 @@ class OracleVersionRepository(VersionRepository):
                 "metadata, verbatim_content, owner_id, namespace, permission_mode, "
                 "source_model, source_provider, source_session, source_agent, "
                 "snapshot_at, snapshot_by, change_type, commit_hash, parent_version_id, "
-                "branch, merge_parents "
+                "branch, merge_parents, group_id "
                 "FROM memory_versions WHERE " + " AND ".join(where) + " "
                 "ORDER BY memory_id ASC, branch ASC, version_num ASC "
                 f"FETCH FIRST {int(hard_limit) + 1} ROWS ONLY"
@@ -1546,16 +1671,16 @@ class OracleVersionRepository(VersionRepository):
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
         try:
-            cols = "version_num, snapshot_at, snapshot_by, change_type, content, branch"
+            cols = "version_num, snapshot_at, snapshot_by, change_type, content, branch, metadata, namespace, verbatim_content"
             if isinstance(user, UserContext) and user.role == "root":
-                # Root skips the tenancy predicate but still honours an
+                # Root skips the tenancy predicate but still honors an
                 # explicit namespace pin and the ``exclude_namespaces``
                 # subtraction: version history never unlocks a vault
                 # snapshot through the root bypass.
                 excl, excl_params = _version_root_exclusion(visibility)
                 params: dict[str, Any] = {"memory_id": memory_id, "branch": branch}
                 params.update(excl_params)
-                where = "memory_id = :memory_id AND branch = :branch AND deleted_at IS NULL"
+                where = "memory_id = :memory_id AND branch = :branch AND deleted_at IS NULL AND version_num IS NOT NULL"
                 if excl:
                     where += f" AND ({excl})"
                 await _call(
@@ -1573,14 +1698,14 @@ class OracleVersionRepository(VersionRepository):
                 # boundary (`_visibility_to_user`). No default-namespace
                 # widening is ever applied.
                 return []
-            scoped = VisibilityFilter.for_read(user, namespace=ns)
+            excluded = visibility.exclude_namespaces if visibility is not None else ()
             clause, vis_params = _version_visibility_clause(
-                scoped.user_id,
-                scoped.group_ids,
+                user.user_id,
+                user.group_ids,
                 namespace=ns,
-                exclude_namespaces=scoped.exclude_namespaces,
+                exclude_namespaces=tuple(dict.fromkeys((*excluded, VAULT_NAMESPACE))),
             )
-            where = "memory_id = :memory_id AND branch = :branch AND deleted_at IS NULL"
+            where = "memory_id = :memory_id AND branch = :branch AND deleted_at IS NULL AND version_num IS NOT NULL"
             params: dict[str, Any] = {"memory_id": memory_id, "branch": branch}
             if clause:
                 where += f" AND ({clause})"
@@ -1605,7 +1730,6 @@ class OracleVersionRepository(VersionRepository):
     ) -> Row | None:
         """Fetch one version snapshot with per-snapshot tenancy applied."""
         from mnemos.core.auth_context import UserContext
-        from mnemos.persistence.visibility import VisibilityFilter
 
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
@@ -1614,7 +1738,7 @@ class OracleVersionRepository(VersionRepository):
                 "id, memory_id, version_num, content, category, subcategory, metadata, "
                 "verbatim_content, owner_id, namespace, permission_mode, "
                 "source_model, source_provider, source_session, source_agent, "
-                "snapshot_at, snapshot_by, change_type"
+                "snapshot_at, snapshot_by, change_type, commit_hash"
             )
             if isinstance(user, UserContext) and user.role == "root":
                 excl, excl_params = _version_root_exclusion(visibility)
@@ -1634,7 +1758,7 @@ class OracleVersionRepository(VersionRepository):
                     f"SELECT {cols} FROM memory_versions WHERE {where}",
                     params,
                 )
-                return await _row_to_dict(cursor, await _call(cursor.fetchone))
+                return _only(await _fetch_all_dicts(cursor), memory_id, branch)
             ns = getattr(user, "namespace", None)
             if ns is None:
                 # Uniform fail-closed contract (all six backends, every
@@ -1644,12 +1768,12 @@ class OracleVersionRepository(VersionRepository):
                 # boundary (`_visibility_to_user`). No default-namespace
                 # widening is ever applied.
                 return None
-            visibility = VisibilityFilter.for_read(user, namespace=ns)
+            excluded = visibility.exclude_namespaces if visibility is not None else ()
             clause, vis_params = _version_visibility_clause(
-                visibility.user_id,
-                visibility.group_ids,
+                user.user_id,
+                user.group_ids,
                 namespace=ns,
-                exclude_namespaces=visibility.exclude_namespaces,
+                exclude_namespaces=tuple(dict.fromkeys((*excluded, VAULT_NAMESPACE))),
             )
             where = "memory_id = :memory_id AND version_num = :version_num AND branch = :branch AND deleted_at IS NULL"
             params: dict[str, Any] = {
@@ -1665,12 +1789,12 @@ class OracleVersionRepository(VersionRepository):
                 f"SELECT {cols} FROM memory_versions WHERE {where}",
                 params,
             )
-            return _vault_backstop_one(await _row_to_dict(cursor, await _call(cursor.fetchone)), user)
+            return _vault_backstop_one(_only(await _fetch_all_dicts(cursor), memory_id, branch), user)
         finally:
             await _call(cursor.close)
 
 
-class OracleBranchRepository(BranchRepository):
+class OracleBranchRepository(BranchPortabilityMixin, BranchRepository):
     """Oracle memory_branches repo — supports upsert head, stubs others."""
 
     async def upsert_memory_branch_head(
@@ -1699,9 +1823,18 @@ class OracleBranchRepository(BranchRepository):
                 {
                     "memory_id": memory_id,
                     "name": branch,
-                    "branch_id": f"{memory_id}:{branch}",
+                    "branch_id": branch_row_id(memory_id, branch),
                     "head_version_id": head_version_id,
                 },
+            )
+            # A separate statement: Db2, which also runs this repository,
+            # takes no subquery in the CASE of a MERGE assignment.
+            await _call(
+                cursor.execute,
+                "UPDATE memory_branches SET deleted_at = NULL WHERE memory_id = :memory_id AND name = :name "
+                "AND deleted_at IS NOT NULL AND EXISTS "
+                "(SELECT 1 FROM memories x WHERE x.id = memory_branches.memory_id AND x.deleted_at IS NULL)",
+                {"memory_id": memory_id, "name": branch},
             )
         finally:
             await _call(cursor.close)
@@ -1719,7 +1852,7 @@ class OracleBranchRepository(BranchRepository):
         cursor = await _call(conn.cursor)
         try:
             mid_ph, params = _in_placeholders(memory_ids, "mid")
-            where = [f"memory_id IN ({mid_ph})", "deleted_at IS NULL"]
+            where = [f"memory_id IN ({mid_ph})", "deleted_at IS NULL", "version_num IS NOT NULL"]
             if authorized_version_uuids is not None:
                 vid_ph, vid_params = _in_placeholders(authorized_version_uuids, "vid")
                 if not vid_ph:
@@ -1727,18 +1860,19 @@ class OracleBranchRepository(BranchRepository):
                 where.append(f"id IN ({vid_ph})")
                 params.update(vid_params)
             sql = (
-                "SELECT memory_id, branch, head_version_id FROM ("
-                "  SELECT memory_id, branch, id AS head_version_id, "
+                "SELECT memory_id, branch, head_version_id, version_num, holders FROM ("
+                "  SELECT memory_id, branch, id AS head_version_id, version_num, "
+                "         COUNT(*) OVER (PARTITION BY memory_id, branch, version_num) AS holders, "
                 "         ROW_NUMBER() OVER ("
                 "             PARTITION BY memory_id, branch "
                 "             ORDER BY version_num DESC"
                 "         ) AS rn "
                 "  FROM memory_versions "
                 f"  WHERE {' AND '.join(where)}"
-                ") WHERE rn = 1"
+                ") ranked WHERE rn = 1"
             )
             await _call(cursor.execute, sql, params)
-            return await _fetch_all_dicts(cursor)
+            return checked_branch_heads(await _fetch_all_dicts(cursor))
         finally:
             await _call(cursor.close)
 
@@ -1758,6 +1892,15 @@ class OracleBranchRepository(BranchRepository):
             await _call(cursor.close)
         return None
 
+    #: ``_Ops`` dialect of the repository; selects bind style and row-lock clause.
+    _branch_dialect: str = "oracle"
+
+    def _branch_version_scope(self, user: Any) -> tuple[str, list[Any]]:
+        """`` AND …`` predicate on ``memory_versions`` with positional markers."""
+        scope, params = _version_user_clause(user)
+        ordered = [params[name] for name in _NAMED_BIND_RE.findall(scope)]
+        return _NAMED_BIND_RE.sub("?", scope), ordered
+
     async def create_memory_branch(
         self,
         tx: Transaction,
@@ -1766,48 +1909,113 @@ class OracleBranchRepository(BranchRepository):
         from_commit: str | None,
         user: Any,
     ) -> dict[str, Any]:
-        _ = user
-        conn = _conn_from_tx(tx)
-        cursor = await _call(conn.cursor)
-        try:
-            head_version_id: str | None = None
-            if from_commit is not None:
-                await _call(
-                    cursor.execute,
-                    """
-                    SELECT id FROM memory_versions
-                     WHERE memory_id = :memory_id
-                       AND commit_hash = :commit
-                       AND deleted_at IS NULL
-                       FETCH FIRST 1 ROWS ONLY
-                    """,
-                    {"memory_id": memory_id, "commit": from_commit},
+        """Create a branch at ``from_commit``, or at the head of ``main``.
+
+        Only the owner of the undeleted memory, in their own namespace, or
+        root may branch it, and only from a version they may read. The memory
+        row stays locked until the transaction ends, so the check and the
+        insert see the same row and two creators of one branch take turns.
+        """
+        from mnemos.core.security import is_root
+
+        if not name:
+            return {"success": False, "error": "Branch name required"}
+        ops = _Ops(tx, self._branch_dialect)
+        lock = _ROW_LOCK[self._branch_dialect]
+        user_id = getattr(user, "user_id", None)
+        if is_root(user):
+            live = await ops.fetchone(f"SELECT id FROM memories WHERE id = ? AND deleted_at IS NULL{lock}", memory_id)
+        else:
+            namespace = getattr(user, "namespace", None)
+            live = None
+            if user_id is not None and namespace is not None:
+                owner = _identity_match("owner_id", "?", self._branch_dialect)
+                ns = _identity_match("namespace", "?", self._branch_dialect)
+                live = await ops.fetchone(
+                    "SELECT id FROM memories WHERE id = ? AND deleted_at IS NULL "
+                    f"AND {owner} AND {ns} "
+                    f"AND {_eligibility.ordinary_history_sql(self._branch_dialect)}{lock}",
+                    memory_id,
+                    user_id,
+                    namespace,
                 )
-                row = await _call(cursor.fetchone)
-                if row is not None:
-                    head_version_id = row[0]
-            branch_id = f"{memory_id}:{name}"
-            await _call(
-                cursor.execute,
-                """
-                INSERT INTO memory_branches (id, memory_id, name, head_version_id)
-                VALUES (:id, :memory_id, :name, :head_version_id)
-                """,
-                {
-                    "id": branch_id,
-                    "memory_id": memory_id,
-                    "name": name,
-                    "head_version_id": head_version_id,
-                },
+        if not live:
+            return {"success": False, "error": f"Memory {memory_id} not found"}
+
+        scope, scope_params = self._branch_version_scope(user)
+        if from_commit:
+            start = await ops.fetchone(
+                "SELECT id, commit_hash FROM memory_versions "
+                f"WHERE memory_id = ? AND commit_hash = ? AND deleted_at IS NULL{scope} "
+                "FETCH FIRST 1 ROWS ONLY",
+                memory_id,
+                from_commit,
+                *scope_params,
             )
-            return {
-                "id": branch_id,
-                "memory_id": memory_id,
-                "name": name,
-                "head_version_id": head_version_id,
-            }
-        finally:
-            await _call(cursor.close)
+            if not start:
+                return {"success": False, "error": "Commit not found"}
+        else:
+            start = await self._fetch_branch_head(ops, memory_id, "main", scope, scope_params)
+            if not start:
+                return {"success": False, "error": "main branch not found"}
+
+        existing = await ops.fetchone(
+            "SELECT id FROM memory_branches WHERE memory_id = ? AND name = ?",
+            memory_id,
+            name,
+        )
+        if existing:
+            head = await self._fetch_branch_head(ops, memory_id, name, scope, scope_params)
+            if head is None:
+                return {
+                    "success": False,
+                    "error": (
+                        "branch exists but its head is not visible or points at a foreign memory version; "
+                        "reconciliation required"
+                    ),
+                }
+            if head["id"] != start["id"]:
+                return {
+                    "success": False,
+                    "error": f"branch '{name}' already exists at a different head; refusing to silently move it",
+                }
+        else:
+            await ops.execute(
+                "INSERT INTO memory_branches (id, memory_id, name, head_version_id, created_by) VALUES (?, ?, ?, ?, ?)",
+                branch_row_id(memory_id, name),
+                memory_id,
+                name,
+                start["id"],
+                user_id,
+            )
+        return {
+            "success": True,
+            "memory_id": memory_id,
+            "branch": name,
+            "commit_hash": start["commit_hash"],
+            "created_by": user_id,
+            "idempotent": bool(existing),
+        }
+
+    @staticmethod
+    async def _fetch_branch_head(
+        ops: Any,
+        memory_id: str,
+        name: str,
+        scope: str,
+        scope_params: list[Any],
+    ) -> Row | None:
+        """Head version of a live branch, when ``scope`` admits it."""
+        return await ops.fetchone(
+            "SELECT id, commit_hash FROM memory_versions "
+            "WHERE memory_id = ? AND id = (SELECT mb.head_version_id FROM memory_branches mb "
+            "WHERE mb.memory_id = ? AND mb.name = ? AND mb.deleted_at IS NULL) "
+            f"AND deleted_at IS NULL{scope}",
+            memory_id,
+            memory_id,
+            name,
+            *scope_params,
+        )
 
 
 def _in_placeholders(ids: Sequence[str], prefix: str = "id") -> tuple[str, dict[str, Any]]:
@@ -1822,6 +2030,12 @@ def _in_placeholders(ids: Sequence[str], prefix: str = "id") -> tuple[str, dict[
     placeholders = ",".join(f":{prefix}{i}" for i in range(len(ids)))
     params = {f"{prefix}{i}": value for i, value in enumerate(ids)}
     return placeholders, params
+
+
+def _only(rows: list, memory_id: str, branch: str):
+    """The one snapshot a version number names, or nothing."""
+    require_one_per_number(rows, memory_id, branch)
+    return rows[0] if rows else None
 
 
 def _oracle_version_where_nonroot(user: Any) -> tuple[str, dict[str, Any]]:
@@ -1863,11 +2077,15 @@ def _oracle_version_where_nonroot(user: Any) -> tuple[str, dict[str, Any]]:
         " OR (MOD(TRUNC(NVL(permission_mode, 0) / 10), 10) >= 4"
         f" AND group_id IS NOT NULL AND {group_clause})"
         f"{acl_clause})"
+        f" AND {resolved_version_scope()}"
+        f" AND {unmarked_vault_sql('metadata', dialect='oracle')}"
     )
     return clause, params
 
 
-class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
+class OracleMemoryRepository(
+    EmbeddingModelMixin, VersionSnapshotMixin, MemoryLineagePortabilityMixin, SupersessionMixin, MemoryRepository
+):
     """Oracle memories repo — ABC-conformant.
 
     Implements the lightweight CRUD surface that maps cleanly to the
@@ -1876,6 +2094,9 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
     Oracle 26ai VECTOR setup and a namespace-policy translation of the
     Postgres ``read_visibility_predicate`` helper (P1 follow-up).
     """
+
+    supports_null_category = True
+    supports_empty_category = False
 
     #: The configured embedding width (the ``MNEMOS_EMBEDDING_DIM`` the
     #: schema was sized at), mirrored from the backend's settings by
@@ -1886,6 +2107,14 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
     #: MySQL carry. ``None`` when unknown (no settings), which callers
     #: must resolve from the live catalog instead of guessing.
     _expected_embedding_dim: int | None = None
+
+    def unstorable_vector(self, vector: Sequence[float]) -> str | None:
+        """The limits every write applies, the dimension cap among them (Db2 too)."""
+        try:
+            _validate_and_format_vector(vector)
+        except ValueError as exc:
+            return str(exc)
+        return super().unstorable_vector(vector)
 
     async def embedding_column_dim(self, tx: Transaction) -> int | None:
         """The live width of Oracle's ``memories.embedding`` column.
@@ -1903,7 +2132,7 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
         *,
         memory_id: str,
         content: str,
-        category: str,
+        category: str | None,
         subcategory: str | None,
         metadata_json: str,
         quality_rating: int,
@@ -1973,8 +2202,8 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
                     "source_session": source_session,
                     "source_agent": source_agent,
                     "embedding": vec_literal,
-                    "created": created,
-                    "updated": updated,
+                    "created": _timestamp_tz_bind(cursor, created),
+                    "updated": _timestamp_tz_bind(cursor, updated),
                 },
             )
             affected = int(getattr(cursor, "rowcount", 0) or 0)
@@ -1984,7 +2213,10 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
             raise
         finally:
             await _call(cursor.close)
-        return "INSERT 0 1" if affected else "INSERT 0 0"
+        if not affected:
+            return "INSERT 0 0"
+        await self._snapshot_created_memory(tx, memory_id=memory_id, content=content)
+        return "INSERT 0 1"
 
     async def fetch_memory_by_id(self, tx: Transaction, memory_id: str) -> Row | None:
         conn = _conn_from_tx(tx)
@@ -2212,25 +2444,18 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
         finally:
             await _call(cursor.close)
 
+    #: Version snapshots are written in-repository (no trigger on Oracle);
+    #: see ``mnemos.persistence.version_snapshot``.
+    _version_snapshot_dialect = "oracle"
+
     async def set_suppress_version_snapshot(self, tx: Transaction) -> None:
         # Tx-object scope (Postgres SET LOCAL semantics): dies with the
         # transaction, so suppression can never leak into later writes.
-        # The Oracle schema has no version-snapshot trigger; the flag is
-        # still honoured so import flows share one contract on every
-        # engine. Savepoint-scoped too — see ``_OracleTransaction``.
+        # ``insert_memory`` and ``update_memory`` consult the flag before
+        # writing a version snapshot, so import flows share one contract
+        # on every engine.
+        # Savepoint-scoped too — see ``_OracleTransaction.savepoint``.
         tx._suppress_version_snapshot = True
-
-    async def _version_snapshot_suppressed(self, tx: Transaction) -> bool:
-        """Return True when the import path asked to skip snapshots this tx.
-
-        Only the expected shapes (a non-Oracle transaction, or a
-        transaction object without the flag) default to "not suppressed".
-        Anything else propagates.
-        """
-        try:
-            return bool(getattr(tx, "_suppress_version_snapshot", False))
-        except Exception:
-            return False
 
     async def fetch_versioned_memory_ids(self, tx: Transaction, memory_ids: Sequence[str]) -> list[Row]:
         if not memory_ids:
@@ -2270,8 +2495,9 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
                   LEFT JOIN memory_branches b
                     ON b.memory_id = m.id
                    AND b.name = 'main'
+                   AND b.deleted_at IS NULL
                   LEFT JOIN memory_versions mv
-                    ON mv.id = b.head_version_id
+                    ON mv.id = b.head_version_id AND mv.memory_id = m.id
                    AND mv.deleted_at IS NULL
                  WHERE m.id IN ({placeholders})
                    AND m.deleted_at IS NULL
@@ -2537,26 +2763,33 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
         cursor = await _call(conn.cursor)
         try:
             sets: list[str] = []
+            lob_sets: list[str] = []
             params: dict[str, Any] = {}
             for key, value in fields.items():
                 if key not in self._UPDATABLE_FIELDS:
                     continue
                 if key == "updated":
                     continue
-                sets.append(f"{key} = :f_{key}")
+                lob = key in ("content", "metadata", "verbatim_content", "compressed_content")
+                (lob_sets if lob else sets).append(f"{key} = :f_{key}")
                 params[f"f_{key}"] = value
             if "content" in fields and "content" in self._UPDATABLE_FIELDS:
                 sets.append("content_hash = :f_content_hash")
                 params["f_content_hash"] = _content_hash(fields["content"])
-            if not sets and fields.get("updated") is None:
+            if not sets and not lob_sets and fields.get("updated") is None:
                 return await self.get_memory(
                     tx, memory_id, visibility=visibility, include_archived="consolidated_at" in fields
                 )
             if "updated" in fields and fields.get("updated") is not None:
-                sets.append("updated = CAST(:f_updated AS TIMESTAMP WITH TIME ZONE)")
-                params["f_updated"] = fields["updated"]
+                if isinstance(fields["updated"], datetime):
+                    sets.append("updated = :f_updated")
+                else:
+                    sets.append("updated = CAST(:f_updated AS TIMESTAMP WITH TIME ZONE)")
+                params["f_updated"] = _timestamp_tz_bind(cursor, fields["updated"])
             else:
                 sets.append("updated = SYSTIMESTAMP")
+            # ORA-24816: a LOB bind must follow every other bind.
+            sets += lob_sets
 
             clause, vis_params = _render_visibility(visibility)
             where = ["id = :id", "deleted_at IS NULL"]
@@ -2565,12 +2798,25 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
             params.update(vis_params)
             params["id"] = memory_id
 
+            # Version history: read the versioned columns before the write so
+            # the snapshot below is taken only when a stored value changes.
+            touched = await self._version_snapshot_gate(
+                tx, (key for key in fields if key in self._UPDATABLE_FIELDS), fields
+            )
+            before = await self._read_versioned_image(tx, memory_id, lock=True) if touched else None
+
             sql = f"UPDATE memories SET {', '.join(sets)} WHERE " + " AND ".join(where)
             await _call(cursor.execute, sql, params)
             if int(getattr(cursor, "rowcount", 0) or 0) == 0:
                 return None
         finally:
             await _call(cursor.close)
+        if touched:
+            await self._snapshot_updated_memory(tx, memory_id=memory_id, touched=touched, before=before)
+        if "namespace" in fields:
+            # The UPDATE above already checked the caller's access. The row it
+            # moved is returned as RETURNING would, wherever it is now.
+            visibility = VisibilityFilter(VisibilityScope.ROOT_BYPASS, None, (), None)
         return await self.get_memory(tx, memory_id, visibility=visibility, include_archived="consolidated_at" in fields)
 
     @track_source_mutation("soft-delete")
@@ -2586,7 +2832,6 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
         reason: str | None = None,
         source: Sequence[str] | None = None,
     ) -> Row | None:
-        _ = (requested_by, requested_at, request_kind, reason, source)
         row = await self.get_memory(tx, memory_id, visibility=visibility, include_archived=True)
         if row is None:
             return None
@@ -2622,10 +2867,15 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
         reason: str | None = None,
         source: Sequence[str] | None = None,
     ) -> Row | None:
-        _ = (requested_by, requested_at, request_kind, reason, source)
-        row = await self.get_memory(tx, memory_id, visibility=visibility, include_archived=True)
+        await lock_memory_identities(tx, [memory_id])
+        # The deletion record is built from this image, so it is read under
+        # the row lock, as committed now, and holds until commit. A change of
+        # the memory's scope or designation either finished first, and is in
+        # the image, or waits for this transaction.
+        row = await self.get_memory(tx, memory_id, visibility=visibility, include_archived=True, for_update=True)
         if row is None:
             return None
+        source = await prepare_direct_removal(tx, memory_id, removes_row=False, source=source, image=row)
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
         try:
@@ -2643,6 +2893,16 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
                 return None
         finally:
             await _call(cursor.close)
+        await release_attached_graph_rows(tx, memory_id)
+        await record_direct_deletion(
+            tx,
+            row,
+            requested_by=requested_by,
+            requested_at=requested_at,
+            request_kind=request_kind,
+            reason=reason,
+            source=source,
+        )
         return row
 
     async def fts_search(
@@ -2711,29 +2971,7 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
             await _call(cursor.close)
 
     async def assert_memory_readable(self, tx: Transaction, memory_id: str, user: Any) -> None:
-        # Lightweight check used by domain code; relies on a READ
-        # visibility constructed by the caller. We re-create a permissive
-        # READABLE filter from the user context when called directly.
-        from mnemos.core.auth_context import UserContext
-
-        if isinstance(user, UserContext):
-            ns = getattr(user, "namespace", None)
-            if ns is None:
-                # Uniform fail-closed contract (all six backends, every
-                # version-read path): namespace-None non-root principals
-                # never reach SQL — list/fetch return [], get returns None,
-                # and PermissionError raises only at the shared facade
-                # boundary (`_visibility_to_user`). No default-namespace
-                # widening is ever applied.
-                raise PermissionError("Access denied: namespace required")
-            visibility = VisibilityFilter.for_read(user, namespace=ns)
-        else:
-            visibility = VisibilityFilter(
-                scope=VisibilityScope.ROOT_BYPASS,
-                user_id=None,
-                group_ids=(),
-                namespace=None,
-            )
+        visibility = VisibilityFilter.for_history(user)
         row = await self.get_memory(tx, memory_id, visibility=visibility, include_archived=True)
         if row is None:
             raise PermissionError("Access denied")
@@ -2804,7 +3042,7 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
                 "SELECT id, content, category, subcategory, created, updated, "
                 "owner_id, group_id, namespace, permission_mode, quality_rating, "
                 "source_model, source_provider, source_session, source_agent, "
-                "metadata, verbatim_content, archived_at, consolidated_into, embedding, "
+                "metadata, verbatim_content, archived_at, consolidated_into, consolidated_at, embedding, "
                 "provenance AS prov_kind, morpheus_run_id, "
                 "source_memories, federation_source "
                 "FROM memories WHERE " + " AND ".join(where) + " "
@@ -2824,6 +3062,7 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
         effective_owner: str | None,
         effective_ns: str | None,
         include_secrets: bool = False,
+        category: str | None = None,
     ) -> set[str]:
         if not memory_ids:
             return set()
@@ -2833,13 +3072,17 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
             placeholders, params = _in_placeholders(memory_ids, "vis")
             where = [f"id IN ({placeholders})", "deleted_at IS NULL"]
             if effective_owner:
-                where.append("owner_id = :owner_id")
+                where.append(_identity_match("owner_id", ":owner_id", self._version_snapshot_dialect))
                 params["owner_id"] = effective_owner
             if effective_ns:
-                where.append("namespace = :ns")
+                where.append(_identity_match("namespace", ":ns", self._version_snapshot_dialect))
                 params["ns"] = effective_ns
+            if category:
+                where.append("category = :category")
+                params["category"] = category
             if not include_secrets:
-                where.append("(namespace IS NULL OR namespace <> :vault_ns)")
+                outside_vault = _identity_match("namespace", ":vault_ns", self._version_snapshot_dialect, operator="<>")
+                where.append(f"(namespace IS NULL OR {outside_vault})")
                 params["vault_ns"] = VAULT_NAMESPACE
             sql = "SELECT id FROM memories WHERE " + " AND ".join(where)
             await _call(cursor.execute, sql, params)
@@ -2847,6 +3090,9 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
         finally:
             await _call(cursor.close)
         return {row["id"] for row in rows}
+
+    #: Whether a midnight time in deletion_log can stand for the whole day.
+    _deletion_log_midnight_is_day_only = False
 
     async def fetch_deletion_log_for_export(
         self,
@@ -2868,28 +3114,40 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
             where: list[str] = []
             params: dict[str, Any] = {}
             if not include_secrets:
-                where.append("(namespace IS NULL OR namespace <> :vault_ns)")
+                outside_vault = _identity_match("namespace", ":vault_ns", self._version_snapshot_dialect, operator="<>")
+                where.append(f"(namespace IS NULL OR {outside_vault})")
                 params["vault_ns"] = VAULT_NAMESPACE
+                where.append("(source IS NULL OR INSTR(source, :vault_mark) = 0)")
+                params["vault_mark"] = VAULT_DELETION_SOURCE
             if effective_owner:
-                where.append("owner_id = :owner_id")
+                where.append(_identity_match("owner_id", ":owner_id", self._version_snapshot_dialect))
                 params["owner_id"] = effective_owner
             if effective_ns:
-                where.append("namespace = :ns")
+                where.append(_identity_match("namespace", ":ns", self._version_snapshot_dialect))
                 params["ns"] = effective_ns
             if from_executed_at:
-                where.append("executed_at >= :dl_from")
-                params["dl_from"] = from_executed_at
+                start = naive_utc_timestamp(from_executed_at)
+                params["dl_from"] = start
+                if self._deletion_log_midnight_is_day_only:
+                    # Made some time during that day, so possibly after the
+                    # bound: repeat the record rather than miss it.
+                    where.append("(executed_at >= :dl_from OR executed_at = :dl_from_day)")
+                    params["dl_from_day"] = start.replace(hour=0, minute=0, second=0, microsecond=0)
+                else:
+                    where.append("executed_at >= :dl_from")
             if to_executed_at:
                 where.append("executed_at <= :dl_to")
-                params["dl_to"] = to_executed_at
+                params["dl_to"] = naive_utc_timestamp(to_executed_at)
             if cursor_executed_at and cursor_id:
                 where.append("(executed_at > :cur_exec OR (executed_at = :cur_exec_eq AND id > :cur_id))")
-                params["cur_exec"] = cursor_executed_at
-                params["cur_exec_eq"] = cursor_executed_at
-                params["cur_id"] = cursor_id
+                cursor_time = naive_utc_timestamp(cursor_executed_at)
+                params["cur_exec"] = cursor_time
+                params["cur_exec_eq"] = cursor_time
+                # The key is a numeric identity here; compare it as a number.
+                params["cur_id"] = int(cursor_id) if str(cursor_id).isdigit() else cursor_id
             if export_as_of:
                 where.append("executed_at <= :as_of")
-                params["as_of"] = export_as_of
+                params["as_of"] = naive_utc_timestamp(export_as_of)
             clause = ("WHERE " + " AND ".join(where)) if where else ""
             sql = (
                 "SELECT id, memory_id, content_hash, owner_id, namespace, "
@@ -2970,34 +3228,22 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
         limit: int,
         user: Any,
     ) -> list[Row]:
-        # Simplified vs the Postgres recursive-CTE walk: returns the
-        # latest N versions on this branch ordered by version_num DESC.
-        # Handler-level visibility is honoured by callers via the
-        # higher-level assert_memory_readable check; per-version
-        # namespace predicates land with the v1_multiuser group-policy
-        # port (P1.4 follow-up).
-        _ = user
+        commit_ids = await branch_commit_ids(tx, memory_id, branch)
+        if not commit_ids:
+            return []
+        scope, scope_params = _version_user_clause(user)
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
         try:
             await _call(
                 cursor.execute,
-                """
-                SELECT id, memory_id, version_num, content, commit_hash,
-                       parent_version_id, branch, snapshot_at, snapshot_by,
-                       change_type, category, subcategory, owner_id, namespace
-                  FROM memory_versions
-                 WHERE memory_id = :memory_id
-                   AND branch = :branch
-                   AND deleted_at IS NULL
-                 ORDER BY version_num DESC
-                 FETCH FIRST :limit ROWS ONLY
-                """,
-                {"memory_id": memory_id, "branch": branch, "limit": limit},
+                f"SELECT {LOG_COLUMNS} FROM memory_versions WHERE memory_id = :memory_id AND deleted_at IS NULL{scope}",
+                {"memory_id": memory_id, **scope_params},
             )
-            return await _fetch_all_dicts(cursor)
+            rows = await _fetch_all_dicts(cursor)
         finally:
             await _call(cursor.close)
+        return commits_in_walk_order(commit_ids, rows, limit)
 
     async def fetch_diff_commit_pair(
         self,
@@ -3007,18 +3253,18 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
         commit_b: str,
         user: Any,
     ) -> tuple[Row | None, Row | None]:
-        _ = user
+        scope, scope_params = _version_user_clause(user)
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
         try:
             sql = (
-                "SELECT content, version_num FROM memory_versions "
+                "SELECT content, metadata, version_num, verbatim_content FROM memory_versions "
                 "WHERE memory_id = :memory_id AND commit_hash = :commit "
-                "AND deleted_at IS NULL"
+                f"AND deleted_at IS NULL{scope}"
             )
-            await _call(cursor.execute, sql, {"memory_id": memory_id, "commit": commit_a})
+            await _call(cursor.execute, sql, {"memory_id": memory_id, "commit": commit_a, **scope_params})
             row_a = await _row_to_dict(cursor, await _call(cursor.fetchone))
-            await _call(cursor.execute, sql, {"memory_id": memory_id, "commit": commit_b})
+            await _call(cursor.execute, sql, {"memory_id": memory_id, "commit": commit_b, **scope_params})
             row_b = await _row_to_dict(cursor, await _call(cursor.fetchone))
             return row_a, row_b
         finally:
@@ -3031,21 +3277,21 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
         commit_hash: str,
         user: Any,
     ) -> Row | None:
-        _ = user
+        scope, scope_params = _version_user_clause(user)
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
         try:
             await _call(
                 cursor.execute,
-                """
+                f"""
                 SELECT commit_hash, version_num, branch, category, subcategory,
-                       content, change_type, snapshot_at, snapshot_by
+                       content, metadata, change_type, snapshot_at, snapshot_by, verbatim_content
                   FROM memory_versions
                  WHERE memory_id = :memory_id
                    AND commit_hash = :commit
-                   AND deleted_at IS NULL
+                   AND deleted_at IS NULL{scope}
                 """,
-                {"memory_id": memory_id, "commit": commit_hash},
+                {"memory_id": memory_id, "commit": commit_hash, **scope_params},
             )
             return await _row_to_dict(cursor, await _call(cursor.fetchone))
         finally:
@@ -3074,12 +3320,12 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
                     cursor.execute,
                     """
                     SELECT version_num, snapshot_at, snapshot_by, change_type,
-                           content, branch, commit_hash, owner_id, namespace,
+                           content, metadata, branch, commit_hash, owner_id, namespace, verbatim_content,
                            permission_mode, group_id
                       FROM memory_versions
                      WHERE memory_id = :memory_id
                        AND branch = :branch
-                       AND deleted_at IS NULL
+                       AND deleted_at IS NULL AND version_num IS NOT NULL
                      ORDER BY version_num ASC
                     """,
                     {"memory_id": memory_id, "branch": branch},
@@ -3096,12 +3342,12 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
                 cursor.execute,
                 """
                 SELECT version_num, snapshot_at, snapshot_by, change_type,
-                       content, branch, commit_hash, owner_id, namespace,
+                       content, metadata, branch, commit_hash, owner_id, namespace, verbatim_content,
                        permission_mode, group_id
                   FROM memory_versions
                  WHERE memory_id = :memory_id
                    AND branch = :branch
-                   AND deleted_at IS NULL
+                   AND deleted_at IS NULL AND version_num IS NOT NULL
                 """
                 f"AND {vis_clause} AND namespace = :vis_ns "
                 """
@@ -3147,7 +3393,7 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
                     """,
                     {"memory_id": memory_id, "version_num": version_num, "branch": branch},
                 )
-                return await _row_to_dict(cursor, await _call(cursor.fetchone))
+                return _only(await _fetch_all_dicts(cursor), memory_id, branch)
             vis_clause, vis_params = _oracle_version_where_nonroot(user)
             params = {
                 "memory_id": memory_id,
@@ -3174,7 +3420,7 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
                 f"AND {vis_clause} AND namespace = :vis_ns",
                 params,
             )
-            row = await _row_to_dict(cursor, await _call(cursor.fetchone))
+            row = _only(await _fetch_all_dicts(cursor), memory_id, branch)
         finally:
             await _call(cursor.close)
         if row is None or row.get("namespace") == VAULT_NAMESPACE:
@@ -3482,6 +3728,11 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
                 if val is not None:
                     where.append(f"m.{col} = :flt_{col}")
                     params[f"flt_{col}"] = val
+            space_condition, space_params = await self._vector_space_condition(tx, embedding)
+            if space_condition:
+                where.append(space_condition.replace("?", ":q_space"))
+                if space_params:
+                    params["q_space"] = space_params[0]
             if tags:
                 placeholders = []
                 for i, tag in enumerate(tags):
@@ -3547,7 +3798,7 @@ class OracleMemoryRepository(SupersessionMixin, MemoryRepository):
         visibility = VisibilityFilter.for_caller(user)
 
         rows = await self.semantic_search(tx, embedding=embedding, limit=limit, visibility=visibility)
-        return [{"id": row["id"], "content": row["content"], "namespace": row["namespace"]} for row in rows]
+        return [{"id": row["id"], "content": redact_recall_text(row), "namespace": row["namespace"]} for row in rows]
 
 
 class OracleCompressionRepository(CompressionRepository):
@@ -3769,6 +4020,7 @@ class OracleMorpheusRepository(MorpheusRepository):
         cursor.setinputsizes(**{name: oracledb.DB_TYPE_CLOB for name in names})
 
     _PRE_CONSOLIDATE_PERMISSION_KEY = "pre_consolidate_permission_mode"
+    _memory_repository = OracleMemoryRepository
 
     async def begin_run(
         self,
@@ -3968,6 +4220,8 @@ class OracleMorpheusRepository(MorpheusRepository):
         requested_by: str,
     ) -> tuple[int, int]:
         """Oracle impl of MORPHEUS rollback — see :class:`MorpheusRepository`."""
+        # Rows this run created are removed and recorded below.
+        await lock_memory_identities(tx, None)
         conn = _conn_from_tx(tx)
         # Step 1: delete kg_triples tagged with this run; collect memory_ids
         # from morpheus_extract_run_memories first (the order matters —
@@ -4028,6 +4282,7 @@ class OracleMorpheusRepository(MorpheusRepository):
                  WHERE morpheus_run_id = :rid
                    AND deleted_at IS NULL
                    AND JSON_EXISTS(metadata, '$.{self._PRE_CONSOLIDATE_PERMISSION_KEY}')
+                 FOR UPDATE
                 """,
                 {"rid": run_id},
             )
@@ -4035,6 +4290,7 @@ class OracleMorpheusRepository(MorpheusRepository):
         finally:
             await _call(cursor.close)
         n_restored = 0
+        memory_repo = self._memory_repository()
         for row in restore_rows:
             mid = row[0]
             metadata_raw = await _materialize_value(row[1])
@@ -4048,6 +4304,7 @@ class OracleMorpheusRepository(MorpheusRepository):
             pre_mode = metadata_dict.pop(self._PRE_CONSOLIDATE_PERMISSION_KEY, None)
             if pre_mode is None:
                 continue
+            before = await memory_repo._read_versioned_image(tx, mid, lock=True)
             cursor = await _call(conn.cursor)
             try:
                 import oracledb
@@ -4075,9 +4332,12 @@ class OracleMorpheusRepository(MorpheusRepository):
                         "id": mid,
                     },
                 )
-                n_restored += int(getattr(cursor, "rowcount", 0) or 0)
+                restored = int(getattr(cursor, "rowcount", 0) or 0)
             finally:
                 await _call(cursor.close)
+            if restored:
+                await memory_repo._snapshot_consolidation_update(tx, mid, before)
+                n_restored += restored
         # Step 5: audit-log the run-created memories about to be deleted.
         cursor = await _call(conn.cursor)
         try:
@@ -4095,40 +4355,47 @@ class OracleMorpheusRepository(MorpheusRepository):
             run_created = await _call(cursor.fetchall) or []
         finally:
             await _call(cursor.close)
+        designated = await vault_designated_run_ids(tx, run_id)
         for row in run_created:
             mid, _owner_id, _namespace = row[0], row[1], row[2]
             cursor = await _call(conn.cursor)
             try:
-                digest = _content_hash(str(await _materialize_value(row[3]) or ""))
                 await _call(
                     cursor.execute,
                     """
                     INSERT INTO deletion_log (
                         memory_id, content_hash, owner_id, namespace,
-                        requested_by, requested_at, request_kind, reason, source
+                        requested_by, requested_at, executed_at, request_kind, reason, source
                     )
                     SELECT id,
                            :content_digest,
                            owner_id, namespace,
-                           :req_by, SYSTIMESTAMP, 'admin_purge', :reason, :source
+                           :req_by, SYSTIMESTAMP, SYSTIMESTAMP, 'admin_purge', :reason, :source
                       FROM memories
                      WHERE id = :mid
                        AND provenance = 'morpheus_local'
                        AND deleted_at IS NULL
                     """,
                     {
-                        "content_digest": digest,
+                        "content_digest": CONTENT_NOT_RECORDED,
                         "req_by": str(requested_by),
                         "reason": f"MORPHEUS rollback {run_id}",
-                        "source": json.dumps({"operation": "morpheus.rollback", "run_id": run_id}),
+                        "source": json.dumps(rollback_source(run_id, mid in designated)),
                         "mid": mid,
                     },
                 )
             finally:
                 await _call(cursor.close)
-        # Step 6: delete run-created memories.
+        # Step 6: versions cascade with the memory. Branches have their own keys.
         cursor = await _call(conn.cursor)
         try:
+            await _call(
+                cursor.execute,
+                "DELETE FROM memory_branches WHERE memory_id IN ("
+                "SELECT id FROM memories WHERE morpheus_run_id = :rid "
+                "AND provenance = 'morpheus_local' AND deleted_at IS NULL)",
+                {"rid": run_id},
+            )
             await _call(
                 cursor.execute,
                 "DELETE FROM memories WHERE morpheus_run_id = :rid "
@@ -4397,11 +4664,14 @@ class OracleMorpheusRepository(MorpheusRepository):
     ) -> MorpheusConsolidationResult | None:
         """Oracle locked metadata read-modify-write CONSOLIDATE path."""
         conn = _conn_from_tx(tx)
+        memory_repo = self._memory_repository()
+        dialect = memory_repo._version_snapshot_dialect
+        lock = _ROW_LOCK[dialect]
         cursor = await _call(conn.cursor)
         try:
             await _call(
                 cursor.execute,
-                "SELECT config, cluster_min_size, namespace FROM morpheus_runs WHERE id = :id FOR UPDATE",
+                f"SELECT config, cluster_min_size, namespace FROM morpheus_runs WHERE id = :id{lock}",
                 {"id": run_id},
             )
             run_row = await _row_to_dict(cursor, await _call(cursor.fetchone))
@@ -4416,7 +4686,7 @@ class OracleMorpheusRepository(MorpheusRepository):
         clusters = config.get("clusters", []) if isinstance(config, dict) else []
         from mnemos.persistence.morpheus_isolation import partition_consolidation_clusters
 
-        clusters = await partition_consolidation_clusters(tx, clusters)
+        clusters = await partition_consolidation_clusters(tx, clusters, dialect=dialect)
         min_size = int(run_row["cluster_min_size"])
         namespace = run_row["namespace"]
         eligible = _eligibility.eligible_for_morpheus("")
@@ -4435,7 +4705,7 @@ class OracleMorpheusRepository(MorpheusRepository):
                     f"SELECT id, recall_count, created, permission_mode, metadata, "
                     f"content, category, subcategory "
                     f"FROM memories WHERE id IN ({placeholders}) AND {eligible} "
-                    "AND (:ns IS NULL OR namespace = :ns) FOR UPDATE",
+                    f"AND (:ns IS NULL OR namespace = :ns){lock}",
                     params,
                 )
                 rows = await _fetch_all_dicts(cursor)
@@ -4477,13 +4747,15 @@ class OracleMorpheusRepository(MorpheusRepository):
                 member_id = str(row["id"])
                 if member_id == canonical_id:
                     continue
+                before = await memory_repo._read_versioned_image(tx, member_id, lock=True)
                 try:
                     metadata = _json_value(row["metadata"], {})
                 except (json.JSONDecodeError, TypeError):
                     metadata = {}
                 if not isinstance(metadata, dict):
                     metadata = {}
-                metadata.setdefault("pre_consolidate_permission_mode", int(row["permission_mode"] or 0))
+                # The mode the row has now, whatever an earlier value says.
+                metadata["pre_consolidate_permission_mode"] = int(row["permission_mode"] or 0)
                 cursor = await _call(conn.cursor)
                 try:
                     self._set_morpheus_clob_inputs(cursor, metadata=True)
@@ -4508,10 +4780,11 @@ class OracleMorpheusRepository(MorpheusRepository):
                     )
                     updated = int(getattr(cursor, "rowcount", 0) or 0)
                     cluster_count += updated
-                    if updated:
-                        changed_ids_in_cluster.append(member_id)
                 finally:
                     await _call(cursor.close)
+                if updated:
+                    await memory_repo._snapshot_consolidation_update(tx, member_id, before)
+                    changed_ids_in_cluster.append(member_id)
             if cluster_count:
                 memories_consolidated += cluster_count
                 clusters_consolidated += 1
@@ -7332,6 +7605,8 @@ class OracleConsultationsRepository(ConsultationsRepository):
 class OracleFederationRepository(FederationRepository):
     """Oracle federation repo — peer CRUD wired, sync paths stubbed."""
 
+    _eligibility_dialect = "oracle"
+
     def __init__(self, backend: Any | None = None) -> None:
         # The backend handle lets ``compact_journal_all`` open one bounded
         # transaction per batch. Repository methods that take a ``tx`` never
@@ -7904,7 +8179,7 @@ class OracleFederationRepository(FederationRepository):
         try:
             await _call(
                 cursor.execute,
-                "SELECT id AS id, content AS content, metadata AS metadata "
+                "SELECT id AS id, content AS content, metadata AS metadata, content_hash AS content_hash "
                 "FROM memories "
                 f"WHERE {' AND '.join(clauses)} "
                 "ORDER BY id FETCH FIRST :row_limit ROWS ONLY",
@@ -8147,7 +8422,7 @@ class OracleFederationRepository(FederationRepository):
                 SELECT m.id, m.content, m.updated
                   FROM memories m
                  WHERE {where}
-                   AND {_eligibility.eligible_for_federation("m")}
+                   AND {_eligibility.eligible_for_federation("m", dialect=self._eligibility_dialect)}
                  ORDER BY m.updated ASC, m.id ASC
                  FETCH FIRST :limit ROWS ONLY
                 """,
@@ -8179,9 +8454,9 @@ class OracleFederationRepository(FederationRepository):
             await _call(
                 cursor.execute,
                 """
-                SELECT federation_remote_updated, deleted_at
+                SELECT federation_remote_updated, deleted_at, id, federation_source
                   FROM memories
-                 WHERE id = :id
+                 WHERE id = :id FOR UPDATE
                 """,
                 {"id": local_id},
             )
@@ -8211,6 +8486,7 @@ class OracleFederationRepository(FederationRepository):
                 """
                 UPDATE memories
                    SET content = :content,
+                       content_hash = :content_hash,
                        verbatim_content = :verbatim,
                        category = :category,
                        subcategory = :subcategory,
@@ -8225,9 +8501,13 @@ class OracleFederationRepository(FederationRepository):
                    AND (deleted_at IS NOT NULL
                         OR archived_at IS NOT NULL
                         OR consolidated_into IS NOT NULL)
+                   AND (deleted_at IS NULL OR NOT EXISTS (
+                       SELECT 1 FROM deletion_log d WHERE d.memory_id = memories.id
+                   ))
                 """,
                 {
                     "content": content,
+                    "content_hash": _content_hash(content),
                     "verbatim": verbatim_content,
                     "category": category,
                     "subcategory": subcategory,
@@ -8237,9 +8517,14 @@ class OracleFederationRepository(FederationRepository):
                     "peer": peer_name,
                 },
             )
-            return int(getattr(cursor, "rowcount", 0) or 0) > 0
+            if int(getattr(cursor, "rowcount", 0) or 0) <= 0:
+                return False
         finally:
             await _call(cursor.close)
+        from mnemos.persistence.memory_references import remove_replica_archive
+
+        await remove_replica_archive(tx, local_id)
+        return True
 
     async def insert_federated_memory(
         self,
@@ -8268,24 +8553,25 @@ class OracleFederationRepository(FederationRepository):
                     cursor.execute,
                     """
                     INSERT INTO memories (
-                        id, content, category, subcategory, metadata,
+                        id, content, content_hash, category, subcategory, metadata,
                         verbatim_content, quality_rating, owner_id, namespace,
                         permission_mode, source_model, source_provider,
                         source_session, source_agent, federation_source,
                         federation_remote_updated, created, updated
                     ) VALUES (
-                        :id, :content, :category, :subcategory, :metadata,
+                        :id, :content, :content_hash, :category, :subcategory, :metadata,
                         :verbatim, :quality, 'federation', :namespace,
                         644, :s_model, :s_provider, :s_session, :s_agent,
                         :peer_name,
                         CAST(:remote_updated AS TIMESTAMP WITH TIME ZONE),
                         SYSTIMESTAMP,
-                        CAST(:remote_updated AS TIMESTAMP WITH TIME ZONE)
+                        NVL(CAST(:remote_updated AS TIMESTAMP WITH TIME ZONE), SYSTIMESTAMP)
                     )
                     """,
                     {
                         "id": local_id,
                         "content": content,
+                        "content_hash": _content_hash(content),
                         "category": category,
                         "subcategory": subcategory,
                         "metadata": metadata_json,
@@ -8297,7 +8583,7 @@ class OracleFederationRepository(FederationRepository):
                         "s_session": source_session,
                         "s_agent": source_agent,
                         "peer_name": peer_name,
-                        "remote_updated": remote_updated,
+                        "remote_updated": _timestamp_tz_bind(cursor, remote_updated),
                     },
                 )
                 return True
@@ -8314,6 +8600,7 @@ class OracleFederationRepository(FederationRepository):
         tx: Transaction,
         *,
         local_id: str,
+        peer_name: str,
         content: str,
         category: str,
         subcategory: str | None,
@@ -8331,6 +8618,7 @@ class OracleFederationRepository(FederationRepository):
                 """
                 UPDATE memories SET
                     content = :content,
+                    content_hash = :content_hash,
                     category = :category,
                     subcategory = :subcategory,
                     metadata = :metadata,
@@ -8338,8 +8626,9 @@ class OracleFederationRepository(FederationRepository):
                     quality_rating = :quality,
                     namespace = :namespace,
                     federation_remote_updated = CAST(:remote_updated AS TIMESTAMP WITH TIME ZONE),
-                    updated = CAST(:remote_updated AS TIMESTAMP WITH TIME ZONE)
+                    updated = NVL(CAST(:remote_updated AS TIMESTAMP WITH TIME ZONE), SYSTIMESTAMP)
                  WHERE id = :id
+                   AND federation_source = :peer
                    AND deleted_at IS NULL
                    AND (
                         federation_remote_updated IS NULL
@@ -8349,14 +8638,16 @@ class OracleFederationRepository(FederationRepository):
                 """,
                 {
                     "id": local_id,
+                    "peer": peer_name,
                     "content": content,
+                    "content_hash": _content_hash(content),
                     "category": category,
                     "subcategory": subcategory,
                     "metadata": metadata_json,
                     "verbatim": verbatim_content,
                     "quality": quality_rating,
                     "namespace": namespace,
-                    "remote_updated": remote_updated,
+                    "remote_updated": _timestamp_tz_bind(cursor, remote_updated),
                 },
             )
             return int(getattr(cursor, "rowcount", 0) or 0) > 0
@@ -8381,13 +8672,17 @@ class OracleFederationRepository(FederationRepository):
         # instead re-exported every Oracle consolidation as a withdrawal, so
         # downstream peers deleted the row rather than consolidating it.
         conn = _conn_from_tx(tx)
+        memory_repo = OracleMemoryRepository()
+        before = await memory_repo._read_versioned_image(tx, local_id, lock=True)
         cursor = await _call(conn.cursor)
         try:
             await _call(
                 cursor.execute,
                 """
                 MERGE INTO federation_consolidation_tombstones t
-                USING (SELECT :peer_name AS peer_name, :remote_id AS remote_id FROM dual) s
+                USING (SELECT :peer_name AS peer_name, :remote_id AS remote_id FROM dual
+                        WHERE EXISTS (SELECT 1 FROM memories WHERE id = :local_id AND federation_source = :peer_name)
+                          AND EXISTS (SELECT 1 FROM memories WHERE id = :local_canonical_id AND federation_source = :peer_name)) s
                    ON (t.peer_name = s.peer_name AND t.remote_id = s.remote_id)
                 WHEN MATCHED THEN UPDATE SET
                     local_id = :local_id,
@@ -8412,7 +8707,7 @@ class OracleFederationRepository(FederationRepository):
                     "local_id": local_id,
                     "local_canonical_id": local_canonical_id,
                     "canonical_remote_id": canonical_remote_id,
-                    "consolidated_at": consolidated_at,
+                    "consolidated_at": _timestamp_tz_bind(cursor, consolidated_at),
                 },
             )
             await _call(
@@ -8426,27 +8721,29 @@ class OracleFederationRepository(FederationRepository):
                        ),
                        permission_mode = 400
                  WHERE id = :id
+                   AND federation_source = :peer
                    AND deleted_at IS NULL
                    AND (consolidated_into IS NULL OR consolidated_into <> :canonical_id)
                    AND EXISTS (
                        SELECT 1 FROM memories c
-                        WHERE c.id = :canonical_id AND c.deleted_at IS NULL
+                        WHERE c.id = :canonical_id AND c.deleted_at IS NULL AND c.federation_source = :peer
                    )
                 """,
                 {
                     "id": local_id,
+                    "peer": peer_name,
                     "canonical_id": local_canonical_id,
-                    "consolidated_at": consolidated_at,
+                    "consolidated_at": _timestamp_tz_bind(cursor, consolidated_at),
                 },
             )
-            return int(getattr(cursor, "rowcount", 0) or 0) > 0
+            updated = int(getattr(cursor, "rowcount", 0) or 0) > 0
         finally:
             await _call(cursor.close)
+        if updated:
+            await memory_repo._snapshot_consolidation_update(tx, local_id, before)
+        return updated
 
-    async def delete_federated_memory(self, tx: Transaction, peer_name: str, memory_id: str) -> int:
-        # A withdrawal owns the replica's whole lifecycle: deleting a row this
-        # node already soft-deleted is idempotent, and leaving it behind meant a
-        # ghost row that only SQLite did not have.
+    async def _delete_replica_row(self, tx: Transaction, peer_name: str, memory_id: str) -> int:
         conn = _conn_from_tx(tx)
         cursor = await _call(conn.cursor)
         try:
@@ -8454,10 +8751,10 @@ class OracleFederationRepository(FederationRepository):
                 cursor.execute,
                 """
                 DELETE FROM memories
-                 WHERE id IN (:id, :local_id)
+                 WHERE id = :local_id
                    AND federation_source = :peer
                 """,
-                {"id": memory_id, "local_id": f"fed:{peer_name}:{memory_id}", "peer": peer_name},
+                {"local_id": f"fed:{peer_name}:{memory_id}", "peer": peer_name},
             )
             return int(getattr(cursor, "rowcount", 0) or 0)
         finally:
@@ -8563,26 +8860,6 @@ class OracleFederationRepository(FederationRepository):
         finally:
             await _call(cursor.close)
 
-    async def release_federation_consolidation_targets(
-        self,
-        tx: Transaction,
-        *,
-        local_id: str,
-        peer_name: str,
-    ) -> int:
-        conn = _conn_from_tx(tx)
-        cursor = await _call(conn.cursor)
-        try:
-            await _call(
-                cursor.execute,
-                "UPDATE memories SET consolidated_into = NULL, consolidated_at = NULL "
-                "WHERE consolidated_into = :lid AND federation_source = :peer",
-                {"lid": local_id, "peer": peer_name},
-            )
-            return int(getattr(cursor, "rowcount", 0) or 0)
-        finally:
-            await _call(cursor.close)
-
     async def feed_query(self, tx, **kwargs):
         from mnemos.persistence.federation_journal import feed_query
 
@@ -8638,7 +8915,7 @@ class OracleFederationRepository(FederationRepository):
         after_id: str | None = None,
         limit: int = 500,
     ) -> list[Row]:
-        query_parts = [_eligibility.eligible_for_federation("m")]
+        query_parts = [_eligibility.eligible_for_federation("m", dialect=self._eligibility_dialect)]
         params: dict[str, Any] = {"limit": max(1, int(limit))}
         if after_id is not None:
             query_parts.append("m.id > :after_id")
@@ -8679,7 +8956,7 @@ class OracleFederationRepository(FederationRepository):
         after_id: str | None = None,
         limit: int = 500,
     ) -> list[Row]:
-        query_parts = [_eligibility.eligible_for_federation_export("m")]
+        query_parts = [_eligibility.eligible_for_federation_export("m", dialect=self._eligibility_dialect)]
         params: dict[str, Any] = {"limit": max(1, int(limit))}
         if after_id is not None:
             query_parts.append("m.id > :after_id")
@@ -8725,7 +9002,7 @@ class OracleFederationRepository(FederationRepository):
         # ``fetch_source_export_keyset_page`` applies -- so the two pages
         # agree by construction. Its difference from the CHARON page is the
         # F-2 "exportable but unservable" population.
-        query_parts = [_eligibility.eligible_for_federation("m")]
+        query_parts = [_eligibility.eligible_for_federation("m", dialect=self._eligibility_dialect)]
         params: dict[str, Any] = {"limit": max(1, int(limit))}
         if after_id is not None:
             query_parts.append("m.id > :after_id")
@@ -8764,7 +9041,7 @@ class OracleFederationRepository(FederationRepository):
         namespaces: Sequence[str] = (),
         categories: Sequence[str] = (),
     ) -> int:
-        query_parts = [_eligibility.eligible_for_federation("m")]
+        query_parts = [_eligibility.eligible_for_federation("m", dialect=self._eligibility_dialect)]
         params: dict[str, Any] = {}
         for column, values in (("namespace", namespaces), ("category", categories)):
             if values:
@@ -9416,7 +9693,7 @@ class OracleBackend(OracleAuditJournalMixin):
         self._nats_dispatch_log_repo = OracleNatsDispatchLogRepository()
         self._webhooks_repo = OracleWebhookRepository()
         self._consultations_audit_repo = OracleConsultationAuditRepository()
-        self._admin_lifecycle = AdminLifecycleRepository()
+        self._admin_lifecycle = AdminLifecycleRepository(self._memories_repo)
         self._deletion_fence = DeletionFenceAdapter()
         self._shared_lock = SharedLockRepository(self)
         self._pinakes_review = PinakesReviewAdapter()
@@ -10475,6 +10752,11 @@ class OracleBackend(OracleAuditJournalMixin):
         finally:
             await _call(cursor.close)
 
+    async def open_existing(self) -> None:
+        """Open without creating or upgrading the schema, for reports and maintenance."""
+        self._schema_ensured = True
+        await self.open()
+
     async def open(self) -> None:
         """Lifecycle hook — self-provisions schema and validates checkout.
 
@@ -10518,6 +10800,11 @@ class OracleBackend(OracleAuditJournalMixin):
             return
         await ensure_oracle_schema(self._pool, self._settings)
         await ensure_oracle_lock_schema(self._pool)
+        await ensure_dbapi_identity_lock_schema(self._pool, dialect="oracle")
+        await report_repeated_version_numbers(self._pool, _call)
+        from mnemos.persistence.version_snapshot import backfill_initial_versions
+
+        await backfill_initial_versions(self)
         self._schema_ensured = True
 
     async def close(self) -> None:
@@ -10529,6 +10816,14 @@ class OracleBackend(OracleAuditJournalMixin):
             if inspect.isawaitable(result):
                 await result
         self._closed = True
+
+    supports_mcp_audit = True
+
+    @property
+    def mcp_audit(self):
+        from mnemos.persistence.mcp_audit import MCPAuditWriter
+
+        return MCPAuditWriter(self, "oracle")
 
 
 __all__ = [

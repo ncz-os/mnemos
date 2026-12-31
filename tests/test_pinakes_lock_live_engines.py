@@ -45,8 +45,11 @@ def _require_dsn(engine: str) -> str:
 
 
 async def _backend(engine: str, pool, settings, tmp_path):
+    from tests.persistence._embedding_dim import live_settings
+
     if engine == "sqlite":
         return SqliteBackend(tmp_path / f"live-{engine}-{uuid4()}.sqlite3", settings)
+    settings = await live_settings(engine, pool, db2_dialect=settings.database.db2_dialect)
     if engine == "postgres":
         return PostgresBackend(pool, settings)
     if engine == "mysql":

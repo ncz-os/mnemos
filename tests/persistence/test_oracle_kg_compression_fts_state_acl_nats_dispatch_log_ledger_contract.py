@@ -74,6 +74,9 @@ class FakeOracleCursor:
         self.rowcount = 1
         self._vars: list[Any] = []
 
+    def setinputsizes(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
     def var(self, _type: Any) -> Any:
         holder: dict[str, Any] = {}
 

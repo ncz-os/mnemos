@@ -209,12 +209,13 @@ async def test_patch_embed_failure_clears_stale_vector(sqlite_backend, tmp_path,
 
     state["fail"] = True
     with caplog.at_level(logging.WARNING, logger="mnemos.api.routes.memories"):
-        await memories_route.update_memory(
+        updated = await memories_route.update_memory(
             created.id,
             MemoryUpdateRequest(content="new text after failure"),
             user=_user(),
         )
 
+    assert updated.embedding_status == "pending"
     vec_after = await _stored_vector(sqlite_backend, created.id)
     assert vec_after is None, (
         f"embedder failure must clear the stale vector (NULL) so the backfill picks the row up; got {vec_after!r}"
@@ -316,7 +317,8 @@ async def test_patch_older_embed_failure_does_not_clear_newer_vector(sqlite_back
     assert vec_newer == _embed("content charlie"), "setup: newer PATCH must store its own vector"
 
     gate_older.set()
-    await asyncio.wait_for(older_task, timeout=5)
+    older = await asyncio.wait_for(older_task, timeout=5)
+    assert older.embedding_status is None
 
     vec_final = await _stored_vector(sqlite_backend, mid)
     assert vec_final == _embed("content charlie"), (

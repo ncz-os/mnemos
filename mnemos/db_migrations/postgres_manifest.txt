@@ -85,3 +85,8 @@ migrations/0091_source_intake.sql
 migrations/0092_retrieval_weight.sql
 migrations/0093_pinakes_schedule_store.sql
 migrations/0094_pinakes_compiled_audit.sql
+migrations/0096_memory_embedding_models.sql
+migrations/0098_embedding_vector_space.sql
+migrations/0101_memory_version_groups_cleared.sql
+migrations/0102_version_snapshot_live_parent.sql
+migrations/0104_embedding_store_claim.sql

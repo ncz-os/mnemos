@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import os
 import uuid
-from types import SimpleNamespace
 
 import pytest
+
+from tests.persistence._embedding_dim import live_settings
 
 MYSQL_DSN = os.environ.get("MYSQL_DSN")
 
@@ -20,7 +21,7 @@ async def test_mysql_kg_roundtrip_list_delete() -> None:
     from mnemos.persistence.mysql import MysqlBackend, create_mysql_pool
 
     pool = await create_mysql_pool(MYSQL_DSN)
-    backend = MysqlBackend(pool, SimpleNamespace())
+    backend = MysqlBackend(pool, await live_settings("mysql", pool))
     await backend.open()
 
     run_id = uuid.uuid4().hex[:12]

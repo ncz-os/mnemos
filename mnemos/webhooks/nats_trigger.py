@@ -358,7 +358,7 @@ def _schedule_attempt(coro: Awaitable[bool]) -> Any:
 async def _attempt_delivery(delivery_id: str, *, backend: Any) -> bool:
     from .sender import _attempt_delivery as sender_attempt
 
-    return await sender_attempt(delivery_id, pool=backend)
+    return await sender_attempt(delivery_id, backend=backend)
 
 
 async def _ack(msg: Any) -> None:

@@ -26,6 +26,8 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from mnemos.core.embedding_identity import VectorIdentity, record_vector_model
+from mnemos.core.embedding_presets import NOMIC
 from mnemos.api.dependencies import UserContext, get_current_user
 from mnemos.api.routes.federation import router as federation_router
 from mnemos.domain import federation as fed
@@ -52,21 +54,18 @@ async def source_export_ids(source) -> dict[str, str | None]:
 
 
 FACTS = "facts"
-# The live settings singleton sizes the column; match it so vectors cross.
-EMBED_DIM = 768
+EMBED_DIM = NOMIC.width
+EMBED_IDENTITY = VectorIdentity(NOMIC.name)
 OWNER = "alice"
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
 class _Settings(SimpleNamespace):
-    """Minimal settings stand-in: a 3-dim embedder, SQLite shaped otherwise."""
+    """Minimal settings for the source and replica stores."""
 
     def __init__(self):
         super().__init__()
         self.database = SimpleNamespace(embedding_dim=EMBED_DIM)
-        # Both sides must agree on the embedder identity or the receiver
-        # fails closed and declines the vector (the field NULL-embedding bug).
-        self.providers = SimpleNamespace(inference_embed_model="bge-m3")
 
 
 @pytest.fixture(autouse=True)
@@ -75,9 +74,10 @@ def _lan_posture(monkeypatch):
     # be what makes these tests pass or fail.
     monkeypatch.setenv("MNEMOS_FEDERATION_FEED_INCLUDE_PRIVATE", "1")
     monkeypatch.setenv("MNEMOS_EMBEDDING_DIM", str(EMBED_DIM))
-    # Same embedder identity on both hosts, or the receiver fails closed and
-    # declines the peer's vector (the field's 24,986 NULL-embedding rows).
-    monkeypatch.setenv("MNEMOS_EMBED_HTTP_MODEL", "bge-m3")
+    # Both hosts use the same endpoint model and have resolved its identity.
+    monkeypatch.setenv("MNEMOS_EMBED_HTTP_MODEL", EMBED_IDENTITY.model)
+    monkeypatch.setenv("MNEMOS_EMBED_BACKEND", "http")
+    monkeypatch.setattr("mnemos.runtime.embedder.producer_identity", lambda: EMBED_IDENTITY)
 
 
 async def _open_backend(path):
@@ -149,7 +149,9 @@ async def insert(
             deleted_at,
         )
         if embedding is not None:
-            await backend.memories.upsert_memory_embedding(tx, memory_id, list(embedding))
+            vector = list(embedding)
+            await backend.memories.upsert_memory_embedding(tx, memory_id, vector)
+            await record_vector_model(backend.memories, tx, memory_id, vector, EMBED_IDENTITY)
 
 
 async def mutate(backend, sql: str, *params) -> int:
@@ -259,6 +261,7 @@ async def sync(replica, peer_id):
             "mnemos_version": "9.9.9",
             "schema_signature": "9.9",
             "migrations_fingerprint": None,
+            **fed._local_embedding_fingerprint(),
         }
 
     real = fed._check_peer_schema

@@ -141,7 +141,10 @@ def _journal_trigger_bodies(*sources: str) -> list[str]:
     """
     bodies: list[str] = []
     for text in sources:
-        for match in re.finditer(r"CREATE TRIGGER fed_journal_update AFTER UPDATE OF .*?END;", text, re.S):
+        for match in re.finditer(
+            r"CREATE TRIGGER (?:IF NOT EXISTS )?fed_journal_update(?:_scope)? AFTER UPDATE OF .*?\nEND;?",
+            text, re.S,
+        ):
             bodies.append(match.group(0))
     return bodies
 
@@ -188,7 +191,9 @@ def _assert_journal_update_shape(statements: list[str]) -> None:
 
 def _assert_embedding_triggers_present(text: str, label: str) -> None:
     for expected in ("fed_embedding_insert", "fed_embedding_update", "fed_embedding_delete"):
-        match = re.search(rf"CREATE TRIGGER {expected} .*?ON memory_embeddings", text, re.S | re.I)
+        match = re.search(
+            rf"CREATE TRIGGER (?:IF NOT EXISTS )?{expected}(?:_scope)? .*?ON memory_embeddings", text, re.S | re.I
+        )
         assert match, f"{label}: {expected} on memory_embeddings is missing"
 
 
@@ -223,6 +228,8 @@ async def test_mariadb_open_provisions_journal_without_embedding_compare() -> No
             # makes any schema probe visible in the assertions below rather
             # than letting it silently take the "absent" path.
             fetchone_calls.append(captured[-1] if captured else "<no statement yet>")
+            if "GET_LOCK" in captured[-1]:
+                return (1,)
             if "SELECT COLLATION_NAME" in captured[-1]:
                 return ("utf8mb4_bin", "utf8mb4_bin")
             return None
@@ -238,18 +245,19 @@ async def test_mariadb_open_provisions_journal_without_embedding_compare() -> No
     assert update_bodies, "the provisioning path emitted no fed_journal_update DDL"
     _assert_journal_update_shape(update_bodies)
 
-    # open() issues six fetchone() calls: the five Pinakes slug and namespace collation
-    # probes, then the M8 embedding-column dimension probe in
+    # open() issues seven fetchone() calls: the schema lock, the five Pinakes slug and namespace
+    # collation probes, then the M8 embedding-column dimension probe in
     # _ensure_embedding_column_dim. Any other fetchone (e.g. a schema
     # existence check that should use fetchall) is a regression.
-    assert len(fetchone_calls) == 6, f"open() now probes via fetchone(): {fetchone_calls}"
-    assert all("SELECT COLLATION_NAME" in sql for sql in fetchone_calls[:5])
-    assert "information_schema.COLUMNS" in fetchone_calls[5], (
+    assert len(fetchone_calls) == 7, f"open() now probes via fetchone(): {fetchone_calls}"
+    assert all("SELECT COLLATION_NAME" in sql for sql in fetchone_calls[1:6])
+    assert "GET_LOCK" in fetchone_calls[0]
+    assert "information_schema.COLUMNS" in fetchone_calls[6], (
         "the last allowed fetchone is the embedding-column dimension probe"
     )
 
     for expected in ("fed_embedding_insert", "fed_embedding_update", "fed_embedding_delete"):
-        match = re.search(rf"CREATE TRIGGER {expected} .*?ON memory_embeddings", " ".join(captured), re.S | re.I)
+        match = re.search(rf"CREATE TRIGGER IF NOT EXISTS {expected}_scope .*?ON memory_embeddings", " ".join(captured))
         assert match, f"the separate_embeddings path must create {expected} on memory_embeddings"
 
 
@@ -278,6 +286,9 @@ def test_mariadb_migration_0074_and_embedding_helper_match_helper_shape() -> Non
 
         async def execute(self, sql, *params):
             self.statements.append(str(sql))
+
+        async def fetchall(self):
+            return []
 
         async def __aenter__(self):
             return self
@@ -317,15 +328,20 @@ def test_mariadb_migration_0074_and_embedding_helper_match_helper_shape() -> Non
         # The ALTER/index must precede the 0072-shape update trigger (the one
         # that writes event_kind in its INSERT).
         alter_pos = sql.index("ADD COLUMN IF NOT EXISTS event_kind")
-        first_update_trigger = sql.index("CREATE TRIGGER fed_journal_update AFTER UPDATE OF")
+        first_update_trigger = re.search(
+            r"CREATE TRIGGER (?:IF NOT EXISTS )?fed_journal_update(?:_scope)? AFTER UPDATE OF", sql
+        ).start()
         assert alter_pos < first_update_trigger, (
             f"{label}: event_kind must be provisioned before the triggers that write it"
         )
 
-    # The shared helper defines the three embedding triggers; the live path
-    # must include them (it appends the helper), and 0074 must carry the
-    # same three so ordered and fresh nodes end up identical.
-    _assert_embedding_triggers_present(_MARIADB_EMBEDDING_HELPER.read_text(), "helper file")
+    # Both provisioning paths use the same marker-aware vector triggers.
+    helper = _MARIADB_EMBEDDING_HELPER.read_text()
+    _assert_embedding_triggers_present(helper, "helper file")
+    assert helper.count("secret_vaulted") >= 3
+    for statement in conn.cursor_obj.statements:
+        if "CREATE TRIGGER IF NOT EXISTS fed_embedding_" in statement:
+            assert "secret_vaulted" in statement
     _assert_embedding_triggers_present(live_sql, "live helper path")
     _assert_embedding_triggers_present(migration_sql, "0074 migration")
 
@@ -343,6 +359,9 @@ async def test_mariadb_insert_memory_uses_mariadb_vector_constructor() -> None:
 
     cursor.execute = AsyncMock(side_effect=execute)
     tx = _tx_for_cursor(cursor)
+    # Version history has its own tests (test_version_snapshot_mixin.py); it is
+    # switched off here the way an import switches it off.
+    tx._suppress_version_snapshot = True
 
     result = await repo.insert_memory(
         tx,
@@ -373,9 +392,11 @@ async def test_mariadb_insert_memory_uses_mariadb_vector_constructor() -> None:
     assert "embedding" not in memory_sql
     assert "insert into memory_embeddings(memory_id, embedding)" in embedding_sql
     assert "values (%s, vec_fromtext(%s))" in embedding_sql
+    assert "on duplicate key update embedding = vec_fromtext(%s)" in embedding_sql
     assert "to_vector" not in embedding_sql
     assert "vector_distance" not in embedding_sql
-    assert captured[1][1] == ("mem1", "[0.1000000,0.2000000,0.3000000]")
+    vector = "[0.100000001,0.200000003,0.300000012]"
+    assert captured[1][1] == ("mem1", vector, vector)
 
 
 @pytest.mark.asyncio
@@ -408,7 +429,7 @@ async def test_mariadb_semantic_search_uses_mariadb_vector_distance() -> None:
     assert "m.embedding" not in sql
     assert "to_vector" not in sql
     assert "vector_distance" not in sql
-    assert captured["params"] == ("[0.1000000,0.2000000,0.3000000]", "alice", "ns1", 7)
+    assert captured["params"] == ("[0.100000001,0.200000003,0.300000012]", "alice", "ns1", 7)
 
 
 @pytest.mark.asyncio
@@ -454,9 +475,9 @@ async def test_mariadb_upsert_embedding_uses_mariadb_vector_constructor() -> Non
     assert "select m.id, vec_fromtext(%s) from memories m" in insert_sql
     assert "where m.id = %s and m.deleted_at is null" in insert_sql
     assert calls[0][1] == (
-        "[0.1000000,0.2000000,0.3000000]",
+        "[0.100000001,0.200000003,0.300000012]",
         "mem1",
-        "[0.1000000,0.2000000,0.3000000]",
+        "[0.100000001,0.200000003,0.300000012]",
     )
 
 
@@ -480,15 +501,14 @@ async def test_mariadb_federation_feed_reads_join_table_embedding() -> None:
 async def test_mariadb_fenced_set_reports_fence_match_not_rowcount() -> None:
     """The fenced set returns True on a fence match even when the write changes nothing.
 
-    The fenced write runs inside a ``SELECT ... FOR UPDATE`` probe of the
+    The fenced write runs behind a ``SELECT ... FOR UPDATE`` probe of the
     live ``memories`` revision (so the locked row cannot change out from
-    under it), then replaces the join row with an explicit ``DELETE`` +
-    ``INSERT`` rather than ``INSERT ... ON DUPLICATE KEY UPDATE`` (whose
-    ODKU assignment would be evaluated on an existing join row without
-    re-checking the ``content_hash`` fence). The ABC contract says
-    ``True`` means the fence matched; callers must not see "already
-    current" misreported as "fenced out", so the result comes from the
-    locking probe, never from the write's rowcount.
+    under it), then replaces the join row with a ``DELETE`` followed by an
+    upsert. The probe is the fence: the write itself never re-checks
+    ``content_hash``, so it must not be issued unless the probe matched. The
+    ABC contract says ``True`` means the fence matched; callers must not see
+    "already current" misreported as "fenced out", so the result comes from
+    the locking probe, never from the write's rowcount.
     """
     repo = MariadbMemoryRepository()
     repo._expected_embedding_dim = 3
@@ -522,11 +542,12 @@ async def test_mariadb_fenced_set_reports_fence_match_not_rowcount() -> None:
     assert "deleted_at is null" in probe_sql
     assert "delete from memory_embeddings" in delete_sql
     assert "insert into memory_embeddings(memory_id, embedding)" in insert_sql
-    assert "on duplicate key update" not in insert_sql, "the fence must not go through an ODKU path"
+    assert "on duplicate key update embedding = vec_fromtext(%s)" in insert_sql
     assert calls[0][1] == ("mem1", "rev-1")
     assert calls[1][1] == ("mem1",)
-    # The insert params carry (id, vector); rowcount is never consulted.
+    # The write params carry (id, vector, vector); rowcount is never consulted.
     assert calls[2][1][0] == "mem1"
+    assert calls[2][1][1] == calls[2][1][2]
 
     # Fence mismatched: probe returns no row -> False and NO write runs.
     calls.clear()
@@ -657,6 +678,9 @@ async def test_mariadb_update_memory_binds_content_hash_once(monkeypatch) -> Non
     cursor.fetchone = AsyncMock(return_value={"content_hash": "b" * 64})
     cursor.rowcount = 1
     tx = _tx_for_cursor(cursor)
+    # Version history has its own tests (test_version_snapshot_mixin.py); it is
+    # switched off here the way an import switches it off.
+    tx._suppress_version_snapshot = True
 
     async def _fake_get(tx, memory_id, *, visibility, include_archived=False):
         return {"id": "mem1", "content": "bravo revision text"}
@@ -712,8 +736,10 @@ async def test_mariadb_live_ping_when_dsn_configured() -> None:
         pytest.skip("MARIADB_DSN unset")
     pytest.importorskip("aiomysql", reason="aiomysql driver not installed")
 
+    from tests.persistence._embedding_dim import live_settings
+
     pool = await create_mariadb_pool(dsn)
-    backend = MariadbBackend(pool, SimpleNamespace(database=SimpleNamespace(embedding_dim=768)))
+    backend = MariadbBackend(pool, await live_settings("mariadb", pool))
     try:
         await backend.open()
         assert await backend.ping() is True
@@ -841,3 +867,11 @@ def test_mariadb_session_memory_injections_upgrade_migration_is_additive() -> No
     assert set(added) <= mysql_columns
     statements = "\n".join(line.split("--", 1)[0] for line in sql.splitlines()).upper()
     assert not re.search(r"\b(DROP|MODIFY|CHANGE|TRUNCATE|DELETE)\b", statements)
+
+
+@pytest.fixture(autouse=True)
+def _no_history_backfill(monkeypatch):
+    """These tests drive ``open()`` with fake connections; the backfill has live tests."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("mnemos.persistence.version_snapshot.backfill_initial_versions", AsyncMock())

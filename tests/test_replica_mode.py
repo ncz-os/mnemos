@@ -23,6 +23,7 @@ final report):
 
 from __future__ import annotations
 
+import uuid
 import ast
 import asyncio
 import logging
@@ -90,6 +91,8 @@ class FakeConn:
         self._wal_receiver_row: Any = None
         self._replay_timestamp: Any = None
         self._embedding_dim: int | None = None
+        #: (table, column) pairs that exist; ``None`` for all of them.
+        self.columns: set[tuple[str, str]] | None = None
 
     # ── read-only verification helpers (test setup) ─────────────────────────
     def set_recovery(self, value: bool) -> None:
@@ -117,8 +120,10 @@ class FakeConn:
             return self._wal_receiver_row
         if "pg_extension" in sql:
             return {"extname": "vector"} if "vector" in self._extensions else None
-        if "information_schema.tables" in sql:
+        if sql.startswith("SELECT 1 WHERE to_regclass"):
             return {"1": 1} if args and args[0] in self._tables else None
+        if "FROM pg_attribute WHERE attrelid = to_regclass" in sql:
+            return {"1": 1} if self.columns is None or tuple(args) in self.columns else None
         return None
 
     async def fetchval(self, sql: str, *args: Any) -> Any:
@@ -383,7 +388,7 @@ def test_ensure_schema_replica_skips_all_writes():
     assert conn.write_statements == [], f"replica startup must not write; found: {conn.write_statements}"
     # verification reads did happen
     assert any("pg_extension" in s for s in conn.read_statements)
-    assert any("information_schema.tables" in s for s in conn.read_statements)
+    assert any("to_regclass" in s for s in conn.read_statements)
     assert backend._schema_ensured is True
 
 
@@ -967,3 +972,42 @@ def test_primary_mode_is_unchanged_when_not_in_recovery():
     asyncio.run(scenario())
     assert is_replica() is False
     assert backend.replica_mode is False
+
+
+@pytest.mark.skipif(not os.environ.get("MNEMOS_TEST_POSTGRES_DSN"), reason="set MNEMOS_TEST_POSTGRES_DSN")
+def test_replica_readiness_ignores_tables_of_another_schema():
+    """Only the relations the server's own queries resolve to are checked."""
+    import asyncpg
+
+    from mnemos.persistence.postgres import (
+        _REPLICA_REQUIRED_COLUMNS,
+        _REPLICA_REQUIRED_TABLES,
+        verify_postgres_replica_schema,
+    )
+
+    dsn = os.environ["MNEMOS_TEST_POSTGRES_DSN"]
+    schema, other = (f"replica_{uuid.uuid4().hex[:12]}" for _ in range(2))
+
+    async def run():
+        admin = await asyncpg.connect(dsn)
+        try:
+            for name in (schema, other):
+                await admin.execute(f"CREATE SCHEMA {name}")
+                for table in _REPLICA_REQUIRED_TABLES:
+                    columns = _REPLICA_REQUIRED_COLUMNS.get(table, ()) if name == other else ()
+                    await admin.execute(f"CREATE TABLE {name}.{table} ({', '.join(f'{c} text' for c in columns)})")
+            pool = await asyncpg.create_pool(dsn, min_size=1, max_size=1, server_settings={"search_path": schema})
+            try:
+                with pytest.raises(RuntimeError, match="memory_embedding_models.vector_space"):
+                    await verify_postgres_replica_schema(pool)
+                await admin.execute(f"DROP TABLE {schema}.api_keys")
+                with pytest.raises(RuntimeError, match="api_keys"):
+                    await verify_postgres_replica_schema(pool)
+            finally:
+                await pool.close()
+        finally:
+            for name in (schema, other):
+                await admin.execute(f"DROP SCHEMA IF EXISTS {name} CASCADE")
+            await admin.close()
+
+    asyncio.run(run())

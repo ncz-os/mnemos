@@ -421,25 +421,20 @@ async def _invalidate_memory_read_caches() -> None:
     """Drop the stats cache and bump the visibility epoch after a rewrite.
 
     The per-user search-key sweep this used to run is gone: it scanned
-    ``_lc._cache``, which the lifecycle hard-wires to ``None`` and which
-    holds no search keys since the per-user search cache was removed
+    the runtime cache, which the lifecycle hard-wires to ``None`` and
+    which holds no search keys since the per-user search cache was removed
     (MN-31). ``stats:global:v2`` belongs to the stats surface and is a
     different cache, so it is still dropped.
 
     The epoch bump is load-bearing: the MCP principal-context cache
     subscribes to it. It does not depend on the cache existing — in the
-    runtime ``_cache`` is always ``None``, so returning early here would
+    runtime the cache is always ``None``, so returning early here would
     make the bump unreachable.
     """
-    if _lc._cache:
-        try:
-            await _lc._cache.delete("stats:global:v2")
-        except Exception:
-            pass
-    try:
-        await _lc._vis_epoch_get_incr()  # bump; errors silently
-    except Exception:
-        pass
+    await _lc.bump_visibility_epoch(
+        "admin_memory_read",
+        drop_stats_keys=("stats:global:v2",),
+    )
 
 
 class CompressionEnqueueRequest(BaseModel):
@@ -913,6 +908,8 @@ async def persephone_restore_memory(
     user: UserContext = Depends(get_current_user),
 ):
     """Restore an archived memory. Allowed for root or the memory owner."""
+    from mnemos.audit.route_helper import AuditChainContinuityError
+
     require_write_allowed()
     _require_persephone_enabled()
     backend = backend_or_503()
@@ -936,6 +933,8 @@ async def persephone_restore_memory(
                 expected_owner_id=None if is_root(user) else user.user_id,
                 expected_namespace=None if is_root(user) else user.namespace,
             )
+        except AuditChainContinuityError as exc:
+            raise HTTPException(status_code=503, detail="required audit write unavailable") from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
     await _invalidate_memory_read_caches()
@@ -1103,21 +1102,26 @@ async def list_deletion_log(
     _: UserContext = Depends(require_root),
 ):
     """List root-only deletion-log audit rows."""
+    from mnemos.persistence.base import DeletionLogTimesUnavailable
+
     backend = backend_or_503()
     if from_ts > to_ts:
         raise HTTPException(
             status_code=422,
             detail="from must be earlier than or equal to to",
         )
-    async with backend.transactional() as tx:
-        rows, total = await backend.admin_lifecycle.fetch_deletion_log(
-            tx,
-            from_ts=from_ts,
-            to_ts=to_ts,
-            owner_id=owner_id,
-            page=page,
-            page_size=page_size,
-        )
+    try:
+        async with backend.transactional() as tx:
+            rows, total = await backend.admin_lifecycle.fetch_deletion_log(
+                tx,
+                from_ts=from_ts,
+                to_ts=to_ts,
+                owner_id=owner_id,
+                page=page,
+                page_size=page_size,
+            )
+    except DeletionLogTimesUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {
         "items": [_row_to_deletion_log_item(row) for row in rows],
         "total": total,

@@ -2,13 +2,47 @@
 
 from datetime import datetime, timedelta, timezone
 
-import hashlib
 import uuid
 
 import pytest
 
-from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
-from tests.test_federation_journal import backend, insert, mutate  # noqa: F401
+from mnemos.persistence.visibility import VisibilityFilter, VisibilityScope
+from mnemos.persistence.worker_lifecycle import _Ops, backend_dialect, transaction_dialect
+from tests.test_federation_journal import backend, insert, mutate, padded_vector  # noqa: F401
+
+
+@pytest.mark.asyncio
+async def test_rollback_removes_branches_only_for_run_memories_it_deletes(backend):  # noqa: F811
+    if backend_dialect(backend) == "postgres":
+        pytest.skip("PostgreSQL retains history on deletion")
+    root = VisibilityFilter(VisibilityScope.ROOT_BYPASS, None, (), None)
+    summary, deleted, source, other = [uuid.uuid4().hex for _ in range(4)]
+    async with backend.transactional() as tx:
+        ops = _Ops(tx, transaction_dialect(tx))
+        run_id = await backend.morpheus.begin_run(
+            tx, triggered_by="api", window_hours=24, cluster_min_size=1, config={}, namespace=None
+        )
+        for mid in (summary, deleted, source, other):
+            await backend.morpheus.phase_synthesise_store(
+                tx, memory_id=mid, content=f"summary {mid}", category="facts",
+                owner_id="alice", namespace="shared", run_id=run_id, source_memory_ids=[], metadata={},
+            )
+            await backend.memories.update_memory(tx, mid, visibility=root, fields={"content": f"edited {mid}"})
+            main = await backend.memory_branches.lock_memory_branch_head(tx, memory_id=mid, name="main")
+            assert main
+            await backend.memory_branches.upsert_memory_branch_head(
+                tx, memory_id=mid, branch="draft", head_version_id=main
+            )
+        await ops.execute("UPDATE memories SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?", deleted)
+        await ops.execute("UPDATE memories SET provenance = 'local' WHERE id = ?", source)
+        await ops.execute("UPDATE memories SET morpheus_run_id = NULL WHERE id = ?", other)
+        await backend.morpheus.finish_run(tx, run_id)
+        assert await backend.morpheus.rollback_run(tx, run_id, requested_by="test") == (1, 1)
+        assert not await ops.scalar("SELECT COUNT(*) FROM memory_versions WHERE memory_id = ?", summary)
+        for mid in (summary, deleted, source, other):
+            names = await ops.fetchall("SELECT name FROM memory_branches WHERE memory_id = ?", mid)
+            assert {row["name"] for row in names} == (set() if mid == summary else {"main", "draft"})
+        await tx.rollback()
 
 
 @pytest.mark.asyncio
@@ -64,7 +98,9 @@ async def test_live_morpheus_phases_and_rollback_share_transaction(backend):  # 
         "phase-source",
     )
     async with backend.transactional() as tx:
-        await backend.memories.upsert_memory_embedding(tx, "phase-source", [0.25, 0.5, 0.75])
+        await backend.memories.upsert_memory_embedding(
+            tx, "phase-source", await padded_vector(backend, tx, [0.25, 0.5, 0.75])
+        )
         repo = backend.morpheus
         run_id = await repo.begin_run(
             tx,
@@ -108,4 +144,4 @@ async def test_live_morpheus_phases_and_rollback_share_transaction(backend):  # 
         assert row["triples_extracted_at"] is None
 
         audit = await ops.fetchone("SELECT content_hash FROM deletion_log WHERE memory_id = ?", summary_id)
-        assert audit["content_hash"] == hashlib.sha256(summary_content.encode()).hexdigest()
+        assert audit["content_hash"] == "not-recorded"

@@ -14,6 +14,10 @@ from typing import Any
 
 import pytest
 
+from mnemos.core.auth_context import UserContext
+
+_ROOT = UserContext(user_id="root", group_ids=[], role="root", namespace="default", authenticated=True)
+
 
 @pytest.fixture(autouse=True)
 def _offsite_feed_scope(monkeypatch):
@@ -600,6 +604,9 @@ async def test_db2_version_insert_memory_version_native(monkeypatch: pytest.Monk
         async def execute(self, sql, params=None):
             calls.append({"sql": sql, "params": params})
 
+        async def fetchone(self):
+            return None
+
         async def close(self):
             pass
 
@@ -636,7 +643,9 @@ async def test_db2_version_insert_memory_version_native(monkeypatch: pytest.Monk
         branch=None,
         merge_parents=None,
     )
-    sql = calls[0]["sql"].upper() if calls else ""
+    lock, insert = (call["sql"].upper() for call in calls)
+    assert "FROM MEMORIES" in lock and "KEEP UPDATE LOCKS" in lock
+    sql = insert
     assert "?" in sql
     assert "COALESCE" in sql
     assert "CURRENT TIMESTAMP" in sql
@@ -851,6 +860,14 @@ async def test_db2_branch_create_memory_branch_native() -> None:
         async def execute(self, sql, params=None):
             calls.append({"sql": sql})
 
+        async def fetchone(self):
+            sql = calls[-1]["sql"].upper()
+            if "FROM MEMORY_VERSIONS" in sql:
+                self.description = (("id",), ("commit_hash",))
+                return ("v1", "abc")
+            self.description = (("id",),)
+            return ("m1",) if "FROM MEMORIES" in sql else None
+
         async def fetchall(self):
             return []
 
@@ -865,7 +882,7 @@ async def test_db2_branch_create_memory_branch_native() -> None:
     from mnemos.persistence.db2 import Db2BranchRepository
 
     repo = Db2BranchRepository()
-    await repo.create_memory_branch(tx, "m1", "main", None, None)
+    await repo.create_memory_branch(tx, "m1", "main", None, _ROOT)
     sql = calls[-1]["sql"].upper() if calls else ""
     assert "INSERT INTO MEMORY_BRANCHES" in sql
     assert "?" in sql
@@ -1076,7 +1093,9 @@ async def test_db2_memory_insert_native_tokens() -> None:
         def cursor(self) -> _FakeCursor:
             return _FakeCursor()
 
-    tx = SimpleNamespace(conn=_FakeConn())
+    # Version history has its own tests (test_version_snapshot_mixin.py); it is
+    # switched off here the way an import switches it off.
+    tx = SimpleNamespace(conn=_FakeConn(), _suppress_version_snapshot=True)
     repo = Db2MemoryRepository()
     await repo.insert_memory(
         tx,
@@ -1228,7 +1247,9 @@ async def test_db2_memory_update_native_tokens() -> None:
         def cursor(self) -> _FakeCursor:
             return _FakeCursor()
 
-    tx = SimpleNamespace(conn=_FakeConn())
+    # Version history has its own tests (test_version_snapshot_mixin.py); it is
+    # switched off here the way an import switches it off.
+    tx = SimpleNamespace(conn=_FakeConn(), _suppress_version_snapshot=True)
     repo = Db2MemoryRepository()
     vis = VisibilityFilter(
         scope=VisibilityScope.OWN_ONLY,
@@ -1329,6 +1350,10 @@ async def test_db2_memory_delete_native_tokens() -> None:
             )
 
         async def fetchall(self) -> list[Any]:
+            if "SYSCAT.COLUMNS" in calls[-1]["sql"]:
+                return [("REQUESTED_AT", "TIMESTAMP"), ("EXECUTED_AT", "TIMESTAMP")]
+            if "WHERE consolidated_into = " in calls[-1]["sql"]:
+                return []  # nothing is consolidated into this memory
             return [
                 (
                     "m1",
@@ -1376,7 +1401,12 @@ async def test_db2_memory_delete_native_tokens() -> None:
     )
     await repo.delete_memory(tx, "m1", visibility=vis)
     update_calls = [c for c in calls if c["sql"].upper().lstrip().startswith("UPDATE")]
-    assert len(update_calls) == 1
+    # The identity lock for the id comes first, then the one delete statement.
+    assert "MEMORY_IDENTITY_LOCKS" in update_calls[0]["sql"].upper()
+    update_calls = update_calls[1:]
+    # The row, then the graph rows attached to it.
+    assert len(update_calls) == 2
+    assert update_calls[1]["sql"].upper().startswith("UPDATE KG_TRIPLES")
     update_sql = update_calls[0]["sql"].upper()
     assert "CURRENT TIMESTAMP" in update_sql
     assert "ID = ?" in update_sql
@@ -1555,16 +1585,17 @@ async def test_db2_memory_assert_memory_readable_native_tokens() -> None:
     class _FakeUser:
         namespace = "ns-test"
         user_id = "owner-a"
-        groups: list[str] = []
+        group_ids: list[str] = []
+        role = "user"
 
     tx = SimpleNamespace(conn=_FakeConn())
     repo = Db2MemoryRepository()
-    # Use a ROOT_BYPASS visibility so the test exercises the native
-    # override without needing a full UserContext construction.
     await repo.assert_memory_readable(tx, "mem-1", _FakeUser())
     sql = calls[0]["sql"].upper() if calls else ""
     assert "SELECT 1 FROM MEMORIES M" in sql
     assert "WHERE M.ID = ?" in sql
+    assert "JSON_QUERY(M.METADATA" in sql and "MEMORY_ACL" in sql
+    assert "ns-test" in calls[0]["params"]
     assert ":ID" not in sql
 
 
@@ -1604,8 +1635,8 @@ async def test_db2_memory_fetch_memory_export_native_tokens() -> None:
     sql = calls[0]["sql"].upper() if calls else ""
     assert "OFFSET ? ROWS FETCH NEXT ? ROWS ONLY" in sql
     assert "WHERE DELETED_AT IS NULL" in sql
-    assert "OWNER_ID = ?" in sql
-    assert "NAMESPACE = ?" in sql
+    assert "HEX(OWNER_ID) = HEX(CAST(? AS VARCHAR(4000)))" in sql
+    assert "HEX(NAMESPACE) = HEX(CAST(? AS VARCHAR(4000)))" in sql
     assert "CATEGORY = ?" in sql
     assert ":OWNER_ID" not in sql
     assert ":NS" not in sql
@@ -1936,39 +1967,42 @@ async def test_db2_memory_fetch_memory_log_native_tokens() -> None:
     from mnemos.persistence.db2 import Db2MemoryRepository
 
     calls: list[dict[str, Any]] = []
+    columns = ("id", "parent_version_id")
+    results = {
+        "HEAD_VERSION_ID": (("head_version_id",), [("v2",)]),
+        "SELECT ID, PARENT_VERSION_ID": (columns, [("v1", None), ("v2", "v1"), ("v3", "v2")]),
+        "SELECT ID, COMMIT_HASH": (("id",), [("v1",), ("v2",), ("v3",)]),
+    }
 
     class _FakeCursor:
-        def __init__(self) -> None:
-            self.description = None
+        description: Any = None
+        rows: list[Any] = []
 
         async def execute(self, sql: str, params: Any = None) -> None:
-            calls.append({"sql": sql, "params": params})
+            calls.append({"sql": sql.upper(), "params": params})
+            names, self.rows = next(found for text, found in results.items() if text in sql.upper())
+            self.description = [(name,) for name in names]
+
+        async def fetchone(self) -> Any:
+            return self.rows[0]
 
         async def fetchall(self) -> list[Any]:
-            return []
+            return self.rows
 
         async def close(self) -> None:
             pass
 
-    class _FakeConn:
-        def cursor(self) -> _FakeCursor:
-            return _FakeCursor()
+    class _FakeDb2Conn:
+        cursor = _FakeCursor
 
-    tx = SimpleNamespace(conn=_FakeConn())
-    repo = Db2MemoryRepository()
-    await repo.fetch_memory_log(tx, "mem-1", "main", 10, None)
-    sql = calls[0]["sql"].upper() if calls else ""
-    params = calls[0]["params"] if calls else ()
-    assert "FROM MEMORY_VERSIONS" in sql
-    assert "WHERE MEMORY_ID = ?" in sql
-    assert "AND BRANCH = ?" in sql
-    assert "FETCH FIRST ? ROWS ONLY" in sql
-    assert "ORDER BY VERSION_NUM DESC" in sql
-    assert "DELETED_AT IS NULL" in sql
-    assert ":MEMORY_ID" not in sql
-    assert ":BRANCH" not in sql
-    assert ":LIMIT" not in sql
-    assert len(params) == 3
+    tx = SimpleNamespace(conn=_FakeDb2Conn())
+    rows = await Db2MemoryRepository().fetch_memory_log(tx, "mem-1", "main", 10, _ROOT)
+    # From the head back; a version after the head is not part of the branch.
+    assert [row["id"] for row in rows] == ["v2", "v1"]
+    for call in calls:
+        assert "MEMORY_ID = ?" in call["sql"] and "DELETED_AT IS NULL" in call["sql"]
+        assert ":MEMORY_ID" not in call["sql"]
+    assert tuple(calls[0]["params"]) == ("mem-1", "main")
 
 
 # ── PR #8e: 7 native tests (commit-head / diff / checkout / allowlist / dedup / context) ──
@@ -2041,7 +2075,7 @@ async def test_db2_memory_fetch_diff_commit_pair_native() -> None:
 
     tx = SimpleNamespace(conn=_FakeConn())
     repo = Db2MemoryRepository()
-    result = await repo.fetch_diff_commit_pair(tx, "mem-1", "aaa", "bbb", None)
+    result = await repo.fetch_diff_commit_pair(tx, "mem-1", "aaa", "bbb", _ROOT)
     assert result is not None
     assert len(result) == 2
     assert len(calls) == 2
@@ -2092,7 +2126,7 @@ async def test_db2_memory_fetch_checkout_commit_native() -> None:
 
     tx = SimpleNamespace(conn=_FakeConn())
     repo = Db2MemoryRepository()
-    await repo.fetch_checkout_commit(tx, "mem-1", "abc123", None)
+    await repo.fetch_checkout_commit(tx, "mem-1", "abc123", _ROOT)
     sql = calls[0]["sql"].upper() if calls else ""
     params = calls[0]["params"] if calls else ()
     assert "FROM MEMORY_VERSIONS" in sql
@@ -2771,6 +2805,7 @@ async def test_db2_federation_update_federated_memory_if_newer_native_tokens() -
     await repo.update_federated_memory_if_newer(
         tx,
         local_id="mem-1",
+        peer_name="peer-x",
         content="updated",
         category="facts",
         subcategory=None,
@@ -2802,6 +2837,15 @@ async def test_db2_federation_apply_consolidation_tombstone_native_tokens() -> N
         async def execute(self, sql: str, params: Any = None) -> None:
             calls.append({"sql": sql, "params": params})
 
+        async def fetchone(self) -> Any:
+            sql = calls[-1]["sql"]
+            if sql.startswith("SELECT category, subcategory, permission_mode"):
+                return {
+                    "content": "replica body",
+                    "permission_mode": 600 if "KEEP UPDATE LOCKS" in sql else 400,
+                }
+            return None
+
         async def close(self) -> None:
             pass
 
@@ -2820,8 +2864,7 @@ async def test_db2_federation_apply_consolidation_tombstone_native_tokens() -> N
         canonical_remote_id="remote-2",
         peer_name="peer-x",
     )
-    assert len(calls) >= 2  # MERGE + UPDATE
-    merge_sql = calls[0]["sql"].upper() if calls else ""
+    merge_sql = next(call["sql"].upper() for call in calls if "MERGE INTO" in call["sql"])
     assert "MERGE INTO FEDERATION_CONSOLIDATION_TOMBSTONES" in merge_sql
     assert "FROM SYSIBM.SYSDUMMY1" in merge_sql
     assert "FROM DUAL" not in merge_sql
@@ -2832,10 +2875,11 @@ async def test_db2_federation_apply_consolidation_tombstone_native_tokens() -> N
     assert "CAST(? AS TIMESTAMP)" in merge_sql
     assert ":PEER_NAME" not in merge_sql
 
-    update_sql = calls[1]["sql"].upper() if len(calls) > 1 else ""
+    update_sql = next(call["sql"].upper() for call in calls if "UPDATE memories" in call["sql"])
     assert "UPDATE MEMORIES" in update_sql
     assert "CURRENT TIMESTAMP" in update_sql
     assert "SYSTIMESTAMP" not in update_sql
+    assert any(call["sql"].startswith("INSERT INTO memory_versions") for call in calls)
 
 
 @pytest.mark.asyncio
@@ -2860,12 +2904,12 @@ async def test_db2_federation_delete_federated_memory_native_tokens() -> None:
 
     tx = SimpleNamespace(conn=_FakeConn())
     repo = Db2FederationRepository()
-    await repo.delete_federated_memory(tx, "peer-x", "mem-1")
+    await repo._delete_replica_row(tx, "peer-x", "mem-1")
     sql = calls[0]["sql"].upper() if calls else ""
     assert "DELETE FROM MEMORIES" in sql
     assert "SYSTIMESTAMP" not in sql
-    assert "WHERE ID IN (?, ?)" in sql
-    assert calls[0]["params"] == ("mem-1", "fed:peer-x:mem-1", "peer-x")
+    assert "WHERE ID = ?" in sql
+    assert calls[0]["params"] == ("fed:peer-x:mem-1", "peer-x")
     assert "AND FEDERATION_SOURCE = ?" in sql
     assert ":ID" not in sql
     assert ":PEER" not in sql
@@ -3574,7 +3618,7 @@ def test_mysql_version_read_uses_qualified_acl_correlation() -> None:
     # must not survive anywhere in the clause.
     assert "macl.memory_id = memory_id " not in clause
     assert "memory_id = memory_id" not in clause
-    assert "macl.principal IN (%s, %s)" in clause
+    assert "macl.principal IN (CAST(%s AS BINARY), CAST(%s AS BINARY))" in clause
     assert "(macl.perm & 4) > 0" in clause
     # Aliased call sites keep the alias-qualified correlation.
     aliased, aliased_params = _version_visibility_clause(
@@ -3585,8 +3629,8 @@ def test_mysql_version_read_uses_qualified_acl_correlation() -> None:
     )
     assert "WHERE macl.memory_id = mv.memory_id" in aliased
     # All column references are qualified by the table prefix.
-    assert "memory_versions.owner_id = %s" in clause
-    assert "memory_versions.namespace = %s" in clause
+    assert "memory_versions.owner_id = CAST(%s AS BINARY)" in clause
+    assert "memory_versions.namespace = CAST(%s AS BINARY)" in clause
     assert "memory_versions.group_id" in clause
     assert "memory_versions.permission_mode" in clause
     # Balanced parens (was broken in R1 — the exclude_namespaces branch
@@ -3691,9 +3735,7 @@ def _capturing_db2_version_repo():
                 )
             else:
                 params = kw_params
-            calls.append(
-                {"sql": sql, "params": tuple(params) if params is not None else ()}
-            )
+            calls.append({"sql": sql, "params": tuple(params) if params is not None else ()})
 
         async def fetchall(self):
             return []
@@ -3743,33 +3785,20 @@ async def test_capturing_db2_fake_cursor_normalizes_execute_conventions() -> Non
 
 @pytest.mark.asyncio
 async def test_db2_version_read_paths_apply_qualified_acl_clause_in_sql() -> None:
-    """Both version-read methods must embed ``_version_visibility_clause`` in
+    """The version list must embed ``_version_visibility_clause`` in
     the rendered SQL for non-root users, using the qualified outer-table
     correlation, and must bind the clause's placeholders positionally in the
-    correct slots (memory, branch/version, user, groups, principals,
+    correct slots (memory, branch, user, groups, principals,
     namespace, excludes).
 
     Root users bypass the clause entirely (no visibility filter in SQL).
     """
-    from mnemos.core.auth_context import UserContext
-
-    root = UserContext(
-        user_id="root", group_ids=[], role="root",
-        namespace="ns1", authenticated=True,
-    )
-    member = UserContext(
-        user_id="alice", group_ids=["team"], role="member",
-        namespace="ns1", authenticated=True,
-    )
-
     # ---- list_memory_versions ----
     repo, tx, calls = _capturing_db2_version_repo()
     from mnemos.persistence.visibility import VisibilityFilter, VisibilityScope
 
     root_vis = VisibilityFilter(scope=VisibilityScope.ROOT_BYPASS, user_id="root", namespace="ns1", group_ids=())
-    member_vis = VisibilityFilter(
-        scope=VisibilityScope.READABLE, user_id="alice", namespace="ns1", group_ids=("team",)
-    )
+    member_vis = VisibilityFilter(scope=VisibilityScope.READABLE, user_id="alice", namespace="ns1", group_ids=("team",))
     rows = await repo.list_memory_versions(tx, "m1", "main", root_vis)
     assert rows == []
     assert calls, "root read must still execute"
@@ -3786,9 +3815,7 @@ async def test_db2_version_read_paths_apply_qualified_acl_clause_in_sql() -> Non
     params = calls[0]["params"]
     # The mock always normalizes params to a tuple; an empty capture means
     # the call site failed to bind — fail with a clear message, not NoneType.
-    assert isinstance(params, tuple) and len(params) >= 2, (
-        f"expected positional param tuple, got {params!r}"
-    )
+    assert isinstance(params, tuple) and len(params) >= 2, f"expected positional param tuple, got {params!r}"
     assert "memory_versions" in sql
     assert "EXISTS (SELECT 1 FROM memory_acl macl" in sql
     assert "macl.memory_id = memory_versions.memory_id" in sql
@@ -3805,36 +3832,6 @@ async def test_db2_version_read_paths_apply_qualified_acl_clause_in_sql() -> Non
     assert "ns1" in clause_params
     assert "vault" in clause_params
     # Placeholder count must match the parameter tuple exactly.
-    assert sql.count("?") == len(params)
-
-    # ---- fetch_memory_version ----
-    repo, tx, calls = _capturing_db2_version_repo()
-    row = await repo.fetch_memory_version(tx, "m1", 1, "main", root)
-    assert row is None
-    root_sql = calls[0]["sql"]
-    assert "memory_acl" not in root_sql
-    assert "permission_mode" not in root_sql.split("WHERE", 1)[1]
-
-    repo, tx, calls = _capturing_db2_version_repo()
-    row = await repo.fetch_memory_version(tx, "m1", 1, "main", member)
-    assert row is None
-    sql = calls[0]["sql"]
-    params = calls[0]["params"]
-    assert isinstance(params, tuple) and len(params) >= 3, (
-        f"expected positional param tuple, got {params!r}"
-    )
-    assert "EXISTS (SELECT 1 FROM memory_acl macl" in sql
-    assert "macl.memory_id = memory_versions.memory_id" in sql
-    assert "macl.memory_id = memory_id " not in sql
-    assert params[0] == "m1"
-    assert params[1] == 1
-    assert params[2] == "main"
-    clause_params = params[3:]
-    assert clause_params[0] == "alice"
-    assert "user:alice" in clause_params
-    assert "group:team" in clause_params
-    assert "ns1" in clause_params
-    assert "vault" in clause_params
     assert sql.count("?") == len(params)
 
 
@@ -3874,19 +3871,15 @@ def test_version_visibility_empty_groups_render_explicit_falsifier() -> None:
     # NG2-MN-019 FIX: MySQL now renders the ACL escape hatch (migration
     # 0073 provisions memory_acl), so the params carry user_id, then the
     # ACL principals (user:alice — no group principals for an empty list),
-    # then the namespace pin.
-    clause, mparams = mysql_mod._version_visibility_clause(
-        "alice", [], namespace="ns1"
-    )
+    # then the namespace pin and the vault exclusion.
+    clause, mparams = mysql_mod._version_visibility_clause("alice", [], namespace="ns1")
     assert "group_id IS NOT NULL AND 0=1" in clause
     assert "group_id IS NOT NULL AND 0)" not in clause
-    assert mparams == ["alice", "user:alice", "ns1"]
+    assert mparams == ["alice", "user:alice", "ns1", "vault"]
     assert "EXISTS (SELECT 1 FROM memory_acl macl" in clause
 
     # Oracle: _version_visibility_clause(user_id, group_ids, *, namespace=...)
-    clause, oparams = oracle_mod._version_visibility_clause(
-        "alice", [], namespace="ns1"
-    )
+    clause, oparams = oracle_mod._version_visibility_clause("alice", [], namespace="ns1")
     assert "group_id IS NOT NULL AND 0=1" in clause
     assert "group_id IS NOT NULL AND 0)" not in clause
     assert oparams["vis_owner"] == "alice"
@@ -3930,21 +3923,23 @@ def test_version_visibility_nonempty_groups_render_in_clause_all_backends() -> N
     assert params == ["alice", "team-a", "team-b", "user:alice", "group:team-a", "group:team-b", "ns1"]
 
     # MySQL: %s positional.
-    clause, mparams = mysql_mod._version_visibility_clause(
-        "alice", groups, namespace="ns1"
-    )
-    assert "group_id IN (%s, %s)" in clause
+    clause, mparams = mysql_mod._version_visibility_clause("alice", groups, namespace="ns1")
+    assert "group_id IN (CAST(%s AS BINARY), CAST(%s AS BINARY))" in clause
     assert "0=1" not in clause
     # ACL principals follow the group params (MySQL now provisions memory_acl).
     assert mparams == [
-        "alice", "team-a", "team-b",
-        "user:alice", "group:team-a", "group:team-b", "ns1",
+        "alice",
+        "team-a",
+        "team-b",
+        "user:alice",
+        "group:team-a",
+        "group:team-b",
+        "ns1",
+        "vault",
     ]
 
     # Oracle: named binds, group params in the dict.
-    clause, oparams = oracle_mod._version_visibility_clause(
-        "alice", groups, namespace="ns1"
-    )
+    clause, oparams = oracle_mod._version_visibility_clause("alice", groups, namespace="ns1")
     assert "group_id IN (:vis_group0,:vis_group1)" in clause
     assert "0=1" not in clause
     assert oparams["vis_group0"] == "team-a"
@@ -3954,7 +3949,10 @@ def test_version_visibility_nonempty_groups_render_in_clause_all_backends() -> N
 
     # Db2: ? positional.
     clause, dparams = db2_mod._version_visibility_clause("alice", groups, namespace="ns1")
-    assert "group_id IN (?, ?)" in clause
+    assert "HEX(group_id) IN (HEX(CAST(? AS VARCHAR(4000))),HEX(CAST(? AS VARCHAR(4000))))" in clause
+    assert "HEX(macl.principal) IN (" in clause
+    assert "HEX(owner_id) = HEX(CAST(? AS VARCHAR(4000)))" in clause
+    assert "HEX(namespace) = HEX(CAST(? AS VARCHAR(4000)))" in clause
     assert "0=1" not in clause
     assert dparams == ["alice", "team-a", "team-b", "user:alice", "group:team-a", "group:team-b", "ns1"]
 
@@ -3998,7 +3996,7 @@ def test_version_visibility_exclude_namespaces_render_balanced_clause_all_backen
         "alice", ["team"], namespace="ns1", exclude_namespaces=excludes
     )
     assert "namespace IS NULL" in clause
-    assert "namespace NOT IN (%s, %s)" in clause
+    assert "namespace NOT IN (CAST(%s AS BINARY), CAST(%s AS BINARY))" in clause
     assert clause.count("(") == clause.count(")")
     assert clause.count("%s") == len(mparams)
     assert "vault" in mparams
@@ -4022,7 +4020,7 @@ def test_version_visibility_exclude_namespaces_render_balanced_clause_all_backen
         "alice", ["team"], namespace="ns1", exclude_namespaces=excludes
     )
     assert "namespace IS NULL" in clause
-    assert "namespace NOT IN (?, ?)" in clause
+    assert "HEX(namespace) NOT IN (HEX(CAST(? AS VARCHAR(4000))),HEX(CAST(? AS VARCHAR(4000))))" in clause
     assert clause.count("(") == clause.count(")")
     assert clause.count("?") == len(dparams)
     assert "vault" in dparams
@@ -4080,15 +4078,21 @@ async def test_mysql_version_read_renders_finished_sql_via_fake_cursor() -> None
 
     root_filter = VisibilityFilter.for_read(
         UserContext(
-            user_id="root", group_ids=[], role="root",
-            namespace="ns1", authenticated=True,
+            user_id="root",
+            group_ids=[],
+            role="root",
+            namespace="ns1",
+            authenticated=True,
         ),
         namespace="ns1",
     )
     member_filter = VisibilityFilter.for_read(
         UserContext(
-            user_id="alice", group_ids=["team"], role="member",
-            namespace="ns1", authenticated=True,
+            user_id="alice",
+            group_ids=["team"],
+            role="member",
+            namespace="ns1",
+            authenticated=True,
         ),
         namespace="ns1",
     )
@@ -4123,7 +4127,7 @@ async def test_mysql_version_read_renders_finished_sql_via_fake_cursor() -> None
     assert "macl.memory_id = memory_id " not in sql
     assert "memory_id = memory_id" not in sql
     # Vault subtraction: exclude_namespaces from the filter is rendered.
-    assert "namespace NOT IN (%s)" in sql
+    assert "namespace NOT IN (CAST(%s AS BINARY))" in sql
     assert "vault" in params
     # Balanced parens (was broken in R1 — the exclude_namespaces branch
     # lost its closing paren).
@@ -4162,7 +4166,7 @@ async def test_mysql_version_read_renders_finished_sql_via_fake_cursor() -> None
     assert "WHERE macl.memory_id = memory_versions.memory_id" in sql
     assert "macl.memory_id = memory_id " not in sql
     assert "memory_id = memory_id" not in sql
-    assert "namespace NOT IN (%s)" in sql
+    assert "namespace NOT IN (CAST(%s AS BINARY))" in sql
     assert "vault" in params
     assert sql.count("(") == sql.count(")")
     assert sql.count("%s") == len(params)
@@ -4203,12 +4207,18 @@ async def test_oracle_version_read_renders_finished_sql_via_fake_cursor(
     monkeypatch.setattr(oracle_mod, "_call", _fake_call)
 
     root = UserContext(
-        user_id="root", group_ids=[], role="root",
-        namespace="ns1", authenticated=True,
+        user_id="root",
+        group_ids=[],
+        role="root",
+        namespace="ns1",
+        authenticated=True,
     )
     member = UserContext(
-        user_id="alice", group_ids=["team"], role="member",
-        namespace="ns1", authenticated=True,
+        user_id="alice",
+        group_ids=["team"],
+        role="member",
+        namespace="ns1",
+        authenticated=True,
     )
 
     repo = OracleVersionRepository()
@@ -4255,9 +4265,7 @@ async def test_oracle_version_read_renders_finished_sql_via_fake_cursor(
     assert "EXISTS (SELECT 1 FROM memory_acl macl" in sql
     assert "macl.memory_id = memory_versions.memory_id" in sql
     # The broken self-comparison must never render.
-    assert "macl.memory_id = memory_id" not in sql.replace(
-        "macl.memory_id = memory_versions.memory_id", ""
-    )
+    assert "macl.memory_id = memory_id" not in sql.replace("macl.memory_id = memory_versions.memory_id", "")
     # exclude_namespaces from the filter (vault) is rendered as named binds.
     assert "namespace NOT IN (" in sql
     assert any(k.startswith("vis_xns") for k in params)
@@ -4268,9 +4276,7 @@ async def test_oracle_version_read_renders_finished_sql_via_fake_cursor(
     # ``:name)`` (paren), etc., but not ``://`` (URL scheme) or ``::type``
     # (Postgres cast).
     bind_count = len(re.findall(r":[A-Za-z_]\w*(?=[\s),;]|$)", sql))
-    assert bind_count == len(params), (
-        f"bind count {bind_count} != param dict size {len(params)}"
-    )
+    assert bind_count == len(params), f"bind count {bind_count} != param dict size {len(params)}"
 
     # ---- _fetch_memory_version_facade (get) ----
     calls.clear()
@@ -4314,15 +4320,21 @@ async def test_fetch_version_contents_renders_finished_sql_via_fake_cursor() -> 
 
     root_filter = VisibilityFilter.for_read(
         UserContext(
-            user_id="root", group_ids=[], role="root",
-            namespace="ns1", authenticated=True,
+            user_id="root",
+            group_ids=[],
+            role="root",
+            namespace="ns1",
+            authenticated=True,
         ),
         namespace="ns1",
     )
     member_filter = VisibilityFilter.for_read(
         UserContext(
-            user_id="alice", group_ids=["team"], role="member",
-            namespace="ns1", authenticated=True,
+            user_id="alice",
+            group_ids=["team"],
+            role="member",
+            namespace="ns1",
+            authenticated=True,
         ),
         namespace="ns1",
     )
@@ -4344,9 +4356,7 @@ async def test_fetch_version_contents_renders_finished_sql_via_fake_cursor() -> 
     try:
         sqlite_repo = sqlite_mod.SqliteVersionRepository()
         fake_tx = sqlite_mod.SqliteTransaction(conn=object())
-        rows = await sqlite_repo.fetch_version_contents(
-            fake_tx, "m1", [1, 2], "main", root_filter
-        )
+        rows = await sqlite_repo.fetch_version_contents(fake_tx, "m1", [1, 2], "main", root_filter)
         assert rows == []
         assert sqlite_calls, "root read must still execute"
         root_sql = sqlite_calls[0]["sql"]
@@ -4366,9 +4376,7 @@ async def test_fetch_version_contents_renders_finished_sql_via_fake_cursor() -> 
         assert sqlite_calls[0]["params"][4:] == ("ns1", "vault")
 
         sqlite_calls.clear()
-        rows = await sqlite_repo.fetch_version_contents(
-            fake_tx, "m1", [1, 2], "main", member_filter
-        )
+        rows = await sqlite_repo.fetch_version_contents(fake_tx, "m1", [1, 2], "main", member_filter)
         assert rows == []
         sql = sqlite_calls[0]["sql"]
         params = sqlite_calls[0]["params"]
@@ -4378,7 +4386,7 @@ async def test_fetch_version_contents_renders_finished_sql_via_fake_cursor() -> 
         # never a duplicated second ``namespace = ?`` at the call site.
         assert sql.count("namespace = ?") == 1
         assert "memory_acl" in sql
-        assert "COALESCE(permission_mode, 0)" in sql
+        assert "COALESCE(memory_versions.permission_mode, 0)" in sql
         assert sql.count("(") == sql.count(")")
         assert sql.count("?") == len(params)
         assert params[0] == "m1"
@@ -4407,9 +4415,7 @@ async def test_fetch_version_contents_renders_finished_sql_via_fake_cursor() -> 
             exclude_namespaces=("vault",),
         )
         sqlite_calls.clear()
-        rows = await sqlite_repo.fetch_version_contents(
-            fake_tx, "m1", [1], "main", none_filter
-        )
+        rows = await sqlite_repo.fetch_version_contents(fake_tx, "m1", [1], "main", none_filter)
         assert rows == []
         assert sqlite_calls == [], "namespace-None must not execute SQL"
     finally:
@@ -4427,7 +4433,7 @@ async def test_fetch_version_contents_renders_finished_sql_via_fake_cursor() -> 
     # Root pins the namespace and applies the vault subtraction; no
     # tenancy predicate. Binds are base (memory_id, branch, nums) +
     # namespace pin + explicit exclusion.
-    assert "namespace NOT IN (%s)" in root_sql
+    assert "namespace NOT IN (CAST(%s AS BINARY))" in root_sql
     # 2 base (memory_id, branch) + 2 version nums + pin + exclusion.
     assert root_sql.count("%s") == len(calls[0]["params"]) == 6
     assert calls[0]["params"][:2] == ("m1", "main")
@@ -4445,7 +4451,7 @@ async def test_fetch_version_contents_renders_finished_sql_via_fake_cursor() -> 
     assert "WHERE macl.memory_id = memory_versions.memory_id" in sql
     assert "macl.memory_id = memory_id " not in sql
     assert "memory_id = memory_id" not in sql
-    assert "namespace NOT IN (%s)" in sql
+    assert "namespace NOT IN (CAST(%s AS BINARY))" in sql
     assert "vault" in params
     # Cross-backend parity: NULL permission_mode must evaluate the
     # world/group bits as 0, matching the Db2 builder.
@@ -4494,15 +4500,21 @@ async def test_fetch_version_contents_oracle_db2_facade_renders_finished_sql(
 
     root_filter = VisibilityFilter.for_read(
         UserContext(
-            user_id="root", group_ids=[], role="root",
-            namespace="ns1", authenticated=True,
+            user_id="root",
+            group_ids=[],
+            role="root",
+            namespace="ns1",
+            authenticated=True,
         ),
         namespace="ns1",
     )
     member_filter = VisibilityFilter.for_read(
         UserContext(
-            user_id="alice", group_ids=["team"], role="member",
-            namespace="ns1", authenticated=True,
+            user_id="alice",
+            group_ids=["team"],
+            role="member",
+            namespace="ns1",
+            authenticated=True,
         ),
         namespace="ns1",
     )
@@ -4550,7 +4562,8 @@ async def test_fetch_version_contents_oracle_db2_facade_renders_finished_sql(
         assert "deleted_at IS NULL" in root_sql
         assert "memory_acl" not in root_sql
         assert "permission_mode" not in root_sql
-        assert "namespace NOT IN (" in root_sql
+        exclusion_column = "HEX(namespace)" if is_db2 else "namespace"
+        assert f"{exclusion_column} NOT IN (" in root_sql
         root_params = calls[0]["params"]
         bound = root_params.values() if isinstance(root_params, dict) else root_params
         assert "vault" in list(bound)
@@ -4564,7 +4577,7 @@ async def test_fetch_version_contents_oracle_db2_facade_renders_finished_sql(
         assert "deleted_at IS NULL" in sql
         assert "EXISTS (SELECT 1 FROM memory_acl macl" in sql
         assert "macl.memory_id = memory_versions.memory_id" in sql
-        assert "namespace NOT IN (" in sql
+        assert f"{exclusion_column} NOT IN (" in sql
         # Cross-backend parity: NULL permission_mode evaluates the
         # world/group bits as 0 (Oracle named binds / Db2 positional).
         # Db2 renders the clause unqualified (bare table columns), Oracle
@@ -4584,13 +4597,9 @@ async def test_fetch_version_contents_oracle_db2_facade_renders_finished_sql(
         else:
             # Oracle named binds: regex requires a non-word char after the
             # identifier (matches the sibling facade-render test).
-            bind_count = len(
-                _re.findall(r":[A-Za-z_]\w*(?=[\s),;]|$)", sql)
-            )
+            bind_count = len(_re.findall(r":[A-Za-z_]\w*(?=[\s),;]|$)", sql))
             expected = len(params)
-        assert bind_count == expected, (
-            f"{repo_cls.__name__}: bind count {bind_count} != param size {expected}"
-        )
+        assert bind_count == expected, f"{repo_cls.__name__}: bind count {bind_count} != param size {expected}"
 
         # Namespace-less non-root envelope: fail closed, no SQL executed.
         none_filter = VisibilityFilter(
@@ -4766,4 +4775,5 @@ async def test_db2_kg_fetch_for_page_restricted_predicates() -> None:
     # The predicate set becomes three positional binds in the IN clause.
     assert "predicate IN (?,?,?)" in page_sql
     # Bind order: obj, the three predicates, namespace, owner, offset, limit.
-    assert page_params == ("access", "links_to", "cites", "part_of", "ns1", "owner1", 0, 5)
+    # The object is compared by exact length and by bounded CLOB pieces.
+    assert page_params == (6, 1, 6, "access", "links_to", "cites", "part_of", "ns1", "owner1", 0, 5)

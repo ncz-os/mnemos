@@ -19,6 +19,7 @@ import pytest
 import pytest_asyncio
 
 from mnemos.persistence.base import BranchRepository
+from mnemos.persistence.portability_state import BranchPortabilityMixin
 from mnemos.persistence.sqlite import (
     SqliteBackend,
     SqliteBranchRepository,
@@ -82,7 +83,7 @@ async def _add_memory(be: SqliteBackend, memory_id: str) -> None:
 
 
 def test_subclasses_the_documented_mixin_and_base() -> None:
-    assert SqliteBranchRepository.__bases__ == (_SqliteRepository, BranchRepository)
+    assert SqliteBranchRepository.__bases__ == (BranchPortabilityMixin, _SqliteRepository, BranchRepository)
     mro = SqliteBranchRepository.__mro__
     assert _SqliteRepository in mro
     assert BranchRepository in mro

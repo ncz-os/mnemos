@@ -46,17 +46,14 @@ async def _invalidate_search_caches_after_acl_change() -> None:
 
     Kept under its historical name so the call sites (and the tests that
     pin them) do not churn. There is no per-user search cache to drop:
-    ``_lc._cache`` is hard-wired to ``None`` (no Redis in the runtime) and
+    the cache is hard-wired to ``None`` (no Redis in the runtime) and
     the search handler reads no cache, so only the epoch bump remains.
 
     A grant widens read visibility and a revoke narrows it, and the MCP
     principal-context cache (role / namespace — authorization inputs)
     subscribes to the epoch, so a revoke must advance it.
     """
-    try:
-        await _lc._vis_epoch_get_incr()  # bump; errors silently
-    except Exception:
-        pass
+    await _lc.bump_visibility_epoch("acl_mutation")
 
 
 _ALLOWED_PERM_BITS = ACL_READ_BIT | ACL_WRITE_BIT

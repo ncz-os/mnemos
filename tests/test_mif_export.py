@@ -51,11 +51,11 @@ def test_cmd_mif_writes_a_bundle(tmp_path, monkeypatch, capsys):
 
     manifest = json.loads((out / "mif-manifest.json").read_text())
     assert manifest["count"] == 2
-    assert manifest["mif_version"] == "1.0.0"
+    assert manifest["mif_version"] == "1.5.0"
     md_files = list(out.rglob("*.md"))
     assert len(md_files) == 2
     assert (out / "procedural").is_dir()  # explicit mif_type honored
-    assert "MIF 1.0.0 bundle" in capsys.readouterr().out
+    assert "MIF 1.5.0 bundle" in capsys.readouterr().out
 
 
 def test_cmd_mif_round_trips_through_import_bundle(tmp_path, monkeypatch):
@@ -72,7 +72,9 @@ def test_cmd_mif_round_trips_through_import_bundle(tmp_path, monkeypatch):
     ]
     monkeypatch.setattr(memory_export, "_fetch_memories_flat", lambda *a, **k: memories)
     out = tmp_path / "bundle"
-    memory_export.cmd_mif(_args(out))
+    args = _args(out)
+    args.full = True
+    memory_export.cmd_mif(args)
 
     back = mif_charon.import_bundle(out)
     assert back[0]["id"] == "mem_x"
@@ -84,7 +86,7 @@ def test_streamed_manifest_preserves_bundle_schema_and_counts(tmp_path):
     from mnemos.portability.charon import export_bundle
 
     memories = ({"id": f"mem_{i}", "content": f"fact {i}", "category": "facts"} for i in range(5))
-    result = export_bundle(memories, tmp_path, stream_manifest=True)
+    result = export_bundle(memories, tmp_path, stream_manifest=True, mode="full")
     manifest = json.loads((tmp_path / "mif-manifest.json").read_text())
     assert result["count"] == manifest["count"] == 5
     assert len(manifest["concepts"]) == 5

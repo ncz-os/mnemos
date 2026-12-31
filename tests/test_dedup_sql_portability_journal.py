@@ -452,6 +452,7 @@ class _RecordingOps:
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
+        self.dialect = inner.dialect
         self.rows: list[Any] = []
         self.sqls: list[str] = []
 
@@ -472,6 +473,8 @@ class _RecordingOps:
 
 
 class _SqlRecorder:
+    dialect = "sqlite"
+
     def __init__(self) -> None:
         self.sqls: list[str] = []
 
@@ -487,6 +490,7 @@ async def test_current_states_join_is_scoped_by_memory_id():
     ops = _SqlRecorder()
     await journal._current_states(ops, ["mem-1"])
     assert "e.memory_id = latest.memory_id" in ops.sqls[0]
+    assert "NULL AS stored_compressed_content" in ops.sqls[0]
 
 
 @pytest_asyncio.fixture

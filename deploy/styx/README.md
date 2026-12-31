@@ -94,7 +94,9 @@ world-readable.
 - `MNEMOS_STYX_SOURCE_MODE=backend` — the archive holds a MIF bundle.
   `mif-manifest.json` records `vault_included` and `vault_redacted`, so you
   can confirm the vault is present before relying on it. Import with
-  `mnemos.portability.charon.import_bundle_to_backend(backend, "./restored")`.
+  `mnemos.portability.charon.import_bundle_to_backend(backend, "./restored", preserve_owner=True, redact_vault=False)`.
+  `redact_vault=False` is the consent to restore vault memories; without it
+  they are left out and counted in the report as `vault_memories_skipped`.
 - `MNEMOS_STYX_SOURCE_MODE=http` — the archive holds `export.mpf.json`.
   Import it with `python -m mnemos.tools.memory_import json`
   (`docs/RESTORE-DRILL.md` walks through the full procedure).

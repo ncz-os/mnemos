@@ -23,7 +23,10 @@ async def test_session_history_contract(engine, dialect, monkeypatch):
     # MNEMOS_DATABASE_DSN alone could fall back to the profile default (sqlite).
     monkeypatch.setenv(f"{engine.upper()}_DSN", dsn)
     monkeypatch.setenv("MNEMOS_DB2_DIALECT", dialect)
-    _, backend = await lifecycle.build_configured_persistence_backend(get_settings())
+    from tests.persistence._embedding_dim import no_embedder
+
+    with no_embedder():
+        _, backend = await lifecycle.build_configured_persistence_backend(get_settings())
     owner = "session-test-" + uuid4().hex
     # The contract seeds its rows through the repository; the fixtures
     # delete exactly the rows this contract owns (its own owner scope)

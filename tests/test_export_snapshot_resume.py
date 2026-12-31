@@ -69,7 +69,8 @@ class _FakeMemories:
         self.deletion_rows = deletion_rows if deletion_rows is not None else []
 
     async def fetch_memory_export(self, tx: Any, **kwargs: Any) -> list[dict[str, Any]]:
-        rows = [dict(r) for r in self.rows]
+        category = kwargs.get("category")
+        rows = [dict(row) for row in self.rows if not category or row["category"] == category]
         cursor = kwargs.get("record_cursor")
         if cursor is not None:
             created, last_id = cursor
@@ -81,7 +82,7 @@ class _FakeMemories:
     async def fetch_memory_by_id(self, tx: Any, memory_id: str) -> Any | None:
         for row in self.rows:
             if row["id"] == memory_id:
-                return dict(row)
+                return {"archived_at": None, **row}
         return None
 
     async def fetch_visible_export_memory_ids(self, tx: Any, **kwargs: Any) -> set[str]:
@@ -89,7 +90,14 @@ class _FakeMemories:
         # caller's own scope are visible. The fake has no owner filtering,
         # so every existing id counts as visible.
         requested = kwargs.get("memory_ids") or []
-        return {mid for mid in requested if any(r["id"] == mid for r in self.rows)}
+        category = kwargs.get("category")
+        return {row["id"] for row in self.rows if row["id"] in requested and (not category or row["category"] == category)}
+
+    async def fetch_deletion_log_ids(self, tx, *, owner_id, current=False):
+        return [
+            row["memory_id"] for row in self.deletion_rows
+            if owner_id is None or row.get("owner_id") in (owner_id, None)
+        ]
 
     async def fetch_deletion_log_for_export(self, tx: Any, **kwargs: Any) -> list[dict[str, Any]]:
         return [dict(r) for r in self.deletion_rows]
@@ -188,6 +196,90 @@ def _row_dict(record_id: str, idx: int) -> dict[str, Any]:
         "namespace": "alice-ns",
         "metadata": "{}",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("version", "surface"), [
+    (3, "compression_manifest"), (3, "kg_triples"), (3, "deletion_log"), (4, "memory_versions"),
+])
+async def test_legacy_snapshot_with_frozen_sidecars_requires_reopening(version, surface) -> None:
+    backend = FakeBackend()
+    opened = await snap_mod.open_export_snapshot(backend, user=_alice(), mpf_version="0.3")
+    snapshot_id = opened["snapshot_id"]
+    document = json.loads(backend.export_snapshots.rows[snapshot_id])
+    document["v"] = version
+    document["sidecars"][surface] = [{"record_id": "m0", "content": "retained body"}]
+    backend.export_snapshots.rows[snapshot_id] = json.dumps(document)
+    with pytest.raises(HTTPException) as exc:
+        await snap_mod.fetch_snapshot_page(backend, snapshot_id, opened["cursor"], user=_alice())
+    assert exc.value.status_code == 409
+    assert "Reopen" in exc.value.detail
+
+
+@pytest.mark.asyncio
+async def test_snapshot_membership_checks_archive_metadata_before_collecting_sidecars() -> None:
+    rows = _seed_rows(2)
+    rows[0]["archived_at"] = T0
+    backend = FakeBackend(rows)
+    backend.memories.fetch_memory_archives = AsyncMock(return_value={
+        "m0": {"memory": {"content": "archived", "metadata": {"secret_vaulted": True}}},
+    })
+    history = backend.memory_versions.fetch_memory_versions_for_export = AsyncMock(return_value=[])
+    opened = await snap.open_export_snapshot(backend, user=_alice(), include_sidecars=True, mpf_version="0.3")
+    assert opened["record_count"] == 1
+    assert history.await_args.kwargs["memory_ids"] == ["m1"]
+    assert json.loads(backend.export_snapshots.rows[opened["snapshot_id"]])["memory_ids"] == ["m1"]
+    full = await snap.open_export_snapshot(backend, user=_root(), include_secrets=True, mpf_version="0.3")
+    assert full["record_count"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["user_id", "namespace"])
+async def test_snapshot_resume_and_close_require_complete_user_scope(field) -> None:
+    backend = FakeBackend()
+    user = _alice()
+    setattr(user, field, "")
+    opened = await snap.open_export_snapshot(
+        backend, user=_root(), owner_id=user.user_id, namespace=user.namespace, mpf_version="0.3",
+    )
+    with pytest.raises(HTTPException) as read:
+        await snap.fetch_snapshot_page(backend, opened["snapshot_id"], None, user=user)
+    with pytest.raises(HTTPException) as close:
+        await snap.close_export_snapshot(backend, opened["snapshot_id"], user=user)
+    assert read.value.status_code == close.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("category", ["facts", None])
+@pytest.mark.parametrize("full", [False, True])
+async def test_snapshot_consolidation_uses_the_frozen_membership(category, full) -> None:
+    rows = _seed_rows(3)
+    if category:
+        rows[2]["category"] = "notes"
+    else:
+        rows.pop()
+    backend = FakeBackend(rows)
+    user = _root() if full else _alice()
+    opened = await snap_mod.open_export_snapshot(
+        backend, user=user, category=category, include_secrets=full, mpf_version="0.3",
+    )
+    if category:
+        rows[2]["category"] = "facts"
+    else:
+        rows.append(_row_dict("m2", 2))
+    rows[0]["restore_state"] = {"consolidated_into": "m2"}
+    rows[1]["restore_state"] = {"consolidated_into": "m0"}
+
+    first = await snap_mod.fetch_snapshot_page(
+        backend, opened["snapshot_id"], opened["cursor"], user=user, limit=1,
+    )
+    assert [row["id"] for row in first["records"]] == ["m0"]
+    assert first["records"][0]["payload"]["consolidation_omitted"] is True
+    second = await snap_mod.fetch_snapshot_page(
+        backend, opened["snapshot_id"], first["next_cursor"], user=user, limit=1,
+    )
+    assert [row["id"] for row in second["records"]] == ["m1"]
+    assert second["records"][0]["payload"]["consolidated_into"] == "m0"
 
 
 @pytest.mark.asyncio

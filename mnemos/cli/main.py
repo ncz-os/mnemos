@@ -11,6 +11,7 @@ from enum import Enum
 from importlib import import_module
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
+from urllib.parse import quote
 
 import httpx
 import typer
@@ -458,8 +459,13 @@ def _print_dedup_markdown(payload: dict[str, Any]) -> None:
         )
 
 
-async def _open_cli_persistence_backend():
-    """Open a backend for one-shot CLI maintenance commands."""
+async def _open_cli_persistence_backend(*, provision: bool = True, adds_vectors: bool = False):
+    """Open a backend for one-shot CLI maintenance commands.
+
+    ``provision=False`` opens the database as it is, for commands that must
+    not create or upgrade its schema. Of those, one with ``adds_vectors`` is
+    refused when the configured model is not known to be the store's.
+    """
     import mnemos.core.lifecycle as lifecycle
 
     try:
@@ -467,7 +473,10 @@ async def _open_cli_persistence_backend():
     except Exception:
         pass
 
-    _, backend = await lifecycle.build_configured_persistence_backend(get_settings())
+    if provision:
+        _, backend = await lifecycle.build_configured_persistence_backend(get_settings())
+    else:
+        _, backend = await lifecycle.open_existing_persistence_backend(get_settings(), adds_vectors=adds_vectors)
     return backend, True
 
 
@@ -511,7 +520,7 @@ async def _dedup_sweep_async(
 ) -> dict[str, Any]:
     from mnemos.domain.artemis_dedup import sweep_duplicate_content
 
-    backend, close_backend = await _open_cli_persistence_backend()
+    backend, close_backend = await _open_cli_persistence_backend(provision=False)
     try:
         result = await sweep_duplicate_content(
             backend,
@@ -528,7 +537,7 @@ async def _dedup_sweep_async(
 async def _memory_hash_backfill_async(*, batch_size: int, apply: bool) -> dict[str, Any]:
     from mnemos.domain.memory_dedup import backfill_content_hashes
 
-    backend, close_backend = await _open_cli_persistence_backend()
+    backend, close_backend = await _open_cli_persistence_backend(provision=False)
     try:
         return await backfill_content_hashes(backend, batch_size=batch_size, apply=apply)
     finally:
@@ -539,7 +548,7 @@ async def _memory_hash_backfill_async(*, batch_size: int, apply: bool) -> dict[s
 async def _memory_dedup_async(*, namespace: str | None, apply: bool) -> dict[str, Any]:
     from mnemos.domain.memory_dedup import dedup_exact_content
 
-    backend, close_backend = await _open_cli_persistence_backend()
+    backend, close_backend = await _open_cli_persistence_backend(provision=False)
     try:
         payload = await dedup_exact_content(backend, namespace=namespace, apply=apply)
         _schedule_dedup_side_effects(payload)
@@ -560,7 +569,7 @@ async def _sweep_morpheus_orphans_async(*, max_age_hours: int) -> int:
     # ``backend.morpheus.sweep_orphan_runs`` so every backend
     # (Postgres / SQLite / MySQL / MariaDB / Oracle / Db2) gets the
     # canonical orphan-timeout semantics.
-    backend, close_backend = await _open_cli_persistence_backend()
+    backend, close_backend = await _open_cli_persistence_backend(provision=False)
     try:
         return await sweep_orphan_runs(backend, max_age_hours=max_age_hours)
     finally:
@@ -1339,6 +1348,153 @@ def db_migration_report() -> None:
     typer.echo(json.dumps(report, indent=2))
 
 
+def _run_embedding_maintenance(action: Callable[[Any], Any], *, adds_vectors: bool = False) -> dict[str, Any]:
+    """Run ``action`` on the database as it is; none of these commands changes the schema."""
+
+    async def _run() -> dict[str, Any]:
+        from mnemos.domain.embedding_attribution import require_model_records
+
+        backend, close_backend = await _open_cli_persistence_backend(provision=False, adds_vectors=adds_vectors)
+        try:
+            await require_model_records(backend)
+            return await action(backend)
+        finally:
+            if close_backend:
+                await backend.close()
+
+    try:
+        payload = asyncio.run(_run())
+    except Exception as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(payload, indent=2, sort_keys=True))
+    return payload
+
+
+def run_embedding_backfill(*, apply: bool, batch_size: int, limit: int | None) -> None:
+    """Embed the memories without a vector; exit 1 when any of them could not be."""
+    from mnemos.domain.embedding_backfill import backfill_embeddings
+
+    if batch_size < 1 or (limit is not None and limit < 1):
+        typer.echo("ERROR: use a positive batch size and a positive limit or no limit", err=True)
+        raise typer.Exit(2)
+    payload = _run_embedding_maintenance(
+        lambda backend: backfill_embeddings(backend, apply=apply, batch_size=batch_size, limit=limit),
+        adds_vectors=apply,
+    )
+    if payload["failed"] or payload["stopped"]:
+        typer.echo("ERROR: some memories still have no vector; see the counts above", err=True)
+        raise typer.Exit(1)
+
+
+@db_app.command("backfill-embeddings")
+def db_backfill_embeddings(
+    apply: bool = typer.Option(False, "--apply", help="Embed and store. Without it, only count."),
+    batch_size: int = typer.Option(32, "--batch-size", min=1, max=512, help="Texts per embedding request."),
+    limit: Optional[int] = typer.Option(None, "--limit", min=1, help="Stop after this many memories."),
+) -> None:
+    """Embed the live memories that have no vector, with the configured embedder.
+
+    Can be repeated and can run beside the server: a memory that changes
+    while it is embedded is left for the next run. Exits 1 when a memory
+    could not be embedded.
+    """
+    run_embedding_backfill(apply=apply, batch_size=batch_size, limit=limit)
+
+
+@db_app.command("embedding-models")
+def db_embedding_models() -> None:
+    """Count stored vectors by the model that produced them (read-only)."""
+
+    async def _action(backend: Any) -> dict[str, Any]:
+        from mnemos.persistence.stored_width import read_transaction
+
+        async with read_transaction(backend) as tx:
+            return await backend.memories.embedding_space_summary(tx)
+
+    _run_embedding_maintenance(_action)
+
+
+@db_app.command("attribute-embeddings")
+def db_attribute_embeddings(
+    model: str = typer.Option(..., "--model", help="The model that produced the vectors with no record."),
+    apply: bool = typer.Option(False, "--apply", help="Write the records. Without it, only count."),
+) -> None:
+    """State which model produced the vectors that have no model record.
+
+    Existing records are never changed, and a vector whose width the model
+    cannot produce is refused.
+    """
+    from mnemos.domain.embedding_attribution import attribute_vectors
+
+    payload = _run_embedding_maintenance(lambda backend: attribute_vectors(backend, model, apply=apply))
+    if apply and payload["refused"]:
+        typer.echo("ERROR: some vectors could not be attributed to the named model", err=True)
+        raise typer.Exit(1)
+
+
+@db_app.command("release-embeddings")
+def db_release_embeddings(
+    keep_model: str = typer.Option(..., "--keep-model", help="The model whose vectors stay."),
+    apply: bool = typer.Option(False, "--apply", help="Clear the vectors. Without it, only count."),
+    exact_target: bool = typer.Option(False, "--exact-target", help="Use the exact model name, including no revision."),
+    discard: bool = typer.Option(
+        False, "--discard-unreproducible", help="Also remove vectors of memories without text, for good."
+    ),
+) -> None:
+    """Clear vectors recorded from other models, so the backfill embeds those rows again."""
+    from mnemos.domain.embedding_attribution import release_vectors
+    from mnemos.domain.embedding_backfill import _default_embed_batch
+
+    _run_embedding_maintenance(
+        lambda backend: release_vectors(
+            backend,
+            keep_model,
+            apply=apply,
+            embed_batch=_default_embed_batch,
+            discard_unreproducible=discard,
+            exact_target=exact_target,
+        )
+    )
+
+
+@db_app.command("reembed")
+def db_reembed(
+    model: str = typer.Option(..., "--model", help="The model to embed every memory with; it must be configured."),
+    apply: bool = typer.Option(False, "--apply", help="Clear and embed again. Without it, only count."),
+    exact_target: bool = typer.Option(False, "--exact-target", help="Use the exact model name, including no revision."),
+    batch_size: int = typer.Option(32, "--batch-size", min=1, max=512, help="Texts per embedding request."),
+    discard: bool = typer.Option(
+        False, "--discard-unreproducible", help="Also remove vectors of memories without text, for good."
+    ),
+) -> None:
+    """Move a store to another embedding model of the same vector width.
+
+    Vectors of other models are cleared and their memories embedded again.
+    An interrupted run is completed by running it again. Refused before any
+    change when the store has another width than the model, when the model is
+    not the configured one, or when vectors have no recorded model.
+    """
+    from mnemos.domain.embedding_attribution import reembed_store
+
+    payload = _run_embedding_maintenance(
+        lambda backend: reembed_store(
+            backend,
+            model,
+            apply=apply,
+            batch_size=batch_size,
+            discard_unreproducible=discard,
+            exact_target=exact_target,
+        )
+    )
+    if apply and (payload["backfill"]["failed"] or payload["backfill"]["stopped"]):
+        typer.echo("ERROR: some memories still have no vector; run the command again", err=True)
+        raise typer.Exit(1)
+    if apply and payload["unverified"]:
+        typer.echo("ERROR: some vectors are still not of the named model; run the command again", err=True)
+        raise typer.Exit(1)
+
+
 @db_app.command("repack")
 def db_repack(
     table: list[str] = typer.Option(
@@ -1360,7 +1516,7 @@ def db_repack(
     """
 
     async def _run() -> list[tuple[str, str]]:
-        backend, close_backend = await _open_cli_persistence_backend()
+        backend, close_backend = await _open_cli_persistence_backend(provision=False)
         try:
             repack = getattr(backend, "repack_tables", None)
             if not callable(repack):
@@ -1433,7 +1589,7 @@ def db_compact_federation_journal(
         raise typer.Exit(2)
 
     async def _run() -> int:
-        backend, close_backend = await _open_cli_persistence_backend()
+        backend, close_backend = await _open_cli_persistence_backend(provision=False)
         try:
             if drain:
                 return await backend.federation.compact_journal_all(
@@ -1454,6 +1610,34 @@ def db_compact_federation_journal(
         raise typer.Exit(1) from exc
 
     typer.echo(f"Compacted {removed} federation journal event(s).")
+
+
+@db_app.command("reconcile-federation-receive-group")
+def db_reconcile_federation_receive_group(
+    peer_name: str = typer.Argument(..., help="Peer whose source inventory was verified."),
+    original_id: str = typer.Argument(..., help="Exact original ID in the receive group."),
+    checkpoint_id: str = typer.Argument(..., help="Source ID verified to own the saved checkpoint."),
+    remote_ids: list[str] = typer.Option([], "--remote-id", help="Additional exact IDs in the group (repeatable)."),
+) -> None:
+    """Resolve one verified MySQL or MariaDB legacy receive group."""
+
+    async def _run() -> bool:
+        backend, close_backend = await _open_cli_persistence_backend(provision=False)
+        try:
+            async with backend.transactional() as tx:
+                return await backend.federation.reconcile_legacy_receive_group(
+                    tx, peer_name, original_id, checkpoint_id, remote_ids=remote_ids,
+                )
+        finally:
+            if close_backend:
+                await backend.close()
+
+    try:
+        resolved = asyncio.run(_run())
+    except Exception as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo("Receive group reconciled." if resolved else "No pending receive group for that key.")
 
 
 @app.command("dump-openapi")
@@ -1585,6 +1769,13 @@ def dump_openapi(
     typer.echo(f"OpenAPI spec written to {output}")
 
 
+def _peer_path(base: str, peer_id: str, action: str) -> str:
+    """Build a federation peer URL with the peer id quoted as one path segment."""
+    if not peer_id:
+        raise typer.BadParameter("peer id must not be empty", param_hint="PEER_ID")
+    return f"{base}/v1/federation/peers/{quote(peer_id, safe='')}/{action}"
+
+
 @federation_app.command("parity")
 def federation_parity(
     peer_id: str = typer.Argument(..., help="Federation peer id"),
@@ -1601,7 +1792,7 @@ def federation_parity(
         params["category"] = category
     try:
         response = httpx.get(
-            f"{base}/v1/federation/peers/{peer_id}/parity",
+            _peer_path(base, peer_id, "parity"),
             headers=headers,
             params=params,
             timeout=120,
@@ -1626,7 +1817,7 @@ def federation_reconcile(
         params["limit"] = limit
     try:
         response = httpx.post(
-            f"{base}/v1/federation/peers/{peer_id}/reconcile",
+            _peer_path(base, peer_id, "reconcile"),
             headers=headers,
             params=params,
             timeout=600,
@@ -1648,7 +1839,7 @@ def federation_repair(
     params: dict[str, Any] = {"dry_run": not apply, "page_size": page_size}
     try:
         response = httpx.post(
-            f"{base}/v1/federation/peers/{peer_id}/repair",
+            _peer_path(base, peer_id, "repair"),
             headers=headers,
             params=params,
             timeout=600,

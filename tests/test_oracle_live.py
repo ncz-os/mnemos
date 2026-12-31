@@ -225,7 +225,8 @@ async def test_oracle_semantic_search_returns_inserted_memory(
 
     backend, pool = await _backend_ctx()
     memory_id = f"oracle_live_{uuid.uuid4().hex[:12]}"
-    dim = 16
+    async with backend.transactional() as tx:
+        dim = await backend.memories.embedding_column_dim(tx)
     embedding = [0.0] * dim
     embedding[0] = 1.0  # canonical unit vector along axis 0
 
@@ -334,7 +335,7 @@ async def test_oracle_transaction_rollback(_oracle_prefix: str) -> None:
 
         async with backend.transactional() as tx:
             row = await backend.memories.fetch_memory_by_id(tx, memory_id)
-            assert row is None, "row survived rollback — transactional() did not " "roll back on exception"
+            assert row is None, "row survived rollback — transactional() did not roll back on exception"
     finally:
         await _close_backend(backend, pool)
 

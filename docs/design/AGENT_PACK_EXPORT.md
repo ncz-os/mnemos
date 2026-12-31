@@ -300,7 +300,9 @@ skipped, not guessed at.
    vaulted source is skipped, even though the stale machinery should
    normally have caught a source that moved to the vault: the
    permission document narrows, the stale marker fences the window, and
-   this re-check is the bounded backstop. Skips are counted
+   this re-check is the bounded backstop. The source memory is also
+   read as stored now, at every tier, so one that has become vault data
+   since the record was written skips it too. Skips are counted
    (`source_vaulted`).
 
 Skip accounting lives in the **response envelope**, never in pack
@@ -337,10 +339,9 @@ pack's bound is bytes, section 3.6):
 - **Tier 2 — full cited records.** Tier 1 plus the record body, the
   cited claims (ordinal, text, origin references), the entities, the
   validity window, the confidence, the compiler provenance, and the
-  per-source provenance references (section 3.8). Claims and
-  provenance are read only at this tier: the tier gate decides which
-  ABC reads happen, so a tier-0 export of a large corpus issues no
-  claim or source reads at all.
+  per-source provenance references (section 3.8). Claims are read only
+  at this tier. Every tier reads the source references and the source
+  memories for the vault check of gate 4.
 
 The tier is a request parameter bounded to the read verb's accepted
 set; anything else is refused before any read. The served tier is
@@ -731,10 +732,10 @@ construction:
 
 - Reads go exclusively through `require_pinakes_records(backend)` and
   the existing `CompiledRecordRepository` methods: `list_records`
-  (windowed, state-narrowed), and per exported record `list_claims` /
-  `list_record_sources` at tier 2 only. The per-record reads are
-  bounded by the record window (section 3.6); at tiers 0 and 1 no claim
-  or source read is issued at all.
+  (windowed, state-narrowed), per exported record `list_claims` at tier 2
+  only, and `list_record_sources` plus the source memories at every
+  tier. The per-record reads are bounded by the record window
+  (section 3.6).
 - Writes (import) go exclusively through the existing fenced
   `replace_record` — the single write path with the conflict-safe first
   creation and the compare-and-set rebuild already contract-tested on

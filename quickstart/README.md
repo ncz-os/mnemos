@@ -1,4 +1,4 @@
-# mnemos — free-backend agent memory Quickstart
+# NCZ MNEMOS quickstart for free database backends
 
 Persistent, semantically-searchable **agent memory** on a **free database** — no proprietary
 vector store, no cloud lock-in. One mnemos image runs on any of four free, officially-published
@@ -30,12 +30,16 @@ Docker + Docker Compose · ~6 GB RAM free (Db2/Oracle first-boot is the heavy pa
 On first boot it **downloads the GGUF model** (`gpustack/bge-m3-GGUF:Q8_0`, ~600 MB from Hugging
 Face), so the very first store may wait ~1–2 min for the embedder to finish loading; it's cached
 for subsequent runs. No GPU or embedding API key required. (To use your own OpenAI-compatible
-embedder instead, repoint `MNEMOS_EMBED_HTTP_URL` / `MNEMOS_EMBEDDING_DIM` — see `.env.example`.)
+embedder instead, such as another llama.cpp or a hanzo server, set the endpoint URL, model name, and
+output width together. See `.env.example`.)
 
 ## Run it
 
+Copy `.env.example` to `.env`. Set `DB_PASSWORD` for the chosen database and
+set `MNEMOS_API_KEY` to a bearer token generated with `openssl rand -hex 32`.
+Every profile uses that key for authenticated REST requests.
+
 ```bash
-cp .env.example .env                    # REQUIRED: set DB_PASSWORD (no default is baked in)
 docker compose --profile db2 up -d      # or: oracle | postgres | mariadb
 ./scripts/init-db2-vectors.sh           # Db2 ONLY, one-time (enable Db2 VECTOR datatype + vector indexing)
 curl -s localhost:5002/health           # {"status":"healthy",...}
@@ -45,12 +49,16 @@ Switching backends: `docker compose --profile <old> down`, then `--profile <new>
 
 ## Prove it (store → semantic recall) — same for every backend
 
+Set `MNEMOS_API_KEY` in your shell to the same value as in `.env`.
+
 ```bash
 curl -s localhost:5002/v1/memories -H 'content-type: application/json' \
+  -H "Authorization: Bearer $MNEMOS_API_KEY" \
   -d '{"content":"mnemos stores agent memory in a free database with a native vector type","category":"reference"}'
 
 # NOTE: the field is  "semantic": true  (NOT mode:"semantic")
 curl -s localhost:5002/v1/memories/search -H 'content-type: application/json' \
+  -H "Authorization: Bearer $MNEMOS_API_KEY" \
   -d '{"query":"where does mnemos keep memory","limit":3,"semantic":true}'
 ```
 
@@ -85,6 +93,4 @@ Point at an **external** database (drop the DB service from compose): set
 
 ## License / provenance
 mnemos is open source (`gitlab.com/ncz-os/mnemos`). Db2 CE (`LICENSE=accept`), Oracle AI Database 26ai Free,
-PostgreSQL, and MariaDB are all free under their respective licenses. This quickstart carries no
-credentials — set your own `DB_PASSWORD`, and enable `MNEMOS_AUTH_ENABLED` + a token before any
-shared/production use.
+PostgreSQL, and MariaDB are all free under their respective licenses.

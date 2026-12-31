@@ -1,6 +1,6 @@
 # NCZ MNEMOS Operations — Multi-Node Deployment & Maintenance
 
-**Status:** Canonical (v8.0.6 production line)
+**Status:** Canonical (v8.1.0 production line)
 **Audience:** Operators, SREs, release engineers
 **Scope:** Continuous operation and maintenance of MNEMOS production + staging + test clusters
 
@@ -157,7 +157,12 @@ for remote in $(git remote); do
 done
 ```
 
-Then **blue-green upgrade** of production:
+Then deploy the application builds in order. For a schema change, schedule a
+write pause across both nodes and their workers. Keep writes paused from the
+pre-upgrade backup through the smoke checks and the rollback decision. Capture
+the recovery set in §5.3 before applying migrations.
+Stop at any failed step. Keep traffic and workers paused until the upgrade
+or the recovery procedure below has been verified.
 
 **Phase 1: Drain pg-host from LB**
 ```bash
@@ -174,14 +179,11 @@ ssh root@<host> "
 ```bash
 # On pg-host
 ssh root@<host> "
-  # Pre-upgrade backup
-  pg_dump -U postgres mnemos | gzip > \
-    /mnt/backups/mnemos/pre-v$MNEMOS_VERSION-upgrade-\$(date +%Y%m%d_%H%M%S).sql.gz
-
+  set -e
   # Upgrade
-  cd /opt/mnemos && \
-  git fetch origin v$MNEMOS_VERSION && \
-  git checkout v$MNEMOS_VERSION && \
+  cd /opt/mnemos
+  git fetch origin v$MNEMOS_VERSION
+  git checkout v$MNEMOS_VERSION
   pip install -e .
 
   # Run migrations (see §5 for safety checks)
@@ -191,18 +193,16 @@ ssh root@<host> "
   systemctl restart mnemos
 
   # Verify
-  curl http://localhost:5002/health
+  curl -fsS http://localhost:5002/health
 "
 ```
 
 **Phase 3: Smoke test pg-host**
 ```bash
-# Run a quick integration test
-curl -X POST http://<host>:5002/v1/memories/search \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"query": "test", "limit": 5}'
-# Expected: 200 OK, results list
+# List memories while writes are paused. Search updates recall counters.
+curl -fsS "http://<host>:5002/v1/memories?limit=5" \
+  -H "Authorization: Bearer $TOKEN"
+# Check the count and visible records against the expected access for this user.
 ```
 
 **Phase 4: Rejoin pg-host to LB**
@@ -215,17 +215,27 @@ ssh root@<host> "
 
 **Phase 5: Repeat for gpu-host**
 ```bash
-# Drain gpu-host, upgrade docker containers + migrations, smoke test, rejoin
-# (Same pattern as pg-host; see detailed script in §12)
+# Drain gpu-host, upgrade the application, wait for WAL replay and smoke-test.
+# Apply migrations on the primary only (see §5.4).
+# Rejoin the load balancer before resuming writes on the upgraded deployment.
 ```
 
-**Rollback (if needed):**
-If smoke test fails:
-1. Drain upgraded node from LB
-2. `git checkout <previous-tag>` + `pip install -e .`
-3. `systemctl restart mnemos`
-4. Verify `/health` returns OK
-5. Rejoin to LB
+**Rollback after a schema change**
+
+NCZ MNEMOS has no general in-place database downgrade.
+
+1. Stop application traffic, background workers and federation writes on
+   both nodes. Preserve the upgraded database and logs for recovery.
+2. Account for writes after the backup. Record any maintenance or test writes
+   made during the pause. If writes have resumed, capture the later changes
+   and agree which to replay or recover before restoring the backup.
+3. Restore the verified pre-upgrade database or volume on the primary, then
+   restore its matching configuration and keys and deploy the previous build.
+4. Recover the standby from the same pre-upgrade recovery point or re-seed it
+   from the restored primary. Verify replication follows the restored primary
+   and has caught up before allowing either node to serve traffic.
+5. Verify health, authenticated reads and the expected access and data state
+   on both nodes. Rejoin the load balancer and resume workers and writes.
 
 ---
 
@@ -248,26 +258,30 @@ standard and are safe to re-run.
 
 ### 5.2 Migration execution
 
-Migrations run **privileged** (postgres superuser), never as the MNEMOS app role:
+For bare-metal or systemd deployments with a local installer-managed
+PostgreSQL database, run the complete upgrade from the target build using the
+deployment's configured database settings:
 
 ```bash
-# Via installer (recommended) — re-runs migrations only
 python -m mnemos.installer --upgrade
-
-# Manually (if needed)
-sudo -u postgres psql -d mnemos -v ON_ERROR_STOP=1 \
-  -f mnemos/db_migrations/migrations_v3_5_trigger_same_memory_parent.sql
 ```
 
-See `mnemos/installer/db.py` for the canonical migration order. Docker compose,
-the CLI installer, and manual runbooks must mirror that loader.
+The installer runs the database preflight and ordered migrations with the
+local PostgreSQL superuser. For a DSN-managed deployment, use the target
+build's `mnemos db ensure-schema` with the service configuration and a schema
+owner connection. Existing Docker volumes follow the preflight and startup
+sequence in [Production deployment](DEPLOY_PRODUCTION.md).
 
 ### 5.3 Pre-migration backup (mandatory)
 
-Before any migration on production:
+Before any production migration, pause writes and save the exact running
+build or image digest, service configuration and keys with the matching
+database backup or volume snapshot. Keep the recovery set accessible to the
+operators restoring both nodes.
 
 ```bash
 # Full dump to NFS (preserves both schema and data)
+set -eo pipefail
 DUMP=/mnt/backups/mnemos/pre-v$MNEMOS_VERSION-$(date +%Y%m%d_%H%M%S).sql.gz
 pg_dump -U postgres mnemos | gzip > "$DUMP"
 
@@ -276,6 +290,10 @@ gunzip -t "$DUMP"
 # (should exit 0 with no errors)
 ```
 
+Verify that the backup restores into an isolated database and that the
+previous build can read it with the saved configuration and keys. Record the
+backup's recovery point and the standby recovery plan before proceeding.
+
 ### 5.4 Replication and migration propagation
 
 MNEMOS uses **streaming replication** from pg-host (primary) to gpu-host (standby). Schema changes propagate **automatically via WAL** — the standby does not apply migrations independently.
@@ -283,48 +301,24 @@ MNEMOS uses **streaming replication** from pg-host (primary) to gpu-host (standb
 Consequence: After upgrading pg-host to a new version with a new migration:
 1. pg-host runs the migration (superuser-privileged)
 2. Changes enter the WAL stream
-3. gpu-host standby replicates the WAL (zero-downtime, automatic)
-4. When you promote gpu-host, it already has the schema
+3. gpu-host replays the WAL through the migration's commit
+4. Upgrade and validate the standby application against the migrated schema
 
 Do not attempt to run a migration directly on the standby.
 
 ### 5.5 Trigger replacement migration (same-memory parent guard)
 
-`mnemos/db_migrations/migrations_v3_5_trigger_same_memory_parent.sql` replaces
-`mnemos_version_snapshot()` with the same-memory branch HEAD guard.
-The migration is `CREATE OR REPLACE FUNCTION`, so it is safe to re-run.
-
-Fresh Docker volumes receive it from:
-
-```text
-/docker-entrypoint-initdb.d/24-trigger-same-memory-parent.sql
-```
-
-Existing Docker volumes do not re-run initdb scripts. For that case,
-`docker-compose.yml` and `docker-compose.staging.yml` include a one-shot
-`postgres-upgrade` service that waits for Postgres to be healthy and then
-runs:
-
-```bash
-psql -h postgres -U mnemos_user -d mnemos \
-  -v ON_ERROR_STOP=1 \
-  -f /migrations/24-trigger-same-memory-parent.sql
-```
-
-Manual equivalent for bare-metal or systemd deployments:
-
-```bash
-sudo -u postgres psql -d mnemos -v ON_ERROR_STOP=1 \
-  -f mnemos/db_migrations/migrations_v3_5_trigger_same_memory_parent.sql
-```
-
-Post-apply smoke check:
+The complete runner in §5.2 installs the current snapshot function from
+`0102_version_snapshot_live_parent.sql`. Check its installed definition in
+the service's database and schema:
 
 ```sql
-SELECT proname
-FROM pg_proc
-WHERE proname = 'mnemos_version_snapshot';
+SELECT pg_get_functiondef('mnemos_version_snapshot()'::regprocedure);
 ```
+
+Compare the definition with migration `0102`, including the same-memory
+parent checks and the INSERT branch that advances the main version number
+when recreating a memory with retained history.
 
 ### 5.6 `MN001` / HTTP 409 branch reconciliation
 
@@ -474,7 +468,7 @@ Response (JSON):
 ```json
 {
   "status": "healthy",
-  "version": "8.0.6",
+  "version": "8.1.0",
   "profile": "server",
   "database_connected": true,
   "distillation_worker": "healthy"
@@ -729,23 +723,26 @@ Use this checklist before **any** deployment, upgrade, or migration on pg-host o
     "SELECT slot_name, restart_lsn, confirmed_flush_lsn FROM pg_replication_slots;"
   ```
 
-- [ ] **Pre-change backup:** Take explicit pg_dump to NFS
+- [ ] **Pre-change backup:** Pause writes across the deployment and take a
+  database backup or volume snapshot. Save the matching configuration and keys.
   ```bash
   pg_dump -U postgres mnemos | gzip > \
     /mnt/backups/mnemos/pre-<version>-<date>.sql.gz
   ```
 
-- [ ] **Rollback path documented:** Write down exact git sha/tag to revert to
+- [ ] **Rollback path verified:** Record the previous build or image digest,
+  verify the matching recovery set by restoring it in isolation, and document
+  how to recover writes after the backup and re-seed or recover the standby.
   ```bash
   # Save for rollback — the tag currently deployed, before the upgrade:
   ROLLBACK_TAG=$(git -C /opt/mnemos describe --tags --abbrev=0)
   ```
 
-- [ ] **Migration path selected:** For Docker existing volumes, confirm
-  `postgres-upgrade` completed successfully; for bare metal, run the
-  migration manually with `ON_ERROR_STOP=1`.
+- [ ] **Migration path selected:** Run the complete upgrade in §5.2 and
+  check the installed snapshot function in §5.5. For Docker, confirm
+  migrations completed in the server startup logs.
   ```bash
-  docker compose ps postgres-upgrade
+  docker compose logs mnemos
   ```
 
 - [ ] **LB has healthy peer:** Verify the OTHER prod node is healthy and receiving traffic
@@ -784,21 +781,21 @@ The following three shell scripts codify operational patterns and reduce manual 
 
 **Purpose:** Safe migration wrapper (backup → apply → smoke → rollback on fail).
 
-**Inputs:** migration file path, target database name.
+**Inputs:** target build, deployment configuration and recovery set location.
 
 **Outputs:** Success/failure message, rollback point saved.
 
 **Sequence:**
-1. `pg_dump` to `/mnt/backups/mnemos/pre-<ts>.sql.gz`
-2. Run migration via `sudo -u postgres psql -f <file>`
-3. Run smoke test: `SELECT 1; SELECT COUNT(*) FROM memories;`
-4. If smoke fails: `gunzip < backup | psql` → restore
-5. Log result to syslog `mnemos-migration`
+1. Pause writers and verify the matching recovery set in §5.3.
+2. Run the complete upgrade in §5.2 on the primary.
+3. Check the snapshot function and run authenticated read checks.
+4. If a check fails, keep traffic paused and follow the recovery procedure in §4.3.
+5. Log the result to syslog `mnemos-migration`.
 
 **Success criteria:**
 - [ ] Idempotent (can be re-run without additional data loss)
-- [ ] Rollback is automatic on smoke failure
-- [ ] Works for all migration file formats in `mnemos/db_migrations/migrations_*.sql`
+- [ ] Keeps writes paused until the deployment or recovery is verified
+- [ ] Uses the configured backend's ordered migration runner
 - [ ] Confirms backup viability before applying
 
 ### 13.3 `scripts/ops/blue_green_deploy.sh`
@@ -813,15 +810,15 @@ The following three shell scripts codify operational patterns and reduce manual 
 1. Drain node from LB (via ssh to nas-host nginx)
 2. Take pre-upgrade backup
 3. Upgrade MNEMOS code + deps (git checkout, pip install)
-4. Run migrations (via `migration_apply.sh`)
+4. Run `migration_apply.sh` on the primary only. Wait for WAL replay on the standby.
 5. Restart systemd unit or docker container
 6. Smoke test (curl `/health`)
 7. Rejoin LB
 8. Wait 2 minutes, verify traffic flowing
 
 **Success criteria:**
-- [ ] Zero manual intervention once started
-- [ ] Automatic rollback on smoke failure
+- [ ] Coordinates the primary and standby during a schema change
+- [ ] Keeps traffic paused on smoke failure until recovery is verified
 - [ ] Idempotent (safe to re-run if partial failure)
 - [ ] Works for both systemd (pg-host) and docker (gpu-host) deployments
 - [ ] End-to-end test: upgrade oracle-host successfully, then pg-host in lower env
@@ -935,9 +932,8 @@ ssh <user>@<host> "ls -lh /mnt/backups/mnemos/"
 # Restore from backup
 gunzip < backup.sql.gz | psql -U postgres -d mnemos
 
-# Run a migration
-sudo -u postgres psql -d mnemos -v ON_ERROR_STOP=1 \
-  -f mnemos/db_migrations/migrations_v3_5_trigger_same_memory_parent.sql
+# Run the complete upgrade for an installer-managed local PostgreSQL database
+python -m mnemos.installer --upgrade
 ```
 
 ### Load balancer (nas-host)
@@ -969,4 +965,4 @@ sudo journalctl -u mnemos -f
 ---
 
 **Maintained by:** Operations team
-**Status:** Active, current for the v8.0.6 production line
+**Status:** Active, current for the v8.1.0 production line

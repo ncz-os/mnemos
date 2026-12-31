@@ -15,6 +15,29 @@ SYSTEMD_ENV_PATH = "/etc/mnemos/mnemos.env"
 SYSTEMD_UNIT_PATH = "/etc/systemd/system/mnemos.service"
 SYSTEM_CONFIG_PATH = "/etc/mnemos/config.toml"
 
+#: Downloaded embedding models, in the unit's own state directory.
+SYSTEMD_MODEL_DIR = "/var/lib/mnemos/models"
+
+
+#: Embedding settings of the installing shell that the service needs as well.
+_EMBED_SERVICE_SETTINGS = (
+    "MNEMOS_EMBED_MODEL",
+    "MNEMOS_EMBED_MODEL_PATH",
+    "MNEMOS_EMBED_MODEL_URL",
+    "MNEMOS_EMBED_MODEL_SHA256",
+    "MNEMOS_EMBED_MODEL_AUTOFETCH",
+    "MNEMOS_EMBED_BACKEND",
+    "MNEMOS_EMBED_SPACE_MODEL",
+    "MNEMOS_EMBED_UNATTRIBUTED_ROWS",
+    "MNEMOS_EMBED_HTTP_URL",
+    "MNEMOS_EMBED_HTTP_URL_FALLBACK",
+    "MNEMOS_EMBED_HTTP_MODEL",
+    "MNEMOS_EMBED_OV_MODEL_ID",
+    "MNEMOS_EMBED_OV_DEVICE",
+    "MNEMOS_EMBED_CIX_MODEL_PATH",
+    "MNEMOS_EMBED_CIX_TOKENIZER_ID",
+)
+
 
 def _run(cmd: list[str], timeout: int = 30) -> tuple[int, str, str]:
     """Run a command, return (returncode, stdout, stderr). Never raises."""
@@ -43,13 +66,17 @@ def create_service_user(username: str) -> bool:
         return True
 
     print(f"[service] Creating system user '{username}'...")
-    rc, _, err = _run([
-        "sudo", "/usr/sbin/useradd",
-        "--system",
-        "--no-create-home",
-        "--shell", "/usr/sbin/nologin",
-        username,
-    ])
+    rc, _, err = _run(
+        [
+            "sudo",
+            "/usr/sbin/useradd",
+            "--system",
+            "--no-create-home",
+            "--shell",
+            "/usr/sbin/nologin",
+            username,
+        ]
+    )
     if rc != 0:
         print(f"[service] ERROR creating user '{username}': {err}", file=sys.stderr)
         return False
@@ -79,6 +106,17 @@ def _read_existing_audit_lines(env_path: str) -> list[str]:
     return preserved_env_lines(out)
 
 
+def _embedding_service_env(config: Config, default_model_dir: str) -> dict[str, str]:
+    """The embedding settings every managed service gets."""
+    env = {
+        "MNEMOS_EMBEDDING_DIM": str(config.embedding_dim),
+        "MNEMOS_EMBED_MODEL_DIR": os.environ.get("MNEMOS_EMBED_MODEL_DIR") or default_model_dir,
+    }
+    # An explicit empty or false value is a choice too.
+    env.update({name: os.environ[name] for name in _EMBED_SERVICE_SETTINGS if name in os.environ})
+    return env
+
+
 def _write_env_file(config: Config, env_path: str) -> bool:
     """Write environment variables to /etc/mnemos/mnemos.env."""
     env_dir = Path(env_path).parent
@@ -105,18 +143,23 @@ def _write_env_file(config: Config, env_path: str) -> bool:
                 env_names = SERVICE_ENV_OVERRIDES.get(key, ())
                 if env_names:
                     lines.append(f"{env_names[0]}={'true' if enabled else 'false'}")
-        lines.extend([
-            f"PG_HOST={config.db_host}",
-            f"PG_PORT={config.db_port}",
-            f"PG_DATABASE={config.db_name}",
-            f"PG_USER={config.db_user}",
-            f"PG_PASSWORD={config.db_password}",
-            f"MNEMOS_SQLITE_PATH={config.sqlite_path}",
-            f"MNEMOS_LISTEN_PORT={config.listen_port}",
-            f"MNEMOS_SERVICE_USER={config.service_user}",
-            f"INFERENCE_EMBED_HOST={config.inference_embed_host}",
-            f"MNEMOS_EMBEDDING_DIM={config.embedding_dim}",
-        ])
+        lines.extend(
+            [
+                f"PG_HOST={config.db_host}",
+                f"PG_PORT={config.db_port}",
+                f"PG_DATABASE={config.db_name}",
+                f"PG_USER={config.db_user}",
+                f"PG_PASSWORD={config.db_password}",
+                f"MNEMOS_SQLITE_PATH={config.sqlite_path}",
+                f"MNEMOS_LISTEN_PORT={config.listen_port}",
+                f"MNEMOS_SERVICE_USER={config.service_user}",
+                f"INFERENCE_EMBED_HOST={config.inference_embed_host}",
+                f"MNEMOS_EMBEDDING_DIM={config.embedding_dim}",
+            ]
+        )
+        embedding = _embedding_service_env(config, SYSTEMD_MODEL_DIR)
+        embedding.pop("MNEMOS_EMBEDDING_DIM")  # listed above
+        lines.extend(f"{name}={value}" for name, value in embedding.items())
         for provider, key in config.graeae_providers.items():
             lines.append(f"{provider.upper()}_API_KEY={key}")
         if config.audit_chain:
@@ -129,11 +172,10 @@ def _write_env_file(config: Config, env_path: str) -> bool:
             lines.extend(_read_existing_audit_lines(env_path))
 
         import tempfile
+
         _tmp = None
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".mnemos.env", delete=False
-            ) as _tf:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".mnemos.env", delete=False) as _tf:
                 _tmp = _tf.name
                 _tf.write("\n".join(lines) + "\n")
             # Restrict temp file immediately before moving
@@ -213,6 +255,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ReadWritePaths={repo_path} /etc/mnemos /tmp
+StateDirectory=mnemos
 
 [Install]
 WantedBy=multi-user.target
@@ -220,9 +263,8 @@ WantedBy=multi-user.target
 
     try:
         import tempfile
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".mnemos.service", delete=False
-        ) as _tf:
+
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".mnemos.service", delete=False) as _tf:
             _tf.write(unit_content)
             _tmp = _tf.name
         rc_mv, _, err_mv = _run(["sudo", "mv", _tmp, service_path])
@@ -274,6 +316,7 @@ def install_launchd(config: Config, repo_path: str) -> bool:
         "MNEMOS_LISTEN_PORT": str(config.listen_port),
         "INFERENCE_EMBED_HOST": config.inference_embed_host,
     }
+    env_vars.update(_embedding_service_env(config, str(mnemos_dir / "models")))
     if getattr(config, "selected_components", ()):
         env_vars["MNEMOS_SELECTED_COMPONENTS"] = ",".join(config.selected_components)
     managed_services = getattr(config, "profile_services_enabled", False)

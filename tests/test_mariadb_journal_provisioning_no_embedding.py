@@ -22,6 +22,9 @@ class _Cursor:
     async def execute(self, statement):
         self.statements.append(statement)
 
+    async def fetchall(self):
+        return []
+
 
 def _statements(separate_embeddings):
     conn = _Cursor()

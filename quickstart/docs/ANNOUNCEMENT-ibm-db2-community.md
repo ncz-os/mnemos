@@ -39,19 +39,21 @@ Bonus for document-heavy workflows: there's an ingestion helper built on **IBM D
 ```bash
 git clone https://github.com/ncz-os/mnemos
 cd mnemos/quickstart
-cp .env.example .env                 # set DB_PASSWORD
+cp .env.example .env                 # Set DB_PASSWORD and MNEMOS_API_KEY in .env.
 docker compose --profile db2 up -d
 ./scripts/init-db2-vectors.sh        # one-time: enable Db2 VECTOR datatype + vector indexing
 curl -s localhost:5002/health        # {"status":"healthy", ...}
 ```
 
-Store and recall (note the field is `"semantic": true`):
+Export the same `MNEMOS_API_KEY` in your shell before storing and recalling a memory.
 
 ```bash
 curl -s localhost:5002/v1/memories -H 'content-type: application/json' \
+  -H "Authorization: Bearer $MNEMOS_API_KEY" \
   -d '{"content":"Db2 12.1.5 stores agent memory in a native VECTOR column","category":"reference"}'
 
 curl -s localhost:5002/v1/memories/search -H 'content-type: application/json' \
+  -H "Authorization: Bearer $MNEMOS_API_KEY" \
   -d '{"query":"where does mnemos keep memory","limit":3,"semantic":true}'
 ```
 

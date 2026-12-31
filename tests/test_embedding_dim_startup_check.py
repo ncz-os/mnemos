@@ -227,7 +227,9 @@ async def test_mariadb_ddl_and_check_target_the_join_table(
     probes = [
         params
         for sql, params in cursor.executed
-        if "information_schema.columns" in sql.lower() and "column_type" in sql.lower()
+        if "information_schema.columns" in sql.lower()
+        and "column_type" in sql.lower()
+        and "collation_name" not in sql.lower()
     ]
     assert probes == [("memory_embeddings", "embedding")]
 
@@ -317,6 +319,22 @@ async def test_oracle_and_db2_reject_a_stale_column_width(checker, row) -> None:
     conn = _CatalogConn(_CatalogCursor(row))
     with pytest.raises(RuntimeError, match="MNEMOS_EMBEDDING_DIM=1024"):
         await checker(conn, 1024)
+
+
+@pytest.mark.parametrize(
+    ("ensure", "row"),
+    [
+        (schema.ensure_oracle_schema, {"ddl": 'CREATE TABLE "MEMORIES" ("EMBEDDING" VECTOR(768, FLOAT32))'}),
+        (schema.ensure_db2_schema, {"TYPENAME": "VECTOR", "LENGTH": 768}),
+    ],
+)
+async def test_fixed_width_checked_before_first_migration(ensure, row):
+    cursor = _CatalogCursor(row)
+    conn = _CatalogConn(cursor)
+    with pytest.raises(schema.EmbeddingDimMismatch):
+        await ensure(_FakePool(conn), _settings(1024))
+    assert conn.commits == 0
+    assert len(cursor.executed) == 1 and cursor.executed[0].upper().startswith("SELECT")
 
 
 @pytest.mark.parametrize("checker", [schema.check_oracle_embedding_dim, schema.check_db2_embedding_dim])
@@ -604,3 +622,11 @@ def test_mariadb_ddl_placeholder_renders_mysql_too():
     memories = next(s for s in rendered if "CREATE TABLE IF NOT EXISTS memories" in s)
     assert "VECTOR(768)" in memories
     assert "embedding_dim" not in memories
+
+
+@pytest.fixture(autouse=True)
+def _no_history_backfill(monkeypatch):
+    """These tests drive ``open()`` with fake connections; the backfill has live tests."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("mnemos.persistence.version_snapshot.backfill_initial_versions", AsyncMock())

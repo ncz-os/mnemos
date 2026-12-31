@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.persistence._embedding_dim import live_settings
+
 MYSQL_DSN = os.environ.get("MYSQL_DSN")
 
 pytestmark = [
@@ -20,7 +22,7 @@ async def test_mysql_memory_branches_roundtrip_head_update_delete() -> None:
     from mnemos.persistence.mysql import MysqlBackend, create_mysql_pool
 
     pool = await create_mysql_pool(MYSQL_DSN)
-    backend = MysqlBackend(pool, SimpleNamespace())
+    backend = MysqlBackend(pool, await live_settings("mysql", pool))
     await backend.open()
 
     run_id = uuid.uuid4().hex[:12]
@@ -54,6 +56,10 @@ async def test_mysql_memory_branches_roundtrip_head_update_delete() -> None:
                 created=None,
                 updated=None,
             )
+            # insert_memory records version 1 itself; this test writes its own history.
+            async with tx.conn.cursor() as cursor:
+                await cursor.execute("DELETE FROM memory_branches WHERE memory_id = %s", (memory_id,))
+                await cursor.execute("DELETE FROM memory_versions WHERE memory_id = %s", (memory_id,))
             await backend.memory_versions.insert_memory_version(
                 tx,
                 version_id=version_1,

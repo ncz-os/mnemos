@@ -1,0 +1,11 @@
+{
+  "id": "portability-format-parity",
+  "title": "Apply import and export checks alike across formats",
+  "kind": "fix",
+  "status": "open",
+  "area": "portability",
+  "refs": [
+    "rel5-c"
+  ],
+  "note": "Vault marks, deletions, input bounds and restore checks are applied in shared places."
+}

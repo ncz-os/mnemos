@@ -26,7 +26,7 @@ from urllib.parse import urlsplit, urlunsplit
 import pytest
 import pytest_asyncio
 
-from tests.persistence._embedding_dim import DIM_ENV, provisioned_embedding_width
+from tests.persistence._embedding_dim import DIM_ENV, live_settings, provisioned_embedding_width
 
 ENGINES = ("postgres", "mysql", "mariadb", "oracle", "db2_compat", "db2_native")
 ID_PREFIX = "mnemos-chain-audit"
@@ -135,7 +135,11 @@ async def _open_backend(engine: str, dsn: str):
     elif engine == "oracle":
         from mnemos.persistence.oracle import OracleBackend, create_oracle_pool
 
-        backend = OracleBackend(await create_oracle_pool(dsn, min_size=1, max_size=2, settings=settings), settings)
+        pool = await create_oracle_pool(dsn, min_size=1, max_size=2, settings=settings)
+        # Oracle has no scratch database: the schema is shared, so the
+        # settings mirror the width its column already has.
+        settings = await live_settings("oracle", pool, db2_dialect=settings.database.db2_dialect)
+        backend = OracleBackend(pool, settings)
         await backend.open()
     elif engine.startswith("db2"):
         from mnemos.persistence.db2 import Db2Backend, Db2BackendNative, create_db2_native_pool, create_db2_pool
@@ -145,6 +149,7 @@ async def _open_backend(engine: str, dsn: str):
             if engine == "db2_native"
             else create_db2_pool(dsn, min_size=1, max_size=2)
         )
+        settings = await live_settings("db2", pool, db2_dialect=settings.database.db2_dialect)
         backend = Db2BackendNative(pool, settings) if engine == "db2_native" else Db2Backend(pool, settings)
         await backend.open()
     else:

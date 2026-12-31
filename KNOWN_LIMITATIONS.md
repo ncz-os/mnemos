@@ -119,33 +119,29 @@ CHARON `/v1/export` and `/v1/import` routes work on every backend.
 tracks capability groups at the persistence layer. It does not track which HTTP
 routes bypass that layer, which is what this entry records.
 
-## MCP audit log is written only on PostgreSQL
+## MCP tool audit persistence is best effort
 
-**Where:** `mnemos/db_migrations/migrations_v5_3_4_mcp_audit_log.sql` and the
-SQLite mirror at
-`mnemos/db_migrations/migrations_sqlite/migrations_v5_3_4_mcp_audit_log_sqlite.sql`.
+**Where:** `mcp_audit_log` on all six backends.
 
-**Symptom:** every MCP tool call is logged through the Python logger on all
-backends, and additionally persisted to the `mcp_audit_log` table when a
-PostgreSQL pool is available. The SQLite schema mirror exists, but the
-writer is PostgreSQL-only, so SQLite-only deployments keep the
-logger-only surface and have no queryable audit table.
-
-**Recovery:** ship the process logs to your log store, or run the `server`
-profile on PostgreSQL if you need queryable MCP audit history.
+Tool calls emit a process log and schedule a separate audit row. When the
+store is unavailable or the audit queue is full, the process log remains
+available.
 
 ## SQLite version snapshots cost extra statements per write (NG2-MN-019)
 
 **Where:** `mnemos/persistence/sqlite.py::_write_version_snapshot`,
-called from `SqliteMemoryRepository.insert_memory`/`update_memory`.
+called by memory inserts and updates, MORPHEUS consolidation and rollback,
+and federation consolidation.
 
 **Symptom:** an unsuppressed write emits extra statements in the
-caller's transaction. The create path (`insert_memory`) emits 7 (1
-INSERT + 4 SELECTs + 1 version INSERT + 1 branch UPSERT — no gate
+caller's transaction. The create path (`insert_memory`) emits 6 (1
+INSERT + 3 SELECTs + 1 version INSERT + 1 branch UPSERT — no gate
 SELECT, since the trigger's INSERT branch snapshots unconditionally).
-A versioned-field update (`update_memory`) emits 8 (1 pre-write SELECT
-for the IS DISTINCT FROM gate + 1 UPDATE + 4 SELECTs + 1 version INSERT
-+ 1 branch UPSERT); a non-versioned write emits 1. Both costs are
+A versioned-field update (`update_memory`) emits 7 (1 pre-write SELECT
+for the IS DISTINCT FROM gate + 1 UPDATE + 3 SELECTs + 1 version INSERT
++ 1 branch UPSERT) when main history exists. The first edit of a legacy
+memory also inserts its pre-edit snapshot and advances its branch head.
+A non-versioned write emits 1. The usual write costs are
 pinned by `tests/test_ng2_mn_019_sqlite_versions.py`. The Postgres
 equivalent fires server-side in the trigger, so it is invisible to
 statement recorders — any recorder/double wrapping SQLite
@@ -159,28 +155,66 @@ failure rolls both back.
 **Recovery:** no operator action needed; this entry exists so the
 per-write cost is a known trade-off rather than an accident.
 
+## Version snapshots on MySQL, MariaDB, Oracle and Db2 are written by the repository
+
+**Where:** `mnemos/persistence/version_snapshot.py::VersionSnapshotMixin`,
+called by memory inserts and updates, MORPHEUS consolidation and rollback,
+and federation consolidation on those four backends.
+
+**Symptom:** these engines have no snapshot trigger, so the repository
+writes the version row and moves the `main` branch HEAD inside the
+caller's transaction, following the same rules as SQLite (a version on
+create, a version when a versioned value changes, nothing otherwise,
+nothing while `set_suppress_version_snapshot` is in force). The extra
+statements are visible to statement recorders, as on SQLite. Differences
+that remain between engines:
+
+- MORPHEUS consolidation and rollback and federation consolidation record
+  changes to versioned fields. Consolidation pointer releases record a
+  snapshot through the memory reference repository. On PostgreSQL, the
+  trigger also covers direct memory writes from MORPHEUS synthesis, ordinary
+  federation replica writes, and manual SQL.
+- `snapshot_by` is NULL for these writes, as on SQLite. PostgreSQL fills it
+  from `mnemos.current_user_id` when row-level security is enabled.
+- The first versioned edit of a memory without main history records the
+  pre-edit state as version 1 and the edited state as version 2. Versions
+  recorded earlier by a restore or a supersession remain. PostgreSQL's
+  consolidation, rollback and supersession writers record the pre-edit
+  state. Other PostgreSQL updates start with the post-edit state
+  when there is no main history.
+- On Oracle and Db2 a legacy NULL body is recorded as `[No recorded content]`.
+  The live value stays NULL until replaced. A NULL owner or namespace becomes
+  `[mnemos-unresolved]` in that version column. This reserved value excludes
+  the snapshot from ordinary history and exports, even with a group or ACL
+  grant. Root can inspect it by version. Verify the missing values against
+  records from the time of the snapshot before replacing the markers in
+  `memory_versions` by version ID. Leave unverified values in place.
+- Deleting a memory differs by engine: PostgreSQL records a `delete`
+  version and keeps the history; SQLite removes the history with the row;
+  MySQL, MariaDB, Oracle and Db2 mark the row deleted and keep the history
+  without a `delete` version.
+- On MySQL, updates use locking reads for the next version number and its
+  parent, even when the transaction has an older read view. MariaDB with
+  strict snapshot isolation can refuse a concurrent edit of the same memory
+  (error 1020) before any version is written.
+- `POST /v1/memories/{id}/revert/{n}` is still PostgreSQL-only (see the
+  route table above).
+
+**Recovery:** no operator action needed.
+
 ## SQLite version-number derivation is not atomic across concurrent writers (NG2-MN-019)
 
 **Where:** `mnemos/persistence/sqlite.py::_write_version_snapshot`.
 
 **Symptom:** `next_num` is read with
 `SELECT COALESCE(MAX(version_num), 0) + 1 FROM memory_versions WHERE
-memory_id = ? AND branch = ?` and then INSERTed in a separate statement
-inside the caller's transaction. SQLite serializes writers only at
-commit granularity, so two concurrent transactions that both read the
-same MAX before either commits will both attempt the same `version_num`.
-The conflict surfaces as a unique-constraint error on
-`(memory_id, branch, version_num)` (or the branch UPSERT) rather than as
-a transparent retry. The Postgres analog computes the number inside the
-`mnemos_version_snapshot()` trigger under the row lock, so it does not
-have this race; an atomic SQLite derivation would require a branch-level
-lock that the repository layer does not take.
+memory_id = ? AND branch = ?` and then INSERTed in a separate statement.
+The repository's write transactions start with `BEGIN IMMEDIATE`, so writers
+that use them are serialized and cannot read the same maximum. A program that
+writes the store through its own deferred transaction can still collide, and
+receives a unique-constraint error.
 
-**Recovery:** a colliding writer receives the constraint error and can
-retry (re-reading the MAX inside a fresh transaction); no data is lost
-and no duplicate version number is committed. Documented here — and in
-the method's inline comment — so the two-statement read/insert is a known
-limitation, not an oversight.
+**Recovery:** retry in a new transaction.
 
 ## SQLite live-memory visibility renderers still use the bare ``0`` falsifier (NG2-MN-019 follow-up)
 
@@ -207,44 +241,6 @@ versions renderers are the ones exercised by
 
 **Recovery:** normalize both live-memory renderers to `0=1` in a
 follow-up task; no behaviour change is required on SQLite.
-
-## MySQL/MariaDB live-memory visibility renderers still lack the ACL escape hatch (NG2-MN-019)
-
-**Where:** `mnemos/persistence/mysql.py` — `_render_visibility` (the
-live-memory READABLE predicate) and `_version_where_nonroot` (the
-pre-NG2-MN-019 live-memory version filter).
-
-**Symptom:** version-history reads now honour per-principal ACL grants
-through `memory_acl` (migration 0073, rendering the qualified
-`macl.memory_id = memory_versions.memory_id` EXISTS disjunct in
-`_version_visibility_clause` — the outer table is referenced by name
-because every MySQL version-read call site queries it unaliased). The
-live-memory read path does not: its `_render_visibility` renderer
-remains owner / world / group + namespace pin, with no ACL EXISTS term.
-This is the same asymmetry the other backends maintain between their
-live-memory and version-read predicates (ACL grants apply to history
-reads but not to the live-memory discovery/list paths that use the live
-renderer).
-
-**Impact:** an ACL-granted reader sees the full version history of a
-memory they cannot see in the live list/search results. This is
-fail-open for history but fail-closed for live discovery; it is a
-documented parity gap with the live-memory renderer, not a regression
-introduced by NG2-MN-019.
-
-**Migration ordering (0073):** apply
-`mnemos/db_migrations/migrations_mysql/0073_memory_acl.sql` BEFORE
-upgrading the application code. Every non-root version-history read
-(list / get / diff contents) now embeds the `memory_acl` EXISTS term
-unconditionally, so an un-migrated MySQL/MariaDB deployment fails closed
-with a table-missing error instead of returning the pre-0073 (ACL-less)
-result set. The migration is idempotent (`CREATE TABLE IF NOT EXISTS`
-with inline index/constraints).
-
-**Recovery:** extend `_render_visibility` to render the ACL disjunct
-when `memory_acl` is present (migration 0073 applied), matching the
-version-read contract; or document the intentional split in the
-security model.
 
 ## Memory audit chain: MySQL/MariaDB live-engine validation pending
 

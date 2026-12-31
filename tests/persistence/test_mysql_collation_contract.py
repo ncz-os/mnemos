@@ -36,6 +36,7 @@ collation; JSON/BLOB columns carry none because the engines reject it).
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import uuid
@@ -77,9 +78,16 @@ _TEXT_TYPES = ("char", "varchar", "text", "longtext", "mediumtext", "tinytext")
 # Deliberate per-column collations declared in the DDL (not inherited).
 _EXPLICIT_COLUMN_COLLATIONS = {
     ("memory_tags", "tag"): "utf8mb4_bin",
+    # Audit caller and tool identifiers and outcome codes are case-sensitive.
+    **{("mcp_audit_log", column): "utf8mb4_bin" for column in ("caller_user_id", "tool", "outcome")},
     # Retrieval-weight dedup keys are opaque ids: compared case-sensitively.
     ("memory_retrieval_weight_transitions", "signal_id"): "utf8mb4_bin",
     ("memory_retrieval_weight_transitions", "subject_id"): "utf8mb4_bin",
+    # Model names and versions are identifiers: compared case-sensitively.
+    ("memory_embedding_models", "model"): "utf8mb4_bin",
+    ("memory_embedding_models", "model_version"): "utf8mb4_bin",
+    ("memory_embedding_models", "vector_space"): "utf8mb4_bin",
+    ("embedding_store_claim", "vector_space"): "utf8mb4_bin",
     # Identity strings compare case-sensitively; the DDL says so explicitly.
     **{
         (table, column): "utf8mb4_bin"
@@ -96,6 +104,33 @@ _EXPLICIT_COLUMN_COLLATIONS = {
             "pinakes_record_claims",
             "pinakes_record_sources",
         )
+    },
+    # Tenant and principal identifiers follow the same rule (0099).
+    **{
+        (table, column): "utf8mb4_bin"
+        for table, columns in {
+            "deletion_log": ("memory_id", "owner_id", "namespace"),
+            "deletion_requests": ("target_user_id", "target_namespace"),
+            "entities": ("owner_id", "namespace"),
+            "graeae_consultations": ("owner_id", "namespace"),
+            "intake_sources": ("owner_id", "namespace"),
+            "journal": ("owner_id", "namespace"),
+            "kg_triples": ("owner_id", "namespace"),
+            "memories": ("owner_id", "namespace", "group_id"),
+            "memory_acl": ("principal",),
+            "memory_compressed_variants": ("owner_id",),
+            "memory_compression_candidates": ("owner_id",),
+            "memory_compression_queue": ("owner_id",),
+            "memory_retrieval_weight_transitions": ("owner_id", "namespace"),
+            "memory_versions": ("owner_id", "namespace", "group_id"),
+            "morpheus_runs": ("namespace",),
+            "pinakes_schedule_audit": ("namespace",),
+            "pinakes_schedule_claims": ("namespace",),
+            "sessions": ("user_id", "namespace"),
+            "state": ("owner_id", "namespace"),
+            "webhook_subscriptions": ("owner_id", "namespace"),
+        }.items()
+        for column in columns
     },
     **{
         (table, "slug"): "utf8mb4_bin"
@@ -347,6 +382,29 @@ def _naive_utc() -> Any:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+async def _memory_key_columns(pool: Any) -> set[tuple[str, str]]:
+    """``memories.id``, the branch names and every column that names a memory by its id."""
+    named = {("memories", "id"), ("memory_versions", "memory_id"), ("memory_versions", "branch")}
+    named |= {("memory_branches", "memory_id"), ("memory_branches", "name")}
+    # These name a memory without a foreign key and follow the same rule.
+    named |= {("kg_triples", "memory_id"), ("memories", "consolidated_into")}
+    named |= {
+        ("consultation_memory_refs", "memory_id"),
+        ("memory_compression_queue", "memory_id"),
+        ("morpheus_extract_failures", "memory_id"),
+        ("morpheus_extract_run_memories", "memory_id"),
+        ("pinakes_record_sources", "source_memory_id"),
+        ("federation_changes", "memory_id"),
+        ("federation_receive_state", "remote_id"),
+    }
+    async with pool.acquire() as conn, conn.cursor() as cursor:
+        await cursor.execute(
+            "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE "
+            "WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME = 'memories' AND REFERENCED_COLUMN_NAME = 'id'"
+        )
+        return named | {(str(table), str(column)) for table, column in await cursor.fetchall()}
+
+
 @pytest.mark.asyncio
 async def test_server_default_database_provisions_explicit_collations(
     collation_db: Any,
@@ -364,8 +422,16 @@ async def test_server_default_database_provisions_explicit_collations(
         )
     columns = await _text_column_collations(pool)
     assert columns, "expected text columns in the disposable database"
+    assert tables.get("mcp_audit_log") == _EXPECTED_TABLE_COLLATION
+    for column in ("caller_user_id", "tool", "outcome"):
+        assert ("mcp_audit_log", column, _EXPECTED_BIN_COLLATION) in columns
+    keys = await _memory_key_columns(pool)
     for table, column, collation in columns:
         expected = _expected_table_collation(table)
+        # Memory ids and branch names compare case-sensitively.
+        if (table, column) in keys:
+            assert collation.endswith("_bin"), f"{table}.{column}: collation {collation!r}"
+            continue
         # Columns with an explicit, deliberate override in the DDL: the
         # case-sensitive tag column and ascii id columns (FK-compatible).
         if (table, column) in _EXPLICIT_COLUMN_COLLATIONS:
@@ -373,9 +439,571 @@ async def test_server_default_database_provisions_explicit_collations(
             continue
         if collation.startswith("ascii_"):
             continue
-        assert collation == expected, (
-            f"{table}.{column}: collation {collation!r} inherits the database default; expected {expected!r}"
+        assert (
+            collation == expected
+        ), f"{table}.{column}: collation {collation!r} inherits the database default; expected {expected!r}"
+
+
+@pytest.mark.asyncio
+async def test_deletion_records_keep_their_spelling_through_upgrade(collation_db: Any) -> None:
+    backend, pool, _engine = collation_db
+    await _sql(pool, "ALTER TABLE deletion_log MODIFY memory_id VARCHAR(64) COLLATE utf8mb4_unicode_ci NOT NULL")
+    args = dict(
+        owner_id="alice",
+        namespace="work",
+        requested_by="alice",
+        requested_at=None,
+        executed_at=None,
+        request_kind="admin_purge",
+        reason=None,
+        source=None,
+    )
+    async with backend.transactional() as tx:
+        assert await backend.memories.restore_deletion_record(tx, memory_id="Doc", **args) == "inserted"
+        assert not await backend.memories.fetch_deleted_memory_ids(tx, ["doc"], current=True)
+        assert await backend.memories.restore_deletion_record(tx, memory_id="doc", **args) == "inserted"
+    await backend.open()
+    async with backend.transactional() as tx:
+        for mid in ("Doc", "doc"):
+            assert await backend.memories.fetch_deleted_memory_ids(tx, [mid]) == [mid]
+            assert await backend.memories.restore_deletion_record(tx, memory_id=mid, **args) == "exists"
+    assert len(await _sql(pool, "SELECT id FROM deletion_log WHERE memory_id = 'Doc'")) == 1
+
+
+@pytest.mark.asyncio
+async def test_journal_upgrade_seeds_and_replays_each_spelling(collation_db: Any, monkeypatch) -> None:
+    from mnemos.domain.federation import _store_memories
+    from mnemos.persistence import federation_journal as journal
+
+    backend, pool, _engine = collation_db
+    for mid in ("Doc", "doc"):
+        await _sql(
+            pool,
+            "INSERT INTO memories (id, content, content_hash, category, owner_id, namespace, permission_mode) "
+            "VALUES (%s, %s, SHA2(%s, 256), 'facts', 'alice', 'work', 644)",
+            (mid, mid, mid),
         )
+    await _sql(pool, "DELETE FROM federation_changes WHERE memory_id = 'doc'")
+    await _sql(pool, "ALTER TABLE federation_changes MODIFY memory_id VARCHAR(255) COLLATE utf8mb4_unicode_ci NOT NULL")
+    await _sql(
+        pool, "ALTER TABLE federation_receive_state MODIFY remote_id VARCHAR(255) COLLATE utf8mb4_unicode_ci NOT NULL"
+    )
+    await _sql(pool, "INSERT INTO federation_peers (id, name) VALUES ('p', 'peer')")
+    await _sql(pool, "INSERT INTO federation_receive_state VALUES ('peer','Doc',1,NULL,0), ('peer','single',40,NULL,1)")
+    await _sql(pool, "UPDATE federation_receive_state SET last_sequence=42, withdrawn=1 WHERE remote_id='doc'")
+    await _sql(pool, "INSERT INTO federation_peer_cursors VALUES ('p','old',NULL)")
+    # A first run reached the commit immediately before the key conversion.
+    async with pool.acquire() as conn, conn.cursor() as cursor:
+        await journal.preserve_mysql_receive_state(cursor)
+    await backend.open()
+    assert await _sql(
+        pool, "SELECT remote_id, last_sequence FROM federation_receive_legacy "
+        "WHERE peer_name = 'peer' AND withdrawn = 1 ORDER BY remote_id"
+    ) == [("Doc", 42), ("single", 40)]
+    async with backend.transactional() as tx:
+        assert await journal.replay_checkpoint(tx, "p", "peer") == ("old", 42)
+        feed = await backend.federation.feed_query(
+            tx, since_updated=None, since_id=None, namespaces=[], categories=[], limit=50, prefer_compressed=False
+        )
+        assert {row["id"] for row in feed} == {"Doc", "doc"}
+        assert not await journal.accept_event(tx, "peer", "Doc", sequence=None, remote_updated=None, withdrawn=False)
+        for mid in ("Doc", "doc", "single"):
+            assert not await journal.accept_event(tx, "peer", mid, sequence=20, remote_updated=None, withdrawn=False)
+        assert not await journal.accept_event(
+            tx, "peer", "single", sequence=40, event_sequence=40, remote_updated=None, withdrawn=False,
+        )
+        assert await _store_memories(
+            backend.federation, tx, "peer",
+            [{"id": "single", "content": "earlier", "federation_sequence": 20, "updated": "2020-01-01T00:00:00Z"}],
+        ) == (0, 0)
+        assert not await journal.is_withdrawn(tx, "peer", "single")
+        ids = ["fed:peer:Doc", "fed:peer:doc", "fed:peer:single", "fed:other:doc"]
+        assert set(await backend.memories.fetch_deleted_memory_ids(tx, ids)) == set(ids[:3])
+        with pytest.raises(RuntimeError, match="pending federation receive groups"):
+            await backend.memories.fetch_withdrawn_replica_ids(tx)
+        assert await journal.accept_event(tx, "peer", "single", sequence=40, remote_updated=None, withdrawn=True)
+        assert await journal.is_withdrawn(tx, "peer", "single")
+        assert await journal.accept_event(tx, "peer", "Doc", sequence=43, remote_updated=None, withdrawn=False)
+    await backend.open()
+    async with backend.transactional() as tx:
+        assert set(await backend.memories.fetch_deleted_memory_ids(tx, ids, current=True)) == set(ids[1:3])
+        assert not await journal.accept_event(tx, "peer", "doc", sequence=20, remote_updated=None, withdrawn=False)
+        assert await journal.accept_event(tx, "peer", "doc", sequence=42, remote_updated=None, withdrawn=True)
+        assert set(await backend.memories.fetch_withdrawn_replica_ids(tx, current=True)) == set(ids[1:3])
+        assert await journal.accept_event(tx, "peer", "doc", sequence=44, remote_updated=None, withdrawn=False)
+        assert await backend.memories.fetch_deleted_memory_ids(tx, ids, current=True) == ["fed:peer:single"]
+        await journal.save_peer_cursor(tx, "p", "new", None)
+    await backend.open()
+    assert await _sql(pool, "SELECT cursor_value FROM federation_peer_cursors") == [("new",)]
+    await _sql(pool, "UPDATE federation_changes SET changed_at='2000-01-01'")
+    monkeypatch.setattr("mnemos.core.config.federation_journal_compaction_enabled", lambda: True)
+    async with backend.transactional() as tx:
+        await journal.compact(tx)
+        assert not await journal.accept_event(tx, "peer", "Doc", sequence=43, remote_updated=None, withdrawn=False)
+        assert not await journal.accept_event(tx, "peer", "doc", sequence=44, remote_updated=None, withdrawn=False)
+    assert {row[0] for row in await _sql(pool, "SELECT memory_id FROM federation_changes")} == {"Doc", "doc"}
+
+
+@pytest.mark.asyncio
+async def test_unordered_publication_keeps_pending_withdrawal(collation_db: Any) -> None:
+    from mnemos.persistence import federation_journal as journal
+
+    backend, pool, _engine = collation_db
+    await _sql(pool, "INSERT INTO federation_receive_state VALUES ('peer','Doc',NULL,NULL,1)")
+    async with pool.acquire() as conn, conn.cursor() as cursor:
+        await journal.preserve_mysql_receive_state(cursor)
+    async with backend.transactional() as tx:
+        for mid in ("Doc", "doc"):
+            assert not await journal.accept_event(
+                tx, "peer", mid, sequence=None, remote_updated="2020-01-01T00:00:00Z", withdrawn=False
+            )
+        ids = ["fed:peer:Doc", "fed:peer:doc"]
+        assert set(await backend.memories.fetch_deleted_memory_ids(tx, ids)) == set(ids)
+
+
+@pytest.mark.asyncio
+async def test_upgrade_orders_withdrawals_around_checkpoint_confirmation(collation_db):
+    from mnemos.domain.federation import _apply_withdrawal, _store_memories
+    from mnemos.persistence import federation_journal as journal
+
+    backend, pool, _engine = collation_db
+    current = {"id": "Doc", "content": "latest", "federation_sequence": 10}
+    async with backend.transactional() as tx:
+        assert await _store_memories(backend.federation, tx, "peer", [current]) == (1, 0)
+    async with pool.acquire() as conn, conn.cursor() as cursor:
+        await journal.preserve_mysql_receive_state(cursor)
+    async with backend.transactional() as tx:
+        for position in (None, 5):
+            assert await _apply_withdrawal(
+                backend.federation, tx, "peer", {"id": "Doc", "federation_sequence": position}
+            ) == 0
+        assert await backend.federation.confirm_replica_withdrawal(tx, "peer", "Doc") == 1
+        assert not await journal.accept_event(tx, "peer", "Doc", sequence=5, remote_updated=None, withdrawn=True)
+    await backend.open()
+    async with backend.transactional() as tx:
+        assert await _store_memories(backend.federation, tx, "peer", [current]) == (0, 0)
+        assert not await journal.has_pending_receive_groups(tx, "peer")
+        assert await journal.is_withdrawn(tx, "peer", "Doc")
+        assert (await journal.receive_revision(tx, "peer", "Doc"))["last_sequence"] == 10
+        later = {**current, "federation_sequence": 11}
+        assert await _store_memories(backend.federation, tx, "peer", [later]) == (1, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("archived", [False, True])
+async def test_upgrade_reconciles_mixed_spelling_replica_with_source_publications(collation_db: Any, archived: bool) -> None:
+    from mnemos.domain.federation import _apply_withdrawal, _store_memories
+
+    backend, pool, _engine = collation_db
+    await _sql(
+        pool, "ALTER TABLE federation_receive_state MODIFY remote_id VARCHAR(255) COLLATE utf8mb4_unicode_ci NOT NULL"
+    )
+    await _sql(pool, "INSERT INTO federation_receive_state VALUES ('peer','Doc',10,NULL,0)")
+    await _sql(pool, "UPDATE federation_receive_state SET last_sequence=20 WHERE remote_id='doc'")
+    await _sql(
+        pool,
+        "INSERT INTO memories (id, content, content_hash, category, owner_id, namespace, permission_mode, "
+        "federation_source, metadata) VALUES ('fed:peer:Doc', 'lowercase replica', SHA2('lowercase replica', 256), "
+        "'facts', 'peer', 'work', 644, 'peer', JSON_OBJECT('federation_remote_id', 'doc'))",
+    )
+    async with backend.transactional() as tx:
+        await backend.memories.upsert_memory_embedding(tx, "fed:peer:Doc", [0.1, 0.2, 0.3])
+    if archived:
+        await _sql(
+            pool, "INSERT INTO memory_archive (id, compressed_content, original_size_bytes, compressed_size_bytes) "
+            "VALUES ('fed:peer:Doc', 'archive', 7, 7)"
+        )
+        await _sql(pool, "UPDATE memories SET archived_at=CURRENT_TIMESTAMP WHERE id='fed:peer:Doc'")
+
+    await backend.open()
+    assert await _sql(pool, "SELECT id FROM memories WHERE federation_source = 'peer'") == [("fed:peer:Doc",)]
+    async with backend.transactional() as tx:
+        replica = {"id": "doc", "content": "lowercase replica", "federation_sequence": 20}
+        original = {"id": "Doc", "content": "uppercase", "federation_sequence": 10}
+        assert await _store_memories(backend.federation, tx, "peer", [original]) == (0, 0)
+        assert await _store_memories(backend.federation, tx, "peer", [replica]) == (1, 0)
+        assert await _store_memories(backend.federation, tx, "peer", [original]) == (0, 1)
+        assert await _apply_withdrawal(
+            backend.federation, tx, "peer", {"id": "doc", "federation_sequence": 21}
+        ) == 1
+    assert await _sql(pool, "SELECT id, content FROM memories") == [("fed:peer:Doc", "uppercase")]
+    assert await _sql(pool, "SELECT id FROM memory_archive") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("withdrawal_first", [False, True])
+async def test_upgrade_reconciles_original_id_and_checkpoint_across_restarts(
+    collation_db: Any, withdrawal_first: bool
+) -> None:
+    from mnemos.domain.federation import _store_memories
+    from mnemos.persistence.federation_journal import accept_event
+
+    backend, pool, _engine = collation_db
+    await _sql(
+        pool, "ALTER TABLE federation_receive_state MODIFY remote_id VARCHAR(255) COLLATE utf8mb4_unicode_ci NOT NULL"
+    )
+    await _sql(pool, "INSERT INTO federation_receive_state VALUES ('peer','Doc',15,NULL,1)")
+    await _sql(pool, "UPDATE federation_receive_state SET last_sequence=20, withdrawn=0 WHERE remote_id='doc'")
+    await backend.open()
+    ids = ["fed:peer:Doc", "fed:peer:doc"]
+    async with backend.transactional() as tx:
+        assert set(await backend.memories.fetch_deleted_memory_ids(tx, ids, current=True)) == set(ids)
+        with pytest.raises(RuntimeError, match="pending federation receive groups"):
+            await backend.memories.fetch_withdrawn_replica_ids(tx, current=True)
+
+    batches = [
+        {"type": "withdrawal", "id": "Doc", "federation_sequence": 15},
+        {"id": "doc", "content": "lowercase", "federation_sequence": 20},
+    ]
+    if not withdrawal_first:
+        batches.reverse()
+    for event in batches:
+        async with backend.transactional() as tx:
+            await _store_memories(backend.federation, tx, "peer", [event])
+            assert "fed:peer:Doc" in await backend.memories.fetch_deleted_memory_ids(tx, ids, current=True)
+        await backend.open()
+
+    assert await _sql(
+        pool, "SELECT remote_id, last_sequence, withdrawn FROM federation_receive_state "
+        "WHERE peer_name='peer' ORDER BY remote_id",
+    ) == [("Doc", 15, 1), ("doc", 20, 0)]
+    assert not await _sql(
+        pool, "SELECT remote_id FROM federation_receive_legacy WHERE peer_name='peer'",
+    )
+    async with backend.transactional() as tx:
+        assert await backend.memories.fetch_deleted_memory_ids(tx, ids, current=True) == ids[:1]
+        assert await backend.memories.fetch_withdrawn_replica_ids(tx, current=True) == ids[:1]
+        assert not await accept_event(tx, "peer", "doc", sequence=19, remote_updated=None, withdrawn=False)
+
+
+@pytest.mark.asyncio
+async def test_completed_key_conversion_recovers_tagged_checkpoint_copies(collation_db: Any) -> None:
+    from mnemos.persistence.federation_journal import accept_event
+
+    backend, pool, _engine = collation_db
+    await _sql(
+        pool,
+        "INSERT INTO federation_receive_state VALUES "
+        "('!pre-binary!peer','Doc',20,NULL,4), ('peer','other',90,NULL,0), "
+        "('!pre-binary!peer','ordinary',88,NULL,1)",
+    )
+    await backend.open()
+    async with backend.transactional() as tx:
+        assert await accept_event(tx, "peer", "Doc", sequence=15, remote_updated=None, withdrawn=True)
+        assert await accept_event(tx, "peer", "doc", sequence=20, remote_updated=None, withdrawn=False)
+        assert not await accept_event(tx, "peer", "other", sequence=89, remote_updated=None, withdrawn=False)
+        assert set(await backend.memories.fetch_withdrawn_replica_ids(tx, current=True)) == {
+            "fed:peer:Doc", "fed:!pre-binary!peer:ordinary",
+        }
+
+
+@pytest.mark.asyncio
+async def test_tagged_checkpoint_recovery_preserves_ambiguous_peer_names(collation_db: Any) -> None:
+    from mnemos.persistence.federation_journal import recover_mysql_staged_receive_state
+
+    _backend, pool, _engine = collation_db
+    await _sql(pool, "INSERT INTO federation_receive_state VALUES ('!pre-binary!peer','Doc',20,NULL,5)")
+    async with pool.acquire() as conn, conn.cursor() as cursor:
+        with pytest.raises(RuntimeError, match="matching peer names"):
+            await recover_mysql_staged_receive_state(cursor, ["!pre-binary!peer"])
+        await conn.rollback()
+    assert await _sql(pool, "SELECT peer_name, withdrawn FROM federation_receive_state") == [("!pre-binary!peer", 5)]
+    assert not await _sql(pool, "SELECT peer_name FROM federation_receive_legacy")
+
+
+@pytest.mark.asyncio
+async def test_peer_removal_clears_its_pending_comparison_groups(collation_db: Any) -> None:
+    backend, pool, _engine = collation_db
+    await _sql(pool, "INSERT INTO federation_peers (id, name) VALUES ('p', 'peer')")
+    await _sql(
+        pool,
+        "INSERT INTO federation_receive_state (peer_name,remote_id,last_sequence,withdrawn) "
+        "VALUES ('peer','Doc',42,1), ('!pre-binary!peer','Doc',7,1)",
+    )
+    await _sql(
+        pool,
+        "INSERT INTO federation_receive_legacy (peer_name,remote_id,last_sequence,withdrawn) "
+        "VALUES ('peer','Doc',42,1), ('!pre-binary!peer','Doc',7,1)",
+    )
+    async with backend.transactional() as tx:
+        assert await backend.federation.delete_peer(tx, "p")
+    assert await _sql(pool, "SELECT peer_name FROM federation_receive_state") == [("!pre-binary!peer",)]
+    assert await _sql(pool, "SELECT peer_name FROM federation_receive_legacy") == [("!pre-binary!peer",)]
+
+
+@pytest.mark.asyncio
+async def test_fenced_replica_scan_matches_legacy_and_exact_receive_ids(collation_db: Any) -> None:
+    backend, pool, engine = collation_db
+    if engine == "mariadb":
+        collations = {(table, column): collation for table, column, collation in await _text_column_collations(pool)}
+        assert collations["memories", "id"] == "ascii_bin"
+    await _sql(
+        pool,
+        "INSERT INTO memories (id, content, content_hash, category, owner_id, namespace, federation_source, deleted_at) "
+        "VALUES ('fed:peer:Legacy','legacy','legacy','facts','peer','work','peer',CURRENT_TIMESTAMP), "
+        "('fed:peer:Exact','exact','exact','facts','peer','work','peer',CURRENT_TIMESTAMP), "
+        "('fed:peer:Other','other','other','facts','peer','work','peer',CURRENT_TIMESTAMP)",
+    )
+    await _sql(
+        pool,
+        "INSERT INTO federation_receive_legacy (peer_name, remote_id, last_sequence, withdrawn) "
+        "VALUES ('peer','legacy',10,0), ('peer','exact',10,0)",
+    )
+    await _sql(
+        pool,
+        "INSERT INTO federation_receive_state (peer_name, remote_id, last_sequence, withdrawn) "
+        "VALUES ('peer','Exact',11,0), ('peer','other',11,0)",
+    )
+    async with backend.transactional() as tx:
+        rows = await backend.federation.fetch_fenced_damaged_replicas(tx, peer_name="peer")
+    assert [(r["local_id"], r["remote_id"], r["withdrawn"]) for r in rows] == [
+        ("fed:peer:Exact", "Exact", 0),
+        ("fed:peer:Legacy", "Legacy", 1),
+        ("fed:peer:Other", "Other", None),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("checkpoint_id", "remote_ids"), [("Other", ()), ("doc", ("Other",))])
+async def test_verified_receive_inventory_is_limited_to_one_group(collation_db, checkpoint_id, remote_ids):
+    backend, pool, _engine = collation_db
+    await _sql(
+        pool,
+        "INSERT INTO federation_receive_legacy (peer_name, remote_id, last_sequence, withdrawn) "
+        "VALUES ('peer','Doc',10,0), ('peer','Other',50,0)",
+    )
+    await _sql(
+        pool,
+        "INSERT INTO federation_receive_state (peer_name, remote_id, last_sequence, withdrawn) "
+        "VALUES ('peer','Doc',10,0), ('peer','doc',11,0), ('peer','Other',50,0)",
+    )
+    with pytest.raises(ValueError, match="Other is outside this receive group"):
+        async with backend.transactional() as tx:
+            await backend.federation.reconcile_legacy_receive_group(
+                tx, "peer", "Doc", checkpoint_id, remote_ids=remote_ids,
+            )
+
+    query = "SELECT remote_id, last_sequence FROM federation_receive_legacy ORDER BY remote_id"
+    assert await _sql(pool, query) == [("Doc", 10), ("Other", 50)]
+    async with backend.transactional() as tx:
+        assert await backend.federation.reconcile_legacy_receive_group(tx, "peer", "Doc", "doc")
+    assert await _sql(pool, query) == [("Other", 50)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_sequence", [None, 10])
+async def test_verified_receive_inventory_resolves_saved_checkpoint(collation_db, saved_sequence, tmp_path):
+    from mnemos.domain.federation import _store_memories
+    from mnemos.persistence import federation_journal as journal
+    from mnemos.portability import charon
+    from mnemos.portability.mif import concept_urn
+    from tests.test_portability_fixes_r2_cross_backend import _envelope, _import, _record
+
+    backend, pool, _engine = collation_db
+    await _sql(
+        pool, "ALTER TABLE federation_receive_state MODIFY remote_id VARCHAR(255) COLLATE utf8mb4_unicode_ci NOT NULL"
+    )
+    await _sql(
+        pool,
+        "INSERT INTO federation_receive_state VALUES "
+        "('peer','Report',%s,'2026-01-01',0), ('!pre-binary!peer','Report',9,NULL,1), "
+        "('peer','Retired',10,NULL,1)",
+        (saved_sequence,),
+    )
+    await backend.open()
+    assert dict(await _sql(
+        pool, "SELECT peer_name, last_sequence FROM federation_receive_legacy WHERE remote_id='Report'"
+    )) == {"!pre-binary!peer": 9, "peer": saved_sequence}
+
+    # The latest publication can be the only event left in the source inventory.
+    async with backend.transactional() as tx:
+        assert await _store_memories(
+            backend.federation, tx, "peer", [{"id": "Report", "content": "latest", "federation_sequence": 11}],
+        ) == (1, 0)
+        assert await journal.has_pending_receive_groups(tx, "peer")
+        with pytest.raises(ValueError, match="receive the current revision"):
+            await backend.federation.reconcile_legacy_receive_group(tx, "peer", "Report", "report")
+
+    with pytest.raises(RuntimeError, match="pending federation receive groups"):
+        await _import(backend, _envelope([_record(concept_urn("fed:peer:report"))]))
+    assert (await _import(backend, _envelope([_record("ordinary-mpf", "local MPF text")]))).imported == 1
+    bundle = tmp_path / "unrelated"
+    charon.export_bundle([{"id": "ordinary-mif", "category": "facts", "content": "local MIF text"}], bundle, mode="full")
+    restored = await charon.import_bundle_to_backend(backend, bundle, owner_id="bob", namespace="work")
+    assert restored["memories_inserted"] == 1
+
+    async with backend.transactional() as tx:
+        assert await backend.federation.reconcile_legacy_receive_group(tx, "peer", "Report", "Report")
+        assert await backend.federation.confirm_replica_withdrawal(tx, "peer", "Retired") == 0
+        assert await backend.federation.reconcile_legacy_receive_group(tx, "peer", "Retired", "Retired")
+        assert not await journal.has_pending_receive_groups(tx, "peer")
+        assert not await journal.accept_event(
+            tx, "peer", "Retired", sequence=10, remote_updated=None, withdrawn=False,
+        )
+        assert await journal.has_pending_receive_groups(tx, "!pre-binary!peer")
+    await backend.open()
+    async with backend.transactional() as tx:
+        assert not await journal.has_pending_receive_groups(tx, "peer")
+        assert await backend.memories.fetch_deleted_memory_ids(tx, ["fed:peer:Retired"]) == ["fed:peer:Retired"]
+
+
+@pytest.mark.asyncio
+async def test_logical_memory_keys_follow_the_parent_during_upgrade(collation_db: Any) -> None:
+    backend, pool, _engine = collation_db
+    references = (
+        ("pinakes_record_sources", "namespace, slug, source_memory_id", "'work', 'one', %s"),
+        ("consultation_memory_refs", "consultation_id, memory_id", "'one', %s"),
+        ("morpheus_extract_run_memories", "run_id, memory_id", "'run', %s"),
+        ("morpheus_extract_failures", "last_error, memory_id", "'pending', %s"),
+    )
+    for table, columns, values in references:
+        column = columns.split(", ")[-1]
+        width = 128 if column == "source_memory_id" else 64
+        await _sql(
+            pool, f"ALTER TABLE {table} MODIFY {column} VARCHAR({width}) COLLATE utf8mb4_unicode_ci NOT NULL"
+        )
+        await _sql(pool, f"INSERT INTO {table} ({columns}) VALUES ({values})", ("Doc",))
+    await backend.open()
+    for table, columns, values in references:
+        await _sql(pool, f"INSERT INTO {table} ({columns}) VALUES ({values})", ("doc",))
+        assert len(await _sql(pool, f"SELECT * FROM {table}")) == 2
+    await _sql(pool, "DELETE FROM morpheus_extract_failures WHERE memory_id = 'doc'")
+    assert await _sql(pool, "SELECT memory_id FROM morpheus_extract_failures") == [("Doc",)]
+    await backend.open()
+
+
+@pytest.mark.asyncio
+async def test_identifier_postflight_is_repeated_on_restart(collation_db: Any, monkeypatch) -> None:
+    from mnemos.persistence import mysql
+
+    backend, pool, _engine = collation_db
+    await _sql(pool, "ALTER TABLE memories MODIFY namespace VARCHAR(256) COLLATE utf8mb4_unicode_ci NOT NULL")
+    calls = []
+
+    async def postflight(cursor, *, converted=False):
+        calls.append(converted)
+        if converted:
+            raise RuntimeError("postflight pending")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mysql, "_refuse_open_case_variant_deletions", postflight)
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="postflight pending"):
+                await backend.open()
+    assert calls == [False, True, True]
+    await backend.open()
+    assert not await _sql(pool, "SHOW TABLES LIKE 'mnemos_pending_foreign_keys'")
+
+
+@pytest.mark.asyncio
+async def test_identifier_columns_of_an_earlier_schema_are_converted(collation_db: Any) -> None:
+    """Only the listed columns change, and each keeps the rest of its definition."""
+    from mnemos.persistence.mysql import _ensure_mysql_identifier_collation
+
+    _backend, pool, engine = collation_db
+    insensitive = "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+    await _sql(
+        pool,
+        f"ALTER TABLE state MODIFY COLUMN owner_id VARCHAR(80) {insensitive} NOT NULL DEFAULT 'it''s' "
+        "COMMENT 'who; ''owns'' it' INVISIBLE",
+    )
+    await _sql(pool, f"ALTER TABLE deletion_requests MODIFY COLUMN target_user_id VARCHAR(255) {insensitive} NOT NULL")
+    await _sql(
+        pool,
+        f"CREATE TABLE unrelated (owner_id VARCHAR(64) {insensitive} NOT NULL, namespace VARCHAR(64) {insensitive}, "
+        "UNIQUE KEY (namespace)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+    )
+
+    async def definition(table: str) -> str:
+        return str((await _sql(pool, f"SHOW CREATE TABLE {table}"))[0][1])
+
+    before = {table: await definition(table) for table in ("state", "deletion_requests", "unrelated")}
+    for _ in range(2):
+        async with pool.acquire() as conn:
+            await _ensure_mysql_identifier_collation(conn, directory_name=f"migrations_{engine}")
+            await conn.commit()
+    after = {table: await definition(table) for table in before}
+    assert after["unrelated"] == before["unrelated"]
+    for table, column in (("state", "owner_id"), ("deletion_requests", "target_user_id")):
+        old = next(line for line in before[table].splitlines() if f"`{column}` varchar" in line)
+        new = next(line for line in after[table].splitlines() if f"`{column}` varchar" in line)
+        collation = re.compile(r" CHARACTER SET \w+| COLLATE \w+")
+        assert "utf8mb4_bin" in new and "utf8mb4_bin" not in old
+        assert collation.sub("", new) == collation.sub("", old)
+        assert before[table].replace(old, "") == after[table].replace(new, "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "row_namespace", "swept_with_it", "refused"),
+    [
+        ("soft_deleted", "work", True, True),
+        ("sweep_verifying", "work", True, True),
+        ("soft_deleted", "Work", True, False),  # the target itself
+        ("soft_deleted", "work", False, True),  # deleted on another occasion
+        ("confirmed", "work", False, True),
+        ("requested", "work", False, True),
+        ("hard_deleting", "work", True, True),
+        ("restored", "work", True, False),
+        ("cancelled", "work", False, False),
+    ],
+)
+async def test_open_deletions_of_case_variants_stop_the_conversion(
+    collation_db: Any, status: str, row_namespace: str, swept_with_it: bool, refused: bool
+) -> None:
+    from mnemos.persistence.mysql import _ensure_mysql_identifier_collation
+
+    _backend, pool, engine = collation_db
+    insensitive = "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+    await _sql(
+        pool,
+        f"ALTER TABLE memories MODIFY COLUMN owner_id VARCHAR(256) {insensitive} NOT NULL, "
+        f"MODIFY COLUMN namespace VARCHAR(256) {insensitive} NOT NULL",
+    )
+    await _sql(
+        pool,
+        f"ALTER TABLE deletion_requests MODIFY COLUMN target_user_id VARCHAR(256) {insensitive} NOT NULL, "
+        f"MODIFY COLUMN target_namespace VARCHAR(256) {insensitive} NULL",
+    )
+    await _sql(
+        pool,
+        "INSERT INTO memories (id, content, content_hash, category, owner_id, namespace, deleted_at) "
+        "VALUES ('m1', 'text', SHA2('text', 256), 'facts', 'alice', %s, %s)",
+        (row_namespace, "2026-12-01 00:00:00" if swept_with_it else "2026-11-01 00:00:00"),
+    )
+    await _sql(
+        pool,
+        "INSERT INTO deletion_requests (id, target_user_id, target_namespace, requested_by, status, soft_deleted_at) "
+        "VALUES ('r1', 'alice', 'Work', 'root', %s, %s)",
+        (status, None if status == "sweep_verifying" else "2026-12-01 00:00:00"),
+    )
+
+    async def convert() -> None:
+        async with pool.acquire() as conn:
+            await _ensure_mysql_identifier_collation(conn, directory_name=f"migrations_{engine}")
+            await conn.commit()
+
+    async def insensitive_columns() -> int:
+        rows = await _sql(
+            pool,
+            "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+            "AND TABLE_NAME IN ('memories', 'deletion_requests') AND COLLATION_NAME = 'utf8mb4_unicode_ci' "
+            "AND COLUMN_NAME IN ('owner_id', 'namespace', 'target_user_id', 'target_namespace')",
+        )
+        return int(rows[0][0])
+
+    if refused:
+        with pytest.raises(RuntimeError, match="r1.*No collation was changed"):
+            await convert()
+        assert await insensitive_columns() == 4
+        await _sql(pool, "UPDATE deletion_requests SET status = 'restored'")
+    await convert()
+    assert await insensitive_columns() == 0
+
+    # A conversion that stopped after the first table is completed at the next start.
+    await _sql(pool, f"ALTER TABLE deletion_requests MODIFY COLUMN target_user_id VARCHAR(256) {insensitive} NOT NULL")
+    await convert()
+    assert await insensitive_columns() == 0
 
 
 @pytest.mark.asyncio
@@ -532,3 +1160,189 @@ def test_inline_ddl_tables_are_collation_explicit() -> None:
                 if not re.search(r"CHARSET|COLLATE", tail, re.I):
                     offenders.append(f"{mod.__name__}.{name}::{table}")
     assert not offenders, "inline DDL without table-level collation: " + ", ".join(offenders)
+
+
+@pytest.mark.parametrize("directory", ["migrations_mysql", "migrations_mariadb"])
+def test_identifier_collation_migration_covers_the_contract(directory: str) -> None:
+    """0099 changes exactly the identifier columns this contract lists."""
+    sql = (_MIGRATION_ROOT / directory / "0099_identifier_collation.sql").read_text(encoding="utf-8")
+    changed = set()
+    for statement in sql.split(";"):
+        table = re.search(r"ALTER TABLE (\w+)", statement)
+        for column in re.findall(
+            r"MODIFY COLUMN (\w+) VARCHAR\(\d+\) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", statement
+        ):
+            changed.add((table.group(1), column))
+    earlier = {"agent_identities", "agent_identity_key_history"}
+    identifiers = {
+        "owner_id", "namespace", "group_id", "principal", "user_id", "target_user_id", "target_namespace", "memory_id"
+    }
+    assert changed == {
+        (table, column)
+        for table, column in _EXPLICIT_COLUMN_COLLATIONS
+        if column in identifiers and table not in earlier and not table.startswith(("pinakes_re",))
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("serializer", ["models", "fast"])
+async def test_upgrade_replays_a_checkpoint_after_the_source_advances(collation_db, serializer, tmp_path):
+    from mnemos.api.routes.federation import _feed_item_from_row
+    from mnemos.domain.federation import _apply_withdrawal, _store_memories
+    from mnemos.domain.federation.native_bridge import serialize_feed_response
+    from mnemos.persistence import federation_journal as journal
+    from mnemos.portability import charon
+    from tests.test_portability_fixes_r2_cross_backend import _envelope, _import, _record
+
+    backend, pool, _engine = collation_db
+
+    async def feed():
+        async with backend.transactional() as tx:
+            return await backend.federation.feed_query(
+                tx, since_updated=None, since_id=None, namespaces=["work"], categories=[],
+                limit=50, prefer_compressed=False,
+            )
+
+    await _sql(
+        pool,
+        "INSERT INTO memories (id, content, content_hash, category, owner_id, namespace, permission_mode) "
+        "VALUES ('Report', 'original text', SHA2('original text', 256), 'facts', 'alice', 'work', 644), "
+        "('retired', 'prior text', SHA2('prior text', 256), 'facts', 'alice', 'work', 644)",
+    )
+    original = next(row for row in await feed() if row["id"] == "Report")
+    await _sql(pool, "DELETE FROM memories WHERE id = 'retired'")
+    retired = next(row for row in await feed() if row["id"] == "retired")
+    async with backend.transactional() as tx:
+        assert await _store_memories(backend.federation, tx, "peer", [_feed_item_from_row(original).model_dump()]) == (1, 0)
+        assert await _apply_withdrawal(backend.federation, tx, "peer", _feed_item_from_row(retired).model_dump()) == 0
+        assert await journal.is_withdrawn(tx, "peer", "retired")
+    await _sql(
+        pool,
+        "ALTER TABLE federation_receive_state MODIFY remote_id VARCHAR(255) COLLATE utf8mb4_unicode_ci NOT NULL",
+    )
+    await _sql(pool, "UPDATE memories SET content = 'revised text' WHERE id = 'Report'")
+    await backend.open()
+
+    rows = await feed()
+    if serializer == "models":
+        batch = [_feed_item_from_row(row).model_dump() for row in rows]
+    else:
+        batch = json.loads(serialize_feed_response(rows, next_cursor=None, has_more=False))["memories"]
+    updates = [item for item in batch if item["id"] == "Report"]
+    old_position = original["federation_sequence"]
+    current_position = updates[-1]["federation_event_sequence"]
+    assert current_position > old_position
+    assert [item["federation_event_sequence"] for item in updates] == [old_position, current_position]
+    assert {item["federation_sequence"] for item in updates} == {current_position}
+
+    async with backend.transactional() as tx:
+        assert await _store_memories(backend.federation, tx, "peer", batch) == (0, 1)
+        assert not await journal.has_pending_receive_groups(tx, "peer")
+        assert await backend.memories.fetch_withdrawn_replica_ids(tx) == ["fed:peer:retired"]
+
+    assert (await _import(backend, _envelope([_record("ordinary-mpf", "local MPF text")]))).imported == 1
+    bundle = tmp_path / "unrelated"
+    charon.export_bundle([{"id": "ordinary-mif", "category": "facts", "content": "local MIF text"}], bundle, mode="full")
+    restored = await charon.import_bundle_to_backend(backend, bundle, owner_id="bob", namespace="work")
+    assert restored["memories_inserted"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local_state", ["removed", "soft_deleted", "advanced", "compacted", "unsequenced"])
+async def test_receive_upgrade_preserves_local_deletions_and_saved_positions(collation_db, local_state):
+    from mnemos.domain.federation import _store_memories
+    from mnemos.persistence import federation_journal as journal
+
+    backend, pool, _engine = collation_db
+    mid = "fed:peer:Doc"
+    event = {"id": "Doc", "content": "original", "federation_sequence": 10}
+    async with backend.transactional() as tx:
+        assert await _store_memories(backend.federation, tx, "peer", [event]) == (1, 0)
+    await _sql(
+        pool,
+        "INSERT INTO deletion_log (id, memory_id, content_hash, requested_by, requested_at, request_kind) "
+        "VALUES (%s, %s, 'original', 'owner', %s, 'admin_purge')",
+        (_id("local-removal"), mid, _naive_utc()),
+    )
+    if local_state in {"removed", "unsequenced"}:
+        await _sql(pool, "DELETE FROM memories WHERE id = %s", (mid,))
+    else:
+        await _sql(pool, "UPDATE memories SET deleted_at = CURRENT_TIMESTAMP WHERE id = %s", (mid,))
+    await _sql(
+        pool, "ALTER TABLE federation_receive_state MODIFY remote_id VARCHAR(255) COLLATE utf8mb4_unicode_ci NOT NULL",
+    )
+    if local_state == "unsequenced":
+        await _sql(pool, "UPDATE federation_receive_state SET last_sequence = NULL, remote_updated = '2026-01-01'")
+        event.pop("federation_sequence")
+        event["updated"] = "2026-01-01T00:00:00Z"
+    await backend.open()
+    if local_state in {"advanced", "compacted"}:
+        event.update(
+            content="revised", federation_sequence=11,
+            federation_event_sequence=10 if local_state == "advanced" else 11,
+        )
+    for attempt in range(2):
+        async with backend.transactional() as tx:
+            assert await _store_memories(backend.federation, tx, "peer", [event]) == (0, 0)
+            if local_state in {"compacted", "unsequenced"} and not attempt:
+                assert await journal.has_pending_receive_groups(tx, "peer")
+                assert await backend.federation.reconcile_legacy_receive_group(tx, "peer", "Doc", "Doc")
+            assert not await journal.has_pending_receive_groups(tx, "peer")
+        await backend.open()
+        position = None if local_state == "unsequenced" else 10
+        assert await _sql(pool, "SELECT remote_id, last_sequence FROM federation_receive_state") == [("Doc", position)]
+        assert not await _sql(pool, "SELECT id FROM memories WHERE deleted_at IS NULL")
+    if local_state == "advanced":
+        await _sql(pool, "UPDATE memories SET deleted_at = NULL WHERE id = %s", (mid,))
+        async with backend.transactional() as tx:
+            assert await _store_memories(backend.federation, tx, "peer", [event]) == (0, 1)
+
+
+@pytest.mark.asyncio
+async def test_verified_inventory_keeps_the_saved_position_on_its_own_spelling(collation_db):
+    from mnemos.domain.federation import _store_memories
+
+    backend, pool, _engine = collation_db
+    async with backend.transactional() as tx:
+        assert await _store_memories(
+            backend.federation, tx, "peer", [{"id": "Doc", "content": "earlier", "federation_sequence": 5}],
+        ) == (1, 0)
+    await _sql(pool, "UPDATE memories SET deleted_at = CURRENT_TIMESTAMP WHERE id = 'fed:peer:Doc'")
+    await _sql(
+        pool, "ALTER TABLE federation_receive_state MODIFY remote_id VARCHAR(255) COLLATE utf8mb4_unicode_ci NOT NULL",
+    )
+    await _sql(pool, "UPDATE federation_receive_state SET last_sequence = 10 WHERE remote_id = 'doc'")
+    await backend.open()
+    async with backend.transactional() as tx:
+        assert await _store_memories(
+            backend.federation, tx, "peer", [{"id": "doc", "content": "later", "federation_sequence": 10}],
+        ) == (1, 0)
+        assert await backend.federation.reconcile_legacy_receive_group(tx, "peer", "Doc", "doc")
+    assert await _sql(
+        pool, "SELECT remote_id, last_sequence FROM federation_receive_state ORDER BY remote_id",
+    ) == [("Doc", None), ("doc", 10)]
+    assert await _sql(pool, "SELECT id FROM memories WHERE deleted_at IS NOT NULL") == [("fed:peer:Doc",)]
+
+
+@pytest.mark.asyncio
+async def test_startup_keeps_exact_replicas_and_their_history(collation_db):
+    from mnemos.domain.federation import _store_memories
+
+    backend, pool, _engine = collation_db
+    event = {"id": "Report", "content": "current copy", "federation_sequence": 14}
+    async with backend.transactional() as tx:
+        assert await _store_memories(backend.federation, tx, "peer", [event]) == (1, 0)
+    await _sql(
+        pool,
+        "UPDATE memories SET metadata = JSON_OBJECT('federation_remote_id', 'report') WHERE id = 'fed:peer:Report'",
+    )
+    history = await _sql(pool, "SELECT id FROM memory_versions WHERE memory_id = 'fed:peer:Report' ORDER BY id")
+    for _ in range(2):
+        await backend.open()
+        assert await _sql(pool, "SELECT id, content FROM memories") == [("fed:peer:Report", "current copy")]
+        assert await _sql(pool, "SELECT id FROM memory_versions WHERE memory_id = 'fed:peer:Report' ORDER BY id") == history
+
+    await _sql(pool, "DELETE FROM memories WHERE id = 'fed:peer:Report'")
+    async with backend.transactional() as tx:
+        assert await _store_memories(backend.federation, tx, "peer", [event]) == (1, 0)
+        assert await _store_memories(backend.federation, tx, "peer", [event]) == (0, 0)

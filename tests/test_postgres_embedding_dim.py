@@ -198,9 +198,7 @@ def test_alter_refuses_on_populated_table_at_different_dim(capsys):
     # MNEMOS_EMBED_DIM_REFUSE marker handler.
     assert "42 non-null rows" in err
     assert "vector(512)" in err
-    assert "ALTER TABLE memories" in err
-    assert "UPDATE memories SET embedding=NULL" in err
-    assert "BEGIN" in err and "COMMIT" in err
+    assert "new store" in err and "docs/EMBEDDING_MODEL.md" in err
     # Crucially: should NOT reference memory_embeddings (SQLite-only table).
     assert "memory_embeddings" not in err
 
@@ -276,29 +274,16 @@ def test_plpgsql_lock_count_alter_atomicity():
     assert 0 < lock_pos < count_pos < alter_pos
 
 
-def test_format_type_failure_still_runs_plpgsql(capsys):
-    """format_type failure (e.g. fresh DB pre-migration) shouldn't prevent ALTER.
-
-    The plpgsql DO block has its own LOCK + COUNT, so even if format_type
-    returns no rows, we still attempt the resize.
-    """
+def test_resize_requires_a_known_column_width(capsys):
     cfg = _PgConfig()
-    with patch("mnemos.installer.db._psql_superuser") as mock_psql:
-        mock_psql.side_effect = [
-            (1, "", "ERROR: relation memories does not exist"),  # format_type fails
-            (0, "DO\n", ""),  # plpgsql succeeds
-            (0, "hnsw\n", ""),  # index-method query
-        ]
-        rc = _alter_postgres_embedding_dim(cfg, 512)
-        assert rc is True
+    for result in ((1, "", "catalog unavailable"), (0, "", ""), (0, "vector", "")):
+        with patch("mnemos.installer.db._psql_superuser", return_value=result) as mock_psql:
+            assert not _alter_postgres_embedding_dim(cfg, 512)
+            assert mock_psql.call_count == 1
+            assert "reading the embedding width" in capsys.readouterr().err
 
 
-def test_recovery_message_uses_transactional_block(capsys):
-    """The Postgres recovery command must be a single transactional unit.
-
-    Triggered via the plpgsql RAISE EXCEPTION → MNEMOS_EMBED_DIM_REFUSE
-    marker handler.
-    """
+def test_recovery_message_describes_the_width_migration(capsys):
     cfg = _PgConfig()
     refuse_err = (
         "ERROR:  MNEMOS_EMBED_DIM_REFUSE: memories.embedding has 5 "
@@ -314,13 +299,8 @@ def test_recovery_message_uses_transactional_block(capsys):
 
     captured = capsys.readouterr()
     err = captured.err
-    # BEGIN ... COMMIT around the destructive operations.
-    assert "BEGIN" in err
-    assert "COMMIT" in err
-    # Order: UPDATE NULL → ALTER (otherwise pgvector cast fails on row data).
-    update_pos = err.find("UPDATE memories SET embedding=NULL")
-    alter_pos = err.find("ALTER TABLE memories ALTER COLUMN")
-    assert 0 <= update_pos < alter_pos
+    assert "back up the database" in err and "export a full bundle" in err
+    assert "new store" in err and "UPDATE memories" not in err
 
 
 # ---------------------------------------------------------------------------
@@ -1560,15 +1540,15 @@ def test_resolve_runtime_backend_empty_string_toml_does_not_force_postgres(
 def test_upgrade_no_config_implicit_default_dim_succeeds(monkeypatch, tmp_path):
     """Round-27 MEDIUM: --upgrade with no config.toml + no
     MNEMOS_EMBEDDING_DIM env var must NOT exit 1 just because the
-    default 768 wasn't explicitly set. Migrations succeed; the
-    implicit default matches what runtime falls back to anyway."""
+    width wasn't explicitly set. Migrations succeed, and the server
+    follows the width of the store."""
     import inspect
     from mnemos.installer import __main__ as installer_main
 
     src = inspect.getsource(installer_main.main)
     # The implicit-default acceptance must be present.
     assert "implicit_default_ok" in src
-    assert "DEFAULT_EMBEDDING_DIM = 768" in src
+    assert "not cfg.embedding_dim_stated" in src
     # And the failure message for non-default dim must still fire when
     # env var is missing.
     assert "non-default embedding_dim" in src
@@ -2766,7 +2746,7 @@ def test_load_existing_config_present_but_absent_embedding_dim_uses_default(monk
 
     cfg = _load_existing_config(str(tmp_path))
     assert cfg is not None
-    assert cfg.embedding_dim == 768
+    assert cfg.embedding_dim_stated is False
 
 
 # ---------------------------------------------------------------------------

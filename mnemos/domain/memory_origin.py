@@ -176,7 +176,15 @@ def _validate_retrieved_at(value: Any) -> str | None:
     # Normalize to UTC and store in canonical RFC3339 form. The UTC designator
     # is always ``Z`` so the stored shape is identical on every backend and
     # remains byte-stable through portability round trips.
-    dt_utc = dt.astimezone(timezone.utc)
+    try:
+        dt_utc = dt.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        # A local time at the edge of the calendar whose UTC equivalent falls
+        # outside the representable range.
+        raise OriginValidationError(
+            "retrieved_at is outside the supported date range",
+            field="retrieved_at",
+        )
     normalized = dt_utc.isoformat().replace("+00:00", "Z")
     return normalized
 

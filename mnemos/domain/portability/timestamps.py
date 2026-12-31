@@ -53,8 +53,13 @@ def _parse_iso(value: Optional[str]) -> Optional[datetime]:
     try:
         if value.endswith("Z"):
             value = value[:-1] + "+00:00"
-        return datetime.fromisoformat(value)
-    except (ValueError, TypeError) as exc:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is not None:
+            # A local time at the edge of the calendar has no UTC equivalent
+            # in range; every consumer converts, so refuse it here.
+            parsed.astimezone(timezone.utc)
+        return parsed
+    except (ValueError, TypeError, OverflowError) as exc:
         raise MalformedTimestampError(f"timestamp {value!r} is not a valid ISO 8601 string: {exc}") from exc
 
 

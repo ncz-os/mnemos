@@ -132,12 +132,25 @@ def test_every_dispatch_call_passes_a_transactional_handle():
     )
 
 
+def _outbox_event_calls(tree: ast.AST) -> list[ast.Call]:
+    """Calls of the repository form ``<backend>.webhooks.dispatch_event(...)``."""
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "dispatch_event"
+        and isinstance(node.func.value, ast.Attribute)
+        and node.func.value.attr == "webhooks"
+    ]
+
+
 def test_known_call_sites_present():
     """Sanity check that the AST scanner sees the call sites we
-    know exist. If this assertion goes empty, the scanner is
-    silently failing and the invariant test above wouldn't catch
-    a real regression."""
+    know exist, and that each passes the caller's transaction first.
+    If the scanner finds nothing it cannot detect a regression."""
     found: list[str] = []
+    failures: list[tuple[str, int]] = []
     for path in MNEMOS_ROOT.rglob("*.py"):
         rel = _module_path_relative(path)
         if rel in EXEMPT_FILES:
@@ -146,17 +159,18 @@ def test_known_call_sites_present():
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except SyntaxError:
             continue
-        for alias, calls in _calls_with_local_aliases(tree).items():
-            for _call in calls:
-                found.append(rel)
-                break
-            break
+        for call in _outbox_event_calls(tree):
+            found.append(rel)
+            first = call.args[0] if call.args else None
+            if not (isinstance(first, ast.Name) and first.id == "tx"):
+                failures.append((rel, call.lineno))
 
     assert len(found) >= 1, (
-        "AST scanner found zero dispatcher.dispatch call sites — the "
+        "AST scanner found zero webhooks.dispatch_event call sites — the "
         "invariant test cannot detect regressions if it can't find any "
-        "calls in the first place. Check the import-pattern matcher."
+        "calls in the first place. Check the call-shape matcher."
     )
+    assert not failures, f"webhooks.dispatch_event without the caller's tx first: {failures}"
 
 
 @pytest.mark.parametrize(

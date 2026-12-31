@@ -220,16 +220,16 @@ _MEMORY_ID = "origin-0123456789ab-roundtrip"
 
 
 @pytest.mark.asyncio
-async def test_memory_purge_is_exact_child_first_and_repeatable():
+async def test_memory_purge_is_exact_repeatable_and_clears_versions_last():
     execute = AsyncMock()
     backend = object()
     for _ in range(2):
         await purge_owned_memories(execute, backend, ids=[_MEMORY_ID])
     assert execute.await_count == 6
     expected = [
-        ("memory_versions", "memory_id"),
         ("memory_branches", "memory_id"),
         ("memories", "id"),
+        ("memory_versions", "memory_id"),
     ] * 2
     for call, (table, column) in zip(execute.await_args_list, expected):
         assert call.args == (backend, f"DELETE FROM {table} WHERE {column} = ?", (_MEMORY_ID,))

@@ -1,19 +1,19 @@
-"""Tests for the MCP audit Phase-D durable surface (#146).
-
-The Python logger entry remains the always-on surface. The
-mcp_audit_log table is the durable mirror written via fire-and-
-forget when a Postgres pool is available. SQLite installs and any
-sync-context callers (no running asyncio loop) skip the DB write
-silently — the logger covers them.
-"""
+"""Tests for MCP audit logging and persistence across backends."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
+
+from mnemos.persistence.mcp_audit import MCPAuditWriter
+from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
+from tests.persistence.test_memory_origin_contract import live_backend as live_backend
 
 
 # ---------------------------------------------------------------------------
@@ -42,230 +42,147 @@ def test_mcp_audit_log_migration_in_sqlite_list():
     assert (repo_root / "mnemos" / "db_migrations" / "migrations_sqlite" / "migrations_v5_3_4_mcp_audit_log_sqlite.sql").exists()
 
 
+# Repository writes
 # ---------------------------------------------------------------------------
-# insert_audit_record contract
-# ---------------------------------------------------------------------------
+
+
+class _AuditBackend:
+    def __init__(self, conn):
+        self.conn = conn
+
+    @asynccontextmanager
+    async def transactional(self):
+        yield SimpleNamespace(conn=self.conn)
 
 
 class _StubPgConn:
-    """Async-conn stub that captures the executed SQL + args."""
+    def __init__(self):
+        self.calls = []
 
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, tuple[Any, ...]]] = []
-        self.__class__.__module__ = "asyncpg.connection"
+    async def execute(self, sql, *args):
+        self.calls.append((sql, args))
+        return "INSERT 0 1"
 
-    async def execute(self, sql: str, *args: Any) -> None:
+
+class _StubDbapiCursor:
+    rowcount = 1
+
+    def __init__(self):
+        self.calls = []
+        self.closed = False
+
+    async def execute(self, sql, args):
         self.calls.append((sql, args))
 
-
-class _StubSqliteConn:
-    def __init__(self) -> None:
-        self.calls: list[Any] = []
-        self.__class__.__module__ = "sqlite3"
-
-    async def execute(self, *args: Any, **kwargs: Any) -> None:
-        self.calls.append((args, kwargs))
+    async def close(self):
+        self.closed = True
 
 
-class _StubOracleConn:
-    """oracledb-shaped connection: execute accepts one parameters object."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-        self.__class__.__module__ = "oracledb"
-
-    async def execute(
-        self,
-        sql: str,
-        parameters: dict[str, Any] | None = None,
-    ) -> None:
-        self.calls.append((sql, parameters or {}))
-
-
-def test_insert_audit_record_writes_via_postgres_conn():
-    from mnemos.domain.mcp_audit_repo import insert_audit_record
-
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["called", "success", "failure", "error", "denied", "root_bypass"])
+async def test_postgres_audit_record_fields(outcome):
     conn = _StubPgConn()
-
-    async def run():
-        return await insert_audit_record(
-            conn,
-            caller_user_id="alice",
-            role="user",
-            tool="search_memories",
-            parameter_shape={"query": {"type": "str", "length": 5}},
-            outcome="success",
-        )
-
-    rc = asyncio.run(run())
-    assert rc is True
-    assert len(conn.calls) == 1
-    sql, args = conn.calls[0]
+    await MCPAuditWriter(_AuditBackend(conn), "postgres").write(
+        caller_user_id="alice", role="user", tool="search_memories",
+        parameter_shape={"query": {"type": "str", "length": 5}}, outcome=outcome, error_class="ToolError",
+    )
+    [(sql, args)] = conn.calls
     assert "INSERT INTO mcp_audit_log" in sql
-    assert "$4::jsonb" in sql  # JSONB cast for parameter_shape
-    # Args order: caller_user_id, role, tool, parameter_shape (JSON),
-    # outcome, error_class.
-    assert args[0] == "alice"
-    assert args[1] == "user"
-    assert args[2] == "search_memories"
-    parsed_shape = json.loads(args[3])
-    assert parsed_shape == {"query": {"type": "str", "length": 5}}
-    assert args[4] == "success"
-    assert args[5] is None
+    assert "$4::jsonb" in sql
+    assert args[:3] == ("alice", "user", "search_memories")
+    assert json.loads(args[3]) == {"query": {"type": "str", "length": 5}}
+    assert args[4:] == (outcome, "ToolError")
 
 
-def test_insert_audit_record_uses_named_bind_mapping_for_oracle_conn():
-    """Oracle's AsyncConnection accepts ``execute(sql, mapping)``, not *args."""
-    from mnemos.domain.mcp_audit_repo import insert_audit_record
-
-    conn = _StubOracleConn()
-
-    async def run():
-        return await insert_audit_record(
-            conn,
-            caller_user_id="alice",
-            role="user",
-            tool="create_memory",
-            parameter_shape={"content": {"type": "str", "length": 20}},
-            outcome="success",
-        )
-
-    rc = asyncio.run(run())
-    assert rc is True
-    assert len(conn.calls) == 1
-    sql, parameters = conn.calls[0]
-    assert "VALUES (" in sql
-    assert ":tool_name" in sql
-    assert parameters["tool_name"] == "create_memory"
-    assert json.loads(parameters["request"]) == {
-        "caller_user_id": "alice",
-        "role": "user",
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("dialect", "markers"), [("oracle", ":1, :2, :3, :4"), ("db2", "?, ?, ?, ?")])
+async def test_compatible_audit_record_fields(dialect, markers):
+    cursor = _StubDbapiCursor()
+    backend = _AuditBackend(SimpleNamespace(cursor=lambda: cursor))
+    await MCPAuditWriter(backend, dialect).write(
+        caller_user_id="alice", role="user", tool="create_memory",
+        parameter_shape={"content": {"type": "str", "length": 20}}, outcome="success",
+    )
+    [(sql, parameters)] = cursor.calls
+    assert f"VALUES ({markers})" in sql
+    assert parameters[1] == "create_memory"
+    assert json.loads(parameters[2]) == {
+        "caller_user_id": "alice", "role": "user",
         "parameter_shape": {"content": {"type": "str", "length": 20}},
     }
-    assert json.loads(parameters["response"]) == {
-        "outcome": "success",
-        "error_class": None,
-    }
+    assert json.loads(parameters[3]) == {"outcome": "success", "error_class": None}
+    assert cursor.closed
 
 
-def test_insert_audit_record_skips_sqlite_conn():
-    """SQLite installs keep the logger-only behavior. Mirrors the
-    deletion_log postgres-only writer pattern."""
-    from mnemos.domain.mcp_audit_repo import insert_audit_record
-
-    conn = _StubSqliteConn()
-
-    async def run():
-        return await insert_audit_record(
-            conn,
-            caller_user_id="alice",
-            role="user",
-            tool="search_memories",
-            parameter_shape={},
-            outcome="success",
-        )
-
-    rc = asyncio.run(run())
-    assert rc is False
-    assert conn.calls == []  # no execute called
+@pytest.mark.asyncio
+async def test_mysql_family_audit_record_fields():
+    cursor = _StubDbapiCursor()
+    backend = _AuditBackend(SimpleNamespace(cursor=lambda: cursor))
+    await MCPAuditWriter(backend, "mysql").write(
+        caller_user_id="alice", role="user", tool="search_memories", parameter_shape={}, outcome="denied",
+    )
+    [(sql, parameters)] = cursor.calls
+    assert "INSERT INTO mcp_audit_log" in sql
+    assert "VALUES (%s, %s, %s, %s, %s, %s, %s)" in sql
+    assert parameters[1:] == ("alice", "user", "search_memories", "{}", "denied", None)
+    assert cursor.closed
 
 
-def test_insert_audit_record_skips_none_conn():
-    from mnemos.domain.mcp_audit_repo import insert_audit_record
-
-    async def run():
-        return await insert_audit_record(
-            None,
-            caller_user_id="alice",
-            role="user",
-            tool="search_memories",
-            parameter_shape={},
-            outcome="success",
-        )
-
-    rc = asyncio.run(run())
-    assert rc is False
-
-
-def test_insert_audit_record_rejects_invalid_outcome():
-    from mnemos.domain.mcp_audit_repo import insert_audit_record
-
+@pytest.mark.asyncio
+async def test_insert_audit_record_rejects_invalid_outcome():
     conn = _StubPgConn()
-
-    async def run():
-        return await insert_audit_record(
-            conn,
-            caller_user_id="alice",
-            role="user",
-            tool="search_memories",
-            parameter_shape={},
-            outcome="garbage",
+    with pytest.raises(ValueError, match="invalid mcp_audit_log outcome"):
+        await MCPAuditWriter(_AuditBackend(conn), "postgres").write(
+            caller_user_id="alice", role="user", tool="search_memories", parameter_shape={}, outcome="invalid",
         )
-
-    with pytest.raises(ValueError) as exc_info:
-        asyncio.run(run())
-    assert "invalid mcp_audit_log outcome" in str(exc_info.value)
     assert conn.calls == []
 
 
-@pytest.mark.parametrize(
-    "outcome",
-    ["called", "success", "failure", "error", "denied", "root_bypass"],
-)
-def test_insert_audit_record_accepts_each_valid_outcome(outcome):
-    """#164: every member of VALID_OUTCOMES must be writable end-to-
-    end. Earlier coverage tested only the "error" path + the
-    invalid-string rejection; the new emission paths from #154
-    (rate-limit "denied"), #156 (context-mismatch "denied"), and
-    #157 (handler-failure "failure") could regress if the schema
-    or repo validation drifted out of sync with the dispatcher."""
-    from mnemos.domain.mcp_audit_repo import insert_audit_record
+def _decoded_json(value: Any) -> Any:
+    """Read either serialized JSON or the driver's decoded value."""
+    if isinstance(value, (str, bytes, bytearray)):
+        return json.loads(value)
+    return value
 
-    conn = _StubPgConn()
 
-    async def run():
-        return await insert_audit_record(
-            conn,
-            caller_user_id="alice",
-            role="user",
-            tool="search_memories",
-            parameter_shape={"query": {"type": "str", "length": 5}},
-            outcome=outcome,
+@pytest.mark.asyncio
+async def test_audit_facade_commits_records(live_backend):  # noqa: F811
+    backend = live_backend
+    tool = f"audit_{uuid4().hex}"
+    shape = {"query": {"type": "str", "length": 5}}
+    assert backend.supports_mcp_audit
+    try:
+        await backend.mcp_audit.write(
+            caller_user_id="alice", role="user", tool=tool, parameter_shape=shape, outcome="success",
         )
-
-    asyncio.run(run())
-    assert len(conn.calls) == 1
-    sql, args = conn.calls[0]
-    assert "INSERT INTO mcp_audit_log" in sql
-    # Outcome (5th positional after caller_user_id, role, tool,
-    # parameter_shape) must round-trip the parametrized value.
-    assert args[4] == outcome
-
-
-def test_insert_audit_record_includes_error_class():
-    from mnemos.domain.mcp_audit_repo import insert_audit_record
-
-    conn = _StubPgConn()
-
-    async def run():
-        await insert_audit_record(
-            conn,
-            caller_user_id="bob",
-            role="user",
-            tool="kg_create_triple",
-            parameter_shape={"subject": {"type": "str", "length": 3}},
-            outcome="error",
-            error_class="ToolError",
-        )
-
-    asyncio.run(run())
-    sql, args = conn.calls[0]
-    assert args[5] == "ToolError"
-    assert args[4] == "error"
+        async with backend.transactional() as tx:
+            dialect = transaction_dialect(tx)
+            ops = _Ops(tx, dialect)
+            if dialect in {"oracle", "db2"}:
+                row = await ops.fetchone("SELECT request, response FROM mcp_audit_log WHERE tool_name = ?", tool)
+                assert row is not None
+                assert _decoded_json(row["request"]) == {
+                    "caller_user_id": "alice", "role": "user", "parameter_shape": shape,
+                }
+                assert _decoded_json(row["response"]) == {"outcome": "success", "error_class": None}
+            else:
+                row = await ops.fetchone(
+                    "SELECT caller_user_id, parameter_shape, outcome FROM mcp_audit_log WHERE tool = ?", tool,
+                )
+                assert row is not None
+                assert _decoded_json(row["parameter_shape"]) == shape
+                assert row["caller_user_id"] == "alice"
+                assert row["outcome"] == "success"
+    finally:
+        async with backend.transactional() as tx:
+            dialect = transaction_dialect(tx)
+            statement = (
+                "DELETE FROM mcp_audit_log WHERE tool_name = ?" if dialect in {"oracle", "db2"}
+                else "DELETE FROM mcp_audit_log WHERE tool = ?"
+            )
+            await _Ops(tx, dialect).execute(statement, tool)
 
 
-# ---------------------------------------------------------------------------
-# Schema invariants
 # ---------------------------------------------------------------------------
 
 
@@ -306,7 +223,7 @@ def test_sqlite_migration_creates_parallel_table():
 
 def test_log_tool_audit_schedules_persist_when_loop_running(monkeypatch):
     """When called inside a running asyncio loop, _mcp_log_tool_audit
-    schedules persist_audit_record_via_pool via create_task."""
+    schedules persistence via create_task."""
     from mnemos.mcp.tools import _security
 
     captured: list[dict[str, Any]] = []
@@ -400,32 +317,23 @@ def test_log_root_bypass_schedules_persist_with_root_bypass_outcome(monkeypatch)
     assert captured[0]["role"] == "root"
 
 
-def test_persist_audit_record_via_pool_returns_false_when_no_pool(monkeypatch):
-    """Pool unavailable → silently False. Audit failures must never
-    propagate to the tool dispatcher."""
-    from mnemos.domain.mcp_audit_repo import persist_audit_record_via_pool
+@pytest.mark.asyncio
+async def test_persist_audit_record_returns_false_on_store_failure(monkeypatch):
+    from mnemos.core import lifecycle
+    from mnemos.domain import mcp_audit_repo
 
-    def raise_no_pool():
-        raise RuntimeError("pool not initialized")
+    async def failed_write(**kwargs):
+        raise RuntimeError("store unavailable")
 
-    # lifecycle.get_pool_manager normally raises HTTPException(503)
-    # when no pool. Stub a generic exception to verify we catch ALL
-    # exception classes (not just HTTPException).
-    import mnemos.core.lifecycle as _lc
+    async def bridge_write(**kwargs):
+        pytest.fail("an in-process record should use the store")
 
-    monkeypatch.setattr(_lc, "get_pool_manager", raise_no_pool)
-
-    async def run():
-        return await persist_audit_record_via_pool(
-            caller_user_id="alice",
-            role="user",
-            tool="search_memories",
-            parameter_shape={},
-            outcome="success",
-        )
-
-    rc = asyncio.run(run())
-    assert rc is False
+    backend = SimpleNamespace(mcp_audit=SimpleNamespace(write=failed_write))
+    monkeypatch.setattr(lifecycle, "get_persistence_backend", lambda: backend)
+    monkeypatch.setattr(mcp_audit_repo, "persist_audit_record_via_http", bridge_write)
+    assert await mcp_audit_repo.persist_audit_record(
+        caller_user_id="alice", role="user", tool="search_memories", parameter_shape={}, outcome="success",
+    ) is False
 
 
 # ---------------------------------------------------------------------------
@@ -433,17 +341,14 @@ def test_persist_audit_record_via_pool_returns_false_when_no_pool(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_persist_audit_record_falls_back_to_http_when_pool_unavailable(monkeypatch):
-    """Round-1 fix: when no in-process pool (standalone MCP bridge),
-    persist_audit_record must fall back to httpx POST against
-    /v1/internal/mcp_audit. The bridge's own bearer token authenticates."""
+def test_persist_audit_record_uses_http_without_a_local_backend(monkeypatch):
     import mnemos.core.lifecycle as _lc
     import mnemos.domain.mcp_audit_repo as repo
 
-    def raise_no_pool():
-        raise RuntimeError("pool not initialized")
+    def raise_no_backend():
+        raise RuntimeError("backend not initialized")
 
-    monkeypatch.setattr(_lc, "get_pool_manager", raise_no_pool)
+    monkeypatch.setattr(_lc, "get_persistence_backend", raise_no_backend)
 
     captured: dict[str, Any] = {}
 

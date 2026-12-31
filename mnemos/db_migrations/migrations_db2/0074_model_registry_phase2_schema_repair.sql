@@ -147,7 +147,7 @@ BEGIN
   DECLARE CONTINUE HANDLER FOR SQLSTATE '42710' BEGIN END;
   EXECUTE IMMEDIATE '
     CREATE TABLE model_registry_health (
-      backend         VARCHAR(50) PRIMARY KEY,
+      backend         VARCHAR(50) NOT NULL PRIMARY KEY,
       model_count     INTEGER     NOT NULL WITH DEFAULT 0,
       priced_count    INTEGER     NOT NULL WITH DEFAULT 0,
       unpriced_count  INTEGER     NOT NULL WITH DEFAULT 0,

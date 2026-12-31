@@ -22,7 +22,7 @@ opaque cursor the client round-trips:
    transaction, stamps `export_as_of` from `fetch_server_now`, walks the
    export keyset to collect the ordered memory-id list and the deletion-log
    id list (ids only, bounded by `MNEMOS_EXPORT_SNAPSHOT_MAX_IDS`, default
-   200000), builds the per-page sidecars once via `_build_export_sidecars`,
+   200000), builds the sidecars for page 0 via `_build_export_sidecars`,
    stores that document under a random snapshot id in the existing `state`
    table (`owner_id='export'`, `namespace='snapshots'`, JSON value with
    `expires_at` inside the value, since `state` has no TTL column), and
@@ -32,9 +32,8 @@ opaque cursor the client round-trips:
    (`fetch_memory_by_id`), serializes with the same `_memory_to_record`
    helper the live path uses (and scopes `wasInfluencedBy` provenance
    through `_scope_record_provenance`, like the live 0.2/0.3 path), and
-   returns the stored sidecar slice for that page plus a next cursor.
-   Pages are byte-identical no matter what is committed between requests,
-   because the id list and the sidecars are frozen at snapshot time. The
+   returns the next cursor when more records remain. Page 0 carries the
+   revalidated sidecars for the entire export. The
    snapshot also stores EVERY deletion-log id drained at open time, and
    page 0 reports the full `tombstone_count`, so a capped `deletion_log`
    sidecar cannot make the client think tombstones beyond the cap are
@@ -68,13 +67,15 @@ opaque cursor the client round-trips:
   `purge_expired_export_snapshots` pass that keeps at most
   `MNEMOS_EXPORT_SNAPSHOT_MAX_LIVE` (default 100) newest live records.
 
-## Consistency note (honest)
+## Consistency
 
-The id list is a point-in-time cut of a repeatable-read transaction, so it
-is a true snapshot of membership. Row *contents* are re-read by id per page,
-so an update committed between pages shows fresh content for a not-yet-served
-row. Membership never duplicates or drops; content is read-committed. This is
-documented on the route and in this file rather than claimed away.
+Opening the snapshot fixes the list of candidate IDs. Each page checks
+eligibility again and reads current content. Page 0 marks a missing or
+superseded main head so a restore can complete the history from the live
+record. Later pages cannot revise the sidecars. If a later record's main
+head has changed since opening and its original history was complete,
+the server returns HTTP 409. Discard the partial export and open a new
+snapshot. Exports without history continue to serve current content.
 
 ## Rollback
 

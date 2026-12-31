@@ -6,19 +6,14 @@ has no such transaction: the deletion-log cursor only carries a best-effort
 ``export_as_of`` cap, so rows committed between page 1 and page 2 can sort
 below the keyset and vanish.
 
-A v0.3 snapshot freezes the export instead: one opening transaction walks
-the export keyset to collect the ordered membership (memory ids, deletion-log
-ids) plus the per-page sidecar document, stores it under a random snapshot
-id via :class:`ExportSnapshotRepository`, and hands the client an opaque
-cursor. Later pages are served from the stored membership — disconnected
-from any live transaction — so each record and sidecar is emitted exactly
-once no matter what is committed between requests.
+A v0.3 snapshot freezes the ordered list of memory and deletion-log IDs
+and the sidecar document in one opening transaction. It stores them under
+a random snapshot ID via :class:`ExportSnapshotRepository` and gives the
+client an opaque cursor into the stored membership.
 
-Consistency note (documented, not claimed away): membership is a
-point-in-time cut, but row *contents* are re-read by id per page. An update
-committed between pages shows fresh content for a not-yet-served row;
-membership never duplicates or drops. The sidecars are frozen at snapshot
-time.
+Each page rechecks eligibility and reads current records. Page zero can
+mark an omitted main head in the frozen history. Later pages require a new
+snapshot if a record has advanced beyond its original, complete main line.
 
 Gating: only ``mpf_version=0.3`` reaches this module. ``0.1``/``0.2`` paths
 never emit or accept snapshot cursors.
@@ -26,6 +21,7 @@ never emit or accept snapshot cursors.
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import base64
 import hashlib
 import json
@@ -35,17 +31,25 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
 
+from mnemos.core.secret_detection import is_vault_designated
 from mnemos.core.config import runtime_env_value_stripped
 from mnemos.core.security import is_root
 from mnemos.domain.deletion_fence import assert_no_active_deletion
+from mnemos.domain.portability.archives import attach_archives, attach_restore_state, visible_memory_ids
 from mnemos.domain.portability.export import (
     _build_export_sidecars,
     _resolve_export_scope,
     _resolve_export_version,
 )
 from mnemos.domain.portability.schemas import SOURCE_SYSTEM, SOURCE_VERSION
+from mnemos.domain.portability.serializers import _memory_to_record
+from mnemos.domain.portability.version_topology import declare_omitted_parents, main_history_heads, mark_current_head_cuts
 from mnemos.persistence.base import require_export_snapshots
 from mnemos.persistence.export_snapshot import EXPORT_SNAPSHOT_SCOPE
+from mnemos.persistence.memory_references import is_vault_deletion
+
+
+_SNAPSHOT_DOCUMENT_VERSION = 5
 
 
 def _ttl_seconds() -> int:
@@ -204,8 +208,12 @@ async def open_export_snapshot(
             # Membership only: the page content is re-serialized per request
             # from fetch_memory_by_id (same _memory_to_record helper), so the
             # walk keeps ids plus the RAW `created` for the keyset advance.
-            for row in rows:
-                row_dict = dict(row)
+            candidates = [dict(row) for row in rows]
+            if not include_secrets:
+                await attach_archives(backend, tx, candidates)
+            for row_dict in candidates:
+                if not include_secrets and is_vault_designated(row_dict):
+                    continue
                 memory_ids.append(row_dict["id"])
             if len(memory_ids) > _max_ids():
                 raise HTTPException(
@@ -235,6 +243,13 @@ async def open_export_snapshot(
             deletion_log_from=deletion_log_from,
             deletion_log_to=deletion_log_to,
         )
+        if sidecars.get("deletion_log_next_cursor"):
+            # A snapshot serves one frozen sidecar and no cursor past it, so
+            # it cannot open with part of the deletion log.
+            raise HTTPException(
+                status_code=413,
+                detail="export snapshot exceeds the deletion-log cap; narrow the slice and re-open",
+            )
         deletion_ids: List[str] = []
         if sidecars.get("deletion_log"):
             # The deletion_log sidecar is capped per envelope; the snapshot
@@ -262,6 +277,8 @@ async def open_export_snapshot(
                     if row_id in seen:
                         raise RuntimeError("export snapshot deletion-log cursor did not advance")
                     seen.add(row_id)
+                    if not include_secrets and is_vault_deletion(dict(row)):
+                        continue
                     deletion_ids.append(row_id)
                     if len(deletion_ids) > _max_ids():
                         raise HTTPException(
@@ -278,7 +295,7 @@ async def open_export_snapshot(
     expires_iso = (datetime.now(timezone.utc) + _td(seconds=_ttl_seconds())).isoformat()
     snapshot_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(8)}"
     document = {
-        "v": 3,
+        "v": _SNAPSHOT_DOCUMENT_VERSION,
         "snapshot_id": snapshot_id,
         "scope": scope,
         "export_as_of": export_as_of,
@@ -351,12 +368,160 @@ def _authorize_snapshot(user, document: Dict[str, Any]) -> Dict[str, Any]:
     # non-root caller with owner/namespace matching could otherwise read
     # unredacted secrets through fetch_snapshot_page).
     if scope.get("include_secrets") and not is_root(user):
-        raise HTTPException(
-            status_code=403, detail="export snapshot includes secrets; root access required to read it"
-        )
+        raise HTTPException(status_code=403, detail="export snapshot includes secrets; root access required to read it")
+    if not user.user_id or not user.namespace:
+        raise HTTPException(status_code=403, detail="export requires an owner and namespace")
     if scope.get("owner") != user.user_id or scope.get("namespace") != user.namespace:
         raise HTTPException(status_code=403, detail="export snapshot scope does not match authenticated user")
     return scope
+
+
+#: Frozen sidecar surfaces whose entries belong to a memory, with the key
+#: that names it.
+_MEMORY_BOUND_SIDECARS = {
+    "kg_triples": "memory_id",
+    "memory_versions": "record_id",
+    "compression_manifest": "record_id",
+}
+
+
+def _referencing_sidecars(document: Dict[str, Any]) -> Dict[str, List[tuple[Dict[str, Any], Optional[str]]]]:
+    """Pair every frozen memory-bound sidecar entry with the memory it names."""
+    frozen = document.get("sidecars") or {}
+    paired: Dict[str, List[tuple[Dict[str, Any], Optional[str]]]] = {}
+    for surface, key in _MEMORY_BOUND_SIDECARS.items():
+        paired[surface] = [
+            (entry, str(entry[key]) if entry.get(key) is not None else None) for entry in frozen.get(surface) or []
+        ]
+    return paired
+
+
+async def _currently_eligible_ids(backend, tx, memory_ids: set[str], scope: Dict[str, Any]) -> set[str]:
+    """Which frozen ids the snapshot's own scope may still serve right now.
+
+    Live, inside the owner and namespace the snapshot was opened for, eligible
+    under its secret setting, and not recorded in the deletion log.
+    """
+    from mnemos.domain.deletion_fence import deleted_memory_ids
+
+    ordered = sorted(memory_ids)
+    eligible: set[str] = set()
+    for start in range(0, len(ordered), 500):
+        chunk = ordered[start : start + 500]
+        eligible |= await visible_memory_ids(
+            backend,
+            tx,
+            chunk,
+            effective_owner=scope.get("owner"),
+            effective_ns=scope.get("namespace"),
+            include_secrets=bool(scope.get("include_secrets")),
+        )
+    if eligible:
+        eligible -= await deleted_memory_ids(backend, eligible, tx=tx)
+    return eligible
+
+
+def _memory_row_in_scope(row: Dict[str, Any], scope: Dict[str, Any]) -> bool:
+    """Whether a memory row, as just read, is inside the snapshot's scope.
+
+    The eligibility lookup and the read of the row are separate statements;
+    checking the row itself closes the gap between them.
+    """
+    if row.get("deleted_at") is not None:
+        return False
+    if scope.get("owner") and row.get("owner_id") != scope.get("owner"):
+        return False
+    if scope.get("namespace") and row.get("namespace") != scope.get("namespace"):
+        return False
+    if not scope.get("include_secrets") and is_vault_designated(row):
+        return False
+    return True
+
+
+async def _served_row(backend, tx, memory_id: str, scope: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The memory row a page may serve, with its archive entry, or ``None``."""
+    row = await backend.memories.fetch_memory_by_id(tx, memory_id)
+    if row is None:
+        return None
+    # Some backends omit the id from the projection.
+    row_dict = {**dict(row), "id": memory_id}
+    await attach_archives(backend, tx, [row_dict])
+    return row_dict if _memory_row_in_scope(row_dict, scope) else None
+
+
+#: The key of a frozen sidecar entry that identifies its stored row.
+_SIDECAR_ROW_KEYS = {
+    "kg_triples": "id",
+    "memory_versions": "id",
+    "compression_manifest": "record_id",
+}
+
+
+async def _current_sidecar_rows(
+    backend,
+    tx,
+    sidecars: Dict[str, List[tuple[Dict[str, Any], Optional[str]]]],
+    scope: Dict[str, Any],
+) -> Optional[Dict[str, Dict[str, Optional[str]]]]:
+    """Per surface, the frozen rows that still exist, undeleted, in scope.
+
+    Each surviving row id maps to the memory the row belongs to now.
+
+    A dependent row can be removed on its own while the memory it belongs to
+    stays, and a graph row may belong to no memory at all, so the rows are
+    looked up themselves. ``None`` when the backend has no such lookup.
+    """
+    lookup = getattr(getattr(backend, "memories", None), "fetch_current_dependent_rows", None)
+    if lookup is None:
+        return None
+    current: Dict[str, Dict[str, Optional[str]]] = {}
+    for surface, key in _SIDECAR_ROW_KEYS.items():
+        row_ids = sorted({str(entry[key]) for entry, _ref in sidecars.get(surface) or [] if entry.get(key) is not None})
+        current[surface] = (
+            await lookup(
+                tx,
+                surface=surface,
+                row_ids=row_ids,
+                effective_owner=scope.get("owner"),
+                effective_ns=scope.get("namespace"),
+                include_secrets=bool(scope.get("include_secrets")),
+            )
+            if row_ids
+            else {}
+        )
+    return current
+
+
+def _sidecar_row_is_current(
+    entry: Dict[str, Any], ref: Optional[str], row_key: str, current: Dict[str, Optional[str]]
+) -> bool:
+    """Whether a frozen entry's row still exists and still belongs to ``ref``."""
+    if entry.get(row_key) is None:
+        return True
+    key = str(entry[row_key])
+    return key in current and current[key] == ref
+
+
+@asynccontextmanager
+async def _consistent_read(backend):
+    """One read-only view for everything a page reads.
+
+    Repeatable read where the backend takes the option, so the eligibility
+    lookup, the records and their dependent rows describe the same moment.
+    """
+    try:
+        opened = backend.transactional(isolation="repeatable_read", readonly=True)
+        tx = await opened.__aenter__()
+    except (NotImplementedError, TypeError, ValueError):
+        opened = backend.transactional()
+        tx = await opened.__aenter__()
+    try:
+        yield tx
+    except BaseException as exc:
+        if not await opened.__aexit__(type(exc), exc, exc.__traceback__):
+            raise
+    else:
+        await opened.__aexit__(None, None, None)
 
 
 async def fetch_snapshot_page(
@@ -384,6 +549,12 @@ async def fetch_snapshot_page(
     """
     document = await _load_document(backend, snapshot_id)
     scope = _authorize_snapshot(user, document)
+    if (
+        not scope.get("include_secrets")
+        and any((document.get("sidecars") or {}).values())
+        and document.get("v") != _SNAPSHOT_DOCUMENT_VERSION
+    ):
+        raise HTTPException(status_code=409, detail="Sidecar export policy changed. Reopen the export snapshot.")
     memory_ids: List[str] = list(document.get("memory_ids") or [])
     total = len(memory_ids)
     # ``cursor_page`` is ALWAYS bound before any read of it: a cursor-less
@@ -421,20 +592,71 @@ async def fetch_snapshot_page(
     page_ids = memory_ids[start : start + limit]
     end = start + len(page_ids)
     records: List[Dict[str, Any]] = []
-    async with backend.transactional() as tx:
+    emit_version = str(document.get("mpf_version") or "0.3.0")
+    redact_secrets = not bool(scope.get("include_secrets"))
+
+    def project_memory(row):
+        return _memory_to_record(row, mpf_version=emit_version, redact_secrets=redact_secrets).payload
+
+    async with _consistent_read(backend) as tx:
         # Batch the re-read: fetch each page ID directly instead of walking
         # the export stream. This is O(k) where k=len(page_ids), not O(N).
         # fetch_memory_by_id is called for each ID in the page, but without
         # the inefficiency of walking the entire export stream to find them.
         row_by_id: dict[str, dict[str, Any]] = {}
+        # Membership was frozen when the snapshot opened. Every id is checked
+        # again here against the scope the snapshot was opened with: a memory
+        # deleted, moved out of the scope or made ineligible since then is no
+        # longer served, and neither are the frozen rows that hang off it.
+        sidecars = _referencing_sidecars(document) if is_page_zero else {}
+        referenced_ids = {ref for entries in sidecars.values() for _entry, ref in entries if ref is not None}
+        eligible_ids = await _currently_eligible_ids(backend, tx, set(page_ids) | referenced_ids, scope)
+        current_rows = await _current_sidecar_rows(backend, tx, sidecars, scope) if is_page_zero else None
+        if is_page_zero and sidecars.get("memory_versions"):
+            versions = sidecars["memory_versions"]
+            frozen_heads = main_history_heads((entry for entry, _ in versions), "record_id")
+            retained_versions = [
+                entry for entry, ref in versions
+                if ref in eligible_ids and (
+                    current_rows is None or _sidecar_row_is_current(entry, ref, "id", current_rows["memory_versions"])
+                )
+            ]
+            # The page carries current live rows alongside frozen history.
+            # Complete a cut main line from the live row on restore.
+            await mark_current_head_cuts(backend, tx, retained_versions, project_memory=project_memory)
+            retained_ids = {str(entry["id"]) for entry in retained_versions if entry.get("id")}
+            for entry in retained_versions:
+                head = frozen_heads.get(str(entry.get("record_id")))
+                if head and str(head["id"]) not in retained_ids:
+                    entry["main_head_omitted"] = True
         for memory_id in page_ids:
-            row = await backend.memories.fetch_memory_by_id(tx, memory_id)
-            if row is not None:
-                row_dict = dict(row)
-                # Ensure the id is present for serialization (some backends
-                # omit it from the projection; we have it from the membership).
-                row_dict["id"] = memory_id
+            if memory_id not in eligible_ids:
+                continue
+            row_dict = await _served_row(backend, tx, memory_id, scope)
+            if row_dict is not None:
                 row_by_id[memory_id] = row_dict
+            else:
+                eligible_ids.discard(memory_id)
+        for memory_id in sorted((referenced_ids - set(page_ids)) & eligible_ids):
+            if await _served_row(backend, tx, memory_id, scope) is None:
+                # The frozen rows of a memory that is not served are not
+                # served either.
+                eligible_ids.discard(memory_id)
+        if not is_page_zero and row_by_id:
+            # Page zero has already delivered the history. A later page
+            # cannot amend it to declare a newly omitted main head.
+            history = (document.get("sidecars") or {}).get("memory_versions") or []
+            heads = main_history_heads(
+                (entry for entry in history if entry.get("record_id") in row_by_id), "record_id"
+            )
+            complete = [head for head in heads.values() if not head.get("main_head_omitted")]
+            await mark_current_head_cuts(
+                backend, tx, complete, project_memory=project_memory,
+                exported_memories={mid: project_memory(row_by_id[mid]) for mid in heads},
+            )
+            if any(head.get("main_head_omitted") for head in complete):
+                raise HTTPException(status_code=409, detail="Memory history changed. Reopen the export snapshot.")
+        await attach_restore_state(backend, tx, list(row_by_id.values()))
         # Emit records in the frozen membership order.
         for memory_id in page_ids:
             row_dict = row_by_id.get(memory_id)
@@ -443,12 +665,10 @@ async def fetch_snapshot_page(
                 # below carries it; the record page skips it without
                 # renumbering the surviving identities.
                 continue
-            from mnemos.domain.portability.serializers import _memory_to_record
-
             record = _memory_to_record(
                 row_dict,
-                mpf_version=str(document.get("mpf_version") or "0.3.0"),
-                redact_secrets=not bool(scope.get("include_secrets")),
+                mpf_version=emit_version,
+                redact_secrets=redact_secrets,
             )
             records.append(record)
         # v0.2+/v0.3 records carry provenance; scope wasInfluencedBy targets
@@ -458,6 +678,15 @@ async def fetch_snapshot_page(
         # caller may not see.
         from mnemos.domain.portability.export import _scope_record_provenance
 
+        # Consolidation links need a restorable target. A live row can have
+        # been consolidated into a new memory since membership was frozen.
+        targets = {
+            record.payload["consolidated_into"] for record in records
+            if record.payload.get("consolidated_into") is not None
+        }
+        if targets:
+            targets.intersection_update(memory_ids)
+            targets = await _currently_eligible_ids(backend, tx, targets, scope)
         await _scope_record_provenance(
             backend,
             tx,
@@ -465,13 +694,15 @@ async def fetch_snapshot_page(
             effective_owner=scope.get("owner"),
             effective_ns=scope.get("namespace"),
             include_secrets=bool(scope.get("include_secrets")),
+            category=scope.get("category"),
+            selected_ids=targets,
         )
     # The continuation cursor carries the current page + 1 and the absolute
     # start of the slice it opens, so the walk is resumable and independent
     # of any per-request offset (only the page-0 cursor binds the opening
     # request's offset).
     next_cursor = _encode_snapshot_cursor(snapshot_id, cursor_page + 1, scope, end) if end < total else None
-    sidecars = document.get("sidecars") or {}
+    frozen = document.get("sidecars") or {}
     out: Dict[str, Any] = {
         "snapshot_id": snapshot_id,
         "page": cursor_page,
@@ -492,10 +723,31 @@ async def fetch_snapshot_page(
     # always-bound ``cursor_page`` (default 0 for a cursor-less read), so the
     # gate is safe on both shapes and sidecars ship exactly once, on page 0.
     if is_page_zero:
-        out["kg_triples"] = sidecars.get("kg_triples")
-        out["memory_versions"] = sidecars.get("memory_versions")
-        out["compression_manifest"] = sidecars.get("compression_manifest")
-        out["deletion_log"] = sidecars.get("deletion_log")
+        for surface in _MEMORY_BOUND_SIDECARS:
+            if frozen.get(surface) is None:
+                out[surface] = None
+                continue
+            row_key = _SIDECAR_ROW_KEYS[surface]
+            out[surface] = [
+                dict(entry) if surface == "memory_versions" else entry
+                for entry, ref in sidecars[surface]
+                if (ref is None or ref in eligible_ids)
+                and (current_rows is None or _sidecar_row_is_current(entry, ref, row_key, current_rows[surface]))
+            ]
+            if surface == "memory_versions":
+                # A cut can only refer to a version of the same memory that
+                # this page held before revalidation.
+                frozen_ids: dict[str, set[str]] = {}
+                for entry, ref in sidecars[surface]:
+                    if ref and entry.get("id"):
+                        frozen_ids.setdefault(ref, set()).add(str(entry["id"]))
+                retained: dict[str, list[dict[str, Any]]] = {}
+                for entry in out[surface]:
+                    if entry.get("record_id"):
+                        retained.setdefault(str(entry["record_id"]), []).append(entry)
+                for ref, versions in retained.items():
+                    declare_omitted_parents(versions, frozen_ids.get(ref, set()))
+        out["deletion_log"] = frozen.get("deletion_log")
         out["export_as_of"] = document.get("export_as_of")
         out["expires_at"] = document.get("expires_at")
         # The snapshot holds EVERY tombstone id drained at open time; the

@@ -32,6 +32,7 @@ so the masking is observable through the ordinary visibility predicate.
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -77,6 +78,7 @@ def _version_row(**overrides) -> dict:
         "id": "v1-id",
         "memory_id": "mem-1",
         "version_num": 1,
+        "commit_hash": "c1",
         "content": SECRET_TEXT,
         "category": "solutions",
         "subcategory": None,
@@ -236,6 +238,9 @@ class _FakeVersionsBackend:
     async def get_memory_version(self, tx, memory_id, version_num, branch, visibility):
         return self._version_row
 
+    async def omitted_main_heads(self, tx, exported):
+        return set()
+
     async def fetch_memory_branch_heads(self, tx, memory_ids, **_kwargs):
         if self._version_rows:
             return [{"memory_id": memory_ids[0], "branch": "main"}]
@@ -277,8 +282,9 @@ class _VersionConn:
     async def fetch(self, sql: str, *args):
         compact = " ".join(sql.split())
         if "SELECT version_num, snapshot_at, snapshot_by, change_type, content, branch" in compact:
+            assert "verbatim_content" in compact
             return self.diff_rows
-        if "SELECT version_num, content FROM memory_versions" in compact:
+        if "SELECT version_num, content, metadata, namespace, verbatim_content FROM memory_versions" in compact:
             if "permission_mode % 10" in compact:
                 # NG2-MN-018 diff slice: repository path carries the
                 # per-snapshot visibility predicate + namespace pin, then
@@ -317,6 +323,37 @@ def test_non_root_get_version_masks_secret_spans(monkeypatch):
     assert MASKED_TEXT in version.content
     assert version.verbatim_content is not None
     assert SECRET not in version.verbatim_content
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_version_masks_shared_coordinates_only_for_identical_copies(monkeypatch, same):
+    body = f"book chapter and {SECRET_TEXT}"
+    alternate = body if same else "original transcript"
+    metadata = {"secret_redact_spans": [[0, 4]]}
+    if same:
+        metadata["secret_redact_fields"] = {"verbatim_content": [[5, 12]]}
+    snapshot = _version_row(content=body, verbatim_content=alternate, metadata=json.dumps(metadata))
+    _install_versions_backend(monkeypatch, version_row=snapshot)
+    version = asyncio.run(versions_handler.get_version("mem-1", 1, user=_alice()))
+    assert "book" not in version.content and "hunter2" not in version.content
+    if same:
+        assert version.content == version.verbatim_content
+        assert "chapter" not in version.content
+    else:
+        assert "chapter" in version.content
+        assert "original transcript" in version.verbatim_content
+
+
+def test_history_masks_body_with_unreadable_recorded_coordinates(monkeypatch):
+    metadata = '{"secret_redact_spans": [[0, 4]], "details": ' + "[" * 101 + "0" + "]" * 101 + "}"
+    body = "book chapter"
+    snapshot = _version_row(content=body, verbatim_content=body, metadata=metadata)
+    _install_versions_backend(monkeypatch, version_row=snapshot, version_rows=[snapshot])
+    version = asyncio.run(versions_handler.get_version("mem-1", 1, user=_alice()))
+    assert "[REDACTED]" in version.content and "[REDACTED]" in version.verbatim_content
+    assert body not in version.content and body not in version.verbatim_content
+    assert version.metadata is None
+    assert versions_handler._history_text(snapshot, _alice()) == "[REDACTED]"
 
 
 def test_root_get_version_is_also_masked(monkeypatch):
@@ -415,99 +452,96 @@ def test_root_diff_is_also_masked(monkeypatch):
     assert SECRET not in diff.diff
 
 
+@pytest.mark.parametrize("same_text", [True, False])
+def test_rest_preview_and_diff_use_snapshot_text_coordinates(monkeypatch, same_text):
+    body = "book chapter"
+    metadata = {"secret_redact_fields": {"verbatim_content": [[0, 4]]}}
+    old = _version_row(content=body, verbatim_content=body if same_text else "notes", metadata=metadata)
+    new = _version_row(version_num=2, content="a second edition", verbatim_content=None)
+    _install_pool(monkeypatch, _VersionConn(diff_rows=[old, new]))
+
+    summaries = asyncio.run(versions_handler.list_versions("mem-1", branch="main", user=_alice()))
+    diff = asyncio.run(versions_handler.diff_versions("mem-1", 1, 2, branch="main", user=_alice()))
+
+    expected = "[REDACTED] chapter" if same_text else body
+    assert summaries[0].content_preview == expected
+    assert f"-{expected}" in diff.diff
+
+
 # ── versions.py: revert response ────────────────────────────────────────────
+
+
+def _run_revert(monkeypatch, version_row, *, branch="main"):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    row = _memory_row(
+        content=version_row["content"],
+        metadata=version_row["metadata"],
+        verbatim_content=version_row["verbatim_content"],
+    )
+    repo = SimpleNamespace(revert_memory=AsyncMock(return_value=row))
+
+    @asynccontextmanager
+    async def transactional():
+        yield object()
+
+    monkeypatch.setattr(
+        "mnemos.core.lifecycle._persistence_backend",
+        SimpleNamespace(transactional=transactional, memory_versions=repo, memories=None, memory_branches=None),
+    )
+    item = asyncio.run(versions_handler.revert_memory("mem-1", 1, user=_alice(), branch=branch))
+    repo.revert_memory.assert_awaited_once()
+    return item
 
 
 def test_revert_response_is_masked(monkeypatch):
     """``revert_memory`` returns the live row: it must be masked."""
-
-    class _Agnostic:
-        async def __aenter__(self):
-            return None
-
-        async def __aexit__(self, *_args):
-            return False
-
-    class _RevertConn(_VersionConn):
-        def transaction(self):
-            return _Agnostic()
-
-        async def fetchval(self, sql: str, *args):
-            compact = " ".join(sql.split())
-            if compact.startswith("SELECT COALESCE(MAX(version_num), 0) + 1"):
-                return 2
-            if compact.startswith("INSERT INTO memory_versions"):
-                return "new-version-id"
-            if compact.startswith("SELECT head_version_id FROM memory_branches"):
-                return "target-head-id"
-            raise AssertionError(f"unexpected fetchval SQL: {sql}")
-
-        async def execute(self, sql: str, *args):
-            compact = " ".join(sql.split())
-            if compact.startswith("SELECT pg_advisory_xact_lock"):
-                return "SELECT 1"
-            if compact.startswith("UPDATE memory_branches SET head_version_id = $1"):
-                return "UPDATE 1"
-            raise AssertionError(f"unexpected execute SQL: {sql}")
-
-        async def fetchrow(self, sql: str, *args):
-            compact = " ".join(sql.split())
-            self.fetchrow_calls.append((sql, args))
-            if compact.startswith("SELECT 1 FROM memories WHERE id = $1"):
-                return {"ok": 1}
-            if "FROM memory_versions WHERE memory_id = $1 AND version_num = $2 AND branch = $3" in compact:
-                return self.version_row
-            if compact.startswith("SELECT head_version_id FROM memory_branches"):
-                return {"head_version_id": "target-head-id"}
-            if compact.startswith("SELECT 1 FROM memory_versions WHERE id = $1"):
-                return {"ok": 1}
-            if compact.startswith("SELECT id, owner_id, namespace, permission_mode FROM memory_versions"):
-                return {
-                    "id": "target-head-id",
-                    "owner_id": "alice",
-                    "namespace": "alice-ns",
-                    "permission_mode": 600,
-                }
-            if compact.startswith("SELECT ") and "FROM memories WHERE id=$1" in compact:
-                return _memory_row()
-            raise AssertionError(f"unexpected fetchrow SQL: {sql}")
-
-    _install_pool(monkeypatch, _RevertConn(version_row=_version_row()))
-
-    item = asyncio.run(versions_handler.revert_memory("mem-1", 1, user=_alice()))
+    item = _run_revert(monkeypatch, _version_row())
 
     assert SECRET not in item.content
     assert "[REDACTED]" in item.content
 
 
-# ── dag.py: log + commit ────────────────────────────────────────────────────
+def test_main_revert_and_live_reads_combine_stored_and_current_spans(monkeypatch):
+    from mnemos.domain.models import row_to_memory, rows_to_memories
+
+    body = f"book chapter and {SECRET_TEXT}"
+    metadata = {"secret_redact_fields": {"verbatim_content": [[0, 4]]}}
+    fields = dict(content=body, verbatim_content=body, metadata=metadata)
+    raw = _memory_row(**fields)
+    reverted = _run_revert(monkeypatch, _version_row(**fields), branch="main")
+    live = row_to_memory(raw, redact_secrets=True)
+    (batch,) = asyncio.run(rows_to_memories([raw], redact_secrets=True, thread_threshold_bytes=0))
+    expected = f"[REDACTED] chapter and {MASKED_TEXT}"
+
+    for item in (reverted, live, batch):
+        assert expected in item.content
+        assert expected in item.verbatim_content
 
 
-class _DagConn:
+class _DagHistory:
     def __init__(self, *, commit_row=None, log_rows=None):
         self.commit_row = commit_row
         self.log_rows = log_rows or []
+        self.memories = self
+        self.memory_versions = self
 
-    async def fetchrow(self, sql: str, *args):
-        compact = " ".join(sql.split())
-        if compact.startswith("SELECT 1 FROM memories WHERE id = $1"):
-            return {"ok": 1}
-        if "mv.commit_hash, mv.version_num" in compact:
-            # get_commit: root and non-root variants share this select list.
-            return self.commit_row
-        if compact.startswith("SELECT owner_id, namespace FROM memories WHERE id = $1"):
-            return {"owner_id": "alice", "namespace": "alice-ns"}
-        if "FROM memory_acl" in compact:
-            return None
-        if "mv.commit_hash, mv.version_num, mv.branch, mv.content" in compact:
-            return self.commit_row
-        raise AssertionError(f"unexpected fetchrow SQL: {sql}")
+    def transactional(self, **_kwargs):
+        return _FakeVersionsTx()
 
-    async def fetch(self, sql: str, *args):
-        compact = " ".join(sql.split())
-        if "WITH RECURSIVE commit_walk AS" in compact:
-            return self.log_rows
-        raise AssertionError(f"unexpected fetch SQL: {sql}")
+    async def get_memory(self, tx, memory_id, **_kwargs):
+        return {"id": memory_id}
+
+    async def fetch_dag_log(self, tx, memory_id, branch, limit, user):
+        return [{"parent_hash": None, **row} for row in self.log_rows]
+
+    async def fetch_dag_commit(self, tx, memory_id, commit_hash, user):
+        return self.commit_row
+
+
+def _install_dag(monkeypatch, backend):
+    monkeypatch.setattr("mnemos.core.lifecycle._persistence_backend", backend)
 
 
 def _commit_row() -> dict:
@@ -525,8 +559,24 @@ def _commit_row() -> dict:
     }
 
 
+@pytest.mark.parametrize("user", [_alice(), _root()])
+@pytest.mark.parametrize("field", ["content", "verbatim_content"])
+def test_history_readers_apply_the_recorded_ranges(monkeypatch, user, field):
+    from mnemos.mcp.tools.dag import _redact_history_content
+
+    body = f"book chapter and {SECRET_TEXT}"
+    metadata = {"secret_redact_fields": {field: [[0, 4]]}}
+    row = _dag_version(content=body, verbatim_content=body, metadata=metadata)
+    commit = {**_commit_row(), "content": body, "verbatim_content": body, "metadata": metadata}
+    _install_dag(monkeypatch, _DagHistory(log_rows=[row], commit_row=commit))
+    log = asyncio.run(dag_handler.get_memory_log("mem-1", branch="main", user=user))
+    detail = asyncio.run(dag_handler.get_commit("mem-1", "c1", user=user))
+    expected = f"[REDACTED] chapter and {MASKED_TEXT}"
+    assert log[0].content == detail.content == _redact_history_content(row, user) == expected
+
+
 def test_non_root_dag_log_masks_commit_content(monkeypatch):
-    _install_pool(monkeypatch, _DagConn(log_rows=[_dag_version()]))
+    _install_dag(monkeypatch, _DagHistory(log_rows=[_dag_version()]))
 
     commits = asyncio.run(dag_handler.get_memory_log("mem-1", branch="main", user=_alice()))
 
@@ -536,7 +586,7 @@ def test_non_root_dag_log_masks_commit_content(monkeypatch):
 
 
 def test_root_dag_log_is_also_masked(monkeypatch):
-    _install_pool(monkeypatch, _DagConn(log_rows=[_dag_version()]))
+    _install_dag(monkeypatch, _DagHistory(log_rows=[_dag_version()]))
 
     commits = asyncio.run(dag_handler.get_memory_log("mem-1", branch="main", user=_root()))
 
@@ -544,7 +594,7 @@ def test_root_dag_log_is_also_masked(monkeypatch):
 
 
 def test_non_root_dag_commit_masks_content(monkeypatch):
-    _install_pool(monkeypatch, _DagConn(commit_row=_commit_row()))
+    _install_dag(monkeypatch, _DagHistory(commit_row=_commit_row()))
 
     commit = asyncio.run(dag_handler.get_commit("mem-1", "c1", user=_alice()))
 
@@ -553,7 +603,7 @@ def test_non_root_dag_commit_masks_content(monkeypatch):
 
 
 def test_root_dag_commit_is_also_masked(monkeypatch):
-    _install_pool(monkeypatch, _DagConn(commit_row=_commit_row()))
+    _install_dag(monkeypatch, _DagHistory(commit_row=_commit_row()))
 
     commit = asyncio.run(dag_handler.get_commit("mem-1", "c1", user=_root()))
 
@@ -562,7 +612,7 @@ def test_root_dag_commit_is_also_masked(monkeypatch):
 
 def test_vaulted_history_content_is_masked_not_returned(monkeypatch):
     """A vaulted-miss (row still in a default namespace) is masked on history."""
-    _install_pool(monkeypatch, _DagConn(log_rows=[_dag_version(content=VAULT_TEXT)]))
+    _install_dag(monkeypatch, _DagHistory(log_rows=[_dag_version(content=VAULT_TEXT)]))
 
     commits = asyncio.run(dag_handler.get_memory_log("mem-1", branch="main", user=_alice()))
 
@@ -652,6 +702,49 @@ async def test_mcp_diff_memory_commits_masks_content(monkeypatch):
     assert "[REDACTED]" in result["diff"]
 
 
+@pytest.mark.asyncio
+async def test_mcp_history_readers_share_snapshot_text_coordinates(monkeypatch):
+    from mnemos.mcp.tools import dag as mcp_dag
+
+    body = "book chapter"
+    metadata = {"secret_redact_fields": {"verbatim_content": [[0, 4]]}}
+    old = _dag_version(content=body, verbatim_content=body, metadata=metadata)
+    new = _dag_version(content=body, verbatim_content="notes", metadata=metadata, version_num=2)
+
+    async def readable(*args):
+        pass
+
+    async def old_version(*args):
+        return old
+
+    async def versions(*args):
+        return [old, new]
+
+    async def pair(*args):
+        return old, new
+
+    backend = SimpleNamespace(
+        transactional=_Agnostic,
+        memories=SimpleNamespace(
+            assert_memory_readable=readable,
+            fetch_memory_version=old_version,
+            fetch_memory_versions=versions,
+            fetch_checkout_commit=old_version,
+            fetch_diff_commit_pair=pair,
+        ),
+    )
+    monkeypatch.setattr(mcp_dag, "_get_persistence_backend", lambda: backend)
+    user = _alice()
+    numbered = await mcp_dag.tool_get_memory_version("mem-1", 1, user=user)
+    listed = await mcp_dag.tool_list_memory_versions("mem-1", user=user)
+    commit = await mcp_dag.tool_checkout_memory("mem-1", "c1", user=user)
+    diff = await mcp_dag.tool_diff_memory_commits("mem-1", "c1", "c2", user=user)
+
+    assert numbered["content"] == commit["content"] == "[REDACTED] chapter"
+    assert [row["preview"] for row in listed["versions"]] == ["[REDACTED] chapter", body]
+    assert "-[REDACTED] chapter" in diff["diff"] and f"+{body}" in diff["diff"]
+
+
 # ── memories.py: PATCH response ─────────────────────────────────────────────
 
 
@@ -668,7 +761,11 @@ def test_update_memory_response_is_masked(monkeypatch):
 
     class _Backend:
         def __init__(self):
-            self.memories = SimpleNamespace(update_memory=self._update)
+            self.memories = SimpleNamespace(get_memory=self._get, update_memory=self._update)
+
+        async def _get(self, _tx, _memory_id, *, visibility, include_archived, for_update):
+            assert include_archived and for_update
+            return _memory_row()
 
         async def _update(self, _tx, _memory_id, *, visibility, fields):
             stored["fields"] = fields
@@ -700,3 +797,84 @@ def test_update_memory_response_is_masked(monkeypatch):
 
     assert SECRET not in item.content
     assert "[REDACTED]" in item.content
+
+
+def test_list_versions_author_follows_the_body_rule(monkeypatch):
+    """A summary shows the author field under the rule the preview follows."""
+    _install_versions_backend(
+        monkeypatch,
+        version_rows=[
+            {
+                "version_num": 1,
+                "content": "plain",
+                "snapshot_at": datetime(2026, 1, 1, 12, 0, 0),
+                "snapshot_by": SECRET_TEXT,
+                "change_type": "create",
+                "branch": "main",
+            }
+        ],
+    )
+
+    summaries = asyncio.run(versions_handler.list_versions("mem-1", user=_alice()))
+
+    assert summaries[0].snapshot_by == MASKED_TEXT
+
+
+def test_native_change_type_is_masked_on_history_reads(monkeypatch):
+    from mnemos.mcp.tools import dag as mcp_dag
+
+    row = _dag_version(change_type=SECRET_TEXT)
+    _install_versions_backend(monkeypatch, version_rows=[row])
+    user = _alice()
+    (summary,) = asyncio.run(versions_handler.list_versions("mem-1", user=user))
+    _install_dag(monkeypatch, _DagHistory(log_rows=[row]))
+    (commit,) = asyncio.run(dag_handler.get_memory_log("mem-1", branch="main", user=user))
+    version = versions_handler._row_to_version(row, redact_secrets=True)
+
+    assert summary.change_type == commit.change_type == version.change_type == MASKED_TEXT
+    assert mcp_dag._masked_history_row(row, user)["change_type"] == MASKED_TEXT
+    assert row["change_type"] == SECRET_TEXT
+
+
+@pytest.mark.parametrize("namespace", [None, ""])
+def test_legacy_history_uses_its_own_namespace_for_masking(monkeypatch, namespace):
+    from mnemos.core.secret_detection import VAULT_NAMESPACE
+
+    user = UserContext(user_id="admin", group_ids=[], role="root", namespace=VAULT_NAMESPACE, authenticated=True)
+    row = _version_row(namespace=namespace, snapshot_by=SECRET_TEXT)
+    _install_versions_backend(monkeypatch, version_rows=[row])
+    (summary,) = asyncio.run(versions_handler.list_versions("mem-1", user=user))
+    assert summary.content_preview == summary.snapshot_by == MASKED_TEXT
+    assert dag_handler._history_label(SECRET_TEXT, user) == MASKED_TEXT
+
+    _install_pool(monkeypatch, _VersionConn(diff_rows=[row, _version_row(version_num=2, content="other text")]))
+    diff = asyncio.run(versions_handler.diff_versions("mem-1", from_version=1, to_version=2, user=user))
+    assert MASKED_TEXT in diff.diff
+    assert SECRET not in diff.diff
+
+
+def test_history_label_matches_single_version_reads():
+    """Branch listings and summaries share one rule for short history fields."""
+    assert versions_handler.history_label(SECRET_TEXT, _alice()) == MASKED_TEXT
+    assert versions_handler.history_label(SECRET_TEXT, _root()) == MASKED_TEXT
+    assert versions_handler.history_label("alice", _alice()) == "alice"
+    assert versions_handler.history_label(None, _alice()) is None
+    assert dag_handler._history_label is versions_handler.history_label
+
+
+def test_vault_data_stays_out_of_ordinary_live_rows():
+    """Revert and merge share one rule for what may be copied into a live row."""
+    from mnemos.core.secret_detection import VAULT_NAMESPACE, VAULTED_METADATA_KEY, leaves_vault
+    from mnemos.persistence import revert
+
+    marked = _version_row(metadata={VAULTED_METADATA_KEY: True})
+    assert leaves_vault(marked, "alice-ns")
+    assert leaves_vault(_version_row(metadata='{"%s": true}' % VAULTED_METADATA_KEY), "alice-ns")
+    assert leaves_vault(_version_row(namespace=VAULT_NAMESPACE), "alice-ns")
+    assert not leaves_vault(marked, VAULT_NAMESPACE)
+    assert not leaves_vault(_version_row(), "alice-ns")
+    assert revert.leaves_vault is leaves_vault
+    from mnemos.persistence import dag_writes, postgres_dag
+
+    assert dag_writes.leaves_vault is leaves_vault
+    assert postgres_dag.leaves_vault is leaves_vault

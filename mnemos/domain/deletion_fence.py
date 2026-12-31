@@ -210,3 +210,74 @@ async def assert_no_active_deletion_for_scopes(
     blocked = set(skip)
     for owner_id, namespace in sorted(set(scopes) - blocked, key=lambda s: (s[0], s[1] or "")):
         await assert_no_active_deletion(backend, owner_id=owner_id, namespace=namespace, tx=tx)
+
+
+_DELETION_PAGE = 1000
+
+
+async def lock_memory_identities(backend, memory_ids: Iterable[str], *, tx: object) -> None:
+    """Serialize ``tx`` against deletions and other imports of ``memory_ids``.
+
+    An import takes this for every id it reads or writes under (the id in the
+    file, the id the row is stored under, and each memory its dependent rows
+    attach to) before its first deletion-log read, and keeps it to commit.
+    """
+    wanted = sorted({str(item) for item in memory_ids if item is not None})
+    if not wanted:
+        return
+    lock = getattr(getattr(backend, "memories", None), "lock_memory_identities", None)
+    if lock is not None:
+        await lock(tx, wanted)
+
+
+async def deleted_memory_ids(
+    backend,
+    memory_ids: Iterable[str],
+    *,
+    tx: object | None = None,
+    current: bool = False,
+) -> set[str]:
+    """Which of ``memory_ids`` the deletion log records as removed.
+
+    Imports use this so a completed deletion stays in effect. Errors from the
+    repository propagate, so an unreadable log stops the import.
+
+    ``current=True`` (with ``tx``) reads committed state as of now instead of
+    the transaction's earlier view, for the recheck an import makes after its
+    inserts.
+    """
+    wanted = set(memory_ids)
+    if not wanted:
+        return set()
+    lookup = getattr(getattr(backend, "memories", None), "fetch_deleted_memory_ids", None)
+    if lookup is not None:
+        if tx is not None:
+            if current:
+                return set(await lookup(tx, sorted(wanted), current=True))
+            return set(await lookup(tx, sorted(wanted)))
+        async with backend.transactional() as own_tx:
+            return set(await lookup(own_tx, sorted(wanted)))
+    fetch = getattr(getattr(backend, "memories", None), "fetch_deletion_log_for_export", None)
+    if fetch is None:
+        return set()
+    found: set[str] = set()
+    cursor: tuple[object, str] | None = None
+    while True:
+        query = {
+            "effective_owner": None,
+            "effective_ns": None,
+            "hard_limit": _DELETION_PAGE,
+            "cursor_executed_at": cursor[0] if cursor else None,
+            "cursor_id": cursor[1] if cursor else None,
+            "include_secrets": True,
+        }
+        if tx is not None:
+            rows = await fetch(tx, **query)
+        else:
+            async with backend.transactional() as own_tx:
+                rows = await fetch(own_tx, **query)
+        page = list(rows)[:_DELETION_PAGE]
+        found.update(wanted.intersection(str(row["memory_id"]) for row in page))
+        if len(rows) <= _DELETION_PAGE:
+            return found
+        cursor = (page[-1]["executed_at"], str(page[-1]["id"]))

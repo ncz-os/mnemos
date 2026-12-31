@@ -5,10 +5,8 @@ Pins the two helpers behind the native federation feed lines:
 * ``_feed_payload`` — the documented per-memory dict a feed line serialises;
 * ``_redact_field`` — the credential span-redaction used by the row path.
 
-Two divergences are pinned as current behaviour and reported: the timestamps are
-REQUIRED (a row missing both aliases raises ``KeyError``) and ``_feed_payload``
-does not redact at all, because redaction is applied in ``_redacted_row`` for the
-row serializer only — ``pure_python_serialize_memory_for_feed`` never calls it.
+Timestamps are required. Both serializers apply redaction before constructing
+the payload.
 
 Credential fixtures are synthetic; nothing here reads a real secret.
 """
@@ -170,9 +168,7 @@ def test_payload_is_json_serialisable_with_no_datetime_objects():
 
 
 def test_feed_payload_does_not_redact_content():
-    # PIN: redaction lives in _redacted_row (used by serialize_memory_rows), not
-    # here, and the feed-line serializer calls this helper on raw rows — so a
-    # credential-shaped span travels verbatim on that path.
+    # Serializers prepare the row before calling this shape helper.
     payload = _feed_payload(_row(content=f"token {FAKE_CREDENTIAL} end"))
     assert FAKE_CREDENTIAL in payload["content"]
 

@@ -9,9 +9,8 @@ database is mutated BETWEEN disconnected page requests.
 
 Acceptance proved here:
 
-* mutate the store between disconnected page requests -> the resumed export
-  emits each snapshot membership record exactly once, keeps its frozen
-  page-0 sidecars, and does not leak rows added after the snapshot opened;
+* after an edit, an export with previously delivered history requires a
+  restart. A records-only export still emits each surviving member once.
 * an expired snapshot is rejected (410) and a cursor minted for a different
   snapshot is rejected (400); a foreign user is rejected (403);
 * the existing single-stream ``stream_export`` behaviour is unchanged.
@@ -159,7 +158,7 @@ async def _mutate_between_pages(backend: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_disconnected_resume_survives_mutation_on_sqlite(backend: Any) -> None:
-    """Open a snapshot, mutate between page requests, resume -> exactly once."""
+    """Check both resume contracts against the same changes to the store."""
     ids = ["snap-e2e-a", "snap-e2e-b", "snap-e2e-c", "snap-e2e-d", "snap-e2e-e"]
     await _seed(backend, ids)
     await _insert_tombstone(backend, "snap-e2e-tombstoned")
@@ -184,12 +183,28 @@ async def test_disconnected_resume_survives_mutation_on_sqlite(backend: Any) -> 
     assert page0["tombstone_count"] == 1
     cursor = page0["next_cursor"]
     assert cursor is not None
+    assert any(row["record_id"] == "snap-e2e-d" for row in page0["memory_versions"])
+    before_edit = await snap.fetch_snapshot_page(backend, snapshot_id, cursor, user=user, limit=2)
+    assert "deletion_log" not in before_edit and "tombstone_count" not in before_edit
+    assert "memory_versions" not in before_edit
+
+    records = await snap.open_export_snapshot(backend, user=user, limit=10, include_sidecars=False, mpf_version="0.3")
+    first = await snap.fetch_snapshot_page(backend, records["snapshot_id"], records["cursor"], user=user, limit=2)
+    assert _record_ids(first) == _record_ids(page0)
 
     # Mutate the live store BETWEEN disconnected requests: add a row past the
     # frozen membership, hard-delete one member, edit another member's content.
     await _mutate_between_pages(backend)
 
-    seen = _record_ids(page0)
+    with pytest.raises(HTTPException) as stale:
+        await snap.fetch_snapshot_page(backend, snapshot_id, cursor, user=user, limit=2)
+    assert stale.value.status_code == 409
+    assert "Memory history changed" in stale.value.detail
+
+    snapshot_id = records["snapshot_id"]
+    cursor = first["next_cursor"]
+    assert cursor is not None
+    seen = _record_ids(first)
     page = page1 = None
     while cursor is not None:
         page = await snap.fetch_snapshot_page(backend, snapshot_id, cursor, user=user, limit=2)
@@ -208,7 +223,7 @@ async def test_disconnected_resume_survives_mutation_on_sqlite(backend: Any) -> 
     # The unedited members keep their content; the edited member shows the
     # fresh content (documented membership-frozen / content-re-read semantics).
     by_id = {}
-    for p in (page0, page1, page):
+    for p in (first, page1, page):
         if p is not None:
             for record in p["records"]:
                 by_id[record["id"]] = record

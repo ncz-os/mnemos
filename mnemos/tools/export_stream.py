@@ -374,13 +374,13 @@ class DiskMemories:
             raise
 
     def __iter__(self):
+        from mnemos.tools.mpf_records import flatten_memory_record
+
         with self.path.open(encoding="utf-8") as source:
             for line in source:
                 record = json.loads(line)
                 if record.get("kind") == "memory":
-                    memory = dict(record.get("payload") or {})
-                    memory.setdefault("id", record["id"])
-                    yield memory
+                    yield flatten_memory_record(record)
 
     def __len__(self):
         return self.count

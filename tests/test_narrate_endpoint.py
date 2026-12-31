@@ -16,11 +16,13 @@ backend's compression repo (no asyncpg pool requirement). Tests use
 """
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 
 from mnemos.api.dependencies import UserContext
-from mnemos.api.routes.narrate import narrate
-from mnemos.core.injection_defense import QUARANTINE_OPEN, is_framed
+from mnemos.api.routes.narrate import _narrate_apollo, narrate
+from mnemos.core.injection_defense import QUARANTINE_OPEN, frame_untrusted, is_framed
 from mnemos.domain.compression.apollo import (
     _narrate_fallback_form,
     looks_like_fallback,
@@ -469,3 +471,42 @@ async def test_narrate_frames_dense_variant(monkeypatch):
     assert resp.source == "variant_dense"
     assert is_framed(resp.content)
     assert QUARANTINE_OPEN in resp.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("format", ["prose", "dense"])
+@pytest.mark.parametrize("variant", [False, True])
+async def test_narration_copies_use_the_original_text_spans(monkeypatch, format, variant):
+    body = "winter-memo in the notes"
+    row = _memory_row(
+        content=body, verbatim_content=body,
+        metadata={"secret_redact_fields": {"verbatim_content": [[0, len("winter-memo")]]}},
+    )
+    selected = _variant_row(engine_id="artemis", compressed_content=body) if variant else None
+    _wire_backend(monkeypatch, row, selected)
+    result = await narrate("m1", format=format, user=_user())
+    assert "winter-memo" not in result.content
+    assert "[REDACTED] in the notes" in result.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_copy", ["matching", "different", "missing"])
+async def test_apollo_narrates_masked_source_text(monkeypatch, source_copy):
+    monkeypatch.setattr("mnemos.api.routes.narrate.is_extra_installed", lambda _name: True)
+    narrator = Mock(wraps=_narrate_apollo)
+    monkeypatch.setattr("mnemos.api.routes.narrate._narrate_apollo", narrator)
+    body = "summary=winter-memo;facts=[];entities=[];concepts=[]"
+    stored = {"matching": body, "different": body.replace("winter-memo", "summer-memo"), "missing": None}
+    row = _memory_row(
+        compressed_content=stored[source_copy],
+        metadata={"secret_redact_fields": {"compressed_content": [[8, 19]]}},
+    )
+    _wire_backend(monkeypatch, row, _variant_row(compressed_content=body))
+    result = await narrate("m1", format="prose", user=_user())
+    assert result.source == "narrated"
+    if source_copy == "matching":
+        narrator.assert_called_once_with(body.replace("winter-memo", "[REDACTED]"))
+        assert result.content == frame_untrusted("[REDACTED].")
+    else:
+        narrator.assert_not_called()
+        assert result.content == frame_untrusted("[REDACTED]")

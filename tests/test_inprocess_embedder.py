@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from mnemos.core.embedding_identity import ProducerCheck
 from mnemos.runtime.embedder import (
     InProcessEmbedder,
     embed_text,
@@ -563,6 +564,7 @@ class _FakeHttpBackend(_emb_mod._HttpBackend):
         # parent class has it as a property too, but we override here).
         self.delay_s = delay_s
         self._embed_dim = dim
+        self.producer = ProducerCheck("test-model", width=dim)
         self._client = None  # the @property ``loaded`` reads this
         self.loaded = True
         self._in_flight = 0

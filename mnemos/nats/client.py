@@ -23,6 +23,11 @@ from mnemos.core.config import get_settings
 
 logger = logging.getLogger("mnemos.nats")
 
+FEDERATION_STREAM = "MNEMOS_FEDERATION"
+FEDERATION_MEMORY_SUBJECT_PREFIX = "mnemos.federation.memory"
+FEDERATION_STATE_SUBJECT_PREFIX = "mnemos.federation.state"
+FEDERATION_STATE_SUBJECT = f"{FEDERATION_STATE_SUBJECT_PREFIX}.>"
+
 _jetstream = None  # type: ignore[assignment]
 _publishing_enabled = False
 
@@ -164,11 +169,11 @@ async def ensure_streams(js) -> bool:
         _stream_config("MNEMOS_PANTHEON", ["mnemos.pantheon.>"]),
         # v5.2.0 NATS substrate v0.3 — webhooks outbox + federation pub/sub.
         # The publisher uses the prefix "mnemos.webhooks.outbox.>" (plural)
-        # and the federation publisher uses "mnemos.federation.memory.>".
+        # and the federation publisher uses both memory subject families.
         # Both need their own JetStream streams or publishes 503 with
         # "no response from stream".
         _stream_config("MNEMOS_WEBHOOKS_OUTBOX", ["mnemos.webhooks.outbox.>"]),
-        _stream_config("MNEMOS_FEDERATION", ["mnemos.federation.>"]),
+        _stream_config(FEDERATION_STREAM, ["mnemos.federation.>"]),
     ]
     for cfg in streams:
         try:
@@ -239,6 +244,8 @@ async def ensure_streams(js) -> bool:
             continue
         except Exception as fallback_exc:
             if _is_duplicate_stream_rejection(fallback_exc):
+                if cfg.name == FEDERATION_STREAM and await _extend_federation_stream(js):
+                    continue
                 # Neither canonical nor fallback matches the running
                 # stream → real drift. Diagnostic log via partial
                 # drift detector + fail closed.
@@ -271,6 +278,56 @@ async def ensure_streams(js) -> bool:
                 exc_info=True,
             )
             return False
+    return True
+
+
+def federation_stream_covers_state(subjects: list[str]) -> bool:
+    return any(subject in subjects for subject in (
+        ">", "mnemos.>", "mnemos.federation.>", FEDERATION_STATE_SUBJECT,
+        f"{FEDERATION_STATE_SUBJECT_PREFIX}.*",
+    ))
+
+
+def subject_filters_overlap(first: str, second: str) -> bool:
+    """Return whether two NATS filters can select the same subject."""
+    first_tokens = first.split(".")
+    second_tokens = second.split(".")
+    for left, right in zip(first_tokens, second_tokens):
+        # A terminal > consumes at least one token on the other side.
+        if left == ">" or right == ">":
+            return True
+        if left != right and "*" not in (left, right):
+            return False
+    return len(first_tokens) == len(second_tokens)
+
+
+async def _extend_federation_stream(js) -> bool:
+    """Add state subjects to a federation stream configured with memory filters."""
+    try:
+        info = await js.stream_info(FEDERATION_STREAM)
+    except Exception:
+        return False
+    subjects = list(info.config.subjects or [])
+    memory_prefix = f"{FEDERATION_MEMORY_SUBJECT_PREFIX}."
+    state_subjects = [
+        f"{FEDERATION_STATE_SUBJECT_PREFIX}.{subject.removeprefix(memory_prefix)}"
+        for subject in subjects if subject.startswith(memory_prefix)
+    ]
+    if not state_subjects:
+        return False
+    if federation_stream_covers_state(subjects) or set(state_subjects).issubset(subjects):
+        return True
+    try:
+        # Preserve the running stream's namespace scope and other settings.
+        info.config.subjects = list(dict.fromkeys([*subjects, *state_subjects]))
+        await js.update_stream(config=info.config)
+    except Exception as exc:
+        logger.warning(
+            "NATS stream %s could not add %s: %s. Federation upserts remain enabled.",
+            FEDERATION_STREAM, state_subjects, exc,
+        )
+    else:
+        logger.info("NATS stream %s now stores %s", FEDERATION_STREAM, state_subjects)
     return True
 
 

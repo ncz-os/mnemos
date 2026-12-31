@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import inspect
 import json
 
 import httpx
@@ -84,6 +85,34 @@ def bus(monkeypatch):
 
 def _run(coro):
     return asyncio.run(coro)
+
+
+class _CountingStream:
+    """Wraps a MockTransport and counts body-stream reads."""
+
+    def __init__(self, transport: httpx.MockTransport) -> None:
+        self._transport = transport
+        self.reads = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        response = await self._transport.handle_async_request(request)
+        inner = response.stream
+        outer = self
+
+        class _CountedStream(httpx.AsyncByteStream):
+            def __init__(self) -> None:
+                self.is_reusable = False
+
+            async def __aiter__(self):
+                async for chunk in inner:
+                    outer.reads += 1
+                    yield chunk
+
+            async def aclose(self) -> None:
+                await inner.aclose()
+
+        response.stream = _CountedStream()
+        return response
 
 
 def _create(**overrides):
@@ -271,7 +300,51 @@ def test_create_reregisters_once_on_inactive_agent(bus):
 def test_create_reports_bus_error(bus):
     bus.submit_status = 422
     out = _create()
-    assert out["success"] is False and out["error"] == "Hive bus returned HTTP 422"
+    assert out == {"success": False, "error": "Hive bus returned HTTP 422", "detail": "agent is not active"}
+
+
+@pytest.mark.parametrize(
+    ("status", "response", "error"),
+    [
+        (503, {"detail": "unavailable"}, "Hive agent registration failed (HTTP 503)"),
+        (200, ["not-an-object"], "Hive agent registration response is not an object"),
+        (200, {"urn": ""}, "Hive agent registration response has an invalid URN"),
+        (200, {"urn": 42}, "Hive agent registration response has an invalid URN"),
+        (200, {"urn": True}, "Hive agent registration response has an invalid URN"),
+        (200, {"urn": "bad\nurn"}, "Hive agent registration response has an invalid URN"),
+        (200, {"urn": "bad\t urn"}, "Hive agent registration response has an invalid URN"),
+        (200, {"urn": "bad café"}, "Hive agent registration response has an invalid URN"),
+        (200, {"urn": "bad\x85urn"}, "Hive agent registration response has an invalid URN"),
+        (200, {"urn": "x" * 257}, "Hive agent registration response has an invalid URN"),
+    ],
+)
+def test_create_reports_invalid_agent_registration(bus, monkeypatch, status, response, error):
+    def invalid(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/agents/register":
+            return httpx.Response(status, json=response)
+        raise AssertionError("invalid registration must not submit a job")
+
+    monkeypatch.setattr(hive, "_CLIENT", httpx.AsyncClient(transport=httpx.MockTransport(invalid)))
+    out = _create()
+    assert out == {"success": False, "error": error}
+    assert [request.url.path for request in bus.calls] == []
+
+
+def test_create_passes_valid_idempotency_key_unchanged(bus):
+    key = "key:abc-123_XY"
+    out = _create(idempotency_key=f"  {key}  ")
+    assert out["success"] is True
+    assert _submitted(bus)["idempotency_key"] == key
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["x" * 201, "has space", "has\nnewline", "../key"],
+)
+def test_create_refuses_unsafe_idempotency_key(bus, key):
+    out = _create(idempotency_key=key)
+    assert out == {"success": False, "error": "invalid idempotency_key"}
+    assert bus.calls == []
 
 
 def test_create_registers_stable_instance(bus):
@@ -279,6 +352,15 @@ def test_create_registers_stable_instance(bus):
     reg = [c for c in bus.calls if c.url.path == "/v1/agents/register"][0]
     body = json.loads(reg.content)
     assert body["runtime"] == "mnemos" and body["instance"] == hive.AGENT_INSTANCE
+
+
+def test_create_schema_required_parameters_match_handler():
+    required = [
+        name
+        for name, parameter in inspect.signature(hive.tool_hive_job_create).parameters.items()
+        if parameter.default is inspect.Parameter.empty and name != "user"
+    ]
+    assert hive.TOOLS["hive_job_create"]["required"] == required
 
 
 def test_get_without_result(bus):
@@ -295,13 +377,13 @@ def test_bus_unreachable_is_a_failure_result(bus, monkeypatch):
     assert out == {"success": False, "error": "Hive bus unreachable: ConnectError"}
 
 
-def test_create_reports_existing_job(bus):
+def test_create_reports_existing_job(bus, monkeypatch):
     def already(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/agents/register":
             return httpx.Response(200, json={"urn": URN})
         return httpx.Response(200, json={"id": JOB_A, "already": True, "warnings": ["w"], "notices": []})
 
-    hive._CLIENT = httpx.AsyncClient(transport=httpx.MockTransport(already))
+    monkeypatch.setattr(hive, "_CLIENT", httpx.AsyncClient(transport=httpx.MockTransport(already)))
     out = _create()
     assert out["already_existed"] is True and out["warnings"] == ["w"]
 
@@ -331,3 +413,82 @@ def test_get_accepts_legacy_job_id_form(bus):
     bus.jobs.append({"id": legacy, "status": "done", "project": "x", "repo": "x", "description": "d"})
     out = _run(hive.tool_hive_job_get(job_id=legacy, user=_user()))
     assert out["success"] is True and out["job"]["id"] == legacy
+
+
+# --- response bounds and error bodies ------------------------------------
+
+
+def test_hive_keeps_plain_text_error_detail(bus, monkeypatch):
+    def plain_500(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="Internal Server Error")
+
+    monkeypatch.setattr(hive, "_CLIENT", httpx.AsyncClient(transport=httpx.MockTransport(plain_500)))
+    out = _run(hive.tool_hive_job_list(user=_user()))
+    assert out == {
+        "success": False,
+        "error": "Hive bus returned HTTP 500",
+        "detail": "Internal Server Error",
+    }
+
+
+def test_hive_keeps_json_error_detail(bus, monkeypatch):
+    def json_422(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(422, json={"detail": "bad request"})
+
+    monkeypatch.setattr(hive, "_CLIENT", httpx.AsyncClient(transport=httpx.MockTransport(json_422)))
+    out = _run(hive.tool_hive_job_list(user=_user()))
+    assert out == {
+        "success": False,
+        "error": "Hive bus returned HTTP 422",
+        "detail": "bad request",
+    }
+
+
+def test_hive_raises_when_response_exceeds_limit(bus, monkeypatch):
+    def huge_200(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"0123456789" * 2)
+
+    monkeypatch.setattr(hive, "max_response_bytes_from_settings", lambda *a, **kw: 16)
+    monkeypatch.setattr(hive, "_CLIENT", httpx.AsyncClient(transport=httpx.MockTransport(huge_200)))
+    with pytest.raises(hive.HiveToolError, match="too large"):
+        _run(hive._hive("GET", "/v1/jobs"))
+
+
+def test_hive_wraps_mid_stream_read_timeout(bus, monkeypatch):
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        async def raise_timeout():
+            yield b"0" * 10
+            raise httpx.ReadTimeout("mid-stream read timeout")
+
+        class _TimeoutStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                async for chunk in raise_timeout():
+                    yield chunk
+
+        return httpx.Response(200, stream=_TimeoutStream())
+
+    monkeypatch.setattr(hive, "max_response_bytes_from_settings", lambda *a, **kw: 1024 * 1024)
+    monkeypatch.setattr(hive, "_CLIENT", httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler)))
+    with pytest.raises(hive.HiveToolError, match="Hive bus read error: ReadTimeout"):
+        _run(hive._hive("GET", "/v1/jobs"))
+
+
+def test_hive_stops_reading_at_limit_before_end_of_stream(bus, monkeypatch):
+    def streaming_handler(request: httpx.Request) -> httpx.Response:
+        async def chunks():
+            for _ in range(64):
+                yield b"0" * 64
+
+        class _ChunkedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                async for chunk in chunks():
+                    yield chunk
+
+        return httpx.Response(200, stream=_ChunkedStream())
+
+    counting = _CountingStream(httpx.MockTransport(streaming_handler))
+    monkeypatch.setattr(hive, "max_response_bytes_from_settings", lambda *a, **kw: 128)
+    monkeypatch.setattr(hive, "_CLIENT", httpx.AsyncClient(transport=counting))
+    with pytest.raises(hive.HiveToolError, match="too large"):
+        _run(hive._hive("GET", "/v1/jobs"))
+    assert 0 < counting.reads < 64

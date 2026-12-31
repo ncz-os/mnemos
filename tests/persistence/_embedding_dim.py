@@ -56,13 +56,12 @@ import os
 from types import SimpleNamespace
 from typing import Any
 
+from mnemos.core.config import FLEET_EMBEDDING_DIM
+
 DIM_ENV = "MNEMOS_EMBEDDING_DIM"
 
-#: The width an engine build falls back to when its column width cannot be
-#: read (SQLite without sqlite-vec, an unreadable catalog). Such an engine
-#: has no fixed-width vector column to disagree with, so the fallback is
-#: the historical local width; the startup check stays untouched.
-DEFAULT_LOCAL_DIM = 8
+# The first suite to open a fresh shared database sets the width for every suite.
+DEFAULT_LOCAL_DIM = FLEET_EMBEDDING_DIM
 
 #: The per-backend environment shortcut that both SELECTS the backend and
 #: supplies its DSN when the settings are built (the lifecycle reads
@@ -192,7 +191,8 @@ async def _probe_width_via_settings(name: str, dsn: str) -> int | None:
         os.environ["MNEMOS_DATABASE_DSN"] = dsn
         if shortcut:
             os.environ[shortcut] = dsn
-        _, backend = await lifecycle.build_configured_persistence_backend(config.get_settings())
+        with no_embedder():
+            _, backend = await lifecycle.build_configured_persistence_backend(config.get_settings())
     except EmbeddingDimMismatch as exc:
         # The loud check fired: the column exists and disagrees with the
         # resolved width. Its ``column_dim`` IS the provisioned width.
@@ -240,6 +240,35 @@ def configured_embedding_dim(width: int | None):
             os.environ[DIM_ENV] = prior
 
 
+@contextlib.contextmanager
+def no_embedder():
+    """Open a shared test database without an embedding model of this node.
+
+    The suites leave vectors of made-up models, or of none, in it. A server
+    that has a model refuses such a store.
+    """
+    # An empty file path explicitly disables the local producer. Even an
+    # unreachable HTTP endpoint has a default model with a fixed width.
+    overrides = {
+        "MNEMOS_EMBED_BACKEND": "llamacpp",
+        "MNEMOS_EMBED_MODEL_PATH": "",
+        "MNEMOS_EMBED_MODEL": "",
+        "MNEMOS_EMBED_SPACE_MODEL": "",
+        "MNEMOS_EMBED_HTTP_MODEL": "",
+        "MNEMOS_EMBED_HTTP_URL": "",
+    }
+    prior = {name: os.environ.get(name) for name in overrides}
+    os.environ.update(overrides)
+    try:
+        yield
+    finally:
+        for name, value in prior.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def provisioned_settings(width: int | None = None, **extra: Any) -> Any:
     """A settings shape mirroring ``width`` into ``database.embedding_dim``.
 
@@ -259,6 +288,17 @@ def provisioned_settings(width: int | None = None, **extra: Any) -> Any:
             **extra,
         )
     )
+
+
+async def live_settings(engine: str, pool: Any, *, default: int = FLEET_EMBEDDING_DIM, **extra: Any) -> Any:
+    """Settings for a backend built on ``pool`` against a shared live database.
+
+    The width is the one the live column already has, whichever suite
+    provisioned the database first. ``default`` is used only when there is no
+    readable vector column yet, which is when this build provisions it.
+    """
+    width = await read_provisioned_width(engine, pool)
+    return provisioned_settings(default if width is None else width, **extra)
 
 
 async def build_live_backend(
@@ -299,7 +339,7 @@ async def build_live_backend(
     prior_extra = {key: os.environ.get(key) for key in env}
     config._settings = None
     try:
-        with configured_embedding_dim(width):
+        with configured_embedding_dim(width), no_embedder():
             os.environ["MNEMOS_DATABASE_DSN"] = dsn
             for key, value in env.items():
                 os.environ[key] = value

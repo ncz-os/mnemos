@@ -187,9 +187,8 @@ def _effective_audience(permission: Mapping[str, Any] | None) -> str:
     This is the audience :func:`mnemos.core.visibility.read_visibility_predicate`
     evaluates for the document, identity fields included: world read is the
     ones digit at or above the read bit; group read is the tens digit at or
-    above the read bit TOGETHER WITH a non-NULL ``group_id``; a mode with
-    neither read bit — or a group-read mode carrying no ``group_id``, which
-    the predicate's ``group_id IS NOT NULL`` conjunct admits to nobody — is
+    above the read bit TOGETHER WITH a non-empty ``group_id``; a mode with
+    neither read bit — or a group-read mode carrying no group name — is
     readable by the owner alone. A document with no mode is the mode every
     engine evaluates a NULL column as (``COALESCE(permission_mode, 0)``), so
     it too is owner-only.
@@ -212,7 +211,8 @@ def _effective_audience(permission: Mapping[str, Any] | None) -> str:
         return _AUDIENCE_OWNER_ONLY
     if digits[2] >= _READ_BIT:
         return _AUDIENCE_WORLD_READABLE
-    if digits[1] >= _READ_BIT and permission.get("group_id") is not None:
+    group_id = permission.get("group_id")
+    if digits[1] >= _READ_BIT and group_id is not None and str(group_id) != "":
         return _AUDIENCE_GROUP_READABLE
     return _AUDIENCE_OWNER_ONLY
 
@@ -826,7 +826,7 @@ class ClaimDraft:
         return Citation(
             source_memory_ids=tuple(self.source_memory_ids),
             quote=self.quote,
-            source_span=self.source_span,
+            source_span="" if self.source_span is None else self.source_span,
             quote_hash="",
             source_hashes=(),
         )
@@ -922,7 +922,7 @@ def complete_citation(
     return Citation(
         source_memory_ids=deduped_ids,
         quote=draft.quote,
-        source_span=draft.source_span,
+        source_span="" if draft.source_span is None else draft.source_span,
         quote_hash=quote_hash(draft.quote),
         source_hashes=tuple(hashes),
     )

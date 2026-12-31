@@ -18,10 +18,13 @@ from datetime import datetime, timedelta, timezone
 import json
 from typing import Any
 
+from mnemos.core.secret_detection import is_vault_designated
 from mnemos.core.config import federation_feed_include_private
+from mnemos.persistence.identity_lock import lock_memory_identities
 from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
 
 CURSOR_PREFIX = "journal:"
+LEGACY_CURSOR_SCOPE = "pre-binary"
 # Rows sequenced per ``_publish`` call; bounds the CASE/IN statement size.
 _PUBLISH_BATCH = 256
 _JOURNAL_EMBEDDING_FRAGMENTS = frozenset(
@@ -86,13 +89,26 @@ async def prepare_versioned_update(tx, peer_name, remote_id):
     marker, so without this the fresh source content lands on a row that stays
     hidden as a stub, and a later restore writes the stale payload back over it.
     """
-    await _ops(tx).execute(
+    from mnemos.persistence.memory_references import remove_replica_archive
+
+    ops = _ops(tx)
+    peer = "CAST(? AS BINARY)" if ops.dialect == "mysql" else "?"
+    local_id = f"fed:{peer_name}:{remote_id}"
+    changed = await ops.execute(
         "UPDATE memories SET federation_remote_updated = NULL, deleted_at = NULL, "
         "consolidated_into = NULL, consolidated_at = NULL, archived_at = NULL "
-        "WHERE id = ? AND federation_source = ?",
-        f"fed:{peer_name}:{remote_id}",
+        f"WHERE id = ? AND federation_source = {peer}",
+        local_id,
         peer_name,
     )
+    if changed:
+        await remove_replica_archive(tx, local_id)
+    if ops.dialect in {"oracle", "db2"}:
+        # The new content supersedes the source's previous consolidation.
+        await ops.execute(
+            "DELETE FROM federation_consolidation_tombstones WHERE peer_name = ? AND remote_id = ? AND local_id = ?",
+            peer_name, remote_id, local_id,
+        )
 
 
 def _scope_clause(namespaces, categories, *, alias: str = "e"):
@@ -171,7 +187,13 @@ async def _current_states(ops, ids, prefer_compressed=False, *, repo=None, inclu
     # One statement snapshot binds the row to its latest source sequence, even
     # on READ COMMITTED. Reading these separately can label new data with an
     # older sequence (or old data with a newer one) during concurrent writes.
-    compressed_column = ", v.compressed_content AS journal_compressed" if prefer_compressed else ""
+    compressed_column = (
+        ", NULL AS stored_compressed_content"
+        if ops.dialect == "sqlite"
+        else ", m.compressed_content AS stored_compressed_content"
+    )
+    if prefer_compressed:
+        compressed_column += ", v.compressed_content AS journal_compressed"
     compressed_join = " LEFT JOIN memory_compressed_variants v ON v.memory_id = m.id" if prefer_compressed else ""
     embedding_column = ", m.embedding" if include_embedding else ""
     embedding_join = ""
@@ -215,6 +237,10 @@ async def _current_states(ops, ids, prefer_compressed=False, *, repo=None, inclu
     rows = await ops.fetchall(
         "SELECT e.memory_id AS journal_memory_id, e.seq AS journal_sequence, "
         "e.changed_at AS journal_updated, "
+        "c.id AS target_id, c.federation_source AS target_federation_source, c.metadata AS target_metadata, "
+        "c.deleted_at AS target_deleted_at, c.archived_at AS target_archived_at, "
+        "c.consolidated_into AS target_consolidated_into, c.permission_mode AS target_permission_mode, "
+        "c.namespace AS target_namespace, c.category AS target_category, "
         + memory_columns
         + compressed_column
         + embedding_column
@@ -225,7 +251,8 @@ async def _current_states(ops, ids, prefer_compressed=False, *, repo=None, inclu
         # duplicated value means the journal diverged -- joining on it alone then
         # cross-multiplies the latest row of *every* memory into each event.
         "ON e.seq = latest.latest_seq AND e.memory_id = latest.memory_id "
-        "LEFT JOIN memories m ON m.id = e.memory_id" + compressed_join + embedding_join,
+        "LEFT JOIN memories m ON m.id = e.memory_id "
+        "LEFT JOIN memories c ON c.id = m.consolidated_into" + compressed_join + embedding_join,
         *ids,
     )
     return {row["journal_memory_id"]: row for row in rows}
@@ -240,7 +267,7 @@ def _authorized(row, namespaces, categories):
     return (
         row.get("id") is not None
         and row.get("federation_source") is None
-        and row.get("namespace") != "vault"
+        and not is_vault_designated(row)
         and row.get("deleted_at") is None
         and row.get("archived_at") is None
         and row.get("consolidated_into") is None
@@ -252,13 +279,15 @@ def _authorized(row, namespaces, categories):
 
 async def _resolve(event, current, namespaces, categories, include_embedding=False):
     if _authorized(current, namespaces, categories):
-        result = dict(current)
+        result = {key: value for key, value in current.items() if not key.startswith("target_")}
         if "journal_embedding_value" in result:
             result["embedding"] = result.pop("journal_embedding_value")
         # Oracle LOBs must be consumed before the connection leaves its tx.
         from mnemos.persistence.worker_lifecycle import _await
 
-        for name in ("content", "verbatim_content", "metadata", "embedding", "journal_compressed"):
+        for name in (
+            "content", "verbatim_content", "metadata", "embedding", "journal_compressed", "stored_compressed_content"
+        ):
             value = result.get(name)
             if hasattr(value, "read"):
                 result[name] = await _await(value.read())
@@ -272,9 +301,9 @@ async def _resolve(event, current, namespaces, categories, include_embedding=Fal
         if compressed and 2 * wire_size(compressed) < wire_size(result["content"]) + wire_size(
             result.get("verbatim_content")
         ):
-            result["content"] = compressed
+            # Preserve each original field until the serializer applies
+            # its recorded spans, then project the selected variant.
             result["compressed_content"] = compressed
-            result["verbatim_content"] = None
         if include_embedding:
             from mnemos.core.config import embed_http_model_override, get_settings
 
@@ -285,8 +314,14 @@ async def _resolve(event, current, namespaces, categories, include_embedding=Fal
             result.pop("embedding", None)
     elif (
         current.get("consolidated_into")
+        and current.get("target_id") == current["consolidated_into"]
+        and _authorized(
+            {k.removeprefix("target_"): v for k, v in current.items() if k.startswith("target_")},
+            namespaces,
+            categories,
+        )
         and current.get("federation_source") is None
-        and current.get("namespace") != "vault"
+        and not is_vault_designated(current)
         and current.get("deleted_at") is None
         and current.get("archived_at") is None
         and (federation_feed_include_private() or int(current.get("permission_mode") or 0) % 10 >= 4)
@@ -302,14 +337,21 @@ async def _resolve(event, current, namespaces, categories, include_embedding=Fal
             "created": current["journal_updated"],
         }
     else:
+        previous = (
+            event.get("old_exportable")
+            and (federation_feed_include_private() or event.get("old_public"))
+            and (not namespaces or event.get("old_namespace") in namespaces)
+            and (not categories or event.get("old_category") in categories)
+        )
         result = {
             "id": event["memory_id"],
             "type": "withdrawal",
-            "namespace": event.get("old_namespace") or event.get("new_namespace"),
+            "namespace": event.get("old_namespace" if previous else "new_namespace"),
             "updated": current["journal_updated"],
             "created": current["journal_updated"],
         }
     result["federation_sequence"] = int(current["journal_sequence"])
+    result["federation_event_sequence"] = int(event["seq"])
     result["cursor_id"] = f"{CURSOR_PREFIX}{event['seq']}"
     result["cursor_updated"] = event["changed_at"]
     return result
@@ -326,6 +368,7 @@ async def feed_query(
         if not raw.isdecimal():
             raise ValueError("invalid federation journal cursor")
         sequence = int(raw)
+    await _withdraw_protected_publications(repo, ops, since=sequence)
     # A legacy timestamp cannot locate a sequence reliably, especially across
     # migration. Replaying current authorized state is safe and lossless.
     scope, params = _scope_clause(namespaces, categories)
@@ -438,6 +481,7 @@ async def count_federated_missing_embeddings(tx, *, peer_name=None, join_table: 
 async def get_feed_memory(repo, tx, memory_id, *, namespaces, categories):
     ops = _ops(tx)
     await _publish(ops, memory_id)
+    await _withdraw_protected_publications(repo, ops, memory_id=memory_id)
     scope, params = _scope_clause(namespaces, categories)
     event = await ops.fetchone(
         "SELECT e.* FROM federation_changes e WHERE e.memory_id = ? AND e.seq IS NOT NULL AND "
@@ -461,13 +505,362 @@ def _datetime(value):
     return None
 
 
-async def accept_event(tx, peer_name, remote_id, *, sequence, remote_updated, withdrawn, skipped=False):
+async def preserve_mysql_receive_state(cursor) -> None:
+    """Stage the old comparison groups before either engine commits its ALTER."""
+    await cursor.execute(
+        "INSERT INTO federation_receive_legacy(peer_name, remote_id, last_sequence, remote_updated, withdrawn) "
+        "SELECT peer_name, remote_id, last_sequence, remote_updated, withdrawn FROM federation_receive_state "
+        "ON DUPLICATE KEY UPDATE remote_id = federation_receive_legacy.remote_id"
+    )
+    await cursor.execute(
+        "UPDATE federation_peer_cursors c JOIN federation_peers p ON p.id = c.peer_id "
+        "SET c.filter_signature = %s WHERE EXISTS "
+        "(SELECT 1 FROM federation_receive_state r WHERE r.peer_name = p.name)",
+        (LEGACY_CURSOR_SCOPE,),
+    )
+    await cursor.execute("DELETE FROM federation_receive_state")
+    await cursor.execute("COMMIT")
+
+
+async def _restore_mysql_checkpoint(ops, peer_name, remote_id, group):
+    """Restore the saved revision under its verified spelling, without advancing it."""
+    await ops.execute(
+        "INSERT INTO federation_receive_state(peer_name, remote_id, last_sequence, remote_updated, withdrawn) "
+        "VALUES (?, ?, ?, ?, ?)",
+        peer_name, remote_id, group["last_sequence"], group["remote_updated"], group["withdrawn"],
+    )
+    return {**group, "remote_id": remote_id}
+
+
+async def _mysql_reconcile_revision(
+    ops, peer_name, remote_id, sequence, timestamp, withdrawn, event_sequence, *, state, skipped, replica_missing,
+):
+    """Order a publication against the unresolved legacy comparison group."""
+    legacy = await ops.fetchone(
+        "SELECT remote_id, last_sequence, remote_updated, withdrawn, checkpoint_confirmed "
+        "FROM federation_receive_legacy WHERE peer_name = ? AND remote_id = ? FOR UPDATE",
+        peer_name, remote_id,
+    )
+    if legacy is None:
+        return True, state
+
+    original = legacy["remote_id"]
+    previous = legacy["last_sequence"]
+    prior = _datetime(legacy["remote_updated"])
+    group_withdrawn = bool(legacy["withdrawn"])
+    checkpoint_confirmed = bool(legacy["checkpoint_confirmed"])
+    # The feed resolves the selected event to current state. Its original
+    # journal position still identifies the spelling of the saved checkpoint.
+    confirmed_now = sequence is not None and (
+        (event_sequence is not None and event_sequence == previous and sequence > event_sequence)
+        or (sequence == previous and withdrawn == group_withdrawn)
+    )
+    if skipped and (not confirmed_now or group_withdrawn):
+        return True, state
+    if (
+        withdrawn and (state is None or (state["withdrawn"] and state["last_sequence"] is None))
+        and not checkpoint_confirmed and not confirmed_now and not group_withdrawn
+    ):
+        # Any matching spelling could own the saved active revision. Keep
+        # its row until replay identifies the checkpoint. A withdrawal for
+        # an absent spelling still needs its own exact receive record.
+        older = (
+            (sequence is None or sequence <= previous) if previous is not None
+            else (sequence is None and prior is not None and (timestamp is None or timestamp < prior))
+        )
+        if older and (
+            state is not None
+            or await ops.fetchone(
+                "SELECT id FROM memories WHERE id = ? AND federation_source = ? FOR UPDATE",
+                f"fed:{peer_name}:{remote_id}", peer_name,
+            )
+        ):
+            return False, state
+    if confirmed_now and state is not None and state["withdrawn"] and state["last_sequence"] is None:
+        # A confirmed withdrawal recorded during conversion has no sequence
+        # until replay identifies the exact spelling of the saved position.
+        await ops.execute(
+            "UPDATE federation_receive_state SET last_sequence = ? WHERE peer_name = ? AND remote_id = ?",
+            previous, peer_name, remote_id,
+        )
+        state = {**dict(state), "last_sequence": previous}
+    if state is None and confirmed_now and (skipped or (replica_missing and sequence == previous)):
+        # A locally deleted replica still has a receive position. Apply the
+        # same replay and local deletion checks as for an existing exact key.
+        state = await _restore_mysql_checkpoint(ops, peer_name, remote_id, legacy)
+    if not withdrawn and not confirmed_now:
+        if sequence is None:
+            if previous is not None or timestamp is None or (prior is not None and timestamp <= prior):
+                return False, state
+            if group_withdrawn and prior is None:
+                return False, state
+        elif previous is not None and (
+            sequence == previous or (sequence < previous and not (checkpoint_confirmed and remote_id == original))
+        ):
+            return False, state
+
+    # The recorded sequence and original key may refer to different spellings.
+    # Keep the group until both have an authoritative exact receive record.
+    if confirmed_now or checkpoint_confirmed:
+        original_known = original == remote_id or await ops.fetchone(
+            "SELECT remote_id FROM federation_receive_state WHERE peer_name = ? AND remote_id = ? FOR UPDATE",
+            peer_name, original,
+        )
+        if original_known:
+            await ops.execute(
+                "DELETE FROM federation_receive_legacy WHERE peer_name = ? AND remote_id = ?",
+                peer_name, original,
+            )
+        elif not checkpoint_confirmed:
+            await ops.execute(
+                "UPDATE federation_receive_legacy SET checkpoint_confirmed = 1 WHERE peer_name = ? AND remote_id = ?",
+                peer_name, original,
+            )
+    return True, state
+
+
+async def recover_mysql_staged_receive_state(cursor, configured_peers) -> None:
+    """Move tagged records from an earlier release candidate into the group table."""
+    staged = "BINARY LEFT(peer_name, 12) = '!pre-binary!' AND withdrawn BETWEEN 4 AND 7"
+    await cursor.execute("SELECT 1 FROM federation_receive_state WHERE " + staged + " LIMIT 1")
+    if not await cursor.fetchall():
+        return
+    # A tagged key can also be a configured peer in an earlier candidate.
+    # Recover such a store from its pre-conversion copy, which has both keys.
+    peers = (
+        "EXISTS (SELECT 1 FROM federation_peers p WHERE p.name = r.peer_name) OR "
+        "EXISTS (SELECT 1 FROM memories m WHERE m.federation_source = r.peer_name)"
+    )
+    if configured_peers:
+        peers += " OR r.peer_name IN (" + ", ".join(["%s"] * len(configured_peers)) + ")"
+    await cursor.execute(
+        "SELECT r.peer_name FROM federation_receive_state r WHERE " + staged + " AND (" + peers + ") LIMIT 1",
+        tuple(configured_peers),
+    )
+    if await cursor.fetchall():
+        raise RuntimeError("Restore the pre-conversion backup for tagged receive groups with matching peer names")
+    await cursor.execute(
+        "INSERT INTO federation_receive_legacy "
+        "(peer_name, remote_id, last_sequence, remote_updated, withdrawn, checkpoint_confirmed) "
+        "SELECT SUBSTRING(peer_name, 13), remote_id, last_sequence, remote_updated, withdrawn & 1, "
+        "(withdrawn & 2) <> 0 FROM federation_receive_state "
+        "WHERE " + staged + " "
+        "ON DUPLICATE KEY UPDATE remote_id = federation_receive_legacy.remote_id"
+    )
+    await cursor.execute(
+        "DELETE FROM federation_receive_state WHERE " + staged
+    )
+
+
+async def replay_checkpoint(tx, peer_id, peer_name):
+    """Check a MySQL-family replay against both durable sources of progress."""
+    ops = _ops(tx)
+    if ops.dialect != "mysql":
+        return None, 0
+    cursor = await load_peer_cursor(tx, peer_id, LEGACY_CURSOR_SCOPE)
+    sequence = await ops.scalar(
+        "SELECT MAX(last_sequence) FROM ("
+        "SELECT MAX(last_sequence) AS last_sequence FROM federation_receive_state WHERE peer_name = ? "
+        "UNION ALL SELECT MAX(last_sequence) FROM federation_receive_legacy WHERE peer_name = ?"
+        ") checkpoints",
+        peer_name, peer_name,
+    )
+    return cursor, int(sequence or 0)
+
+
+async def has_pending_receive_groups(tx, peer_name) -> bool:
+    """Whether a MySQL-family peer still has a comparison group to reconcile."""
+    ops = _ops(tx)
+    if ops.dialect != "mysql":
+        return False
+    pending = await ops.fetchone(
+        "SELECT remote_id FROM federation_receive_legacy WHERE peer_name = ? LIMIT 1",
+        peer_name,
+    )
+    return pending is not None
+
+
+async def reconcile_verified_receive_group(tx, peer_name, original_id, checkpoint_id, remote_ids) -> bool:
+    """Retire one MySQL-family group after the operator verifies its source inventory."""
+    ops = _ops(tx)
+    if ops.dialect != "mysql":
+        raise ValueError("receive group reconciliation requires MySQL or MariaDB")
+
+    ids = {original_id, checkpoint_id, *remote_ids}
+    if not peer_name or not all(ids):
+        raise ValueError("a peer name and exact remote IDs are required")
+    await lock_receive_page(tx, [f"fed:{peer_name}:{remote_id}" for remote_id in ids])
+    group = await ops.fetchone(
+        "SELECT remote_id, last_sequence, remote_updated, withdrawn FROM federation_receive_legacy "
+        "WHERE peer_name = ? AND remote_id = ? FOR UPDATE",
+        peer_name, original_id,
+    )
+    if group is None:
+        return False
+    if group["remote_id"] != original_id:
+        raise ValueError("use the original ID spelling recorded in the receive group")
+    exact_records = {}
+    restored_checkpoint = False
+    for remote_id in sorted(ids):
+        matched = await ops.fetchone(
+            "SELECT remote_id FROM federation_receive_legacy WHERE peer_name = ? AND remote_id = ? FOR UPDATE",
+            peer_name, remote_id,
+        )
+        if matched is None or matched["remote_id"] != original_id:
+            raise ValueError(f"{remote_id} is outside this receive group")
+        exact = await ops.fetchone(
+            "SELECT remote_id, last_sequence, remote_updated, withdrawn FROM federation_receive_state "
+            "WHERE peer_name = ? AND remote_id = ? FOR UPDATE",
+            peer_name, remote_id,
+        )
+        if exact is None:
+            # A locally deleted row need not apply another publication to
+            # identify the old checkpoint. Never transfer that position to a
+            # different spelling, even when both belonged to the old group.
+            local_id = f"fed:{peer_name}:{remote_id}"
+            replica = await ops.fetchone(
+                "SELECT id, federation_source, deleted_at FROM memories WHERE id = ? FOR UPDATE",
+                local_id,
+            )
+            if replica is None:
+                deleted = await ops.fetchone(
+                    "SELECT memory_id FROM deletion_log WHERE memory_id = ? LIMIT 1 LOCK IN SHARE MODE", local_id,
+                )
+            else:
+                deleted = (
+                    replica["id"] == local_id and replica["federation_source"] == peer_name
+                    and replica["deleted_at"] is not None
+                )
+            if deleted and remote_id == checkpoint_id:
+                exact = await _restore_mysql_checkpoint(ops, peer_name, remote_id, group)
+                restored_checkpoint = True
+            elif deleted and replica is not None:
+                # The inventory identifies this local copy, but its sequence
+                # was never stored separately. Leave its position unset.
+                exact = await _restore_mysql_checkpoint(
+                    ops, peer_name, remote_id, {"last_sequence": None, "remote_updated": None, "withdrawn": 0},
+                )
+        if exact is None or exact["remote_id"] != remote_id:
+            raise ValueError(f"receive the current revision or confirm withdrawal for {remote_id} first")
+        exact_records[remote_id] = exact
+    checkpoint = exact_records[checkpoint_id]
+    previous, sequence = group["last_sequence"], checkpoint["last_sequence"]
+    prior, timestamp = _datetime(group["remote_updated"]), _datetime(checkpoint["remote_updated"])
+    if checkpoint["withdrawn"]:
+        # A confirmed retirement also carries the saved revision floor.
+        await ops.execute(
+            "UPDATE federation_receive_state SET last_sequence = ?, remote_updated = ? "
+            "WHERE peer_name = ? AND remote_id = ?",
+            max((value for value in (previous, sequence) if value is not None), default=None),
+            max((value for value in (prior, timestamp) if value is not None), default=None),
+            peer_name, checkpoint_id,
+        )
+    elif not restored_checkpoint:
+        retired = bool(group["withdrawn"])
+        if previous is not None:
+            stale = sequence is None or sequence < previous or (retired and sequence == previous)
+        elif sequence is not None:
+            stale = False
+        else:
+            stale = (
+                timestamp is None or (prior is not None and timestamp < prior)
+                or (retired and (prior is None or timestamp == prior))
+            )
+        if stale:
+            raise ValueError("receive a current source revision at or above the saved checkpoint first")
+    await ops.execute(
+        "DELETE FROM federation_receive_legacy WHERE peer_name = ? AND remote_id = ?", peer_name, original_id,
+    )
+    return True
+
+
+async def is_withdrawn(tx, peer_name, remote_id) -> bool:
+    """A retired replica may return with a later source revision."""
+    ops = _ops(tx)
+    return bool(await ops.scalar(
+        "SELECT withdrawn FROM federation_receive_state WHERE peer_name = ? AND remote_id = ?"
+        + (" FOR UPDATE" if ops.dialect == "mysql" else ""),
+        peer_name, remote_id,
+    ))
+
+
+async def receive_revision(tx, peer_name, remote_id):
+    """Read the durable revision while the receiver holds the identity and clock."""
+    ops = _ops(tx)
+    state = await ops.fetchone(
+        "SELECT last_sequence, remote_updated, withdrawn FROM federation_receive_state "
+        "WHERE peer_name = ? AND remote_id = ?" + (" FOR UPDATE" if ops.dialect == "mysql" else ""),
+        peer_name,
+        remote_id,
+    )
+    return dict(state) if state else None
+
+
+async def is_applied_revision(tx, peer_name, remote_id, *, sequence, remote_updated) -> bool:
+    """Whether an event is the revision this node last applied, not an older one."""
+    state = await receive_revision(tx, peer_name, remote_id)
+    if not state or state["withdrawn"]:
+        return False
+    if state["last_sequence"] is not None:
+        # A sequenced fence is only matched by its own sequence.
+        return sequence is not None and sequence == int(state["last_sequence"])
+    timestamp = _datetime(remote_updated)
+    return timestamp is not None and timestamp == _datetime(state["remote_updated"])
+
+
+async def lock_receive_page(tx, local_ids):
+    """Take identity locks and the receive clock before locking any replica.
+
+    A withdrawal can also lock the replicas consolidated into its target.
+    Every receiver takes the clock first so those rows follow the same order.
+    """
+    ops = _ops(tx)
+    await lock_memory_identities(tx, local_ids, dialect=ops.dialect)
+    await ops.execute("UPDATE federation_change_clock SET value = value WHERE id = 1")
+
+
+def _receive_timestamp_bind(dialect: str, timestamp: datetime | None) -> tuple[str, datetime | str | None]:
+    if dialect == "oracle":
+        # A plain datetime bind becomes an Oracle DATE with whole seconds.
+        utc_text = timestamp.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds") if timestamp else None
+        return "TO_TIMESTAMP(?, 'YYYY-MM-DD HH24:MI:SS.FF6')", utc_text
+    return "?", timestamp
+
+
+async def record_confirmed_withdrawal(tx, peer_name, remote_id, *, remote_updated):
+    """Keep the receive position when the caller has confirmed withdrawal under the receive lock."""
+    ops = _ops(tx)
+    timestamp = _datetime(remote_updated)
+    updated = await ops.execute(
+        "UPDATE federation_receive_state SET withdrawn = 1 WHERE peer_name = ? AND remote_id = ?",
+        peer_name, remote_id,
+    )
+    if not updated and not await is_withdrawn(tx, peer_name, remote_id):
+        await ops.execute(
+            "INSERT INTO federation_receive_state(peer_name, remote_id, withdrawn) VALUES (?, ?, 1)",
+            peer_name, remote_id,
+        )
+    if timestamp is None:
+        return
+    timestamp_sql, timestamp_param = _receive_timestamp_bind(ops.dialect, timestamp)
+    await ops.execute(
+        f"UPDATE federation_receive_state SET remote_updated = {timestamp_sql} "
+        "WHERE peer_name = ? AND remote_id = ? AND remote_updated IS NULL",
+        timestamp_param, peer_name, remote_id,
+    )
+
+
+async def accept_event(
+    tx, peer_name, remote_id, *, sequence, remote_updated, withdrawn, skipped=False, page_locked=False,
+    event_sequence=None, replica_missing=False,
+):
     """Fence replay and persist deletion knowledge in the mutation transaction.
 
     MN-35: when the row this event targets is soft-deleted on THIS node,
     the caller passes ``skipped=True``: the fence is still READ (an already
-    fenced replay takes the F-3 repair branch the same way), but nothing is
-    WRITTEN. ``accept_event`` records an inbound sequence as *applied*; a
+    fenced replay takes the F-3 repair branch the same way), but the
+    position does not advance. Key conversion can recover a position the
+    receiver already held. ``accept_event`` records an inbound sequence as *applied*; a
     replica this node soft-deleted is deliberately not applied — the row
     stays deleted and undeleting is a policy decision — so a skipped event
     must leave the fence where the replica's content actually is. A
@@ -476,26 +869,53 @@ async def accept_event(tx, peer_name, remote_id, *, sequence, remote_updated, wi
     replay applies normally.
     """
     ops = _ops(tx)
-    # Also serializes the first insert, for which a SELECT FOR UPDATE has no
-    # row to lock. This lock shares the source clock but does not increment it.
-    await ops.execute("UPDATE federation_change_clock SET value = value WHERE id = 1")
+    if not page_locked:
+        await lock_receive_page(tx, [f"fed:{peer_name}:{remote_id}"])
     state = await ops.fetchone(
         "SELECT last_sequence, remote_updated, withdrawn FROM federation_receive_state "
-        "WHERE peer_name = ? AND remote_id = ?",
+        "WHERE peer_name = ? AND remote_id = ?" + (" FOR UPDATE" if ops.dialect == "mysql" else ""),
         peer_name,
         remote_id,
     )
     timestamp = _datetime(remote_updated)
+    if sequence is not None and (isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1):
+        raise ValueError("invalid federation source sequence")
+    if event_sequence is not None and (
+        type(event_sequence) is not int or sequence is None or not 1 <= event_sequence <= sequence
+    ):
+        raise ValueError("invalid federation event sequence")
+    if ops.dialect == "mysql":
+        allowed, state = await _mysql_reconcile_revision(
+            ops, peer_name, remote_id, sequence, timestamp, withdrawn, event_sequence,
+            state=state, skipped=skipped, replica_missing=replica_missing,
+        )
+        if not allowed:
+            return False
     if sequence is not None:
-        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1:
-            raise ValueError("invalid federation source sequence")
         if state and state["last_sequence"] is not None and sequence <= int(state["last_sequence"]):
+            # A data row missing after key conversion can be rebuilt from its
+            # exact active checkpoint. Check local retirement in the same transaction.
+            if (
+                ops.dialect == "mysql" and replica_missing and not skipped and not withdrawn and not state["withdrawn"]
+                and sequence == int(state["last_sequence"])
+            ):
+                return not await ops.fetchone(
+                    "SELECT memory_id FROM deletion_log WHERE memory_id = ? LIMIT 1 LOCK IN SHARE MODE",
+                    f"fed:{peer_name}:{remote_id}",
+                )
             return False
     elif state:
         if state["last_sequence"] is not None:
             return False
         prior = _datetime(state["remote_updated"])
-        if prior is not None and (timestamp is None or timestamp <= prior):
+        if state["withdrawn"] and prior is None and not withdrawn:
+            return False
+        # A legacy withdrawal can share the timestamp of its last publication.
+        if prior is not None and (
+            timestamp is None
+            or timestamp < prior
+            or (timestamp == prior and (not withdrawn or state["withdrawn"]))
+        ):
             return False
     if skipped:
         # MN-35: the event is deliberately not applied (its replica is
@@ -503,12 +923,13 @@ async def accept_event(tx, peer_name, remote_id, *, sequence, remote_updated, wi
         # replay decision; writing the fence would claim the sequence as
         # applied when nothing was.
         return True
+    timestamp_sql, timestamp_param = _receive_timestamp_bind(ops.dialect, timestamp)
     if state:
         await ops.execute(
-            "UPDATE federation_receive_state SET last_sequence = ?, remote_updated = ?, withdrawn = ? "
+            f"UPDATE federation_receive_state SET last_sequence = ?, remote_updated = {timestamp_sql}, withdrawn = ? "
             "WHERE peer_name = ? AND remote_id = ?",
             sequence,
-            timestamp,
+            timestamp_param,
             int(withdrawn),
             peer_name,
             remote_id,
@@ -516,11 +937,11 @@ async def accept_event(tx, peer_name, remote_id, *, sequence, remote_updated, wi
     else:
         await ops.execute(
             "INSERT INTO federation_receive_state(peer_name, remote_id, last_sequence, remote_updated, withdrawn) "
-            "VALUES (?, ?, ?, ?, ?)",
+            f"VALUES (?, ?, ?, {timestamp_sql}, ?)",
             peer_name,
             remote_id,
             sequence,
-            timestamp,
+            timestamp_param,
             int(withdrawn),
         )
     return True
@@ -578,8 +999,7 @@ async def load_peer_cursor(tx, peer_id, filter_signature):
     ops = _ops(tx)
     predicate, extra_binds = _peer_cursor_scope_sql(ops.dialect)
     row = await ops.fetchone(
-        "SELECT cursor_value FROM federation_peer_cursors "
-        f"WHERE peer_id = ? AND {predicate}",
+        f"SELECT cursor_value FROM federation_peer_cursors WHERE peer_id = ? AND {predicate}",
         peer_id,
         *([filter_signature] * (1 + extra_binds)),
     )
@@ -659,6 +1079,10 @@ def compaction_sql(dialect: str, batch: int | None = None) -> str:
       on 3.53.4), so its bound is a ``rowid IN (SELECT ... LIMIT)``
       subquery, which every SQLite version since 3.8.3 accepts.
 
+    Keep transitions out of the feed (old_exportable = 1, new_exportable = 0).
+    They record the audience of a consolidation or withdrawal even when
+    later events have no eligible side.
+
     Eligibility requires a compactable successor: a row is removable only
     when a later published event exists for the same memory *and* that
     successor is itself older than the cutoff (newer.changed_at < cutoff).
@@ -702,6 +1126,7 @@ def compaction_sql(dialect: str, batch: int | None = None) -> str:
         eligible = (
             "SELECT event_id FROM federation_changes "
             "WHERE seq IS NOT NULL AND changed_at < ? "
+            "AND (old_exportable = 0 OR new_exportable = 1) "
             "AND seq NOT IN ("
             "  SELECT keep_seq FROM ("
             "    SELECT MAX(seq) AS keep_seq FROM federation_changes "
@@ -723,6 +1148,7 @@ def compaction_sql(dialect: str, batch: int | None = None) -> str:
         stale_where = (
             "WHERE stale.seq IS NOT NULL "
             "AND stale.changed_at < ? "
+            "AND (stale.old_exportable = 0 OR stale.new_exportable = 1) "
             "AND EXISTS ("
             "  SELECT 1 FROM federation_changes newer "
             "  WHERE newer.memory_id = stale.memory_id "
@@ -784,6 +1210,7 @@ def compaction_sql(dialect: str, batch: int | None = None) -> str:
                 "    SELECT event_id FROM federation_changes "
                 "    WHERE seq IS NOT NULL "
                 "    AND changed_at < ? "
+                "    AND (old_exportable = 0 OR new_exportable = 1) "
                 "    AND event_id NOT IN ("
                 "      SELECT event_id FROM ("
                 "        SELECT federation_changes.event_id FROM federation_changes "
@@ -813,6 +1240,7 @@ def compaction_sql(dialect: str, batch: int | None = None) -> str:
             "WHERE event_id IN ("
             "  SELECT event_id FROM federation_changes "
             "  WHERE seq IS NOT NULL AND changed_at < ? "
+            "  AND (old_exportable = 0 OR new_exportable = 1) "
             "  AND EXISTS ("
             "    SELECT 1 FROM federation_changes AS newer "
             "    WHERE newer.memory_id = federation_changes.memory_id "
@@ -827,6 +1255,7 @@ def compaction_sql(dialect: str, batch: int | None = None) -> str:
         "DELETE FROM federation_changes "
         "WHERE seq IS NOT NULL "
         "AND changed_at < ? "
+        "AND (old_exportable = 0 OR new_exportable = 1) "
         "AND EXISTS ("
         "  SELECT 1 FROM federation_changes AS newer "
         "  WHERE newer.memory_id = federation_changes.memory_id "
@@ -840,8 +1269,9 @@ def compaction_sql(dialect: str, batch: int | None = None) -> str:
 def compaction_eligible_sql(dialect: str) -> str:
     """The *selection* clause shared by :func:`compaction_backlog` and the drain.
 
-    Two predicates decide what compaction may ever remove:
+    Three predicates decide what compaction may ever remove:
 
+    * transitions out of publication keep their audience.
     * ``seq IS NOT NULL`` -- an unpublished event has not been handed to a
       consumer yet; ``_publish`` owns that backlog and compaction never races
       it.
@@ -860,7 +1290,7 @@ def compaction_eligible_sql(dialect: str) -> str:
     """
     if dialect == "mysql":
         return (
-            "seq IS NOT NULL AND changed_at < ? AND seq NOT IN ("
+            "seq IS NOT NULL AND changed_at < ? AND (old_exportable = 0 OR new_exportable = 1) AND seq NOT IN ("
             "  SELECT keep_seq FROM ("
             "    SELECT MAX(seq) AS keep_seq FROM federation_changes "
             "    WHERE seq IS NOT NULL AND changed_at < ? "
@@ -868,16 +1298,17 @@ def compaction_eligible_sql(dialect: str) -> str:
             "  ) AS keep"
             ")"
         )
+    alias = "" if dialect in {"oracle", "db2"} else "AS "
     exists = (
         "EXISTS ("
-        "  SELECT 1 FROM federation_changes AS newer "
+        f"  SELECT 1 FROM federation_changes {alias}newer "
         "  WHERE newer.memory_id = e.memory_id "
         "  AND newer.seq IS NOT NULL "
         "  AND newer.seq > e.seq "
         "  AND newer.changed_at < ?"
         ")"
     )
-    return f"e.seq IS NOT NULL AND e.changed_at < ? AND {exists}"
+    return f"e.seq IS NOT NULL AND e.changed_at < ? AND (e.old_exportable = 0 OR e.new_exportable = 1) AND {exists}"
 
 
 #: Events one compaction transaction removes by default. Bounds the row locks
@@ -1071,7 +1502,89 @@ async def compact_all(
     return removed
 
 
-def _redispatch_eligible_predicate() -> str:
+def _changed_at(dialect: str | None) -> datetime | str:
+    """The present instant, as ``federation_changes.changed_at`` stores it.
+
+    SQLite keeps the column as text in the trigger's millisecond spelling;
+    every other backend has a timestamp column and takes an aware datetime.
+    """
+    now = datetime.now(timezone.utc)
+    if dialect == "sqlite":
+        return now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:23] + "+00:00"
+    return now
+
+
+async def _append_change(ops: _Ops, row, *, old: tuple[int, int], new: tuple[int, int]) -> None:
+    """Journal one change of ``row``; ``old`` and ``new`` are (public, exportable)."""
+    await ops.execute(
+        "INSERT INTO federation_changes(memory_id,changed_at,old_namespace,old_category,"
+        "old_public,old_exportable,new_namespace,new_category,new_public,new_exportable,event_kind) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        row["id"],
+        _changed_at(ops.dialect),
+        row.get("namespace"),
+        row.get("category"),
+        *old,
+        row.get("namespace"),
+        row.get("category"),
+        *new,
+        "content" if new[1] else "withdrawal",
+    )
+
+
+async def _withdraw_protected_publications(repo, ops: _Ops, *, memory_id=None, since=0) -> None:
+    """Reconcile publication audiences recorded before the marker-aware triggers.
+
+    Only sequenced changes were available to a peer. A consolidation can
+    leave the previous body on the receiver, so include the old side of
+    the transition even if the initial publication has been compacted.
+    """
+    from mnemos.core.eligibility import unmarked_vault_sql
+
+    selected = ""
+    params = []
+    if memory_id is not None:
+        selected = " AND m.id = ?"
+        params = [memory_id]
+    elif since and getattr(repo, "_protected_publications_withdrawn", False) is True:
+        # Once upgrade reconciliation is complete, check only later changes.
+        selected = " AND e.seq > ?"
+        params = [since]
+    rows = await ops.fetchall(
+        "SELECT m.id FROM memories m JOIN federation_changes e ON e.memory_id = m.id AND e.seq = "
+        "(SELECT MAX(x.seq) FROM federation_changes x WHERE x.memory_id = m.id) "
+        "WHERE m.federation_source IS NULL AND (e.new_exportable = 1 OR "
+        "(m.consolidated_into IS NOT NULL AND COALESCE(e.event_kind,'content') <> 'withdrawal' "
+        "AND EXISTS (SELECT 1 FROM federation_changes p WHERE p.memory_id = m.id AND p.seq IS NOT NULL "
+        "AND (p.old_exportable = 1 OR p.new_exportable = 1) "
+        "AND p.seq > COALESCE((SELECT MAX(w.seq) FROM federation_changes w "
+        "WHERE w.memory_id = p.memory_id AND w.event_kind = 'withdrawal'), 0)))) "
+        f"AND NOT ({unmarked_vault_sql('m.metadata', dialect=ops.dialect)})"
+        + selected + _limit(ops, _PUBLISH_BATCH),
+        *params,
+    )
+    if not rows:
+        if memory_id is None and repo is not None:
+            repo._protected_publications_withdrawn = True
+        return
+    ids = [row["id"] for row in rows]
+    marks = _id_placeholders(ids)
+    audiences = await ops.fetchall(
+        "SELECT id, namespace, category, MAX(was_public) AS was_public FROM ("
+        "SELECT memory_id AS id, new_namespace AS namespace, new_category AS category, new_public AS was_public "
+        f"FROM federation_changes WHERE memory_id IN ({marks}) AND seq IS NOT NULL AND new_exportable = 1 "
+        "UNION ALL SELECT memory_id, old_namespace, old_category, old_public "
+        f"FROM federation_changes WHERE memory_id IN ({marks}) AND seq IS NOT NULL AND old_exportable = 1"
+        ") audiences GROUP BY id, namespace, category",
+        *ids, *ids,
+    )
+    for row in audiences:
+        await _append_change(ops, row, old=(int(row["was_public"]), 1), new=(0, 0))
+    while await _publish(ops, memory_ids=ids) == _PUBLISH_BATCH:
+        pass
+
+
+def _redispatch_eligible_predicate(dialect: str) -> str:
     """The feed's own export predicate, as an unaliased ``memories`` filter.
 
     ``redispatch_memory_ids`` re-advertises CURRENT STATE, so the only rows it
@@ -1084,7 +1597,7 @@ def _redispatch_eligible_predicate() -> str:
     """
     from mnemos.core.eligibility import eligible_for_federation
 
-    return eligible_for_federation("")
+    return eligible_for_federation("", dialect=dialect)
 
 
 async def redispatch_memory_ids(tx, memory_ids):
@@ -1111,29 +1624,15 @@ async def redispatch_memory_ids(tx, memory_ids):
     placeholders = ",".join("?" for _ in ids)
     rows = await ops.fetchall(
         "SELECT id, namespace, category, permission_mode, updated FROM memories "
-        f"WHERE id IN ({placeholders}) AND " + _redispatch_eligible_predicate(),
+        f"WHERE id IN ({placeholders}) AND " + _redispatch_eligible_predicate(ops.dialect),
         *ids,
     )
     if not rows:
         # Nothing to publish: no clock touch, no write lock on the journal.
         return 0
     for row in rows:
-        public = 1 if (federation_feed_include_private() or int(row.get("permission_mode") or 0) % 10 >= 4) else 0
-        await ops.execute(
-            "INSERT INTO federation_changes(memory_id,changed_at,old_namespace,old_category,"
-            "old_public,old_exportable,new_namespace,new_category,new_public,new_exportable) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            row["id"],
-            datetime.now(timezone.utc).isoformat(),
-            row.get("namespace"),
-            row.get("category"),
-            public,
-            1,
-            row.get("namespace"),
-            row.get("category"),
-            public,
-            1,
-        )
+        public = int(int(row.get("permission_mode") or 0) % 10 >= 4)
+        await _append_change(ops, row, old=(public, 1), new=(public, 1))
     # Reserve the sequences here rather than leaving them to the next
     # ``_publish``: a replica whose cursor is already at ``journal:N`` would
     # never see a replayed event that happened to land on N. _publish bumps

@@ -179,7 +179,11 @@ async def test_log_target_passes_documented_arguments_in_order():
     )
     # The SQL is the live Postgres-only INSERT ... SELECT the audit row from.
     assert "INSERT INTO deletion_log" in sql
-    assert "encode(digest(COALESCE(content, ''), 'sha256'), 'hex')" in sql
+    # No digest of erased content is computed or stored: the row carries the
+    # fixed sentinel instead.
+    assert "'not-recorded'" in sql
+    assert "digest(" not in sql
+    assert "sha256" not in sql
     assert "WHERE owner_id = $1" in sql
     assert "AND ($2::text IS NULL OR namespace = $2::text)" in sql
     assert "AND deleted_at IS NOT NULL" in sql
@@ -191,7 +195,7 @@ async def test_log_target_defaults_match_the_signature():
     """Only the three required positional args are needed: everything else defaults."""
     conn = _RecordingConn()
     await log_target_memory_deletions(conn, "alice", None, requested_by="worker")
-    (sql, args), = conn.execute_calls
+    ((sql, args),) = conn.execute_calls
     assert args == ("alice", None, "worker", None, "tombstone_collected", None, None)
     # A NULL namespace matches every namespace: the SQL carries the guard.
     assert "($2::text IS NULL OR namespace = $2::text)" in sql
@@ -202,9 +206,7 @@ async def test_log_target_invalid_kind_raises_before_any_execute():
     """Validation runs while the arguments are evaluated: no partial write."""
     conn = _RecordingConn()
     with pytest.raises(ValueError) as excinfo:
-        await log_target_memory_deletions(
-            conn, "alice", None, requested_by="worker", request_kind="nope"
-        )
+        await log_target_memory_deletions(conn, "alice", None, requested_by="worker", request_kind="nope")
     assert str(excinfo.value) == "invalid deletion_log request_kind: 'nope'"
     assert conn.execute_calls == [], "the failing call must not reach the connection"
 
@@ -213,10 +215,8 @@ async def test_log_target_invalid_kind_raises_before_any_execute():
 async def test_log_target_coerces_tuple_source_to_list_of_str():
     """A tuple source reaches the driver as a list of strings."""
     conn = _RecordingConn()
-    await log_target_memory_deletions(
-        conn, "alice", None, requested_by="worker", source=(1, "x")
-    )
-    (_, args), = conn.execute_calls
+    await log_target_memory_deletions(conn, "alice", None, requested_by="worker", source=(1, "x"))
+    ((_, args),) = conn.execute_calls
     assert args[6] == ["1", "x"]
 
 
@@ -244,7 +244,7 @@ async def test_log_morpheus_passes_documented_arguments_in_order():
         reason="rollback",
         source=["runner"],
     )
-    (sql, args), = conn.execute_calls
+    ((sql, args),) = conn.execute_calls
     assert args == (
         "11111111-2222-3333-4444-555555555555",
         "morpheus",
@@ -264,10 +264,8 @@ async def test_log_morpheus_passes_documented_arguments_in_order():
 async def test_log_morpheus_defaults_match_the_signature():
     """The run id and ``requested_by`` are required; the rest defaults."""
     conn = _RecordingConn()
-    await log_morpheus_run_memory_deletions(
-        conn, "11111111-2222-3333-4444-555555555555", requested_by="morpheus"
-    )
-    (_, args), = conn.execute_calls
+    await log_morpheus_run_memory_deletions(conn, "11111111-2222-3333-4444-555555555555", requested_by="morpheus")
+    ((_, args),) = conn.execute_calls
     assert args == (
         "11111111-2222-3333-4444-555555555555",
         "morpheus",
@@ -284,8 +282,10 @@ async def test_log_morpheus_invalid_kind_raises_before_any_execute():
     conn = _RecordingConn()
     with pytest.raises(ValueError):
         await log_morpheus_run_memory_deletions(
-            conn, "11111111-2222-3333-4444-555555555555",
-            requested_by="morpheus", request_kind="bogus",
+            conn,
+            "11111111-2222-3333-4444-555555555555",
+            requested_by="morpheus",
+            request_kind="bogus",
         )
     assert conn.execute_calls == []
 
@@ -295,9 +295,7 @@ async def test_log_morpheus_returns_none():
     """The run writer returns nothing either."""
     conn = _RecordingConn(execute_result="INSERT 0 1")
     assert (
-        await log_morpheus_run_memory_deletions(
-            conn, "11111111-2222-3333-4444-555555555555", requested_by="morpheus"
-        )
+        await log_morpheus_run_memory_deletions(conn, "11111111-2222-3333-4444-555555555555", requested_by="morpheus")
         is None
     )
 
@@ -330,8 +328,7 @@ async def test_fetch_with_owner_filters_and_paginates():
 
     count_sql, count_args = conn.fetchval_calls[0]
     assert count_sql == (
-        "SELECT COUNT(*) FROM deletion_log WHERE "
-        "requested_at >= $1 AND requested_at <= $2 AND owner_id = $3"
+        "SELECT COUNT(*) FROM deletion_log WHERE requested_at >= $1 AND requested_at <= $2 AND owner_id = $3"
     )
     assert count_args == ("2026-05-01T00:00:00+00:00", "2026-05-02T00:00:00+00:00", "alice")
 
@@ -378,9 +375,7 @@ async def test_fetch_without_owner_drops_the_owner_clause():
 async def test_fetch_total_is_the_int_of_the_count_query(fetchval_result, expected_total):
     """``or 0`` absorbs falsy counts (0/None) before ``int()`` runs."""
     conn = _RecordingConn(fetchval_result=fetchval_result, fetch_rows=[])
-    _, total = await fetch_deletion_log(
-        conn, from_ts="t1", to_ts="t2", owner_id=None, page=1, page_size=10
-    )
+    _, total = await fetch_deletion_log(conn, from_ts="t1", to_ts="t2", owner_id=None, page=1, page_size=10)
     assert total == expected_total
 
 
@@ -389,9 +384,7 @@ async def test_fetch_total_is_the_int_of_the_count_query(fetchval_result, expect
 async def test_fetch_offset_is_page_minus_one_times_page_size(page, page_size, expected_offset):
     """OFFSET is ``(page - 1) * page_size``; LIMIT is ``page_size``."""
     conn = _RecordingConn(fetch_rows=[])
-    await fetch_deletion_log(
-        conn, from_ts="t1", to_ts="t2", owner_id=None, page=page, page_size=page_size
-    )
+    await fetch_deletion_log(conn, from_ts="t1", to_ts="t2", owner_id=None, page=page, page_size=page_size)
     fetch_sql, fetch_args = conn.fetch_calls[0]
     # limit_param = len(args)+1, offset_param = len(args)+2 where args excludes
     # the trailing page_size/offset values — i.e. fetch_args minus those two.
@@ -403,9 +396,7 @@ async def test_fetch_offset_is_page_minus_one_times_page_size(page, page_size, e
 async def test_fetch_materialises_generator_rows_into_a_list():
     """``list(rows)`` is a real list even though the driver hands back an iterator."""
     conn = _RecordingConn(fetchval_result=0, fetch_rows=_ROWS)
-    rows, _ = await fetch_deletion_log(
-        conn, from_ts="t1", to_ts="t2", owner_id=None, page=1, page_size=10
-    )
+    rows, _ = await fetch_deletion_log(conn, from_ts="t1", to_ts="t2", owner_id=None, page=1, page_size=10)
     assert isinstance(rows, list)
     assert rows == _ROWS
 
@@ -415,9 +406,7 @@ async def test_fetch_propagates_fetchval_failure():
     """A failing COUNT query surfaces as-is; the row query is never attempted."""
     conn = _RecordingConn(fetchval_error=RuntimeError("count exploded"))
     with pytest.raises(RuntimeError, match="count exploded"):
-        await fetch_deletion_log(
-            conn, from_ts="t1", to_ts="t2", owner_id=None, page=1, page_size=10
-        )
+        await fetch_deletion_log(conn, from_ts="t1", to_ts="t2", owner_id=None, page=1, page_size=10)
     assert conn.fetch_calls == []
 
 
@@ -426,9 +415,7 @@ async def test_fetch_propagates_fetch_failure():
     """A failing row query surfaces as-is."""
     conn = _RecordingConn(fetch_error=RuntimeError("rows exploded"))
     with pytest.raises(RuntimeError, match="rows exploded"):
-        await fetch_deletion_log(
-            conn, from_ts="t1", to_ts="t2", owner_id=None, page=1, page_size=10
-        )
+        await fetch_deletion_log(conn, from_ts="t1", to_ts="t2", owner_id=None, page=1, page_size=10)
 
 
 # ── XFAIL: suspected defects, pinned so a fix pops the marker ───────────
@@ -464,9 +451,7 @@ async def test_fetch_rejects_page_below_one():
     for bad_page in (0, -1):
         conn = _RecordingConn(fetch_rows=[])
         with pytest.raises(ValueError):
-            await fetch_deletion_log(
-                conn, from_ts="t1", to_ts="t2", owner_id=None, page=bad_page, page_size=10
-            )
+            await fetch_deletion_log(conn, from_ts="t1", to_ts="t2", owner_id=None, page=bad_page, page_size=10)
 
 
 @pytest.mark.xfail(
@@ -482,9 +467,7 @@ async def test_fetch_rejects_page_below_one():
 async def test_fetch_empty_owner_id_must_not_widen_the_query():
     """owner_id='' must not be silently treated as 'no owner filter'."""
     conn = _RecordingConn(fetchval_result=1, fetch_rows=_ROWS)
-    await fetch_deletion_log(
-        conn, from_ts="t1", to_ts="t2", owner_id="", page=1, page_size=10
-    )
+    await fetch_deletion_log(conn, from_ts="t1", to_ts="t2", owner_id="", page=1, page_size=10)
     count_sql, count_args = conn.fetchval_calls[0]
     assert "owner_id = $3" in count_sql, "an empty owner_id must still constrain the query"
     assert count_args[2] == ""

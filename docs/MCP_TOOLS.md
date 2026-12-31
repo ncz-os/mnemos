@@ -159,6 +159,7 @@ Clear a memory's replacement pointer, including one set by consolidation.
 | `tags` | array[string] | no | — |
 | `metadata` | object | no | — |
 | `origin` | object | no | — |
+| `citations` | array[object] | no | — |
 | `permission_mode` | integer | no | — |
 Partially update an existing memory. Supply only the fields you want to change.
 
@@ -190,6 +191,7 @@ Retrieve a single memory by its ID (`mem_xxxxxxxxxxxx`). Default response is the
 | `tags` | array[string] | no | — |
 | `metadata` | object | no | — |
 | `origin` | object | no | — |
+| `citations` | array[object] | no | — |
 | `permission_mode` | integer | no | — |
 Store a new memory in MNEMOS.
 

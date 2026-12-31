@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -49,6 +50,10 @@ class _FakePgConn:
         self.current_type = current_type
         self.index_method = index_method
         self.statements: list[str] = []
+
+    @asynccontextmanager
+    async def transaction(self):
+        yield
 
     async def execute(self, statement: str, *_args: Any) -> str:
         # *_args: fix/concurrent-migration-race's pg_advisory_lock /
@@ -229,6 +234,55 @@ def test_db2_genuine_duplicate_object_error_still_benign() -> None:
     # table) must remain benign -- this fix must not regress it.
     exc = Exception("SQLCODE=-601 SQLSTATE=42710 table already exists")
     assert _is_benign_db2_error("CREATE TABLE subscription_plans (...)", exc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rollback_error", [False, True])
+async def test_db2_cancellation_finishes_statement_before_rollback_and_release(tmp_path, rollback_error):
+    import asyncio
+
+    from mnemos.persistence.schema import _run_db2_migration_with_retry
+
+    migration = tmp_path / "0105_federation_publication_scope.sql"
+    migration.write_text("LOCK TABLE memories IN SHARE MODE@\nVALUES 1@")
+    started, finish = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def execute(sql):
+        calls.append(sql)
+        started.set()
+        await finish.wait()
+        calls.append("completed")
+
+    async def rollback():
+        calls.append("rollback")
+        if rollback_error:
+            raise RuntimeError("connection closed")
+
+    cursor = SimpleNamespace(execute=execute, close=lambda: calls.append("close"))
+    conn = SimpleNamespace(cursor=lambda: cursor, rollback=rollback, commit=lambda: calls.append("commit"))
+
+    @asynccontextmanager
+    async def acquire():
+        try:
+            yield conn
+        finally:
+            calls.append("discard" if getattr(conn, "_mnemos_discard", False) else "release")
+
+    pool = SimpleNamespace(acquire=acquire)
+    task = asyncio.create_task(_run_db2_migration_with_retry(pool, migration, 768))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        await asyncio.sleep(0)
+    finally:
+        finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == [
+        "LOCK TABLE memories IN SHARE MODE", "completed", "close", "rollback",
+        "discard" if rollback_error else "release",
+    ]
 
 
 def test_db2_deadlock_on_migration_replay_raises() -> None:
@@ -444,3 +498,65 @@ def test_oracle_unique_constraint_violation_on_non_seed_insert_is_not_benign() -
     assert not _is_benign_oracle_error(
         "INSERT INTO memories (id, content, owner_id) VALUES (:id, :content, :owner)", exc
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ["postgres", "mysql"])
+async def test_a_failed_unlock_does_not_replace_the_migration_error(engine):
+    """After a failed migration statement the unlock fails too; the first error is the useful one."""
+    from contextlib import asynccontextmanager
+
+    from mnemos.persistence import mysql, schema
+
+    class Conn:
+        async def fetchval(self, sql, *args):
+            return True
+
+        async def execute(self, sql, *args):
+            if "unlock" in sql or "RELEASE_LOCK" in sql:
+                raise RuntimeError("current transaction is aborted")
+
+        async def fetchone(self):
+            return (1,)
+
+        @asynccontextmanager
+        async def cursor(self):
+            yield self
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield self
+
+    async def migrate(conn=None):
+        raise ValueError("the migration error")
+
+    with pytest.raises(ValueError, match="the migration error"):
+        if engine == "postgres":
+            await schema._with_postgres_schema_lock(Conn(), migrate)
+        else:
+            async with mysql._mysql_schema_lock(Conn()):
+                await migrate()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_unlock_after_success_is_reported():
+    from contextlib import asynccontextmanager
+
+    from mnemos.persistence import schema
+
+    class Conn:
+        async def fetchval(self, sql, *args):
+            return True
+
+        async def execute(self, sql, *args):
+            raise RuntimeError("unlock failed")
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield self
+
+    async def migrate(conn):
+        return None
+
+    with pytest.raises(RuntimeError, match="unlock failed"):
+        await schema._with_postgres_schema_lock(Conn(), migrate)

@@ -168,7 +168,7 @@ async def test_sqlite_hard_delete_preserves_durable_audit_log(tmp_path):
             )
         assert memory_count["n"] == 0
         assert audit["memory_id"] == "m-expired"
-        assert len(audit["content_hash"]) == 64
+        assert audit["content_hash"] == "not-recorded"
         assert audit["request_kind"] == "tombstone_collected"
     finally:
         await backend.close()

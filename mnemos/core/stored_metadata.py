@@ -2,9 +2,34 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from typing import Any
+
+from mnemos.core.json_depth import load_stored_json
+
+_MAX_META_JSON_PARSE_BYTES = 1024 * 1024
+UNREADABLE_METADATA = object()
+
+
+def read_metadata(value: Any) -> Any:
+    """Read metadata for display with the same size and depth limits on every path."""
+    if isinstance(value, Mapping):
+        return value
+    if value is None or value is UNREADABLE_METADATA:
+        return value
+    if isinstance(value, (str, bytes, bytearray)) and len(value) <= _MAX_META_JSON_PARSE_BYTES:
+        if (
+            isinstance(value, str) and not value.isascii()
+            and len(value.encode("utf-8", "surrogatepass")) > _MAX_META_JSON_PARSE_BYTES
+        ):
+            return UNREADABLE_METADATA
+        try:
+            parsed = load_stored_json(value)
+        except ValueError:
+            return UNREADABLE_METADATA
+        if isinstance(parsed, dict) or parsed is None:
+            return parsed
+    return UNREADABLE_METADATA
 
 
 class StoredMetadataError(ValueError):
@@ -57,7 +82,7 @@ def normalize_stored_metadata(value: Any) -> dict[str, Any]:
                 "stored metadata is an empty string; expected a JSON object or no metadata at all",
             )
         try:
-            parsed = json.loads(value)
+            parsed = load_stored_json(value)
         except ValueError as exc:
             raise StoredMetadataError(
                 f"stored metadata is not valid JSON: {exc}",

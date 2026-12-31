@@ -128,7 +128,7 @@ fn row_has_non_null(row: &Bound<'_, PyDict>, key: &str) -> PyResult<bool> {
 }
 
 fn serialize_memory_item_value(row: &Bound<'_, PyDict>) -> PyResult<Value> {
-    let mut object = Map::with_capacity(27);
+    let mut object = Map::with_capacity(29);
     object.insert("id".to_string(), py_to_json(&get_required(row, &["id"])?)?);
     object.insert(
         "content".to_string(),
@@ -183,6 +183,10 @@ fn serialize_memory_item_value(row: &Bound<'_, PyDict>) -> PyResult<Value> {
         get_json_or_null(row, &["embedding_model"])?,
     );
     object.insert(
+        "embedding_model_source".to_string(),
+        get_json_or_null(row, &["embedding_model_source"])?,
+    );
+    object.insert(
         "embedding_dim".to_string(),
         get_json_or_null(row, &["embedding_dim"])?,
     );
@@ -193,6 +197,10 @@ fn serialize_memory_item_value(row: &Bound<'_, PyDict>) -> PyResult<Value> {
     object.insert(
         "audit_latest_entry_hash".to_string(),
         get_json_or_null(row, &["audit_latest_entry_hash"])?,
+    );
+    object.insert(
+        "federation_sequence".to_string(),
+        get_json_or_null(row, &["federation_sequence"])?,
     );
     Ok(Value::Object(object))
 }

@@ -316,16 +316,16 @@ class EntityManager:
     async def update_entity(
         self, entity_id: str, description: Optional[str] = None, metadata: Optional[Dict] = None, *, user: UserContext
     ) -> bool:
-        """Update entity description/metadata."""
+        """Update entity description/metadata after checking the deletion fence."""
         owner_id, namespace = self._scope(user)
         if self._backend is None:
             return False
-        if description is None and metadata is None:
-            return True
         try:
             async with self._backend.transactional() as tx:
                 await self._assert_fence(tx, user=user, owner_id=owner_id, namespace=namespace)
                 conn = tx.conn
+                if description is None and metadata is None:
+                    return True
                 if description is not None and metadata is not None:
                     await conn.execute(
                         """UPDATE entities

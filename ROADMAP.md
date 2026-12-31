@@ -9,7 +9,7 @@ list wishlist items, speculative features, or aspirational claims.
 
 ---
 
-## Current status — v8.0.6
+## Current status — v8.1.0
 
 The 8.0 line is current. What it delivered:
 
@@ -68,7 +68,7 @@ is listed under *Unreleased* in [`CHANGELOG.md`](./CHANGELOG.md).
 
 Carried forward from the 6.x line:
 
-- **MIF 1.0 as the native portability format.** The CHARON adapter does a
+- **MIF as the native portability format.** The CHARON adapter does a
   lossless round trip through MIF bundles (concept files plus a manifest) with
   a JSON-LD projection against the published mif-spec.dev schemas —
   `mnemos export --format mif` and `mnemos import --source mif`.

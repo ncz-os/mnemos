@@ -71,15 +71,16 @@ def _split_statements(sql: str) -> list[str]:
 
 async def _apply(dsn: str, path: Path, embedding_dim: int = 768) -> None:
     from mnemos.persistence.oracle import create_oracle_pool
+    from mnemos.persistence.schema import _journal_replay_statements
 
     sql = path.read_text()
     sql = sql.replace("{{embedding_dim}}", str(embedding_dim))
     statements = _split_statements(sql)
-    print(f"[migrate] {len(statements)} statements from {path.name}")
-
     pool = await create_oracle_pool(dsn, min_size=1, max_size=2)
     try:
         async with pool.acquire() as conn:
+            statements = await _journal_replay_statements(conn, path, "oracle", statements)
+            print(f"[migrate] {len(statements)} statements from {path.name}")
             cur = conn.cursor()
             for i, stmt in enumerate(statements, 1):
                 head = stmt.splitlines()[0].strip()[:80]

@@ -197,8 +197,8 @@ async def test_sqlite_insert_memory_version_snapshot_bounded_statements(
     the create path: ``insert_memory`` writes the memory row (1 INSERT),
     then ``_write_version_snapshot`` reads the live row, the MAX version
     num, the branch HEAD, and (no branch row yet) the latest version
-    (4 SELECTs), then writes the version row and the branch UPSERT
-    (2 INSERTs) — 1 INSERT + 4 SELECTs + 2 INSERTs = 7 statements.
+    (3 SELECTs), then writes the version row and the branch UPSERT
+    (2 INSERTs) — 1 INSERT + 3 SELECTs + 2 INSERTs = 6 statements.
     Unlike the update path there is no pre-write IS DISTINCT FROM gate
     SELECT: the trigger's INSERT branch snapshots unconditionally.
     KNOWN_LIMITATIONS.md documents the per-write cost; this locks the
@@ -215,12 +215,12 @@ async def test_sqlite_insert_memory_version_snapshot_bounded_statements(
                 tx, **_base_insert_kwargs("pin-inscost")
             )
         kinds = [s.split(" ", 2)[0] for s in counter.statements]
-        assert len(counter.statements) == 7, counter.statements
+        assert len(counter.statements) == 6, counter.statements
         assert kinds[0] == "INSERT", counter.statements
         assert counter.statements[0].startswith("INSERT INTO memories"), (
             counter.statements
         )
-        assert kinds.count("SELECT") == 4, counter.statements
+        assert kinds.count("SELECT") == 3, counter.statements
         assert kinds.count("INSERT") == 3, counter.statements
     finally:
         await backend.close()
@@ -269,26 +269,18 @@ async def test_sqlite_update_memory_non_versioned_field_emits_no_snapshot(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["existing-history", "first-edit"])
 async def test_sqlite_update_memory_versioned_field_bounded_statements(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, legacy
 ) -> None:
-    """Pin: a versioned-field update emits a bounded statement count.
-
-    Documents the per-update cost of the in-repo snapshot
-    (NG2-MN-019): 1 pre-write SELECT (the trigger's OLD row for the IS
-    DISTINCT FROM gate) + 1 UPDATE + 1 live-row SELECT + 1 MAX SELECT +
-    1 HEAD SELECT + 1 latest-version SELECT (parent fallback when no
-    branch row exists yet) + 1 version INSERT + 1 branch UPSERT = 8
-    statements. This is the trade-off against the Postgres trigger
-    (which fires server-side); if this count grows, the
-    performance-visible change is deliberate.
-    """
+    """Count snapshot statements with and without an existing main version."""
     backend = SqliteBackend(tmp_path / "ng2-mn-019-cost.db", SimpleNamespace())
     await backend.open()
     try:
         async with backend.transactional() as tx:
             async with tx.savepoint():
-                await backend.memories.set_suppress_version_snapshot(tx)
+                if legacy:
+                    await backend.memories.set_suppress_version_snapshot(tx)
                 await backend.memories.insert_memory(
                     tx, **_base_insert_kwargs("pin-cost")
                 )
@@ -302,11 +294,20 @@ async def test_sqlite_update_memory_versioned_field_bounded_statements(
             )
             assert row is not None
         kinds = [s.split(" ", 2)[0] for s in counter.statements]
-        assert len(counter.statements) == 8, counter.statements
-        assert kinds[0] == "SELECT", counter.statements
-        assert kinds[1] == "UPDATE", counter.statements
-        assert kinds.count("SELECT") == 5, counter.statements
-        assert kinds.count("INSERT") == 2, counter.statements
+        # A first edit also inserts the pre-edit version and advances its branch head.
+        reads_and_update = ["SELECT", "UPDATE", "SELECT", "SELECT", "SELECT"]
+        snapshot_and_head = ["INSERT", "INSERT"]
+        expected = reads_and_update + snapshot_and_head * (2 if legacy else 1)
+        assert kinds == expected, counter.statements
+        async with backend.transactional() as tx:
+            versions = await backend.memory_versions.fetch_memory_versions_for_export(
+                tx, memory_ids=["pin-cost"], effective_owner=None, effective_ns=None,
+                hard_limit=2, include_secrets=True,
+            )
+        assert [(version["version_num"], version["content"]) for version in versions] == [
+            (1, "v1 content"), (2, "v2 content"),
+        ]
+        assert versions[1]["parent_version_id"] == versions[0]["id"]
     finally:
         await backend.close()
 

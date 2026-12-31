@@ -69,6 +69,7 @@ SERVER_CLASSIFIED_AT = {
     "mpf_record_import",
     "mpf_compression_import",
     "mpf_compression_manifest",
+    "charon_bundle_import",
     "federation_nats",
     "federation_pull",
 }
@@ -82,7 +83,8 @@ SPAN_KEYS = ("secret_redact_fields", "secret_redact_spans")
 # non-object) is not something the server produced. Deliberately NOT imported
 # from ``mnemos``: this script carries no package dependency.
 MAX_CLASSIFIER_VERSION_KEY = "secret_field_classifiers"
-MAX_CLASSIFIER_VERSION = 1
+#: The server's SECRET_CLASSIFIER_VERSION. This script runs on its own; a test keeps the two equal.
+MAX_CLASSIFIER_VERSION = 4
 
 
 def _decode_metadata(raw: Any) -> dict[str, Any]:

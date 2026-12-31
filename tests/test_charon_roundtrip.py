@@ -1,9 +1,9 @@
 """CHARON round-trip integration test against real Postgres.
 
-Verifies that an envelope produced by `GET /v1/export?include_sidecars=true`
-and consumed by `POST /v1/import?preserve_owner=true` is lossless on
-the four CHARON surfaces (memories + kg_triples + memory_versions +
-memory_compressed_variants) when run against a real database.
+Verifies backup and restore through `GET /v1/export` with sidecars and
+secrets enabled, and `POST /v1/import?preserve_owner=true`. It covers
+memories, graph triples, version history, and compressed variants on a
+real database.
 
 The mocked unit tests in `test_portability.py` cover wire-shape
 correctness and access-control rules. This test catches the integration
@@ -109,9 +109,7 @@ SEED_CONTENT = "Paris is the capital of France."
 
 
 def _seed_metadata() -> dict[str, Any]:
-    """Seed metadata as a real write stores it: caller keys plus the
-    server-stamped classification markers, so the roundtrip proves the
-    markers survive export and import rather than being re-stamped."""
+    """Use the same caller metadata and classification markers as a normal write."""
     from mnemos.core.persisted_text_classification import classify_persisted_text_fields
 
     return dict(
@@ -148,13 +146,13 @@ async def _seed(pool):
                     id, content, category, subcategory, metadata,
                     quality_rating, owner_id, namespace, permission_mode,
                     source_model, source_provider, source_session, source_agent,
-                    created, updated
+                    created, updated, verbatim_content
                 )
                 VALUES (
                     $1, $2, $3, $4, $5::jsonb,
                     $6, $7, $8, $9,
                     $10, $11, $12, $13,
-                    $14, $14
+                    $14, $14, $2
                 )
                 """,
                 SEED_MEMORY_ID,
@@ -203,13 +201,8 @@ async def _seed(pool):
                 SEED_NAMESPACE,
             )
 
-            # 3. memory_version: the mnemos_version_snapshot() trigger
-            # has already auto-inserted version 1 on the memories
-            # INSERT above (with content-addressed commit_hash). We
-            # don't explicitly insert another version row — the
-            # trigger-created row IS the seed, and the round-trip
-            # must preserve it. Insert version 2 manually so the test
-            # also covers a non-trigger-managed branch row.
+            # The trigger created version 1. Add a manual main snapshot
+            # with the same live fields and a version-specific message.
             await conn.execute(
                 """
                 INSERT INTO memory_versions (
@@ -234,7 +227,7 @@ async def _seed(pool):
                 "Paris is the capital of France.",
                 "facts",
                 "geography",
-                json.dumps({"src": "charon-roundtrip-test", "rev": 2}),
+                json.dumps({**_SEED_METADATA, "commit_message": "Second revision"}),
                 "Paris is the capital of France.",
                 SEED_OWNER,
                 SEED_NAMESPACE,
@@ -246,8 +239,16 @@ async def _seed(pool):
                 SEED_TIMESTAMP,
                 "alice",
                 "update",
-                "abc123def456",
+                "abcd" * 16,
                 "main",
+            )
+            # A complete main line ends at the recorded branch head. The
+            # manual version insert does not advance that pointer itself.
+            await conn.execute(
+                "UPDATE memory_branches SET head_version_id = ("
+                "SELECT id FROM memory_versions WHERE memory_id = $1 AND branch = 'main' AND version_num = 2"
+                ") WHERE memory_id = $1 AND name = 'main'",
+                SEED_MEMORY_ID,
             )
 
             # 4. memory_compressed_variants — needs a candidate row first
@@ -314,9 +315,16 @@ async def _seed(pool):
 async def _snapshot(pool) -> Dict[str, Any]:
     """Return the current state of the four CHARON tables as plain
     dicts so we can compare pre-export vs post-import for equality."""
+
+    def with_decoded_metadata(row):
+        data = dict(row)
+        if isinstance(data["metadata"], str):
+            data["metadata"] = json.loads(data["metadata"])
+        return data
+
     async with pool.acquire() as conn:
         memories = await conn.fetch(
-            "SELECT id, content, category, subcategory, owner_id, namespace, "
+            "SELECT id, content, verbatim_content, category, subcategory, owner_id, namespace, "
             "permission_mode, quality_rating, source_model, source_provider, "
             "source_session, source_agent, metadata, created, updated "
             "FROM memories WHERE id = $1",
@@ -330,7 +338,7 @@ async def _snapshot(pool) -> Dict[str, Any]:
         )
         versions = await conn.fetch(
             "SELECT id::text AS id, memory_id, version_num, content, category, "
-            "subcategory, verbatim_content, owner_id, namespace, "
+            "subcategory, verbatim_content, metadata, owner_id, namespace, "
             "permission_mode, source_model, snapshot_by, change_type, "
             "commit_hash, branch "
             "FROM memory_versions WHERE memory_id = $1 ORDER BY version_num",
@@ -345,9 +353,9 @@ async def _snapshot(pool) -> Dict[str, Any]:
             SEED_MEMORY_ID,
         )
     return {
-        "memories": [dict(r) for r in memories],
+        "memories": [with_decoded_metadata(r) for r in memories],
         "kg_triples": [dict(r) for r in kg_triples],
-        "memory_versions": [dict(r) for r in versions],
+        "memory_versions": [with_decoded_metadata(r) for r in versions],
         "memory_compressed_variants": [dict(r) for r in variants],
     }
 
@@ -369,23 +377,23 @@ def _root_user():
 
 @pytest.mark.asyncio
 async def test_charon_full_round_trip(fresh_db):
-    """End-to-end: seed → export(include_sidecars=True) → truncate
-    → import(preserve_owner=True) → snapshot. The before-export and
-    after-import snapshots must be identical."""
+    """Restore a native backup into an empty store and compare the stored rows."""
     pool = fresh_db
     from mnemos.api.routes import portability
+    from mnemos.core.secret_detection import SECRET_CLEAN_MARKER_KEY
 
     await _seed(pool)
     before = await _snapshot(pool)
 
     assert len(before["memories"]) == 1, "seed should produce exactly one memory"
+    assert before["memories"][0]["metadata"].get(SECRET_CLEAN_MARKER_KEY)
     assert len(before["kg_triples"]) == 1
     # Two memory_versions: v1 auto-created by the mnemos_version_snapshot
     # trigger on the memory INSERT, v2 inserted explicitly by _seed.
     assert len(before["memory_versions"]) == 2
     assert len(before["memory_compressed_variants"]) == 1
 
-    # Export under root with the seeded owner+namespace targeted.
+    # A native backup carries the original metadata, including classification markers.
     envelope = await portability.export_memories(
         category=None,
         limit=1000,
@@ -393,11 +401,14 @@ async def test_charon_full_round_trip(fresh_db):
         owner_id=SEED_OWNER,
         namespace=SEED_NAMESPACE,
         include_sidecars=True,
+        include_secrets=True,
         user=_root_user(),
     )
 
     # Sanity: envelope contains exactly the rows we expect.
+    assert envelope.includes_secrets is True
     assert envelope.record_count == 1
+    assert envelope.records[0].payload["metadata"] == before["memories"][0]["metadata"]
     assert envelope.kg_triples is not None and len(envelope.kg_triples) == 1
     assert envelope.memory_versions is not None and len(envelope.memory_versions) == 2
     assert envelope.compression_manifest is not None and len(envelope.compression_manifest) == 1
@@ -418,6 +429,7 @@ async def test_charon_full_round_trip(fresh_db):
 
     assert stats.imported == 1, f"memory import failed: {stats.errors}"
     assert stats.failed == 0, f"unexpected failures: {stats.errors}"
+    assert stats.sidecars_failed == {}, stats.errors
     assert stats.sidecars_imported == {
         "kg_triples": 1,
         "memory_versions": 2,
@@ -426,66 +438,8 @@ async def test_charon_full_round_trip(fresh_db):
 
     after = await _snapshot(pool)
 
-    # A pool without a jsonb codec returns metadata as JSON text; decode it so
-    # the comparisons below see the same dict shape on every driver setup.
-    def _decoded(rows):
-        return [
-            {**row, "metadata": json.loads(row["metadata"]) if isinstance(row["metadata"], str) else row["metadata"]}
-            for row in rows
-        ]
-
-    before = {**before, "memories": _decoded(before["memories"])}
-    after = {**after, "memories": _decoded(after["memories"])}
-
-    # Direct equality: every column we care about must match across
-    # the round-trip. JSON columns serialize to dicts (asyncpg
-    # auto-decodes), so plain == comparison is correct. The server-only
-    # secret-classification markers are stamped per write and stripped
-    # from caller-supplied metadata on both sides — exactly like the
-    # import idempotency check — so they are excluded from the comparison.
-    # They are asserted SEPARATELY below: stripping before comparing would
-    # otherwise let an export that dropped them (or an import that failed to
-    # re-classify) pass this round-trip test silently. The private module
-    # constants are read through their names rather than re-typed here, so a
-    # renamed marker cannot make these assertions vacuous.
-    from mnemos.core import persisted_text_classification as classification
-    from mnemos.core.persisted_text_classification import (
-        classify_persisted_text_fields,
-        strip_caller_secret_metadata,
-    )
-
-    def _server_only_markers(metadata):
-        return {
-            key: value
-            for key, value in (metadata or {}).items()
-            if str(key).startswith(classification._SERVER_ONLY_METADATA_PREFIX)
-        }
-
-    def _comparable(rows):
-        return [{**row, "metadata": strip_caller_secret_metadata(row["metadata"])} for row in rows]
-
-    assert _comparable(after["memories"]) == _comparable(before["memories"]), (
+    assert after["memories"] == before["memories"], (
         f"memory roundtrip lost data:\n  before: {before['memories']}\n  after:  {after['memories']}"
-    )
-    before_row = before["memories"][0]
-    after_row = after["memories"][0]
-    # (1) The server-stamped markers survive the export/import unchanged.
-    assert _server_only_markers(after_row["metadata"]) == _server_only_markers(before_row["metadata"]), (
-        "memory roundtrip lost or rewrote server-only classification metadata:\n"
-        f"  before: {_server_only_markers(before_row['metadata'])}\n"
-        f"  after:  {_server_only_markers(after_row['metadata'])}"
-    )
-    # (2) Recomputing the verdict from the restored content reaches the same
-    # redaction spans the server recorded — not merely "no markers present".
-    replayed = classify_persisted_text_fields(
-        content=after_row["content"],
-        metadata=strip_caller_secret_metadata(after_row["metadata"]),
-        namespace=after_row["namespace"],
-        classified_at="charon_roundtrip",
-    )
-    assert replayed.redact_fields == after_row["metadata"].get("secret_redact_fields", {}), (
-        "server-only classification recomputed on the restored row disagrees:\n"
-        f"  restored: {after_row['metadata']}\n  replayed: {replayed.metadata}"
     )
     assert after["kg_triples"] == before["kg_triples"], (
         f"kg_triples roundtrip lost data:\n  before: {before['kg_triples']}\n  after:  {after['kg_triples']}"
@@ -535,15 +489,15 @@ async def test_charon_full_round_trip(fresh_db):
 
 
 @pytest.mark.asyncio
-async def test_charon_re_import_is_idempotent(fresh_db):
-    """Re-running the same import against an already-populated DB
-    must be a no-op — not an error, not a partial overwrite. The
-    on-the-wire ON CONFLICT DO NOTHING contract translates to
-    `imported=0, skipped=N` on the second pass."""
+@pytest.mark.parametrize("include_secrets", [True, False], ids=["backup", "redacted"])
+async def test_charon_re_import_is_idempotent(fresh_db, include_secrets):
+    """Reapplying an export to its source leaves the stored rows intact."""
     pool = fresh_db
     from mnemos.api.routes import portability
+    from mnemos.core.secret_detection import SECRET_CLEAN_MARKER_KEY
 
     await _seed(pool)
+    before = await _snapshot(pool)
 
     envelope = await portability.export_memories(
         category=None,
@@ -552,34 +506,33 @@ async def test_charon_re_import_is_idempotent(fresh_db):
         owner_id=SEED_OWNER,
         namespace=SEED_NAMESPACE,
         include_sidecars=True,
+        include_secrets=include_secrets,
         user=_root_user(),
     )
 
-    # First import is a no-op too — the seeded rows are already there
-    # under the same ids.
-    stats_1 = await portability.import_memories(
-        envelope=envelope,
-        preserve_owner=True,
-        user=_root_user(),
-    )
-    assert stats_1.imported == 0
-    assert stats_1.skipped == 1
-    assert stats_1.sidecars_imported == {}
-    assert stats_1.sidecars_skipped == {
-        "kg_triples": 1,
-        "memory_versions": 2,  # trigger-created v1 + manual v2
-        "compression_manifest": 1,
-    }
+    skipped = {"kg_triples": 1, "compression_manifest": 1}
+    failed = {}
+    if include_secrets:
+        skipped["memory_versions"] = 2
+    else:
+        # Redaction removes classification markers. Version replay requires exact metadata.
+        assert SECRET_CLEAN_MARKER_KEY not in envelope.records[0].payload["metadata"]
+        assert envelope.memory_versions is not None and len(envelope.memory_versions) == 2
+        assert all(SECRET_CLEAN_MARKER_KEY not in entry["metadata"] for entry in envelope.memory_versions)
+        failed["memory_versions"] = 2
 
-    # And the second is also a no-op, identical counts.
-    stats_2 = await portability.import_memories(
-        envelope=envelope,
-        preserve_owner=True,
-        user=_root_user(),
-    )
-    assert stats_2.imported == 0
-    assert stats_2.skipped == 1
-    assert stats_2.sidecars_skipped == stats_1.sidecars_skipped
+    for _ in range(2):
+        stats = await portability.import_memories(
+            envelope=envelope.model_copy(deep=True),
+            preserve_owner=True,
+            user=_root_user(),
+        )
+        assert (stats.imported, stats.skipped, stats.failed) == (0, 1, 0), stats.errors
+        assert stats.sidecars_imported == {}
+        assert stats.sidecars_skipped == skipped, stats.errors
+        assert stats.sidecars_failed == failed, stats.errors
+        assert all("existing row doesn't match envelope claim" in error for error in stats.errors)
+        assert await _snapshot(pool) == before
 
 
 @pytest.mark.asyncio

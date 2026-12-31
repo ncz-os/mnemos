@@ -96,7 +96,8 @@ def _run_dedup(tmp_path, monkeypatch, argv):
 
     backend = asyncio.run(_seed(tmp_path))
 
-    async def _open_backend():
+    async def _open_backend(*, provision):
+        assert not provision
         return backend, False
 
     monkeypatch.setattr(cli_main, "_open_cli_persistence_backend", _open_backend)

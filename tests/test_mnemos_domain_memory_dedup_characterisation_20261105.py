@@ -752,7 +752,8 @@ async def test_dedup_apply_dispatches_webhooks_and_nats_per_deleted_row():
 
 
 @pytest.mark.asyncio
-async def test_dedup_apply_webhook_payload_redacts_secret_content_via_stored_spans():
+@pytest.mark.parametrize("field", ["content", "verbatim_content", "compressed_content"])
+async def test_dedup_apply_webhook_payload_redacts_secret_content_via_stored_spans(field):
     row = {
         "id": "mem_dup",
         "owner_id": "alice",
@@ -760,7 +761,9 @@ async def test_dedup_apply_webhook_payload_redacts_secret_content_via_stored_spa
         "category": "facts",
         "subcategory": None,
         "content": "call me at 555-123-4567 now",
-        "metadata": {"secret_redact_fields": {"content": [[12, 25]]}},
+        "verbatim_content": "call me at 555-123-4567 now",
+        "compressed_content": "call me at 555-123-4567 now",
+        "metadata": {"secret_redact_fields": {field: [[12, 25]]}},
         "memory_ids": ["mem_keep", "mem_dup"],
         "keep_id": "mem_keep",
     }

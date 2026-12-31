@@ -494,8 +494,10 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          PRERELEASE=""
+          case "${TAG}" in *-*|*rc[0-9]*) PRERELEASE="--prerelease" ;; esac
           gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1 \
-            || gh release create "${TAG}" --repo "${REPO}" --verify-tag --title "${TAG}" --notes "MNEMOS ${TAG}"
+            || gh release create "${TAG}" --repo "${REPO}" --verify-tag --title "${TAG}" --notes "MNEMOS ${TAG}" ${PRERELEASE}
           gh release upload "${TAG}" sbom/* --repo "${REPO}" --clobber
 
   summary:

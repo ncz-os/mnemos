@@ -9,6 +9,7 @@ available in this tree.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import sys
 from types import SimpleNamespace
 from typing import Any
 
@@ -59,10 +60,16 @@ class _Cursor:
         self.rowcount = 1
 
     async def execute(self, sql: Any, params: Any = ()) -> "_Cursor":
-        self._calls.append((" ".join(str(sql).split()), params))
+        self.sql = " ".join(str(sql).split())
+        self._calls.append((self.sql, params))
         return self
 
     async def fetchone(self) -> Any:
+        if self.sql.startswith("SELECT category, subcategory, permission_mode"):
+            locked = "FOR UPDATE" in self.sql or "KEEP UPDATE LOCKS" in self.sql
+            return {"content": "replica body", "permission_mode": 600 if locked else 400}
+        if "FROM memory_versions" in self.sql or "FROM memory_branches" in self.sql:
+            return None
         return (1, 1, 0, None)
 
     async def fetchall(self) -> list[Any]:
@@ -70,6 +77,11 @@ class _Cursor:
 
     async def close(self) -> None:
         return None
+
+    def var(self, db_type: Any) -> Any:
+        bind = SimpleNamespace(type=db_type, value=None)
+        bind.setvalue = lambda index, value: setattr(bind, "value", value)
+        return bind
 
     async def __aenter__(self) -> "_Cursor":
         return self
@@ -110,7 +122,7 @@ async def _delete_sql(backend_name: str) -> str:
         from mnemos.persistence.postgres import PostgresFederationRepository, PostgresTransaction
 
         conn = _PgConn()
-        await PostgresFederationRepository().delete_federated_memory(
+        await PostgresFederationRepository()._delete_replica_row(
             PostgresTransaction(conn, None), "peer", "r1"
         )
         return conn.calls[0][0]
@@ -119,25 +131,25 @@ async def _delete_sql(backend_name: str) -> str:
     if backend_name == "mysql":
         from mnemos.persistence.mysql import MysqlFederationRepository
 
-        await MysqlFederationRepository().delete_federated_memory(tx, "peer", "r1")
+        await MysqlFederationRepository()._delete_replica_row(tx, "peer", "r1")
     elif backend_name == "oracle":
         from mnemos.persistence.oracle import OracleFederationRepository
 
-        await OracleFederationRepository().delete_federated_memory(tx, "peer", "r1")
+        await OracleFederationRepository()._delete_replica_row(tx, "peer", "r1")
     elif backend_name == "db2":
         from mnemos.persistence.db2 import Db2FederationRepository
 
-        await Db2FederationRepository().delete_federated_memory(tx, "peer", "r1")
+        await Db2FederationRepository()._delete_replica_row(tx, "peer", "r1")
     else:
         raise AssertionError(f"no fake for {backend_name}")
     return conn.calls[0][0]
 
 
-async def _tombstone_sql(backend_name: str) -> str:
+async def _tombstone_sql(backend_name: str, monkeypatch: pytest.MonkeyPatch) -> str:
     kwargs = dict(
         local_id=LOCAL_ID,
         local_canonical_id="canon-1",
-        consolidated_at=datetime.now(timezone.utc),
+        consolidated_at=datetime(2026, 12, 2, 0, 0, 0, 500001, tzinfo=timezone.utc),
         remote_id="r1",
         canonical_remote_id="r9",
         peer_name="peer",
@@ -159,7 +171,17 @@ async def _tombstone_sql(backend_name: str) -> str:
     elif backend_name == "oracle":
         from mnemos.persistence.oracle import OracleFederationRepository
 
+        timestamp_tz = object()
+        monkeypatch.setitem(sys.modules, "oracledb", SimpleNamespace(DB_TYPE_TIMESTAMP_TZ=timestamp_tz))
         await OracleFederationRepository().apply_consolidation_tombstone(tx, **kwargs)
+        binds = [
+            params["consolidated_at"] for _, params in conn.calls
+            if isinstance(params, dict) and "consolidated_at" in params
+        ]
+        assert len(binds) == 2
+        for bind in binds:
+            assert bind.type is timestamp_tz
+            assert bind.value == kwargs["consolidated_at"]
     elif backend_name == "db2":
         from mnemos.persistence.db2 import Db2FederationRepository
 
@@ -203,6 +225,7 @@ async def test_withdrawal_statement_ignores_local_soft_delete(backend_name):
     sql = await _delete_sql(backend_name)
     upper = sql.upper()
     assert "FEDERATION_SOURCE" in upper
+    assert "WHERE ID =" in upper
     # SQLite deletes the row unconditionally; the others required
     # ``deleted_at IS NULL``, so a source withdrawal left a ghost row.
     assert "DELETED_AT" not in upper
@@ -232,12 +255,15 @@ async def test_sqlite_withdrawal_deletes_a_soft_deleted_replica(backend, monkeyp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend_name", ["mysql", "oracle", "db2"])
-async def test_tombstone_sets_consolidated_into_and_keeps_the_row(backend_name):
+async def test_tombstone_sets_consolidated_into_and_keeps_the_row(backend_name, monkeypatch):
     assert PARITY[backend_name]["tombstone"] == "consolidated_into"
-    sql = await _tombstone_sql(backend_name)
+    sql = await _tombstone_sql(backend_name, monkeypatch)
     upper = sql.upper()
     assert "CONSOLIDATED_INTO" in upper
-    _assert_no_deleted_at_assignment(sql)
+    _assert_no_deleted_at_assignment(
+        "\n".join(line for line in sql.splitlines() if "MEMORY_BRANCHES" not in line.upper())
+    )
+    assert "INSERT INTO MEMORY_VERSIONS" in upper
     # The live-canonical guard Postgres has: never point at a dead row.
     # MySQL reaches the canonical through a JOIN alias, Oracle/Db2 through an
     # EXISTS subquery, so accept either spelling.

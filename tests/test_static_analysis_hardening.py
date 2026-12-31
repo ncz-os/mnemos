@@ -183,8 +183,10 @@ def test_unlisted_federation_projection_is_rejected():
     repo = SimpleNamespace(_journal_embedding_sql="(select 1)", _journal_embedding_join="")
 
     class Ops:
+        dialect = "mysql"
+
         async def fetchall(self, query, *params):
-            return []
+            pytest.fail("the query must follow projection validation")
 
     with pytest.raises(ValueError, match="Unsupported journal embedding projection"):
         asyncio.run(
@@ -199,7 +201,11 @@ def test_federation_embedding_fragment_defaults_to_empty_join():
     repo = SimpleNamespace(_journal_embedding_sql="FROM_VECTOR(m.embedding)")
 
     class Ops:
+        dialect = "mysql"
+
         async def fetchall(self, query, *params):
+            assert "FROM_VECTOR(m.embedding) AS journal_embedding_value" in query
+            assert params == ("mem-1",)
             return []
 
     result = asyncio.run(federation_journal._current_states(Ops(), ["mem-1"], repo=repo, include_embedding=True))
@@ -349,8 +355,7 @@ def test_read_jsonl_resolves_relative_path_against_bundle_root(tmp_path):
 def test_docker_downloads_have_sha256_checks():
     dockerfile = _repo_file("Dockerfile").read_text(encoding="utf-8")
     assert "UV_INSTALLER_SHA256" in dockerfile
-    assert "MNEMOS_EMBED_MODEL_SHA256" in dockerfile
-    assert dockerfile.count("sha256sum -c -") >= 2
+    assert dockerfile.count("sha256sum -c -") >= 1
 
 
 def test_requested_workflow_actions_are_full_sha_pinned():

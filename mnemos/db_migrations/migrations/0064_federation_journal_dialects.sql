@@ -1,3 +1,5 @@
+BEGIN;
+
 -- Repair journal triggers installed by 0062; preserve durable events/cursors.
 CREATE OR REPLACE FUNCTION fed_journal_update_fn() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -9,3 +11,4 @@ END;
 $$;
 DROP TRIGGER IF EXISTS fed_journal_update ON memories;
 CREATE TRIGGER fed_journal_update AFTER UPDATE ON memories FOR EACH ROW EXECUTE FUNCTION fed_journal_update_fn();
+COMMIT;

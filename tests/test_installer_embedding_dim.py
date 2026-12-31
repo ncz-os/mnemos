@@ -29,9 +29,9 @@ def _clear_profile_env(monkeypatch):
         monkeypatch.delenv(k, raising=False)
 
 
-def test_config_default_embedding_dim_is_768():
+def test_config_defaults_to_the_width_of_the_default_model():
     cfg = Config()
-    assert cfg.embedding_dim == 768
+    assert (cfg.embedding_dim, cfg.embedding_dim_stated) == (1024, False)
 
 
 def test_config_can_override_embedding_dim():
@@ -142,6 +142,8 @@ def test_setup_sqlite_uses_config_embedding_dim_not_env(tmp_path, monkeypatch):
     monkeypatch.delenv("MNEMOS_EMBEDDING_DIM", raising=False)
     monkeypatch.delenv("PG_EMBEDDING_DIM", raising=False)
 
+    monkeypatch.setenv("MNEMOS_EMBED_BACKEND", "llamacpp")
+    monkeypatch.setenv("MNEMOS_EMBED_MODEL_PATH", str(tmp_path / "encoder.gguf"))
     cfg = Config(
         profile="edge",
         sqlite_path=str(tmp_path / "x.db"),
@@ -174,7 +176,6 @@ def test_apply_embedding_dim_from_env_overrides_default():
     from mnemos.installer.__main__ import _apply_embedding_dim_from_env
 
     cfg = Config()
-    assert cfg.embedding_dim == 768
     with patch.dict(os.environ, {"MNEMOS_EMBEDDING_DIM": "512"}, clear=False):
         _apply_embedding_dim_from_env(cfg)
     assert cfg.embedding_dim == 512
@@ -250,8 +251,8 @@ def test_load_existing_config_round_trips_embedding_dim(tmp_path):
     assert cfg.embedding_dim == 512
 
 
-def test_load_existing_config_defaults_to_768_when_absent(tmp_path):
-    """Old config.toml files without embedding_dim default to 768 cleanly."""
+def test_load_existing_config_without_a_width_leaves_it_to_the_store(tmp_path):
+    """Old config.toml files without embedding_dim follow the database being upgraded."""
     from mnemos.installer.__main__ import _load_existing_config
 
     config_path = tmp_path / "config.toml"
@@ -272,7 +273,7 @@ def test_load_existing_config_defaults_to_768_when_absent(tmp_path):
     )
     cfg = _load_existing_config(str(tmp_path))
     assert cfg is not None
-    assert cfg.embedding_dim == 768
+    assert cfg.embedding_dim_stated is False
 
 
 def test_load_existing_config_password_only_env_does_not_bypass_config_toml(tmp_path):
@@ -1158,3 +1159,56 @@ def test_main_module_calls_apply_helper_in_wizard_path():
         f"{helper_calls} call(s). Wizard/agent installer paths must propagate "
         f"MNEMOS_EMBEDDING_DIM into Config or the cix NPU 512-dim path breaks."
     )
+
+
+def test_the_chosen_model_sets_the_width(monkeypatch):
+    from mnemos.installer.__main__ import _apply_embedding_dim_from_env
+
+    monkeypatch.delenv("MNEMOS_EMBEDDING_DIM", raising=False)
+    monkeypatch.setenv("MNEMOS_EMBED_MODEL", "nomic-embed-text-v1.5")
+    cfg = Config()
+    _apply_embedding_dim_from_env(cfg)
+    assert (cfg.embedding_dim, cfg.embedding_dim_stated) == (768, True)
+    with pytest.raises(ValueError, match="keeps its model"):
+        _apply_embedding_dim_from_env(Config(embedding_dim=1024, embedding_dim_stated=True))
+    monkeypatch.setenv("MNEMOS_EMBED_MODEL", "unknown")
+    with pytest.raises(ValueError, match="choose one of"):
+        _apply_embedding_dim_from_env(Config())
+
+
+def test_sqlite_setup_keeps_the_width_of_an_existing_store(tmp_path):
+    pytest.importorskip("sqlite_vec")
+    from mnemos.installer import db as installer_db
+
+    path = str(tmp_path / "store.db")
+    assert installer_db.setup_sqlite_database(Config(sqlite_path=path, embedding_dim=768))
+    upgrade = Config(sqlite_path=path)
+    assert installer_db.setup_sqlite_database(upgrade)
+    assert upgrade.embedding_dim == 768
+    assert not installer_db.setup_sqlite_database(
+        Config(sqlite_path=path, embedding_dim=1024, embedding_dim_stated=True)
+    )
+
+
+@pytest.mark.parametrize(
+    ("memories", "stated", "width"), [("t", False, 768), ("f", False, 1024), ("t", True, 1024)]
+)
+def test_postgres_keeps_the_width_of_a_store_with_memories(monkeypatch, memories, stated, width):
+    from mnemos.installer import db as installer_db
+
+    altered = []
+
+    def _psql(sql, dbname="postgres", **_kwargs):
+        if "format_type" in sql:
+            return 0, "vector(768)\n", ""
+        if sql.startswith("SELECT EXISTS"):
+            return 0, memories + "\n", ""
+        altered.append(sql)
+        return 0, "", ""
+
+    monkeypatch.setattr(installer_db, "_psql_superuser", _psql)
+    monkeypatch.setattr(installer_db, "_ensure_postgres_embedding_hnsw_index", lambda config: True)
+    cfg = Config(embedding_dim_stated=stated)
+    assert installer_db._alter_postgres_embedding_dim(cfg, cfg.embedding_dim)
+    assert cfg.embedding_dim == width
+    assert bool(altered) is (width == 1024)

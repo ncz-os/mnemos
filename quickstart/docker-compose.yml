@@ -4,7 +4,7 @@
 # profile — mnemos self-provisions its schema (native vector column + index) on
 # first connect, and an AI agent reads/writes it over MCP (see docs/AGENTS.md).
 #
-#   cp .env.example .env
+#   cp .env.example .env     # Set DB_PASSWORD and MNEMOS_API_KEY in .env.
 #   docker compose --profile db2      up -d     # lead / recommended
 #   docker compose --profile oracle   up -d
 #   docker compose --profile postgres up -d
@@ -20,6 +20,8 @@
 #   • MariaDB      — pure open source, community vector.
 #
 # CPU-only by default (bge-m3 embeddings on CPU). No GPU required.
+x-mnemos-image: &mnemos-image "${MNEMOS_ENTERPRISE_IMAGE:-ghcr.io/ncz-os/mnemos-enterprise:latest}"
+
 services:
 
   # ---- shared embedding server (all profiles): OpenAI-compatible /v1/embeddings ----
@@ -27,6 +29,9 @@ services:
     image: ghcr.io/ggml-org/llama.cpp:server
     container_name: mnemos-embed
     command: ["-hf", "gpustack/bge-m3-GGUF:Q8_0", "--embeddings", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      LLAMA_CACHE: /models                # the model is downloaded once and kept
+    volumes: ["embed-models:/models"]
     ports: ["8090:8080"]
     profiles: ["db2", "oracle", "postgres", "mariadb"]
 
@@ -54,7 +59,7 @@ services:
       retries: 30
       start_period: 240s
   mnemos-db2:
-    image: ghcr.io/ncz-os/mnemos-enterprise:7.3.2   # all backends + PG recall fix + native-Db2 provisioning
+    image: *mnemos-image
     container_name: mnemos
     depends_on: { db2: { condition: service_healthy } }
     environment:
@@ -69,10 +74,11 @@ services:
       MNEMOS_EMBED_BACKEND: http
       MNEMOS_EMBED_HTTP_URL: "http://embed:8080/v1/embeddings"
       MNEMOS_EMBED_HTTP_MODEL: "bge-m3"
-      MNEMOS_EMBED_HTTP_URL_FALLBACK: ""  # standardize on 1024: no fallback to the image's baked 768-dim/private-IP embedder
-      MNEMOS_EMBED_MODEL_PATH: ""         # disable the baked local 768-dim nomic fallback — fail loud, never silently mismatch dims
+      MNEMOS_EMBED_HTTP_URL_FALLBACK: ""  # one embedder: no fallback endpoint
+      MNEMOS_EMBED_MODEL_PATH: ""         # no in-process model: the embed service is the embedder
       MNEMOS_PROFILE: server
-      MNEMOS_AUTH_ENABLED: "false"
+      MNEMOS_AUTH_ENABLED: "true"
+      MNEMOS_API_KEY: ${MNEMOS_API_KEY:?set MNEMOS_API_KEY in .env or the shell}
     ports: ["5002:5002"]
     profiles: ["db2"]
 
@@ -92,7 +98,7 @@ services:
       retries: 30
       start_period: 120s
   mnemos-oracle:
-    image: ghcr.io/ncz-os/mnemos-enterprise:7.3.2   # all backends + PG recall fix + native-Db2 provisioning
+    image: *mnemos-image
     container_name: mnemos
     depends_on: { oracle: { condition: service_healthy } }
     environment:
@@ -106,10 +112,11 @@ services:
       MNEMOS_EMBED_BACKEND: http
       MNEMOS_EMBED_HTTP_URL: "http://embed:8080/v1/embeddings"
       MNEMOS_EMBED_HTTP_MODEL: "bge-m3"
-      MNEMOS_EMBED_HTTP_URL_FALLBACK: ""  # standardize on 1024: no fallback to the image's baked 768-dim/private-IP embedder
-      MNEMOS_EMBED_MODEL_PATH: ""         # disable the baked local 768-dim nomic fallback — fail loud, never silently mismatch dims
+      MNEMOS_EMBED_HTTP_URL_FALLBACK: ""  # one embedder: no fallback endpoint
+      MNEMOS_EMBED_MODEL_PATH: ""         # no in-process model: the embed service is the embedder
       MNEMOS_PROFILE: server
-      MNEMOS_AUTH_ENABLED: "false"
+      MNEMOS_AUTH_ENABLED: "true"
+      MNEMOS_API_KEY: ${MNEMOS_API_KEY:?set MNEMOS_API_KEY in .env or the shell}
     ports: ["5002:5002"]
     profiles: ["oracle"]
 
@@ -133,7 +140,7 @@ services:
       timeout: 5s
       retries: 20
   mnemos-postgres:
-    image: ghcr.io/ncz-os/mnemos-enterprise:7.3.2   # all backends + PG recall fix + native-Db2 provisioning
+    image: *mnemos-image
     container_name: mnemos
     depends_on: { postgres: { condition: service_healthy } }
     environment:
@@ -147,10 +154,11 @@ services:
       MNEMOS_EMBED_BACKEND: http
       MNEMOS_EMBED_HTTP_URL: "http://embed:8080/v1/embeddings"
       MNEMOS_EMBED_HTTP_MODEL: "bge-m3"
-      MNEMOS_EMBED_HTTP_URL_FALLBACK: ""  # standardize on 1024: no fallback to the image's baked 768-dim/private-IP embedder
-      MNEMOS_EMBED_MODEL_PATH: ""         # disable the baked local 768-dim nomic fallback — fail loud, never silently mismatch dims
+      MNEMOS_EMBED_HTTP_URL_FALLBACK: ""  # one embedder: no fallback endpoint
+      MNEMOS_EMBED_MODEL_PATH: ""         # no in-process model: the embed service is the embedder
       MNEMOS_PROFILE: server
-      MNEMOS_AUTH_ENABLED: "false"
+      MNEMOS_AUTH_ENABLED: "true"
+      MNEMOS_API_KEY: ${MNEMOS_API_KEY:?set MNEMOS_API_KEY in .env or the shell}
     ports: ["5002:5002"]
     profiles: ["postgres"]
 
@@ -172,7 +180,7 @@ services:
       timeout: 5s
       retries: 20
   mnemos-mariadb:
-    image: ghcr.io/ncz-os/mnemos-enterprise:7.3.2   # all backends + PG recall fix + native-Db2 provisioning
+    image: *mnemos-image
     container_name: mnemos
     depends_on: { mariadb: { condition: service_healthy } }
     environment:
@@ -186,14 +194,16 @@ services:
       MNEMOS_EMBED_BACKEND: http
       MNEMOS_EMBED_HTTP_URL: "http://embed:8080/v1/embeddings"
       MNEMOS_EMBED_HTTP_MODEL: "bge-m3"
-      MNEMOS_EMBED_HTTP_URL_FALLBACK: ""  # standardize on 1024: no fallback to the image's baked 768-dim/private-IP embedder
-      MNEMOS_EMBED_MODEL_PATH: ""         # disable the baked local 768-dim nomic fallback — fail loud, never silently mismatch dims
+      MNEMOS_EMBED_HTTP_URL_FALLBACK: ""  # one embedder: no fallback endpoint
+      MNEMOS_EMBED_MODEL_PATH: ""         # no in-process model: the embed service is the embedder
       MNEMOS_PROFILE: server
-      MNEMOS_AUTH_ENABLED: "false"
+      MNEMOS_AUTH_ENABLED: "true"
+      MNEMOS_API_KEY: ${MNEMOS_API_KEY:?set MNEMOS_API_KEY in .env or the shell}
     ports: ["5002:5002"]
     profiles: ["mariadb"]
 
 volumes:
+  embed-models:
   db2-data:
   oracle-data:
   pg-data:

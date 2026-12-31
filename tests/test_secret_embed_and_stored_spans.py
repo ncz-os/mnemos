@@ -21,6 +21,7 @@ from mnemos.core.secret_detection import (
     redact,
     redact_content,
     redact_field_with_stored,
+    redact_transfer_field,
 )
 from mnemos.domain.models import row_to_memory
 
@@ -119,6 +120,46 @@ def test_row_to_memory_uses_stored_spans_for_redaction():
     item = row_to_memory(row, redact_secrets=True)
     assert "flibbertigibbet" not in item.content
     assert "[REDACTED]" in item.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoded", [False, True])
+async def test_search_and_federation_mask_text_when_recorded_coordinates_cannot_be_read(encoded):
+    from mnemos.api.read_policy import _redacted_for_webhook
+    from mnemos.domain.federation.native_bridge import pure_python_serialize_memory_rows
+    from mnemos.domain.models import rows_to_memories
+    from mnemos.persistence.embedding_models import embeddable_text
+
+    raw = r'{"secret_redact_\u0066ields": {"content": [[0, 4]]}, "details": '
+    metadata = raw + "[" * 101 + "0" + "]" * 101 + "}"
+    row = {
+        "id": "mem_test", "content": "book chapter", "verbatim_content": "book chapter", "category": "rules",
+        "created": "2026-06-28T00:00:00Z", "metadata": metadata.encode("utf-16") if encoded else metadata,
+    }
+    for threshold in (0, 100_000):
+        (item,) = await rows_to_memories([row], redact_secrets=True, thread_threshold_bytes=threshold)
+        assert item.content == item.verbatim_content == "[REDACTED]"
+        assert item.metadata is None
+    wire = pure_python_serialize_memory_rows([row])
+    assert b"[REDACTED]" in wire and b"book chapter" not in wire
+    assert embeddable_text(row) == _redacted_for_webhook(row["content"], row["metadata"]) == "[REDACTED]"
+
+
+@pytest.mark.parametrize("legacy_spans", [False, True])
+def test_unreadable_metadata_masks_independent_text_fields(legacy_spans):
+    nested = "[" * 101 + "0" + "]" * 101
+    spans = '"secret_redact_spans": [[0, 4]], ' if legacy_spans else ""
+    metadata = "{" + spans + '"details": ' + nested + "}"
+    row = {"content": "book chapter", "verbatim_content": "an independent transcript", "metadata": metadata}
+    for name in ("content", "verbatim_content"):
+        assert redact_field_with_stored(row[name], metadata, name) == "[REDACTED]"
+        assert redact_transfer_field(row, name) == "[REDACTED]"
+
+
+def test_readable_legacy_coordinates_apply_only_to_content():
+    metadata = '{"secret_redact_spans": [[0, 4]]}'
+    assert redact_field_with_stored("book chapter", metadata, "content") == "[REDACTED] chapter"
+    assert redact_field_with_stored("an independent transcript", metadata, "verbatim_content") == "an independent transcript"
 
 
 # ── CROSS-01: complete private-key block redaction ──────────────────────
@@ -349,7 +390,7 @@ def test_stored_spans_mask_complete_block_on_every_sanitization_path(legacy):
     }
     results = (
         row_to_memory(row, redact_secrets=True).content,
-        _redact_history_content(content, user),
+        _redact_history_content(row, user),
         _redacted_for_webhook(content, metadata),
         _content_redacted_for_embedding(content, classified),
         redact_field_with_stored(content, metadata, "content"),

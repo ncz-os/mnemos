@@ -871,18 +871,38 @@ _principal_context_cache: dict[str, tuple[MCPUserContext, float]] = {}
 _principal_cache_generation: int = 0
 
 
+_epoch_listener_registrar: Any = None
+
+
 def _register_epoch_listener() -> None:
     """Subscribe to visibility-epoch bumps, if core is importable.
 
     Registration is pull-based so core never has to import this module (which
     exits at import when MCP auth is enabled and no token is configured).
+    Safe to call more than once: a successful registration is not repeated.
     """
+    global _epoch_listener_registrar
     try:
         from mnemos.core.lifecycle import register_visibility_epoch_listener
-
+    except ImportError:
+        # Legitimate in lightweight tests that import this module without core.
+        logger.debug(
+            "_register_epoch_listener: mnemos.core.lifecycle not importable",
+            exc_info=True,
+        )
+        return
+    if register_visibility_epoch_listener is _epoch_listener_registrar:
+        return
+    try:
         register_visibility_epoch_listener(principal_cache_invalidate)
     except Exception:
-        pass
+        logger.warning(
+            "_register_epoch_listener: register_visibility_epoch_listener failed; "
+            "principal cache will not be invalidated on visibility-epoch bumps",
+            exc_info=True,
+        )
+        return
+    _epoch_listener_registrar = register_visibility_epoch_listener
 
 
 def principal_cache_invalidate(generation: int | None = None) -> None:

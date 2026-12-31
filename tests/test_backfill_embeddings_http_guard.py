@@ -12,14 +12,14 @@ These tests lock in the fail-fast behaviour:
     with a non-zero code and a message naming MNEMOS_EMBED_HTTP_URL.
   * the guard runs BEFORE any database connection is attempted, so an
     unconfigured script never opens a DB session.
-  * a valid http(s) URL is accepted (stripped) and the normal path still
-    POSTs to it.
+  * a valid http(s) URL is accepted (stripped) and handed to the shared
+    backfill with the HTTP embedder selected.
 """
 
 from __future__ import annotations
 
-import asyncio
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -67,118 +67,64 @@ def test_validate_embed_url_accepts_http_and_strips(script, url):
     assert script._validate_embed_url(f"  {url}  ") == url
 
 
-def test_main_exits_before_connecting_when_no_embed_url(monkeypatch, capsys):
-    """With MNEMOS_EMBED_HTTP_URL unset the script must exit non-zero and
-    must NOT touch the database at all (no connect() call)."""
-    script = _load_script()
+def test_main_exits_before_connecting_when_no_embed_url(script, monkeypatch, capsys):
+    """Nothing is opened while the endpoint is not configured."""
+    from mnemos.cli import main as cli
+
     monkeypatch.delenv("MNEMOS_EMBED_HTTP_URL", raising=False)
-    monkeypatch.setattr(script, "EMBED_URL", "")
-
-    connected = {"count": 0}
-
-    class _Backend:
-        scheme = "oracle"
-
-        def connect(self):
-            connected["count"] += 1
-            raise AssertionError("must not connect when no embed URL is configured")
-
-    monkeypatch.setattr(script, "_make_backend", lambda _dsn: _Backend())
-
+    monkeypatch.setattr(cli, "run_embedding_backfill", lambda **_: pytest.fail("must not open the database"))
     with pytest.raises(SystemExit) as exc:
-        asyncio.run(script.main())
-
-    assert exc.value.code != 0
-    assert connected["count"] == 0
-    err = capsys.readouterr().err
-    assert "MNEMOS_EMBED_HTTP_URL" in err
+        script.main()
+    assert exc.value.code == 2 and "MNEMOS_EMBED_HTTP_URL" in capsys.readouterr().err
 
 
-def test_embed_batch_posts_to_given_url(script, monkeypatch):
-    """embed_batch() must POST to the URL passed by main(), not the
-    module-level constant read at import time."""
-    captured = {}
+def test_main_runs_the_shared_backfill_through_the_http_embedder(script, monkeypatch):
+    from mnemos.cli import main as cli
 
-    class _Resp:
-        status_code = 200
-
-        @staticmethod
-        def json():
-            return {"data": [{"index": 0, "embedding": [0.1, 0.2]}]}
-
-    class _Client:
-        async def post(self, url, json=None, timeout=None):  # noqa: A002 - mirrors httpx
-            captured["url"] = url
-            captured["json"] = json
-            return _Resp()
-
-    monkeypatch.setattr(script, "EMBED_URL", "")
-    vectors, _dt = asyncio.run(script.embed_batch(_Client(), ["hello"], "http://embed.example/v1/embeddings"))
-    assert captured["url"] == "http://embed.example/v1/embeddings"
-    assert captured["json"]["input"] == ["hello"]
-    assert vectors == [[0.1, 0.2]]
+    calls = []
+    for name in ("MNEMOS_EMBED_BACKEND", "BACKFILL_LIMIT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MNEMOS_EMBED_BACKEND", "llamacpp")
+    monkeypatch.setenv("MNEMOS_EMBED_HTTP_URL", " http://embed.example/v1/embeddings ")
+    monkeypatch.setenv("BACKFILL_BATCH_SIZE", "7")
+    monkeypatch.setenv("BACKFILL_DRY_RUN", "1")
+    monkeypatch.setattr(cli, "run_embedding_backfill", lambda **kwargs: calls.append(kwargs))
+    script.main()
+    assert calls == [{"apply": False, "batch_size": 7, "limit": None}]
+    assert os.environ["MNEMOS_EMBED_BACKEND"] == "http"
+    assert os.environ["MNEMOS_EMBED_HTTP_URL"] == "http://embed.example/v1/embeddings"
 
 
-# ── deterministic batch pagination ──────────────────────────────────────
-# ``main`` loops ``fetch_batch`` until it returns nothing, and the WHERE
-# clause (``embedding IS NULL``) does not exclude a row until its update
-# commits. Without an explicit ORDER BY the DB2 and Oracle backends hand
-# back whatever order the engine feels like, so a long run can re-read the
-# same rows while other rows are never reached. Postgres already ordered;
-# the sync backends now match it.
+@pytest.mark.parametrize(
+    ("counts", "code"), [({"failed": 0, "stopped": False}, 0), ({"failed": 1, "stopped": False}, 1)]
+)
+def test_the_command_fails_when_a_memory_was_not_embedded(monkeypatch, counts, code):
+    from typer.testing import CliRunner
+
+    from mnemos.cli import main as cli
+
+    monkeypatch.setattr(cli, "_run_embedding_maintenance", lambda action, **options: counts)
+    assert CliRunner().invoke(cli.app, ["db", "backfill-embeddings", "--apply"]).exit_code == code
 
 
-class _RecordingCursor:
-    def __init__(self, rows=()):
-        self.rows = list(rows)
-        self.sql = None
+@pytest.mark.parametrize(("batch_size", "limit"), [(0, None), (-1, None), (32, -1)])
+def test_script_backfill_requires_positive_page_sizes_and_limits(monkeypatch, batch_size, limit):
+    import typer
 
-    def execute(self, sql, *args):
-        self.sql = sql
+    from mnemos.cli import main as cli
 
-    def fetchall(self):
-        return [tuple(r) for r in self.rows]
-
-    def fetchone(self):
-        return self.rows[0] if self.rows else None
-
-    def close(self):
-        return None
+    monkeypatch.setattr(cli, "_run_embedding_maintenance", lambda *a, **kw: pytest.fail("unexpected database open"))
+    with pytest.raises(typer.Exit) as exc:
+        cli.run_embedding_backfill(apply=True, batch_size=batch_size, limit=limit)
+    assert exc.value.exit_code == 2
 
 
-class _RecordingConn:
-    def __init__(self, rows=()):
-        self.cursor_obj = _RecordingCursor(rows)
+@pytest.mark.parametrize(("refused", "code"), [(0, 0), (1, 1)])
+def test_attribute_command_reports_refused_vectors(monkeypatch, refused, code):
+    from typer.testing import CliRunner
 
-    def cursor(self):
-        return self.cursor_obj
+    from mnemos.cli import main as cli
 
-    def commit(self):
-        return None
-
-    def close(self):
-        return None
-
-
-@pytest.mark.parametrize("backend_name", ["_OracleBackend", "_Db2Backend"])
-def test_fetch_batch_orders_by_id_for_deterministic_pagination(script, backend_name):
-    backend = object.__new__(getattr(script, backend_name))
-    conn = _RecordingConn([("mem_1", "hello world")])
-    out = backend.fetch_batch(conn, 10)
-    sql = conn.cursor_obj.sql
-    assert "ORDER BY id" in sql, sql
-    # ORDER BY must precede the row-limit clause, or Oracle/Db2 reject it.
-    assert sql.index("ORDER BY id") < sql.index("FETCH FIRST")
-    assert out == [("mem_1", "hello world")]
-
-
-def test_fetch_batch_pagination_statements_agree_across_backends(script):
-    """Postgres and the sync backends must page identically: same order key."""
-    ora_conn = _RecordingConn()
-    object.__new__(script._OracleBackend).fetch_batch(ora_conn, 5)
-    db2_conn = _RecordingConn()
-    object.__new__(script._Db2Backend).fetch_batch(db2_conn, 5)
-    ora_sql = " ".join(ora_conn.cursor_obj.sql.split())
-    db2_sql = " ".join(db2_conn.cursor_obj.sql.split())
-    assert ora_sql == db2_sql
-    assert "ORDER BY id" in ora_sql
+    monkeypatch.setattr(cli, "_run_embedding_maintenance", lambda action: {"refused": refused})
+    result = CliRunner().invoke(cli.app, ["db", "attribute-embeddings", "--model", "e5-base:v2", "--apply"])
+    assert result.exit_code == code

@@ -17,13 +17,12 @@ pytestmark = pytest.mark.skipif(not DSN, reason="needs MNEMOS_TEST_POSTGRES_DSN"
 
 @pytest_asyncio.fixture
 async def backend(monkeypatch):
-    import mnemos.core.config as config
-    import mnemos.core.lifecycle as lifecycle
+    # The database is shared with the other live suites: build at the width
+    # its vector column already has.
+    from tests.persistence._embedding_dim import build_live_backend
 
-    monkeypatch.setenv("MNEMOS_EMBEDDING_DIM", "8")
-    monkeypatch.setattr(config, "_settings", None, raising=False)
-    monkeypatch.setenv("MNEMOS_DATABASE_DSN", DSN)
-    _, be = await lifecycle.build_configured_persistence_backend(config.get_settings())
+    monkeypatch.delenv("MNEMOS_EMBEDDING_DIM", raising=False)
+    be = await build_live_backend("postgres", DSN)
     try:
         yield be
     finally:

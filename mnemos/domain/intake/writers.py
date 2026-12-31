@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from mnemos.domain.deletion_fence import assert_no_active_deletion
 from mnemos.domain.memory_origin import validate_origin
 
 
@@ -43,6 +44,8 @@ class IntakeWriters:
         memory_id_str = memory_id.decode("utf-8") if isinstance(memory_id, bytes) else str(memory_id)
         origin_value = validate_origin(origin)
         metadata = {"origin": origin_value}
+        # A pull runs unattended, so its scope is checked with every write.
+        await assert_no_active_deletion(self.backend, owner_id=owner_id, namespace=namespace, tx=tx)
         await self.backend.memories.insert_memory(
             tx,
             memory_id=memory_id_str,

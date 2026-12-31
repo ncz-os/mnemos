@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import inspect
 import re
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -35,6 +36,7 @@ import pytest
 import mnemos.persistence.db2 as db2_mod
 import mnemos.persistence.oracle as oracle_mod
 import mnemos.persistence.sqlite as sqlite_mod
+from mnemos.core.eligibility import unmarked_vault_sql
 from mnemos.persistence.visibility import (
     DEFAULT_EXCLUDED_NAMESPACES,
     VisibilityFilter,
@@ -114,6 +116,9 @@ def test_sqlite_read_clause_is_always_a_string() -> None:
         assert isinstance(params, list)
 
 
+_ROOT_CLAUSE = "(namespace IS NULL OR namespace NOT IN (?)) AND " + unmarked_vault_sql("metadata")
+
+
 def test_sqlite_root_without_pin_or_exclusion_has_empty_clause() -> None:
     """Root with nothing to subtract renders an empty conjunct.
 
@@ -128,7 +133,7 @@ def test_sqlite_root_without_pin_or_exclusion_has_empty_clause() -> None:
 
     # Root that DOES subtract the vault still produces a real conjunct.
     clause, params, principal = run(_version_read_clause(_ROOT_VIS))
-    assert clause == "(namespace IS NULL OR namespace NOT IN (?))"
+    assert clause == _ROOT_CLAUSE
     assert params == ["vault"]
     assert principal is False
 
@@ -142,7 +147,7 @@ def test_sqlite_root_clause_binds_pin_then_exclusion() -> None:
     """Root keeps the namespace pin and the vault subtraction, in order."""
     clause, params, principal = run(_version_read_clause(_ROOT_VIS))
     assert principal is False
-    assert clause == "(namespace IS NULL OR namespace NOT IN (?))"
+    assert clause == _ROOT_CLAUSE
     assert params == ["vault"]
 
 
@@ -242,27 +247,21 @@ def test_oracle_root_exclusion_returns_bare_conjunct() -> None:
     )
     assert clause == "" and params == {}
 
-    clause, params = oracle_mod._version_root_exclusion(_ROOT_PINNED)
+    clause, params = oracle_mod._version_root_exclusion(replace(_ROOT_PINNED, exclude_namespaces=()))
     assert clause == "namespace = :rex_ns"
     assert params == {"rex_ns": "vault"}
 
+    excluded = "(namespace IS NULL OR namespace NOT IN (:rex_xns0)) AND " + unmarked_vault_sql(
+        "metadata", dialect="oracle"
+    )
     clause, params = oracle_mod._version_root_exclusion(_ROOT_VIS)
-    assert not clause.startswith("AND ")
-    assert not clause.startswith(" AND ")
-    assert clause.startswith("(namespace IS NULL OR namespace NOT IN (")
+    assert clause == excluded
     assert params == {"rex_xns0": "vault"}
 
-    # Pin + exclusion join with AND, no leading separator.
-    both = VisibilityFilter(
-        scope=VisibilityScope.ROOT_BYPASS,
-        user_id=None,
-        group_ids=(),
-        namespace="ns-x",
-        exclude_namespaces=("vault",),
-    )
-    clause, params = oracle_mod._version_root_exclusion(both)
-    assert clause == "namespace = :rex_ns AND (namespace IS NULL OR namespace NOT IN (:rex_xns0))"
-    assert params == {"rex_ns": "ns-x", "rex_xns0": "vault"}
+    for pinned in (_ROOT_PINNED, replace(_ROOT_PINNED, namespace="ns-x")):
+        clause, params = oracle_mod._version_root_exclusion(pinned)
+        assert clause == f"namespace = :rex_ns AND {excluded}"
+        assert params == {"rex_ns": pinned.namespace, "rex_xns0": "vault"}
 
 
 def test_db2_root_predicate_returns_bare_conjunct() -> None:
@@ -272,14 +271,23 @@ def test_db2_root_predicate_returns_bare_conjunct() -> None:
     )
     assert clause == "" and params == []
 
+    excluded = (
+        "(namespace IS NULL OR HEX(namespace) NOT IN (HEX(CAST(? AS VARCHAR(4000))))) AND "
+        + unmarked_vault_sql("metadata", dialect="db2")
+    )
     clause, params = db2_mod._version_root_predicate(_ROOT_VIS)
-    assert not clause.startswith("AND ")
-    assert clause == "(namespace IS NULL OR namespace NOT IN (?))"
+    assert clause == excluded
     assert params == ["vault"]
 
-    clause, params = db2_mod._version_root_predicate(_ROOT_PINNED)
-    assert clause == "namespace = ?"
+    pin = "HEX(namespace) = HEX(CAST(? AS VARCHAR(4000)))"
+    clause, params = db2_mod._version_root_predicate(replace(_ROOT_PINNED, exclude_namespaces=()))
+    assert clause == pin
     assert params == ["vault"]
+
+    for pinned in (_ROOT_PINNED, replace(_ROOT_PINNED, namespace="ns-x")):
+        clause, params = db2_mod._version_root_predicate(pinned)
+        assert clause == f"{pin} AND {excluded}"
+        assert params == [pinned.namespace, "vault"]
 
 
 def _db2_root_paths_render() -> list[dict[str, Any]]:
@@ -336,11 +344,43 @@ def test_db2_root_paths_share_one_predicate_and_agree() -> None:
     assert len(calls) == 2
     list_sql, contents_sql = calls[0]["sql"], calls[1]["sql"]
     for sql in (list_sql, contents_sql):
-        assert "namespace IS NULL OR namespace NOT IN (?)" in sql
+        assert "namespace IS NULL OR HEX(namespace) NOT IN (HEX(CAST(? AS VARCHAR(4000))))" in sql
         assert "memory_acl" not in sql
         assert "None" not in sql
     assert calls[0]["params"] == ("m1", "main", "vault")
     assert calls[1]["params"] == ("m1", "main", 1, "vault")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repository", [oracle_mod.OracleVersionRepository, db2_mod.Db2VersionRepository])
+async def test_numbered_reads_and_diffs_require_one_visible_match_per_number(repository) -> None:
+    from mnemos.persistence.base import AmbiguousVersionNumber
+
+    visible = [(1, "first", "acme-ns")]
+
+    class Cursor:
+        description = [("version_num",), ("content",), ("namespace",)]
+
+        async def execute(self, sql, params):
+            assert "deleted_at IS NULL" in sql and "memory_acl" in sql
+
+        async def fetchall(self):
+            return visible
+
+        async def close(self):
+            pass
+
+    tx = SimpleNamespace(conn=SimpleNamespace(cursor=Cursor))
+    repo = repository()
+    first = await repo.get_memory_version(tx, "m1", 1, "main", _READ_VIS)
+    assert first["content"] == "first"
+    assert await repo.fetch_version_contents(tx, "m1", [1], "main", _READ_VIS) == [first]
+    visible.append((1, "second", "acme-ns"))
+    assert len(await repo.list_memory_versions(tx, "m1", "main", _READ_VIS)) == 2
+    with pytest.raises(AmbiguousVersionNumber):
+        await repo.get_memory_version(tx, "m1", 1, "main", _READ_VIS)
+    with pytest.raises(AmbiguousVersionNumber):
+        await repo.fetch_version_contents(tx, "m1", [1], "main", _READ_VIS)
 
 
 def test_root_predicate_helpers_are_the_only_root_renderers() -> None:
@@ -430,6 +470,38 @@ def test_oracle_facades_call_the_vault_backstop() -> None:
         "async def ", 1
     )[0]
     assert "_vault_backstop_many(" in fetch_contents_body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repo_type", [oracle_mod.OracleVersionRepository, db2_mod.Db2VersionRepository])
+async def test_version_reads_apply_caller_namespace_exclusions(repo_type):
+    calls = []
+
+    class Cursor:
+        description = None
+
+        async def execute(self, sql, params):
+            calls.append((sql, params))
+
+        async def fetchall(self):
+            return []
+
+        async def close(self):
+            pass
+
+    tx = SimpleNamespace(conn=SimpleNamespace(cursor=Cursor))
+    visibility = VisibilityFilter(VisibilityScope.READABLE, "alice", ("team",), "acct", ("acct",))
+    repo = repo_type()
+    assert await repo.list_memory_versions(tx, "mem", "main", visibility) == []
+    assert await repo.get_memory_version(tx, "mem", 1, "main", visibility) is None
+    assert await repo.fetch_version_contents(tx, "mem", [1], "main", visibility) == []
+    assert len(calls) == 3
+    column = "HEX(namespace)" if repo_type is db2_mod.Db2VersionRepository else "namespace"
+    for sql, params in calls:
+        values = list(params.values()) if isinstance(params, dict) else list(params)
+        assert f"{column} NOT IN (" in sql
+        assert values.count("acct") == 2
+        assert values.count("vault") == 1
 
 
 def _oracle_facade_results(rows: list[dict[str, Any]], user: Any):

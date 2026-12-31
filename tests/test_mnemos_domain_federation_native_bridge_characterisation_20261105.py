@@ -62,6 +62,7 @@ MEMORY_ITEM_KEYS = [
     "archived",
     "embedding",
     "embedding_model",
+    "embedding_model_source",
     "embedding_dim",
     "audit_latest_entry_id",
     "audit_latest_entry_hash",
@@ -727,11 +728,11 @@ def test_feed_serializer_keeps_non_ascii_unescaped() -> None:
     assert "\\u" not in encoded[0]
 
 
-def test_feed_serializer_does_not_redact_or_drop_vault_rows() -> None:
-    # The compact feed shape is emitted verbatim: redaction and vault
-    # exclusion belong to pure_python_serialize_memory_rows, not this path.
-    encoded = native_bridge.pure_python_serialize_memory_for_feed([_feed_row(content=SECRET, namespace="vault")])
-    assert SECRET in encoded[0]
+def test_feed_serializer_masks_text_and_omits_vault_rows() -> None:
+    encoded = native_bridge.pure_python_serialize_memory_for_feed([
+        _feed_row(content=SECRET, namespace="vault"), _feed_row(content=SECRET),
+    ])
+    assert len(encoded) == 1 and SECRET not in encoded[0] and "[REDACTED]" in encoded[0]
 
 
 def test_feed_serializer_propagates_a_missing_key() -> None:

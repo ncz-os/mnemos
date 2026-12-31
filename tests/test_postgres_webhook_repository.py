@@ -37,6 +37,13 @@ from mnemos.persistence.base import (
 )
 from mnemos.persistence.postgres import PostgresBackend, PostgresWebhookRepository
 
+from tests.purge_prefix import scoped_like_pattern, unique_prefix  # noqa: E402
+
+#: Every owner this module creates carries this per-run prefix, so the
+#: fixture cleanup removes exactly the rows of this run and no test sees
+#: due deliveries left by an earlier one.
+_RUN_PREFIX = unique_prefix("webhook_repo")
+
 PG_URL = os.environ.get("MNEMOS_TEST_DB")
 
 pytestmark = pytest.mark.skipif(
@@ -179,9 +186,7 @@ def _expected_payload_hash(payload: str) -> str:
 
 @pytest_asyncio.fixture
 async def pg_pool() -> AsyncIterator[asyncpg.Pool]:
-    from tests.purge_prefix import scoped_like_pattern, unique_prefix
-
-    pattern = scoped_like_pattern(unique_prefix("webhook_repo"))
+    pattern = scoped_like_pattern(_RUN_PREFIX)
     pool = await asyncpg.create_pool(PG_URL, min_size=1, max_size=4)
     async with pool.acquire() as conn:
         await _ensure_webhook_schema(conn)
@@ -242,7 +247,7 @@ async def make_user(pg_pool):
 
 @pytest.mark.asyncio
 async def test_create_and_get_subscription_roundtrip(repo, pg_pool, make_user):
-    user_id = "webhook_repo_create_user"
+    user_id = f"{_RUN_PREFIX}create_user"
     await make_user(user_id)
     subscription_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -301,7 +306,7 @@ async def test_list_subscriptions_partial_scope_is_rejected(repo, pg_pool):
 
 @pytest.mark.asyncio
 async def test_revoke_subscription_is_idempotent_and_scoped(repo, pg_pool, make_user):
-    user_id = "webhook_repo_revoke_user"
+    user_id = f"{_RUN_PREFIX}revoke_user"
     await make_user(user_id)
     subscription_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -353,7 +358,7 @@ async def test_revoke_subscription_is_idempotent_and_scoped(repo, pg_pool, make_
 
 @pytest.mark.asyncio
 async def test_dispatch_event_appends_first_attempt_pending_rows(repo, pg_pool, make_user):
-    user_id = "webhook_repo_dispatch_user"
+    user_id = f"{_RUN_PREFIX}dispatch_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     other_sub_id = str(uuid.uuid4())
@@ -433,7 +438,7 @@ async def test_dispatch_event_appends_first_attempt_pending_rows(repo, pg_pool, 
 
 @pytest.mark.asyncio
 async def test_claim_delivery_assigns_lease_and_winner_takes_all(repo, pg_pool, make_user):
-    user_id = "webhook_repo_claim_user"
+    user_id = f"{_RUN_PREFIX}claim_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -495,7 +500,7 @@ async def test_claim_delivery_assigns_lease_and_winner_takes_all(repo, pg_pool, 
 
 @pytest.mark.asyncio
 async def test_claim_delivery_rejects_stale_writer_revision(repo, pg_pool, make_user):
-    user_id = "webhook_repo_wrev_user"
+    user_id = f"{_RUN_PREFIX}wrev_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -533,7 +538,7 @@ async def test_claim_delivery_rejects_stale_writer_revision(repo, pg_pool, make_
 
 @pytest.mark.asyncio
 async def test_claim_due_deliveries_skip_locked_keeps_workers_independent(repo, pg_pool, make_user):
-    user_id = "webhook_repo_skip_user"
+    user_id = f"{_RUN_PREFIX}skip_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -609,7 +614,7 @@ async def test_claim_due_deliveries_skip_locked_keeps_workers_independent(repo, 
 
 @pytest.mark.asyncio
 async def test_release_delivery_claim_keeps_row_live(repo, pg_pool, make_user):
-    user_id = "webhook_repo_release_user"
+    user_id = f"{_RUN_PREFIX}release_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -680,7 +685,7 @@ async def test_release_delivery_claim_keeps_row_live(repo, pg_pool, make_user):
 
 @pytest.mark.asyncio
 async def test_release_delivery_claim_rejects_wrong_token(repo, pg_pool, make_user):
-    user_id = "webhook_repo_relbad_user"
+    user_id = f"{_RUN_PREFIX}relbad_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -727,7 +732,7 @@ async def test_release_delivery_claim_rejects_wrong_token(repo, pg_pool, make_us
 
 @pytest.mark.asyncio
 async def test_guard_delivery_claim_returns_true_when_owned(repo, pg_pool, make_user):
-    user_id = "webhook_repo_guard_user"
+    user_id = f"{_RUN_PREFIX}guard_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -774,7 +779,7 @@ async def test_guard_delivery_claim_returns_true_when_owned(repo, pg_pool, make_
 
 @pytest.mark.asyncio
 async def test_finalize_delivery_success_creates_chain_terminal(repo, pg_pool, make_user):
-    user_id = "webhook_repo_succ_user"
+    user_id = f"{_RUN_PREFIX}succ_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -845,7 +850,7 @@ async def test_finalize_delivery_success_creates_chain_terminal(repo, pg_pool, m
 
 @pytest.mark.asyncio
 async def test_finalize_delivery_retryable_failure_schedules_successor(repo, pg_pool, make_user):
-    user_id = "webhook_repo_retry_user"
+    user_id = f"{_RUN_PREFIX}retry_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -925,7 +930,7 @@ async def test_finalize_delivery_retryable_failure_schedules_successor(repo, pg_
 
 @pytest.mark.asyncio
 async def test_finalize_delivery_exhaustion_ends_abandoned_no_successor(repo, pg_pool, make_user):
-    user_id = "webhook_repo_exhaust_user"
+    user_id = f"{_RUN_PREFIX}exhaust_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -999,7 +1004,7 @@ async def test_finalize_delivery_exhaustion_ends_abandoned_no_successor(repo, pg
 
 @pytest.mark.asyncio
 async def test_finalize_delivery_failure_after_lease_expired_returns_not_applied(repo, pg_pool, make_user):
-    user_id = "webhook_repo_expired_user"
+    user_id = f"{_RUN_PREFIX}expired_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -1072,7 +1077,7 @@ async def test_finalize_delivery_success_after_lease_expired_with_matching_token
     """Spec: 'success may commit after expiry when the fencing token still
     matches, preserving a received 2xx'. Verify the ABC implementation
     honors that."""
-    user_id = "webhook_repo_latesucc_user"
+    user_id = f"{_RUN_PREFIX}latesucc_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -1139,7 +1144,7 @@ async def test_finalize_delivery_duplicate_success_converges_as_abandoned(repo, 
     ``abandon_owned_after_peer`` path. The end state is: exactly one
     succeeded row per chain.
     """
-    user_id = "webhook_repo_dupe_user"
+    user_id = f"{_RUN_PREFIX}dupe_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -1273,7 +1278,7 @@ async def test_finalize_delivery_duplicate_success_converges_as_abandoned(repo, 
 
 @pytest.mark.asyncio
 async def test_store_delivery_response_body_does_not_change_status(repo, pg_pool, make_user):
-    user_id = "webhook_repo_body_user"
+    user_id = f"{_RUN_PREFIX}body_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:
@@ -1323,7 +1328,7 @@ async def test_store_delivery_response_body_does_not_change_status(repo, pg_pool
 
 @pytest.mark.asyncio
 async def test_repair_delivery_chains_terminalizes_obsolete_live_rows(repo, pg_pool, make_user):
-    user_id = "webhook_repo_repair_user"
+    user_id = f"{_RUN_PREFIX}repair_user"
     await make_user(user_id)
     sub_id = str(uuid.uuid4())
     async with _tx(pg_pool) as tx:

@@ -443,3 +443,26 @@ async def test_pg_advisory_session_lock_polling_eventually_acquires(
                 await waiter_conn.execute("SELECT pg_advisory_unlock($1)", _POSTGRES_SCHEMA_LOCK_KEY)
 
         # Waiter connection's exit releases the conn (lock-free now).
+
+
+@pytest.mark.asyncio
+async def test_a_failed_migration_reports_its_error_and_frees_the_lock(
+    fresh_pg_pool: tuple[asyncpg.Pool, str],
+) -> None:
+    """A statement that fails inside a transaction also makes the unlock fail."""
+    from mnemos.persistence.schema import _with_postgres_schema_lock
+
+    pool, _dbname = fresh_pg_pool
+
+    async def broken(conn: asyncpg.Connection) -> None:
+        await conn.execute("BEGIN")
+        await conn.execute("SELECT * FROM no_such_table")
+
+    with pytest.raises(asyncpg.UndefinedTableError):
+        await _with_postgres_schema_lock(pool, broken)
+    # The pool reset released the session lock, so another session gets it.
+    other = await asyncpg.connect(urlunsplit(urlsplit(PG_URL)._replace(path=f"/{_dbname}")))
+    try:
+        assert await other.fetchval("SELECT pg_try_advisory_lock($1)", _POSTGRES_SCHEMA_LOCK_KEY)
+    finally:
+        await other.close()

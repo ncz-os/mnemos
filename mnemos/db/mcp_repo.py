@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from mnemos.core.auth_context import UserContext
+from mnemos.core.eligibility import ordinary_history_sql
 from mnemos.core.visibility import read_visibility_predicate, version_visibility_predicate
 
 
@@ -41,7 +42,7 @@ async def assert_memory_readable(conn: Any, memory_id: str, user: UserContext) -
     row = await conn.fetchrow(
         f"SELECT 1 FROM memories WHERE id = $1 "
         f"AND deleted_at IS NULL AND {vis_clause} "
-        f"AND namespace = {ns_ph} LIMIT 1",
+        f"AND namespace = {ns_ph} AND {ordinary_history_sql('postgres')} LIMIT 1",
         memory_id,
         *vis_params,
         user.namespace,
@@ -130,6 +131,8 @@ async def create_memory_branch(
     from_commit: str | None,
     user: UserContext,
 ) -> dict[str, Any]:
+    if not name:
+        return {"success": False, "error": "Branch name required"}
     async with conn.transaction():
         # Lock the live memory row for the duration of the transaction.
         # This closes the TOCTOU between auth check and branch insert.
@@ -142,7 +145,7 @@ async def create_memory_branch(
             live = await conn.fetchrow(
                 "SELECT 1 FROM memories WHERE id = $1 "
                 "AND deleted_at IS NULL "
-                "AND owner_id = $2 AND namespace = $3 FOR SHARE",
+                f"AND {ordinary_history_sql('postgres')} AND owner_id = $2 AND namespace = $3 FOR SHARE",
                 memory_id,
                 user.user_id,
                 user.namespace,
@@ -341,7 +344,7 @@ async def fetch_diff_commit_pair(
 ) -> tuple[Any | None, Any | None]:
     if _is_root(user):
         base_sql = (
-            "SELECT content, version_num FROM memory_versions "
+            "SELECT content, metadata, version_num FROM memory_versions "
             "WHERE memory_id = $1 AND commit_hash = $2 "
             "AND deleted_at IS NULL"
         )
@@ -357,7 +360,7 @@ async def fetch_diff_commit_pair(
     )
     ns_ph = f"${len(vis_params) + 3}"
     gated_sql = (
-        "SELECT content, version_num FROM memory_versions "
+        "SELECT content, metadata, version_num FROM memory_versions "
         "WHERE memory_id = $1 AND commit_hash = $2 "
         f"AND deleted_at IS NULL AND {vis_clause} AND namespace = {ns_ph}"
     )
@@ -378,7 +381,7 @@ async def fetch_checkout_commit(
             """
             SELECT
                 commit_hash, version_num, branch, category, subcategory,
-                content, change_type, snapshot_at, snapshot_by
+                content, metadata, change_type, snapshot_at, snapshot_by
             FROM memory_versions
             WHERE memory_id = $1 AND commit_hash = $2
               AND deleted_at IS NULL
@@ -397,7 +400,7 @@ async def fetch_checkout_commit(
         f"""
         SELECT
             commit_hash, version_num, branch, category, subcategory,
-            content, change_type, snapshot_at, snapshot_by
+            content, metadata, change_type, snapshot_at, snapshot_by
         FROM memory_versions
         WHERE memory_id = $1 AND commit_hash = $2
           AND deleted_at IS NULL

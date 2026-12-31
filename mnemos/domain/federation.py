@@ -13,22 +13,40 @@ intervals.
 
 from __future__ import annotations
 
+import array
 import asyncio
 import base64
 import binascii
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
 import weakref
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple, Union
+from urllib.parse import quote
 
 import httpx
 
 from mnemos.core import eligibility as _eligibility
+from mnemos.core.embedding_identity import (
+    ATTRIBUTION_STATED,
+    VectorIdentity,
+    content_revision,
+    endpoint_needs_answer,
+    full_model_name,
+    is_local_path,
+    may_share_space,
+    space_satisfies,
+    names_no_version,
+    admit_vector,
+    record_vector_model,
+    same_space,
+    vector_space,
+)
 from mnemos.core.persisted_text_classification import classify_persisted_text_fields
 from mnemos.core.safe_http import (
     FEDERATION_POLICY,
@@ -437,6 +455,27 @@ class FederationFeedCursor(NamedTuple):
     memory_id: str
 
 
+def _journal_position(cursor) -> int | None:
+    from mnemos.persistence.federation_journal import CURSOR_PREFIX
+
+    if not isinstance(cursor, FederationFeedCursor) or not cursor.memory_id.startswith(CURSOR_PREFIX):
+        return None
+    value = cursor.memory_id[len(CURSOR_PREFIX) :]
+    if not value.isdecimal():
+        raise ValueError("invalid federation journal cursor")
+    return int(value)
+
+
+def _check_source_clock(requested, returned) -> None:
+    previous = _journal_position(requested)
+    current = _journal_position(returned)
+    if previous is not None and (current is None or current < previous):
+        raise FederationSyncError(
+            "Source journal checkpoint is behind the receiver or unavailable. "
+            "Verify the source and reconcile the replica before resuming synchronization."
+        )
+
+
 def _cursor_timestamp_for_wire(updated: datetime) -> str:
     if updated.tzinfo is None:
         updated = updated.replace(tzinfo=timezone.utc)
@@ -671,41 +710,39 @@ def _local_embedding_fingerprint() -> Dict[str, Optional[Any]]:
     node report ``unresolved`` and durably 412 every peer — or, worse, report a
     stale name and match a peer whose vectors it cannot compare.
 
-    Resolution order mirrors the runtime: an explicit ``MNEMOS_EMBED_HTTP_MODEL``
-    only describes the model when the HTTP backend is the one in use; otherwise
-    the identity is the GGUF the local backend loads (``embed_model_path``).
+    The running embedder supplies its full name, including its version
+    when known. An endpoint may complete the name with its answer. A GGUF
+    file supplies its revision when it is loaded.
     """
     embed_model: Optional[str] = None
     embed_dim: Optional[int] = None
     try:
         from mnemos.core.config import (
-            embed_backend_env,
-            embed_http_model_env,
-            embed_http_model_override,
-            embed_model_path_env,
+            embed_gguf_configured,
+            embed_model_reference,
+            embed_producer_model_env,
+            embed_space_model_env,
+            embed_uses_http,
             get_settings,
-            runtime_env_value,
         )
+        from mnemos.runtime.embedder import producer_identity, producer_unresolved
 
-        backend = (embed_backend_env() or "").strip().lower()
-        http_model = (embed_http_model_override() or "").strip()
-        # ``embed_model_path_env()`` substitutes a default GGUF path, so a
-        # non-empty result does not mean the operator chose a local model.
-        # Only an explicitly-set path names this node's weights; the raw
-        # environment value is the only way to tell "configured" from
-        # "defaulted".
-        explicit_path = runtime_env_value("MNEMOS_EMBED_MODEL_PATH", "").strip()
-        if backend == "http" or (backend == "auto" and not explicit_path):
-            # ``auto`` never selects HTTP (see embedder._select_backend), but it
-            # is also what is reported when nothing is configured at all. In
-            # that case the HTTP model is the fleet's stated identity and the
-            # GGUF default is not a fact about this node.
-            embed_model = http_model or (embed_http_model_env() or "").strip() or None
-        else:
-            # Every in-process backend (llamacpp / openvino / cix-npu)
-            # describes the same weights by path.
-            chosen_path = explicit_path or (embed_model_path_env() or "").strip()
-            embed_model = os.path.basename(chosen_path) if chosen_path else (http_model or None)
+        identity = producer_identity()
+        model = full_model_name(identity.model, identity.model_version) if identity else embed_model_reference() or ""
+        if identity is None and embed_gguf_configured() and embed_producer_model_env() is None:
+            model = ""  # The default filename cannot identify a store without a producer.
+        if identity is None and embed_space_model_env() and not embed_uses_http():
+            # A pin constrains the local producer. It cannot supply a
+            # revision or remove a version from that producer's name.
+            local = embed_producer_model_env()
+            if local and not same_space(local, model):
+                model = local if space_satisfies(vector_space(local), vector_space(model)) else ""
+        if producer_unresolved():
+            model = ""
+        # A file is named without its host path; a hub id is kept as written.
+        embed_model = (os.path.basename(model.rstrip("/")) if is_local_path(model) else model) or None
+        if names_no_version(embed_model) or _awaits_producer(embed_model):
+            embed_model = None
         settings = get_settings()
         dim = getattr(settings.database, "embedding_dim", None)
         embed_dim = int(dim) if dim else None
@@ -722,6 +759,78 @@ def _local_embedding_fingerprint() -> Dict[str, Optional[Any]]:
         embed_model = None
         embed_dim = None
     return {"embed_model": embed_model, "embed_dim": embed_dim}
+
+
+def _awaits_producer(model: Optional[str]) -> bool:
+    """Whether the producer still needs to state its full identity."""
+    from mnemos.core.config import embed_gguf_configured, embed_local_model_selected, embed_uses_http
+    from mnemos.runtime.embedder import producer_identity
+
+    gguf_waits = embed_gguf_configured() and embed_local_model_selected()
+    return (gguf_waits or (embed_uses_http() and endpoint_needs_answer(model))) and producer_identity() is None
+
+
+async def _store_fingerprint(backend: Any) -> Dict[str, Optional[Any]]:
+    """:func:`_local_embedding_fingerprint`, held to what the store records.
+
+    The space the store is claimed by, else its recorded one, is the identity
+    its vectors have, with the version the configuration may leave out. A model in use that does not
+    agree with the records, or records of several models that it does not
+    name one of, leave the identity unresolved: no vector is exchanged.
+    """
+    from mnemos.core.config import (
+        embed_producer_can_serve,
+        embed_producer_model_env,
+        embed_space_model_env,
+    )
+    from mnemos.persistence.embedding_models import EmbeddingModelMixin
+    from mnemos.persistence.stored_width import store_spaces
+    from mnemos.runtime.embedder import producer_identity, producer_unresolved
+
+    if not isinstance(getattr(backend, "memories", None), EmbeddingModelMixin):
+        return _local_embedding_fingerprint()
+    try:
+        spaces = await store_spaces(backend)
+    except Exception:
+        logger.warning("federation: the recorded models of this store could not be read", exc_info=True)
+        return {**_local_embedding_fingerprint(), "embed_model": None}
+    fingerprint = _local_embedding_fingerprint()
+    model = fingerprint.get("embed_model")
+    if not spaces:
+        return fingerprint
+    if producer_unresolved():
+        return {**fingerprint, "embed_model": None}
+    if producer_identity() is not None:
+        return fingerprint if vector_space(model) in spaces else {**fingerprint, "embed_model": None}
+    if len(spaces) == 1:
+        configured = embed_producer_model_env() or model
+        pin = vector_space(embed_space_model_env())
+        agrees = (not configured or embed_producer_can_serve(configured, spaces[0])) and (
+            not pin or space_satisfies(spaces[0], pin)
+        )
+        model = spaces[0] if agrees and not names_no_version(spaces[0]) else None
+    elif vector_space(model) not in spaces:
+        model = None
+    return {**fingerprint, "embed_model": model}
+
+
+#: The narrowest column a peer's model name is noted in (Oracle, Db2), which
+#: may count its width in bytes.
+_PEER_MODEL_NOTE_BYTES = 200
+
+
+def _bounded_model_note(model: Any) -> Optional[str]:
+    """A peer's model name as noted on its row; a diagnostic, never compared."""
+    if model is None:
+        return None
+    text = str(model)
+    encoded = text.encode("utf-8", "replace")
+    if len(encoded) <= _PEER_MODEL_NOTE_BYTES:
+        return text
+    digest = hashlib.sha256(encoded).hexdigest()
+    # Cut on a character boundary: the partial tail byte sequence is dropped.
+    head = encoded[: _PEER_MODEL_NOTE_BYTES - len(digest) - 1].decode("utf-8", "ignore")
+    return f"{head}#{digest}"
 
 
 def fingerprint_mismatch_reason(local: Mapping[str, Any], peer: Mapping[str, Any]) -> Optional[str]:
@@ -741,12 +850,27 @@ def fingerprint_mismatch_reason(local: Mapping[str, Any], peer: Mapping[str, Any
         )
     if not peer_model or not peer_dim:
         return f"peer embedder unresolved (embed_model={peer_model} embed_dim={peer_dim}); cannot verify peer vectors"
-    if peer_model != local_model or peer_dim != local_dim:
+    # Spellings of one model agree, as they do for each row.
+    if peer_dim != local_dim or not (peer_model == local_model or same_space(peer_model, local_model)):
         return (
             f"embed_dim/embed_model mismatch: peer embed_model={peer_model} embed_dim={peer_dim} "
             f"local embed_model={local_model} embed_dim={local_dim}"
         )
     return None
+
+
+def fingerprint_refusal(local: Mapping[str, Any], peer: Mapping[str, Any]) -> Optional[str]:
+    """Why this source refuses to send ``peer`` its vectors, if it does.
+
+    A name that only leaves out the version is not refused: one side has not
+    loaded its model yet, or runs a release that states no version. The
+    receiver compares the model of every vector before it stores one.
+    """
+    reason = fingerprint_mismatch_reason(local, peer)
+    if reason and peer.get("embed_dim") and peer.get("embed_dim") == local.get("embed_dim"):
+        if may_share_space(local.get("embed_model"), peer.get("embed_model")):
+            return None
+    return reason
 
 
 async def post_peer_fingerprint(
@@ -760,9 +884,9 @@ async def post_peer_fingerprint(
 
     The *source* is the only side that can decide whether the vectors it is
     about to ship are usable by this replica, so the replica states its
-    fingerprint and the peer answers. A 412 is a durable rejection of the
-    sync (the peer will keep refusing until one side changes model or width);
-    anything else that is not a 2xx is treated as unverifiable.
+    fingerprint and the peer answers. A 412 refuses the vectors (until one
+    side changes model or width), and so does anything else that is not a
+    2xx; the content is synchronized without them.
 
     Peers that pre-date this endpoint answer 404/405 and have no fingerprint
     to compare — we report ``ok: True`` with ``supported: False`` and the
@@ -1224,7 +1348,7 @@ async def _sync_peer_locked(
     schema_abort_kind: Optional[str] = None  # 'incompat'|'unverifiable'|'transient'
     peer_version: Optional[str] = None
     peer_fingerprint: Dict[str, Any] = {"embed_model": None, "embed_dim": None}
-    local_fingerprint = _local_embedding_fingerprint()
+    local_fingerprint = await _store_fingerprint(backend)
     if schema_resp["ok"]:
         peer_fingerprint = {
             "embed_model": schema_resp.get("embed_model"),
@@ -1377,14 +1501,19 @@ async def _sync_peer_locked(
 
     # Non-strict-abort paths: still record what we learned about the
     # peer so operators have visibility into "last seen version X".
-    async with backend.transactional() as tx:
-        await repo.update_peer_schema_check(
-            tx,
-            peer_id,
-            peer_version,
-            embed_model=peer_fingerprint["embed_model"],
-            embed_dim=peer_fingerprint["embed_dim"],
-        )
+    try:
+        async with backend.transactional() as tx:
+            await repo.update_peer_schema_check(
+                tx,
+                peer_id,
+                peer_version,
+                embed_model=_bounded_model_note(peer_fingerprint["embed_model"]),
+                embed_dim=peer_fingerprint["embed_dim"],
+            )
+    except Exception:
+        # A diagnostic that cannot be stored never holds back content or
+        # withdrawals.
+        logger.warning("federation: peer %s — schema check could not be noted", peer["name"], exc_info=True)
 
     if schema_abort_reason is not None:
         # compat_mode == 'permissive' falls through to here.
@@ -1404,37 +1533,35 @@ async def _sync_peer_locked(
     # check: two nodes can agree on schema and still embed into different
     # spaces (768-d nomic vs 1024-d bge-m3), in which case copying vectors
     # would silently poison the replica's index. The peer is the side that
-    # would send them, so it decides; a 412 is a durable refusal, an
-    # unreachable peer is not (the per-row guard in _store_memories still
-    # keeps foreign vectors out either way).
+    # would send them, so it decides. Its refusal stops the vectors, never
+    # the content: changes and withdrawals must still arrive. The per-row
+    # guard in _store_memories keeps foreign vectors out either way.
+    #
+    # v6.1 F-1: per-peer copy_embeddings flag (added by migration 0028).
+    # Passed via _pull_batch query param so source emits embedding bytes.
+    peer_copy_embeddings = bool(_peer_field(peer, "copy_embeddings", False))
     fingerprint_status: Optional[str] = None
-    if schema_resp["ok"]:
+    if peer_copy_embeddings and not schema_resp["ok"]:
+        peer_copy_embeddings = False
+        fingerprint_status = "copy_embeddings disabled: the peer's embedder could not be verified"
+    if peer_copy_embeddings:
         try:
             verdict = await post_peer_fingerprint(peer["base_url"], peer["auth_token"], local_fingerprint)
         except Exception as e:  # network/SSRF — unverifiable, not a rejection
             logger.warning("federation: peer %s fingerprint exchange failed: %s", peer["name"], e)
-            verdict = {"ok": True, "supported": True, "reason": f"fingerprint exchange failed: {type(e).__name__}"}
+            verdict = {"ok": False, "reason": f"fingerprint exchange failed: {type(e).__name__}"}
         if not verdict.get("ok"):
             reason = str(verdict.get("reason") or "embedder fingerprint rejected")
-            async with backend.transactional() as tx:
-                await repo.record_schema_abort(
-                    tx,
-                    peer_id=peer_id,
-                    peer_version=peer_version,
-                    cursor_before=cursor_before,
-                    error=reason,
-                    is_transient=False,
-                )
-                await repo.record_consecutive_failures(
-                    tx,
-                    peer_id,
-                    int(_peer_field(peer, "consecutive_failures", 0) or 0) + 1,
-                )
-            logger.error("federation: peer %s — fingerprint abort: %s", peer["name"], reason)
-            raise FederationSchemaIncompatible(f"federation peer {peer['name']}: {reason}")
-        if verdict.get("supported", True):
+            logger.warning("federation: peer %s does not send its vectors: %s", peer["name"], reason)
+            peer_copy_embeddings = False
+            fingerprint_status = f"copy_embeddings disabled: {reason}"
+        elif not verdict.get("supported", True):
+            peer_copy_embeddings = False
+            fingerprint_status = "copy_embeddings disabled: the peer does not verify embedder fingerprints"
+        else:
             local_reason = fingerprint_mismatch_reason(local_fingerprint, peer_fingerprint)
             if local_reason:
+                peer_copy_embeddings = False
                 fingerprint_status = f"copy_embeddings disabled: {local_reason}"
 
     async with backend.transactional() as tx:
@@ -1474,6 +1601,14 @@ async def _sync_peer_locked(
     async with backend.transactional() as tx:
         journal_enabled = journal.supports_journal(tx)
         saved = await journal.load_peer_cursor(tx, peer_id, filter_signature) if journal_enabled else None
+        prior_cursor, replay_floor = None, 0
+        if saved and await journal.has_pending_receive_groups(tx, peer["name"]):
+            # A later page can identify the checkpoint for a spelling whose
+            # earlier publication was held back. Replay it on the next pull.
+            prior_cursor, saved = saved, None
+        if journal_enabled and not saved:
+            legacy_cursor, replay_floor = await journal.replay_checkpoint(tx, peer_id, peer["name"])
+            prior_cursor = prior_cursor or legacy_cursor
     if saved:
         cursor_request = _decode_feed_cursor(saved)
         no_journal_cursor = False
@@ -1500,14 +1635,6 @@ async def _sync_peer_locked(
     # error string.
     unreachable_reason: Optional[str] = None
 
-    # v6.1 F-1: per-peer copy_embeddings flag (added by migration 0028).
-    # Pass via _pull_batch query param so source emits embedding bytes.
-    peer_copy_embeddings = False
-    try:
-        ce = peer.get("copy_embeddings") if hasattr(peer, "get") else peer["copy_embeddings"]
-        peer_copy_embeddings = bool(ce) if ce is not None else False
-    except (KeyError, IndexError, TypeError):
-        peer_copy_embeddings = False
     # Accumulates per-sync why vectors were or were not adopted (M12 items 1/2).
     embedding_status: Optional[Dict[str, Any]] = {} if peer_copy_embeddings else None
 
@@ -1522,6 +1649,18 @@ async def _sync_peer_locked(
         except Exception as e:
             raise RuntimeError(f"federation URL rejected (SSRF/DNS): {type(e).__name__}: {e}") from e
         async with feed_client:
+            if prior_cursor:
+                replay_floor = max(replay_floor, _journal_position(_decode_feed_cursor(prior_cursor)) or 0)
+            if replay_floor:
+                # A page early in a replay can end well below the source
+                # clock. Request the retained position once before replay.
+                probe = FederationFeedCursor(datetime.now(timezone.utc), f"{journal.CURSOR_PREFIX}{replay_floor}")
+                _, checkpoint, _ = await _pull_batch(
+                    peer["base_url"], peer["auth_token"], probe,
+                    peer["namespace_filter"], peer["category_filter"],
+                    copy_embeddings=False, client=feed_client,
+                )
+                _check_source_clock(probe, checkpoint)
             while True:
                 batch, next_cursor, has_more = await _pull_batch(
                     peer["base_url"],
@@ -1532,6 +1671,9 @@ async def _sync_peer_locked(
                     copy_embeddings=peer_copy_embeddings,
                     client=feed_client,
                 )
+                _check_source_clock(cursor_request, next_cursor)
+                if replay_floor and not has_more:
+                    _check_source_clock(probe, next_cursor)
                 if not batch and next_cursor is None:
                     break
                 if has_more and (next_cursor is None or next_cursor == cursor_request):
@@ -1555,11 +1697,14 @@ async def _sync_peer_locked(
                         counters=embed_counters,
                         embed_status=embedding_status,
                         local_fingerprint=local_fingerprint,
+                        copy_vectors=peer_copy_embeddings,
+                        ignored_reason=fingerprint_status or "copy_embeddings is off for this peer",
                     )
-                    if journal_enabled and next_cursor is not None:
-                        # F-2: bootstrap the peer cursor from the first
-                        # successful page so the NEXT sync resumes from
-                        # here instead of replaying the whole journal.
+                    if journal_enabled and next_cursor is not None and (
+                        not replay_floor or (_journal_position(next_cursor) or 0) >= replay_floor
+                    ):
+                        # Keep the pre-upgrade checkpoint through any
+                        # interruption before replay reaches that position.
                         await journal.save_peer_cursor(
                             tx,
                             peer_id,
@@ -1593,7 +1738,7 @@ async def _sync_peer_locked(
         else:
             logger.exception("federation: pull from %s failed", peer["name"])
 
-    if no_journal_cursor:
+    if no_journal_cursor and not err:
         # F-2: now that the pages have landed, the size of the replay is
         # known. Report it so an operator can see the magnitude of the
         # full replay instead of only that one happened.
@@ -1830,7 +1975,9 @@ async def pull_memory_by_id(
     category_filter: Optional[List[str]],
 ) -> List[Dict[str, Any]]:
     """Fetch one authorized memory through the explicit federation by-id path."""
-    url = base_url.rstrip("/") + f"/v1/federation/memory/{memory_id}"
+    if not memory_id or "/" in memory_id or memory_id in {".", ".."}:
+        raise RuntimeError("memory ID cannot be represented by the federation by-id route")
+    url = base_url.rstrip("/") + "/v1/federation/memory/" + quote(memory_id, safe="")
     params: Dict[str, Any] = {}
     if namespace_filter:
         params["namespace"] = ",".join(namespace_filter)
@@ -1873,12 +2020,22 @@ async def pull_memory_by_id(
     raise RuntimeError("federation by-id response is invalid")
 
 
+async def _forget_foreign_vectors(vector_repo: Any, tx: Transaction, local_id: str) -> None:
+    """Drop a returning row's vector when it is not in the store's space.
+
+    The method belongs to the memories repository, the one that owns vectors.
+    """
+    if vector_repo is not None:
+        await vector_repo.forget_foreign_vectors(tx, [local_id])
+
+
 async def _repair_locally_damaged_replica(
     repo: FederationRepository,
     tx: Transaction,
     peer_name: str,
     remote_id: str,
     mem: Dict[str, Any],
+    vector_repo: Any = None,
 ) -> bool:
     """F-3: re-open a locally damaged replica when its source replays.
 
@@ -1906,6 +2063,8 @@ async def _repair_locally_damaged_replica(
         FEDERATION_MAX_CONTENT,
     )
     category = _cap(mem.get("category", "federation"), FEDERATION_MAX_NAME)
+    if category is None:
+        category = ""
     subcategory = _cap(mem.get("subcategory"), FEDERATION_MAX_NAME)
     namespace = _cap(mem.get("namespace") or "default", FEDERATION_MAX_NAME)
     meta_raw = mem.get("metadata") or {}
@@ -1931,7 +2090,7 @@ async def _repair_locally_damaged_replica(
     metadata_json = json.dumps(dict(classified.metadata))
     if len(metadata_json) > FEDERATION_MAX_METADATA:
         metadata_json = json.dumps({"federation_remote_id": remote_id, "_metadata_truncated": True})
-    return await restore(
+    restored = await restore(
         tx,
         local_id=f"{FEDERATION_ID_PREFIX}{peer_name}:{remote_id}",
         peer_name=peer_name,
@@ -1942,32 +2101,46 @@ async def _repair_locally_damaged_replica(
         metadata_json=metadata_json,
         namespace=classified.namespace,
     )
+    if not restored:
+        return False
 
+    from mnemos.persistence.embedding_models import embeddable_text
 
-def _local_embed_fingerprint() -> Tuple[Optional[str], Optional[int]]:
-    """Resolve this node's own embedder fingerprint: (model, dim).
+    local_id = f"{FEDERATION_ID_PREFIX}{peer_name}:{remote_id}"
+    # Rebuild only from the restored revision. A blank body keeps its
+    # existing vector and model attribution together, as in archive restore.
+    if vector_repo is not None and embeddable_text({"content": content, "metadata": metadata_json}).strip():
+        await _forget_foreign_vectors(vector_repo, tx, local_id)
+        await vector_repo.clear_memory_embedding(tx, local_id)
+        await vector_repo.record_embedding_model(tx, local_id, None)
+    from mnemos.audit.route_helper import fetch_audit_snapshot, write_transaction_audit
+    from mnemos.core.config import audit_chain_enabled_flag
 
-    Prefer the HTTP-backend model env knob when active; fall back to
-    ``settings.providers.inference_embed_model``. The settings field is
-    empty on instances that route embedding via HTTP (a fallback host
-    edge replica points at a fallback host :8090 bge-m3 via
-    ``MNEMOS_EMBED_HTTP_MODEL=bge-m3``).
-
-    Returns ``(None, None)`` when the fingerprint cannot be resolved.
-    An unknown fingerprint is unverifiable, not compatible — see the
-    fail-closed gate in :func:`_store_memories`.
-    """
-    try:
-        from mnemos.core.config import embed_http_model_override, get_settings as _gs
-
-        _s = _gs()
-        model = (
-            embed_http_model_override() or (getattr(_s.providers, "inference_embed_model", "") or "").strip() or None
+    if audit_chain_enabled_flag():
+        await write_transaction_audit(
+            tx,
+            op="replicate",
+            memory_id_str=local_id,
+            snapshot=await fetch_audit_snapshot(tx, local_id),
+            writer_id=f"fed:{peer_name}",
         )
-        dim = getattr(_s.database, "embedding_dim", None)
-        return model, dim
-    except Exception:
-        return None, None
+    return True
+
+
+def _decode_peer_vector(encoded: Any) -> Optional[List[float]]:
+    """The float32 vector of a feed item, or None when it is not one."""
+    try:
+        values = array.array("f")
+        values.frombytes(base64.b64decode(encoded))
+    except (TypeError, ValueError):
+        return None
+    return list(values) if values and all(math.isfinite(value) for value in values) else None
+
+
+def _check_replica_marker(marker: Any, local_id: str, peer_name: str) -> None:
+    """An existing row belongs to this peer only with both identities intact."""
+    if marker is not None and (marker["id"] != local_id or marker["federation_source"] != peer_name):
+        raise FederationSyncError(f"Replica ownership conflict for {local_id}")
 
 
 async def _store_memories(
@@ -1980,8 +2153,18 @@ async def _store_memories(
     *,
     embed_status: Optional[Dict[str, Any]] = None,
     local_fingerprint: Optional[Mapping[str, Any]] = None,
+    vector_repo: Any = None,
+    copy_vectors: bool = True,
+    ignored_reason: Optional[str] = None,
 ) -> Tuple[int, int]:
     """Upsert a batch. Returns (newly_inserted, updated_existing).
+
+    A row whose content changes loses its vector unless the event brings a
+    usable one. ``vector_repo`` is the memories repository that clears it,
+    for a caller that passes no ``backend`` and so copies no vectors.
+    Without ``copy_vectors`` a vector a peer sends all the same is ignored;
+    content and withdrawals are applied, and ``ignored_reason`` says why the
+    vectors of a peer meant to send them are not used.
 
     v6.1 F-1.4: when ``backend`` is provided, also pulls embedding bytes
     from inbound MemoryItem payloads when present + accepted by local
@@ -2014,6 +2197,8 @@ async def _store_memories(
     """
     from mnemos.persistence import federation_journal as journal
 
+    if vector_repo is None and backend is not None:
+        vector_repo = backend.memories
     journal_enabled = journal.supports_journal(tx)
     new_n = 0
     upd_n = 0
@@ -2024,30 +2209,135 @@ async def _store_memories(
     refused_origin_ids: List[str] = []
     refused_quality = 0
     refused_quality_ids: List[str] = []
-    local_ids = [
-        f"{FEDERATION_ID_PREFIX}{peer_name}:{remote_id}"
-        for mem in memories
-        if mem.get("type") not in ("consolidation", "withdrawal")
-        for remote_id in [mem.get("id")]
-        if isinstance(remote_id, str) and remote_id
-    ]
-    marker_fetch = getattr(repo, "fetch_federated_memory_markers", None)
-    existing_markers = await marker_fetch(tx, local_ids) if callable(marker_fetch) else {}
+    existing_markers = {}
+    if journal_enabled:
+        # Imports and withdrawals take identity locks before row and clock
+        # locks. Include both ends of every consolidation in the same order.
+        identities = [
+            f"{FEDERATION_ID_PREFIX}{peer_name}:{key}"
+            for mem in memories
+            for key in (mem.get("id"), mem.get("consolidated_into") if mem.get("type") == "consolidation" else None)
+            if isinstance(key, str) and key
+        ]
+        if identities:
+            await journal.lock_receive_page(tx, identities)
+    else:
+        marker_fetch = getattr(repo, "fetch_federated_memory_markers", None)
+        if callable(marker_fetch):
+            local_ids = [
+                f"{FEDERATION_ID_PREFIX}{peer_name}:{mem['id']}"
+                for mem in memories
+                if mem.get("type") not in ("consolidation", "withdrawal")
+                and isinstance(mem.get("id"), str) and mem["id"]
+            ]
+            existing_markers = await marker_fetch(tx, local_ids)
     # v6.1 F-1.4: model match preflight. Skip embedding when peer's model
     # doesn't match ours — store the row content as before.
     local_embed_model: Optional[str] = None
     embed_dim_expected: Optional[int] = None
-    if backend is not None:
+    if backend is not None and copy_vectors:
         # M12 item 2: the caller may have resolved the fingerprint once for the
         # whole pass (the sync_peer handshake does); otherwise resolve it here.
         # Either way it is the same identity the fail-closed gate below uses.
-        fingerprint = local_fingerprint if local_fingerprint is not None else _local_embedding_fingerprint()
+        fingerprint = local_fingerprint
+        if fingerprint is None:
+            # Only when a vector was actually sent: it reads the store.
+            sent = any(mem.get("embedding") for mem in memories)
+            fingerprint = await _store_fingerprint(backend) if sent else _local_embedding_fingerprint()
         local_embed_model = fingerprint.get("embed_model")
         embed_dim_expected = fingerprint.get("embed_dim")
     for mem in memories:
         remote_id = mem.get("id")
         if not remote_id or not isinstance(remote_id, str):
             continue
+        if mem.get("type") == "consolidation":
+            if not isinstance(mem.get("consolidated_into"), str) or not mem["consolidated_into"]:
+                continue
+        elif mem.get("type") != "withdrawal":
+            # Validate and classify the complete row before advancing its
+            # sequence or changing the lifecycle of an existing replica.
+            content = _cap(mem.get("content", ""), FEDERATION_MAX_CONTENT)
+            verbatim = _cap(
+                mem.get("verbatim_content") or mem.get("content", ""),
+                FEDERATION_MAX_CONTENT,
+            )
+            compressed = _cap(mem.get("compressed_content"), FEDERATION_MAX_CONTENT)
+            category = _cap(mem.get("category", "federation"), FEDERATION_MAX_NAME)
+            if category is None:
+                category = ""
+            subcategory = _cap(mem.get("subcategory"), FEDERATION_MAX_NAME)
+            namespace = _cap(mem.get("namespace") or "default", FEDERATION_MAX_NAME)
+            local_id = f"{FEDERATION_ID_PREFIX}{peer_name}:{remote_id}"
+            remote_updated = _coerce_datetime(mem.get("updated") or mem.get("created"))
+            # A refused rating counts only against this record.
+            try:
+                quality_rating = _replicated_quality_rating(mem.get("quality_rating"))
+            except ValueError as exc:
+                refused_quality += 1
+                refused_quality_ids.append(local_id)
+                logger.warning(
+                    "federation record %s refused: quality_rating not a valid integer in 0..100: %s",
+                    local_id,
+                    _cap(str(exc), 200),
+                )
+                continue
+
+            mutation_applied = False
+            row_updated = False
+            previous_revision: Optional[str] = None
+            source_audit_provenance: dict[str, Any] = {}
+            primary_eid = mem.get("audit_latest_entry_id")
+            primary_hash = mem.get("audit_latest_entry_hash")
+            if isinstance(primary_eid, str) and primary_eid:
+                source_audit_provenance["federation_source_audit_latest_entry_id"] = primary_eid
+            if isinstance(primary_hash, str) and primary_hash:
+                source_audit_provenance["federation_source_audit_latest_entry_hash"] = primary_hash
+
+            meta_raw = mem.get("metadata") or {}
+            if isinstance(meta_raw, dict):
+                meta_raw = {**meta_raw, "federation_remote_id": remote_id}
+            else:
+                meta_raw = {"federation_remote_id": remote_id}
+            meta_raw.update(source_audit_provenance)
+            # Re-validate the reserved ``origin`` key on the replicated metadata.
+            try:
+                meta_raw = _validated_replicated_metadata(meta_raw, local_id=local_id)
+            except OriginValidationError:
+                # The record is not stored. Count it once and carry its local id
+                # so the replication result can report the per-record refusal.
+                refused_origin += 1
+                refused_origin_ids.append(local_id)
+                continue
+            meta_json = json.dumps(meta_raw)
+            if len(meta_json) > FEDERATION_MAX_METADATA:
+                # Retain identity and audit fields when metadata exceeds the limit.
+                meta_raw = {
+                    "federation_remote_id": remote_id,
+                    "_metadata_truncated": True,
+                    **source_audit_provenance,
+                }
+
+            classified = classify_persisted_text_fields(
+                content=content,
+                verbatim_content=verbatim,
+                compressed_content=compressed,
+                metadata=meta_raw,
+                namespace=namespace,
+                classified_at="federation_pull",
+                memory_id=local_id,
+            )
+            namespace = classified.namespace
+            persisted_metadata = dict(classified.metadata)
+            meta_json = json.dumps(persisted_metadata)
+            if len(meta_json) > FEDERATION_MAX_METADATA:
+                truncated_meta = {"federation_remote_id": remote_id, "_metadata_truncated": True}
+                truncated_meta.update(source_audit_provenance)
+                for key, value in classified.metadata.items():
+                    if str(key).startswith("secret_"):
+                        truncated_meta[key] = value
+                meta_json = json.dumps(truncated_meta)
+                persisted_metadata = truncated_meta
+
         if journal_enabled and mem.get("type") != "withdrawal":
             # MN-35: read the replica's lifecycle BEFORE the fence. A
             # replica this node soft-deleted locally is not applied — the
@@ -2057,155 +2347,75 @@ async def _store_memories(
             # prepare_versioned_update, which clears deleted_at) is what
             # keeps a later restore from being fenced against its pending
             # revision.
-            pre_marker = await repo.fetch_federated_memory_marker(tx, f"{FEDERATION_ID_PREFIX}{peer_name}:{remote_id}")
+            local_id = f"{FEDERATION_ID_PREFIX}{peer_name}:{remote_id}"
+            pre_marker = await repo.fetch_federated_memory_marker(tx, local_id)
+            _check_replica_marker(pre_marker, local_id, peer_name)
+            if mem.get("type") == "consolidation":
+                canonical_id = f"{FEDERATION_ID_PREFIX}{peer_name}:{mem['consolidated_into']}"
+                canonical = await repo.fetch_federated_memory_marker(tx, canonical_id)
+                _check_replica_marker(canonical, canonical_id, peer_name)
             skipped = pre_marker is not None and pre_marker["deleted_at"] is not None
+            # A peer consolidation whose target was withdrawn stays retired
+            # through replays. A later content revision can reopen it.
+            returning = (
+                skipped and mem.get("type") != "consolidation" and mem.get("federation_sequence") is not None
+                and await journal.is_withdrawn(tx, peer_name, remote_id)
+            )
             if not await journal.accept_event(
                 tx,
                 peer_name,
                 remote_id,
                 sequence=mem.get("federation_sequence"),
+                event_sequence=mem.get("federation_event_sequence"),
+                replica_missing=pre_marker is None and mem.get("type") != "consolidation",
                 remote_updated=mem.get("updated") or mem.get("consolidated_at") or mem.get("created"),
                 withdrawn=False,
-                skipped=skipped,
+                skipped=skipped and not returning,
+                page_locked=True,
             ):
                 # F-3: the sequence is already fenced. If a LOCAL sweep
                 # damaged the replica after we applied it (an older build
                 # archived or soft-deleted it), restore the row so this
                 # replay repairs it instead of being discarded forever.
-                if await _repair_locally_damaged_replica(repo, tx, peer_name, remote_id, mem):
+                # Only an event that carries the live memory, at the revision
+                # last applied, can restore one. A consolidation or withdrawal
+                # holds no content, and an older event is not repeated.
+                if (
+                    mem.get("type") not in ("consolidation", "withdrawal")
+                    and await journal.is_applied_revision(
+                        tx,
+                        peer_name,
+                        remote_id,
+                        sequence=mem.get("federation_sequence"),
+                        remote_updated=mem.get("updated") or mem.get("consolidated_at") or mem.get("created"),
+                    )
+                    and await _repair_locally_damaged_replica(repo, tx, peer_name, remote_id, mem, vector_repo)
+                ):
                     upd_n += 1
                 continue
         if mem.get("type") == "consolidation":
+            if journal_enabled and skipped:
+                skipped_deleted += 1
+                continue
             upd_n += await _apply_consolidation_tombstone(repo, tx, peer_name, mem)
             continue
         if mem.get("type") == "withdrawal":
-            # F07: explicit withdrawal/tombstone from the HTTP feed. NATS
-            # already handles the equivalent transition by issuing a
-            # hard-delete (delete_federated_memory) on the
-            # `memory.deleted` subject. Mirror that here so a polling
-            # replica converges regardless of transport. Idempotent —
-            # missing rows count as 0 deleted, not an error.
+            # The HTTP feed and direct NATS deliveries share the receive fence.
             await _apply_withdrawal(repo, tx, peer_name, mem)
             continue
-        # Cap inbound strings. A hostile peer otherwise fills the disk.
-        content = _cap(mem.get("content", ""), FEDERATION_MAX_CONTENT)
-        verbatim = _cap(
-            mem.get("verbatim_content") or mem.get("content", ""),
-            FEDERATION_MAX_CONTENT,
-        )
-        compressed = _cap(mem.get("compressed_content"), FEDERATION_MAX_CONTENT)
-        category = _cap(mem.get("category", "federation"), FEDERATION_MAX_NAME)
-        subcategory = _cap(mem.get("subcategory"), FEDERATION_MAX_NAME)
-        namespace = _cap(mem.get("namespace") or "default", FEDERATION_MAX_NAME)
-        local_id = f"{FEDERATION_ID_PREFIX}{peer_name}:{remote_id}"
-        remote_updated = _coerce_datetime(mem.get("updated") or mem.get("created"))
-        # The wire field is an integer; a peer that sent a fractional,
-        # out-of-range, boolean, or otherwise non-numeric quality_rating is
-        # refused here rather than stored as a coerced value. ``None`` keeps
-        # the historical default of 75. A single bad record must not wedge
-        # the whole page: refuse ONLY that record (skip it, count it, log a
-        # bounded message) exactly like the origin refusal below, so the rest
-        # of the batch still stores and the sync is not re-fetched forever.
-        try:
-            quality_rating = _replicated_quality_rating(mem.get("quality_rating"))
-        except ValueError as exc:
-            refused_quality += 1
-            refused_quality_ids.append(local_id)
-            logger.warning(
-                "federation record %s refused: quality_rating not a valid integer in 0..100: %s",
-                local_id,
-                _cap(str(exc), 200),
-            )
-            continue
-
-        # Check existing.
-        #
-        # F-2: this probe has to run BEFORE the versioned-update prepare
-        # below, because that prepare clears ``deleted_at`` (it exists to
-        # supersede the legacy timestamp predicate). Probing afterwards
-        # therefore always reported a live row and the soft-deleted replica
-        # was silently written back. The probe is read-only, so taking it
-        # first changes nothing else.
         existing = existing_markers.get(local_id)
         if journal_enabled:
-            # MN-35: a replica this node soft-deleted locally is skipped
-            # BEFORE the fence (up top), so this re-read only ever sees a
-            # live row. The probe stays as a belt-and-braces guard for the
-            # unsequenced fallback path.
-            existing = await repo.fetch_federated_memory_marker(tx, local_id)
-            if existing is not None and existing["deleted_at"] is not None:
-                # F-2: this node soft-deleted the replica locally. Every
-                # write path below is a no-op on a deleted row (the update
-                # path requires ``deleted_at IS NULL`` on all six
-                # backends), so without this branch the event is applied by
-                # nobody and counted by nothing. Count it, say so once per
-                # sync, and leave the row deleted — undeleting is a policy
-                # decision, not a side effect of a sync.
+            # The marker read before accepting this event holds the row
+            # lock through any lifecycle and vector changes below.
+            existing = pre_marker
+            if skipped and not returning:
                 skipped_deleted += 1
                 continue
-            # Refresh after the durable fence, including other events in this batch.
-            if mem.get("federation_sequence") is not None:
+            if existing is not None and mem.get("federation_sequence") is not None:
+                await _forget_foreign_vectors(vector_repo, tx, local_id)
                 await journal.prepare_versioned_update(tx, peer_name, remote_id)
-            # The re-read stays AFTER the prepare: the fence nulls
-            # ``federation_remote_updated`` so the versioned write supersedes a
-            # source clock that moved backwards or repeats a timestamp. Reading
-            # before it would hand the freshness check the pre-fence value and
-            # drop exactly those events.
-            existing = await repo.fetch_federated_memory_marker(tx, local_id)
-        mutation_applied = False
-        source_audit_provenance: dict[str, Any] = {}
-        primary_eid = mem.get("audit_latest_entry_id")
-        primary_hash = mem.get("audit_latest_entry_hash")
-        if isinstance(primary_eid, str) and primary_eid:
-            source_audit_provenance["federation_source_audit_latest_entry_id"] = primary_eid
-        if isinstance(primary_hash, str) and primary_hash:
-            source_audit_provenance["federation_source_audit_latest_entry_hash"] = primary_hash
-
-        meta_raw = mem.get("metadata") or {}
-        if isinstance(meta_raw, dict):
-            meta_raw = {**meta_raw, "federation_remote_id": remote_id}
-        else:
-            meta_raw = {"federation_remote_id": remote_id}
-        meta_raw.update(source_audit_provenance)
-        # Re-validate the reserved ``origin`` key on the replicated metadata.
-        try:
-            meta_raw = _validated_replicated_metadata(meta_raw, local_id=local_id)
-        except OriginValidationError:
-            # The record is not stored. Count it once and carry its local id
-            # so the replication result can report the per-record refusal.
-            refused_origin += 1
-            refused_origin_ids.append(local_id)
-            continue
-        meta_json = json.dumps(meta_raw)
-        if len(meta_json) > FEDERATION_MAX_METADATA:
-            # Drop metadata if it's absurdly large; keep the remote_id pointer.
-            meta_raw = {
-                "federation_remote_id": remote_id,
-                "_metadata_truncated": True,
-                **source_audit_provenance,
-            }
-
-        classified = classify_persisted_text_fields(
-            content=content,
-            verbatim_content=verbatim,
-            compressed_content=compressed,
-            metadata=meta_raw,
-            namespace=namespace,
-            classified_at="federation_pull",
-            memory_id=local_id,
-        )
-        namespace = classified.namespace
-        persisted_metadata = dict(classified.metadata)
-        meta_json = json.dumps(persisted_metadata)
-        if len(meta_json) > FEDERATION_MAX_METADATA:
-            truncated_meta = {"federation_remote_id": remote_id, "_metadata_truncated": True}
-            truncated_meta.update(source_audit_provenance)
-            for key, value in classified.metadata.items():
-                if str(key).startswith("secret_"):
-                    truncated_meta[key] = value
-            meta_json = json.dumps(truncated_meta)
-            persisted_metadata = truncated_meta
-
+                # Preparation clears the timestamp for sequenced updates.
+                existing = await repo.fetch_federated_memory_marker(tx, local_id)
         if existing is None:
             inserted = await repo.insert_federated_memory(
                 tx,
@@ -2240,7 +2450,10 @@ async def _store_memories(
                 # update-when-newer branch so the losing path still applies
                 # a delta if its remote_updated is the freshest.
                 existing = await repo.fetch_federated_memory_marker(tx, local_id)
+                if existing is None:
+                    raise FederationSyncError(f"Replica unavailable after insert for {local_id}")
 
+        _check_replica_marker(existing, local_id, peer_name)
         if existing is not None and existing["deleted_at"] is not None:
             # F-2: the journal is disabled here (no durable fence ran), so
             # the probe is the batch snapshot or the re-read below. Same
@@ -2264,9 +2477,12 @@ async def _store_memories(
                 and _coerce_datetime(remote_updated)
                 and _coerce_datetime(remote_updated) > _coerce_datetime(existing["federation_remote_updated"])
             ):
+                if vector_repo is not None:
+                    previous_revision = await vector_repo.fetch_memory_content_revision(tx, local_id)
                 updated = await repo.update_federated_memory_if_newer(
                     tx,
                     local_id=local_id,
+                    peer_name=peer_name,
                     content=content,
                     category=category,
                     subcategory=subcategory,
@@ -2283,7 +2499,17 @@ async def _store_memories(
                 # idempotency means this is a successful no-op.
                 if updated:
                     upd_n += 1
-                    mutation_applied = True
+                    mutation_applied = row_updated = True
+
+        revision: Optional[str] = None
+        if vector_repo is not None:
+            revision = await vector_repo.fetch_memory_content_revision(tx, local_id)
+            if row_updated and (revision is None or revision != previous_revision):
+                # The stored vector describes the replaced content. A usable
+                # one from the peer is stored below; otherwise the row waits
+                # for the local embedder.
+                await vector_repo.clear_memory_embedding(tx, local_id)
+                await vector_repo.record_embedding_model(tx, local_id, None)
 
         # v6.1 F-1.4: optional embedding copy. Only attempt when:
         #   1. backend was passed in (caller opted in)
@@ -2292,23 +2518,30 @@ async def _store_memories(
         #   4. embedding_dim matches local-DB-expected dim
         # On any mismatch the memory content still lands; embedding column
         # stays NULL until a local re-embed worker fills it.
-        if backend is not None:
+        def _note_embed_status(reason: Optional[str]) -> None:
+            # M12 item 1/2 — the operator sees *why* vectors were or
+            # were not copied on /federation/status, not just a log line.
+            if embed_status is None:
+                return
+            embed_status["checked"] = int(embed_status.get("checked") or 0) + 1
+            if reason is None:
+                embed_status["copied"] = int(embed_status.get("copied") or 0) + 1
+            else:
+                embed_status["skipped"] = int(embed_status.get("skipped") or 0) + 1
+                if not embed_status.get("reason"):
+                    embed_status["reason"] = reason
+
+        if backend is not None and not copy_vectors and mem.get("embedding"):
+            # Only what was asked for: a peer's vector is not taken just
+            # because the feed carries one.
+            embed_declined += 1
+            logger.warning("[federation/embed] skip %s: %s", local_id, ignored_reason or "the vector was not asked for")
+            if ignored_reason is None:
+                _note_embed_status("copy_embeddings is off; a vector the peer sent was not used")
+        if backend is not None and copy_vectors:
             emb_b64 = mem.get("embedding")
             emb_model = mem.get("embedding_model")
             emb_dim = mem.get("embedding_dim")
-
-            def _note_embed_status(reason: Optional[str]) -> None:
-                # M12 item 1/2 — the operator sees *why* vectors were or
-                # were not copied on /federation/status, not just a log line.
-                if embed_status is None:
-                    return
-                embed_status["checked"] = int(embed_status.get("checked") or 0) + 1
-                if reason is None:
-                    embed_status["copied"] = int(embed_status.get("copied") or 0) + 1
-                else:
-                    embed_status["skipped"] = int(embed_status.get("skipped") or 0) + 1
-                    if not embed_status.get("reason"):
-                        embed_status["reason"] = reason
 
             logger.info(
                 "[federation/embed] check %s emb_b64_len=%d emb_model=%s emb_dim=%s local_model=%s local_dim=%s",
@@ -2356,7 +2589,7 @@ async def _store_memories(
                         f"copy_embeddings disabled: local embedder unresolved "
                         f"(embed_model={local_embed_model} embed_dim={embed_dim_expected})"
                     )
-                elif emb_model != local_embed_model:
+                elif emb_model != local_embed_model and not same_space(emb_model, local_embed_model):
                     embed_declined += 1
                     logger.warning(
                         "[federation/embed] skip %s — peer model=%s != local %s",
@@ -2383,42 +2616,56 @@ async def _store_memories(
                         f"local embed_model={local_embed_model} embed_dim={embed_dim_expected})"
                     )
                 else:
-                    try:
-                        import base64
-                        import array as _array
-
-                        raw_bytes = base64.b64decode(emb_b64)
-                        arr = _array.array("f")
-                        arr.frombytes(raw_bytes)
-                        vec = list(arr)
-                        logger.info(
-                            "[federation/embed] decoded %s vec_len=%d expected=%s",
+                    vec = _decode_peer_vector(emb_b64)
+                    if vec is None or len(vec) != embed_dim_expected:
+                        embed_declined += 1
+                        logger.warning(
+                            "[federation/embed] skip %s: payload vector has %s dimensions, expected %d",
                             local_id,
-                            len(vec),
+                            "no readable" if vec is None else len(vec),
                             embed_dim_expected,
                         )
-                        if not embed_dim_expected or len(vec) == embed_dim_expected:
-                            await backend.memories.upsert_memory_embedding(tx, local_id, vec)
-                            logger.info("[federation/embed] upsert OK %s", local_id)
-                            _note_embed_status(None)
-                        else:
-                            logger.warning(
-                                "[federation/embed] dim mismatch %s vec=%d expected=%d",
-                                local_id,
-                                len(vec),
-                                embed_dim_expected,
-                            )
-                            _note_embed_status(
-                                f"copy_embeddings disabled: embed_dim mismatch "
-                                f"(payload vec={len(vec)} local embed_dim={embed_dim_expected})"
-                            )
-                    except Exception:
-                        logger.warning(
-                            "[federation/embed] failed to decode/store %s",
-                            local_id,
-                            exc_info=True,
+                        _note_embed_status(
+                            "copy_embeddings disabled: peer vector undecodable"
+                            if vec is None
+                            else f"copy_embeddings disabled: embed_dim mismatch "
+                            f"(payload vec={len(vec)} local embed_dim={embed_dim_expected})"
                         )
-                        _note_embed_status("copy_embeddings disabled: peer vector undecodable")
+                    else:
+                        # The vector is used only when the peer had its model
+                        # stored with it. Otherwise the name is the peer's
+                        # current setting, which proves nothing about this
+                        # vector, and the row is embedded here.
+                        peer_identity = VectorIdentity(str(emb_model))
+                        refusal: Optional[str] = None
+                        if mem.get("embedding_model_source") != "recorded":
+                            refusal = "the peer does not state which model produced its vectors"
+                        elif mutation_applied and not await admit_vector(backend.memories, tx, vec, peer_identity):
+                            refusal = "the peer's vector is not of this store's model or width"
+                        if refusal is not None:
+                            embed_declined += 1
+                            logger.warning("[federation/embed] skip %s: %s", local_id, refusal)
+                            _note_embed_status(f"copy_embeddings disabled: {refusal}")
+                        # A database error here is not the peer's: it ends the
+                        # batch, so the cursor does not pass a half-stored row.
+                        if refusal is None and mutation_applied:
+                            await backend.memories.upsert_memory_embedding(tx, local_id, vec)
+                            await record_vector_model(
+                                backend.memories, tx, local_id, vec, peer_identity, attribution=ATTRIBUTION_STATED
+                            )
+                            _note_embed_status(None)
+                        elif refusal is None and revision is not None and revision == content_revision(content):
+                            # The row already has this content. The vector
+                            # only fills a gap, it replaces nothing.
+                            if await backend.memories.fill_pending_embedding(
+                                tx,
+                                local_id,
+                                vec,
+                                revision=revision,
+                                identity=peer_identity,
+                                attribution=ATTRIBUTION_STATED,
+                            ):
+                                _note_embed_status(None)
             else:
                 # F-5: the peer sent no vector at all (it did not opt into
                 # ``copy_embeddings``). The applied row carries no vector,
@@ -2525,22 +2772,18 @@ async def _apply_consolidation_tombstone(
         peer_name=peer_name,
     )
     if not updated and event.get("federation_sequence") is not None:
+        loser = await repo.fetch_federated_memory_marker(tx, local_id)
+        _check_replica_marker(loser, local_id, peer_name)
         canonical = await repo.fetch_federated_memory_marker(tx, local_canonical_id)
-        if canonical is None:
-            # A bootstrap page may contain the loser before the canonical.
-            # Retire the loser now; the canonical arrives through its own event.
+        _check_replica_marker(canonical, local_canonical_id, peer_name)
+        if loser is None or canonical is None or canonical["deleted_at"] is not None:
+            # Record retirement for an absent loser or a target with no available replica.
             # The source sequence was already fenced by _store_memories.
-            return await _apply_withdrawal(
-                repo,
-                tx,
-                peer_name,
-                {
-                    "id": remote_id,
-                    "withdrawn_at": raw_consolidated_at,
-                    "federation_sequence": event["federation_sequence"],
-                },
-                accepted=True,
-            )
+            from mnemos.persistence import federation_journal as journal
+
+            if journal.supports_journal(tx):
+                return await repo.confirm_replica_withdrawal(tx, peer_name, remote_id)
+            return await repo.delete_federated_memory(tx, peer_name, remote_id)
     if updated:
         from mnemos.workers.audit_sealer import audit_chain_enabled
 
@@ -2559,16 +2802,8 @@ async def _apply_withdrawal(
     tx: Transaction,
     peer_name: str,
     event: Dict[str, Any],
-    *,
-    accepted: bool = False,
 ) -> int:
-    """F07: drop a federated row on receipt of an explicit HTTP-feed withdrawal.
-
-    Mirrors the NATS-path hard-delete
-    (``nats_consumer.delete_federated_memory``) so a polling replica
-    converges regardless of transport. Idempotent: missing rows are
-    not an error — the receiver may have never had the row, may have
-    already deleted it, or may have lost it in a prior sync error.
+    """Apply a withdrawal from the HTTP feed or direct NATS consumer.
 
     Returns the number of rows deleted (0 if the local row was already
     absent).
@@ -2578,11 +2813,14 @@ async def _apply_withdrawal(
         return 0
     from mnemos.persistence import federation_journal as journal
 
-    if journal.supports_journal(tx) and not accepted:
+    if journal.supports_journal(tx):
+        local_id = f"{FEDERATION_ID_PREFIX}{peer_name}:{remote_id}"
+        await journal.lock_receive_page(tx, [local_id])
+        existing = await repo.fetch_federated_memory_marker(tx, local_id)
+        _check_replica_marker(existing, local_id, peer_name)
         # Migration from legacy replicas: compare their existing timestamp before
         # installing the first unsequenced withdrawal tombstone.
         if event.get("federation_sequence") is None:
-            existing = await repo.fetch_federated_memory_marker(tx, f"fed:{peer_name}:{remote_id}")
             prior = _coerce_datetime(existing["federation_remote_updated"]) if existing else None
             incoming = _coerce_datetime(event.get("withdrawn_at"))
             if prior is not None and (incoming is None or incoming < prior):
@@ -2592,21 +2830,13 @@ async def _apply_withdrawal(
             peer_name,
             remote_id,
             sequence=event.get("federation_sequence"),
+            event_sequence=event.get("federation_event_sequence"),
             remote_updated=event.get("withdrawn_at"),
             withdrawn=True,
+            page_locked=True,
         ):
             return 0
-    from mnemos.workers.audit_sealer import audit_chain_enabled
-    from mnemos.audit.route_helper import fetch_audit_snapshot, write_transaction_audit
-
-    local_id = f"fed:{peer_name}:{remote_id}"
-    snapshot = await fetch_audit_snapshot(tx, local_id) if audit_chain_enabled() else None
-    deleted = await repo.delete_federated_memory(tx, peer_name, remote_id)
-    if deleted:
-        await write_transaction_audit(
-            tx, op="delete", memory_id_str=local_id, snapshot=snapshot, writer_id=f"fed:{peer_name}"
-        )
-    return int(deleted or 0)
+    return await repo.delete_federated_memory(tx, peer_name, remote_id)
 
 
 # ── Background worker ────────────────────────────────────────────────────────

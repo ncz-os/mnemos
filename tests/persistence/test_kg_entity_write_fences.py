@@ -300,7 +300,7 @@ async def test_charon_kg_only_import_fences_sidecar_scope(sqlite_scope, tmp_path
         encoding="utf-8",
     )
 
-    async def write(namespace):
+    def stage(namespace):
         sidecar.write_text(
             json.dumps(
                 {
@@ -315,10 +315,25 @@ async def test_charon_kg_only_import_fences_sidecar_scope(sqlite_scope, tmp_path
             + "\n",
             encoding="utf-8",
         )
-        return await charon.import_bundle_to_backend(backend, tmp_path)
+
+    async def write(namespace):
+        stage(namespace)
+        # A trusted restore keeps the scope recorded in the file, so that is
+        # the scope the fence is asked about.
+        return await charon.import_bundle_to_backend(backend, tmp_path, preserve_owner=True)
 
     await _assert_fenced(backend, owner, write)
     assert (await write("other"))["kg_triples_inserted"] == 1
+
+    async def write_as_caller(namespace):
+        # An ordinary import writes into the caller's scope and is fenced there.
+        stage("from-file")
+        return await charon.import_bundle_to_backend(
+            backend, tmp_path, owner_id=owner, namespace=namespace, import_unattached_kg=True
+        )
+
+    await _assert_fenced(backend, owner, write_as_caller)
+    assert (await write_as_caller("another"))["kg_triples_inserted"] == 1
 
 
 async def test_morpheus_extract_fences_candidate_scope(sqlite_scope, monkeypatch):
@@ -344,10 +359,45 @@ async def test_morpheus_extract_fences_candidate_scope(sqlite_scope, monkeypatch
         )
         return await runner.phase_extract(None, str(uuid4()))
 
-    await _assert_fenced(backend, owner, write)
+    with pytest.raises(HTTPException) as fenced:
+        await assert_no_active_deletion(backend, owner_id=owner, namespace="fenced")
+    assert fenced.value.status_code == 409
+    assert await write("fenced") == 0
     store.assert_not_awaited()
     assert await write("other") == 1
     store.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_manager_update_with_no_fields_checks_deletion_fence(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mnemos.domain.memory_categorization import entities as entity_manager
+
+    backend = SimpleNamespace()
+    tx = SimpleNamespace(conn=SimpleNamespace(execute=AsyncMock()))
+    fence = AsyncMock()
+
+    @asynccontextmanager
+    async def transactional():
+        yield tx
+
+    backend.transactional = transactional
+    manager = EntityManager.__new__(EntityManager)
+    manager.db_pool = object()
+    manager._backend = backend
+    user = UserContext(user_id="owner", namespace="ns", role="user", group_ids=[], authenticated=True)
+    monkeypatch.setattr(entity_manager, "assert_no_active_deletion", fence)
+
+    assert await manager.update_entity("entity-id", user=user) is True
+    fence.assert_awaited_once_with(
+        backend,
+        owner_id="owner",
+        namespace="ns",
+        tx=tx,
+    )
 
 
 async def _assert_fenced(backend, owner, write):

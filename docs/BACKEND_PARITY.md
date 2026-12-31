@@ -28,11 +28,11 @@ mariadb, oracle, db2) and answers two questions for every cell:
    over the backend name or via a file named
    `test_<capability>_<backend>*.py`?
 
-Summary: **153/210** cells have a surface and a test candidate
-(◐ surface + test candidate), **36** cells expose a surface
+Summary: **155/210** cells have a surface and a test candidate
+(◐ surface + test candidate), **34** cells expose a surface
 without a test candidate, **1** cells have a test candidate for a
 stub backend implementation, and **20** cells have neither
-implementation nor test. (Categories sum to 210: 153 + 36 + 1 + 20 = 210.)
+implementation nor test. (Categories sum to 210: 155 + 34 + 1 + 20 = 210.)
 
 ## Matrix
 
@@ -40,9 +40,9 @@ implementation nor test. (Categories sum to 210: 153 + 36 + 1 + 20 = 210.)
 |---|---|---|---|---|---|---|---|
 | memory_crud (MemoryRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: memories from OracleBackend |
 | vector_search (semantic_search) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: memories from OracleBackend |
-| fts_search (FTS5 / native FTS) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: memories from OracleBackend |
+| fts_search (FTS5 / native FTS) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: memories from OracleBackend |
 | kg (KGRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: kg_triples from OracleBackend |
-| versions (VersionRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | mariadb: inherited: insert_memory_version from MysqlVersionRepository, get_memory_version from MysqlVersionRepository, list_memory_versions from MysqlVersionRepository, fetch_memory_version_by_id from MysqlVersionRepository, fetch_memory_versions_by_ids from MysqlVersionRepository, fetch_memory_versions_for_export from MysqlVersionRepository, fetch_version_contents from MysqlVersionRepository, set_suppress_version_snapshot from MysqlMemoryRepository, fetch_versioned_memory_ids from MysqlMemoryRepository, fetch_memory_version from MysqlMemoryRepository, fetch_memory_versions from MysqlMemoryRepository, fetch_memory_head_checks from MysqlMemoryRepository • db2: inherited: memory_versions from OracleBackend, get_memory_version from OracleVersionRepository |
+| versions (VersionRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | mariadb: inherited: insert_memory_version from MysqlVersionRepository, get_memory_version from MysqlVersionRepository, list_memory_versions from MysqlVersionRepository, fetch_memory_version_by_id from MysqlVersionRepository, fetch_memory_versions_by_ids from MysqlVersionRepository, fetch_memory_versions_for_export from MysqlVersionRepository, fetch_version_contents from MysqlVersionRepository, set_suppress_version_snapshot from MysqlMemoryRepository, fetch_versioned_memory_ids from MysqlMemoryRepository, fetch_memory_version from MysqlMemoryRepository, fetch_memory_versions from MysqlMemoryRepository, fetch_memory_head_checks from MysqlMemoryRepository • db2: inherited: memory_versions from OracleBackend |
 | branches (BranchRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: memory_branches from OracleBackend |
 | compression (CompressionRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: compression from OracleBackend |
 | compression_queue (CompressionQueueRepository) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface, no test candidate | db2: inherited: compression_queue from OracleBackend |
@@ -185,7 +185,7 @@ Per-operation rows are the ones this count changed: ``versions`` and
 facade, so a backend with a test but incomplete operations reads here
 with the missing operations named in the row, not as support.
 
-## 36 'surface, no test candidate' — production-risk priority
+## 34 'surface, no test candidate' — production-risk priority
 
 Production runs ``OracleBackend``, so an Oracle cell that exposes a
 surface but has no test candidate is the highest risk: a silent
@@ -226,6 +226,9 @@ walking the inheritance chain so an operation a subclass inherits is
 found, and a subclass that inherits a stub is not credited with it. The
 row names inherited operations, missing operations, stubs, and no-ops
 instead of crediting the facade as a whole.
+
+The `branches` row inventories the branch repository, which serves
+branch creation and merging for REST and branch creation for MCP.
 
 The `federation_journal` capability is detected by the presence of
 `mnemos.persistence.federation_journal.feed_query` *and* an explicit

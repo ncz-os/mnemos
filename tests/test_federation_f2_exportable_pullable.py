@@ -63,6 +63,7 @@ from test_federation_parity_reconcile import (  # noqa: E402, F401
     register_peer,
     source_export_ids,
     # Imported for pytest's fixture discovery, not for direct use.
+    _lan_posture,
     source_app,
     source,
     replica,
@@ -76,21 +77,6 @@ from test_federation_parity_reconcile import (  # noqa: E402, F401
 # must be a module attribute of the collecting module. Reusing them keeps
 # ONE definition of "a replica that has pulled from a source" -- a second
 # copy of this harness would be a second thing that can drift.
-
-
-@pytest.fixture(autouse=True)
-def _lan_posture(monkeypatch):
-    """The same posture the parity harness runs under.
-
-    The parity module's own ``_lan_posture`` is ``autouse`` there, and an
-    autouse fixture only applies to the tests in ITS module. Without it
-    here the fingerprint handshake sees no embedding model, refuses the
-    peer ("local embedder unresolved") and every test errors before it
-    asserts anything.
-    """
-    monkeypatch.setenv("MNEMOS_FEDERATION_FEED_INCLUDE_PRIVATE", "1")
-    monkeypatch.setenv("MNEMOS_EMBEDDING_DIM", str(EMBED_DIM))
-    monkeypatch.setenv("MNEMOS_EMBED_HTTP_MODEL", "bge-m3")
 
 #: The rows the source can PUBLISH: the feed's own population.
 async def feed_servable_ids(backend) -> set[str]:

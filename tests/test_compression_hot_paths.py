@@ -25,6 +25,8 @@ import asyncio
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
+import pytest
+
 from mnemos.api.dependencies import UserContext
 from tests._fake_backend import install_fake_postgres_backend
 
@@ -95,6 +97,11 @@ class _GatewayContextConn(_Conn):
                 "id": row["id"],
                 "category": row.get("category"),
                 "content": row["content"],
+                "raw_content": row.get("raw_content", row["content"]),
+                "verbatim_content": row.get("verbatim_content"),
+                "stored_compressed_content": row.get("stored_compressed_content"),
+                "metadata": row.get("metadata"),
+                "variant_used": row.get("variant_used", False),
                 "namespace": row.get("namespace"),
             }
             for row in self._rows
@@ -143,7 +150,8 @@ def test_gateway_uses_variant_content_when_available(monkeypatch):
     rows = [
         # What the SQL COALESCE returns: the variant won for mem_1, the raw
         # column won for mem_2 (no compressed variant for that memory).
-        {"id": "mem_1", "category": "solutions", "content": compressed, "namespace": "default"},
+        {"id": "mem_1", "category": "solutions", "content": compressed, "namespace": "default",
+         "raw_content": raw, "variant_used": True},
         {"id": "mem_2", "category": "patterns", "content": raw, "namespace": "default"},
     ]
 
@@ -162,6 +170,60 @@ def test_gateway_uses_variant_content_when_available(monkeypatch):
     assert len(out) == 2
     assert compressed in out[0]["content"]
     assert out[1]["content"].count("very long raw content") == 40
+
+
+@pytest.mark.parametrize("variant", [None, "blue meadow", "a blue meadow beyond town"])
+@pytest.mark.parametrize("field", ["verbatim_content", "compressed_content"])
+def test_recall_uses_stored_coordinates_from_the_original_fields(monkeypatch, variant, field):
+    from mnemos.api.routes import memories, openai_compat
+    from mnemos.domain.models import RehydrationRequest
+
+    original = "a blue meadow beyond town"
+    row = {
+        "id": "mem_1", "category": "solutions", "namespace": "default",
+        "created": datetime(2026, 4, 1, tzinfo=timezone.utc),
+        "quality_rating": 80, "rank": 0.9,
+        "raw_content": original, "verbatim_content": original,
+        "stored_compressed_content": original if field == "compressed_content" else None,
+        "metadata": {"secret_redact_fields": {field: [[2, 13]]}},
+        "compressed_content": variant, "variant_used": variant is not None,
+    }
+    conn = _Conn([row])
+    _install(monkeypatch, conn)
+    resp = asyncio.run(memories.rehydrate_memories(RehydrationRequest(query="q", limit=10), user=_alice()))
+    assert "m.verbatim_content" in conn.fetches[-1][0]
+    assert "m.compressed_content AS stored_compressed_content" in conn.fetches[-1][0]
+    gateway = _GatewayContextConn([{**row, "content": variant or original}])
+    _install_gateway(monkeypatch, gateway)
+    items = asyncio.run(openai_compat._search_mnemos_context("query", _alice(), limit=5))
+    sql = gateway.fetches[-1][0]
+    for column in (
+        "m.verbatim_content", "m.metadata", "AS raw_content", "AS variant_used", "AS stored_compressed_content"
+    ):
+        assert column in sql
+    for text in (resp.context, items[0]["content"]):
+        assert "blue meadow" not in text
+        assert "[REDACTED]" in text
+
+
+def test_rehydrate_uses_the_source_policy_with_a_null_stored_copy(monkeypatch):
+    from mnemos.api.routes import memories
+    from mnemos.domain.models import RehydrationRequest
+
+    row = {
+        "id": "mem_1", "category": "solutions", "namespace": "default",
+        "created": datetime(2026, 4, 1, tzinfo=timezone.utc),
+        "quality_rating": 80, "rank": 0.9,
+        "raw_content": "an ordinary summary", "verbatim_content": None,
+        "stored_compressed_content": None,
+        "metadata": {"secret_redact_fields": {"compressed_content": [[0, 5]]}},
+        "compressed_content": "brief winter memo", "variant_used": True,
+    }
+    _install(monkeypatch, _Conn([row]))
+    result = asyncio.run(memories.rehydrate_memories(RehydrationRequest(query="q", limit=10), user=_alice()))
+    assert result.compression_applied is True
+    assert "[REDACTED]" in result.context
+    assert "winter memo" not in result.context
 
 
 # ─── search ─────────────────────────────────────────────────────────────────
@@ -236,20 +298,30 @@ def test_rehydrate_joins_variants_and_tracks_variant_used(monkeypatch):
     assert "LEFT JOIN memory_compressed_variants" in sql
     assert "variant_used" in sql
     assert "v.compressed_content AS compressed_content" in sql
+    assert "m.metadata::jsonb -> 'secret_vaulted'" in sql
 
 
-def test_rehydrate_compression_applied_true_when_variant_present(monkeypatch):
+@pytest.mark.parametrize("bounded_metadata", [True, False])
+@pytest.mark.parametrize("stored_copy", ["compressed short", None])
+def test_rehydrate_compression_applied_true_when_variant_present(monkeypatch, bounded_metadata, stored_copy):
     """If any row comes back with variant_used=True, the response
     reports compression_applied=True and a compression_ratio<1.0."""
     from mnemos.api.routes import memories
     from mnemos.domain.models import RehydrationRequest
 
+    metadata = {"secret_redact_fields": {"content": [[0, 4]], "compressed_content": [[11, 16]]}}
+    if not bounded_metadata:
+        nested = "[" * 101 + "0" + "]" * 101
+        metadata = '{"secret_redact_fields": {"compressed_content": [[11, 16]]}, "details": ' + nested + "}"
     conn = _Conn(rows=[
         {
             "id": "mem_1", "category": "solutions",
             "created": datetime(2026, 4, 1, tzinfo=timezone.utc),
             "quality_rating": 80,
             "raw_content": "original content that is quite long " * 5,
+            "stored_compressed_content": stored_copy,
+            "verbatim_content": None,
+            "metadata": metadata,
             "compressed_content": "compressed short",  # shorter than raw
             "variant_used": True,
             "rank": 0.9,
@@ -261,6 +333,9 @@ def test_rehydrate_compression_applied_true_when_variant_present(monkeypatch):
     resp = asyncio.run(memories.rehydrate_memories(req, user=_alice()))
 
     assert resp.compression_applied is True
+    assert "[REDACTED]" in resp.context
+    assert ("compressed [REDACTED]" in resp.context) is (bounded_metadata and stored_copy is not None)
+    assert "compressed short" not in resp.context
     assert resp.compression_ratio < 1.0
     assert resp.memories_included == 1
 
@@ -276,6 +351,9 @@ def test_rehydrate_compression_applied_false_when_no_variants(monkeypatch):
             "created": datetime(2026, 4, 1, tzinfo=timezone.utc),
             "quality_rating": 70,
             "raw_content": "raw unchanged content",
+            "stored_compressed_content": None,
+            "verbatim_content": None,
+            "metadata": '{"secret_redact_spans":[[4,13]]}',
             "compressed_content": None,
             "variant_used": False,
             "rank": 0.5,
@@ -287,4 +365,5 @@ def test_rehydrate_compression_applied_false_when_no_variants(monkeypatch):
     resp = asyncio.run(memories.rehydrate_memories(req, user=_alice()))
 
     assert resp.compression_applied is False
+    assert "raw [REDACTED] content" in resp.context
     assert resp.compression_ratio == 1.0

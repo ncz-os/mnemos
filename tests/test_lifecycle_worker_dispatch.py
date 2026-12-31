@@ -5,7 +5,7 @@ from mnemos.core import lifecycle
 from mnemos.workers import deletion_request_worker, persephone_archival_worker
 
 
-def test_deletion_lifecycle_workers_receive_backend(monkeypatch):
+def test_memory_lifecycle_workers_receive_backend(monkeypatch):
     pool = object()
     backend = object()
     deletion_calls = []
@@ -37,7 +37,7 @@ def test_deletion_lifecycle_workers_receive_backend(monkeypatch):
     assert deletion_calls[0][0] is backend
     assert hard_deletion_calls[0][0] is backend
     assert hard_deletion_calls[0][1]["phase"] == "hard_delete"
-    assert archival_calls[0][0] is pool
+    assert archival_calls[0][0] is backend
 
     deletion_calls[0][1]["on_error"](RuntimeError("deletion failed"))
     assert lifecycle._worker_status["deletion_request_worker"] == "error"

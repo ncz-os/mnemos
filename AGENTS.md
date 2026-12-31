@@ -120,7 +120,9 @@ Given `requested` (a set of module ids) and `backend` (one backend id) and
    c. if "stiphos" in requested -> pip-install it as a SEPARATE service
       alongside the container (no stiphos image exists — see step 3's
       stiphos line, which applies here too).
-   d. run: docker run -p 5002:5002 -v mnemos-data:/data \
+   d. Before starting, follow "Choosing the embedding model" below.
+      Pass any existing model settings with --env-file or -e.
+      run: docker run -p 5002:5002 -v mnemos-data:/data \
             -e MNEMOS_DATABASE_DSN='<backends[backend].dsn>' \
             ghcr.io/ncz-os/mnemos-enterprise:latest
         (omit the -e line to use the default SQLite backend; the same
@@ -140,6 +142,9 @@ Given `requested` (a set of module ids) and `backend` (one backend id) and
 ---
 
 ## Canonical recipes
+
+For `docker run`, pass any operator settings with `--env-file` or `-e` before the
+image name. Keep a volume mounted at `/data` for the local model cache.
 
 ```bash
 # Everything, SQLite (amd64 or arm64 — same command either way; docker
@@ -333,8 +338,13 @@ setting it fills.
   `MNEMOS_OAUTH_ADMIN_PASSPHRASE`. OAuth clients enter the passphrase once on
   the consent page; they never use the bearer token. To serve the MCP endpoint
   at another path, `MNEMOS_MCP_EXTRA_PATHS`.
-- **Embeddings.** The embedding width must match the model the operator will
-  use: `MNEMOS_EMBEDDING_DIM`. Changing it later means re-embedding.
+- **Embedding model.** Ask before the first start of a new store; see
+  "Choosing the embedding model" below. An existing store keeps its model: do
+  not set a model or a width for it, unless the server stops and asks which
+  model produced its vectors. Never guess that answer; ask the operator. Keep
+  the settings a store already runs with (a custom file or endpoint). Changing
+  to another model of the same width needs `mnemos db reembed`, not a setting
+  alone.
 - **Compiled records.** See "PINAKES compile model" above.
 - **Document import (Docling).** Ask whether the operator wants documents
   converted into memories. If yes, install the extra on the host that does the
@@ -348,6 +358,50 @@ setting it fills.
   `MNEMOS_FEDERATION_ENABLED`, `MNEMOS_NATS_URL`.
 
 After changing any setting, restart the API and confirm with `mnemos doctor`.
+
+### Choosing the embedding model
+
+Show the operator this table, recommend `bge-m3`, and let them decide. The
+choice fixes the store's model and the width of its vectors. Changing later to
+a model of the same width needs `mnemos db reembed`; a model of another width
+needs a new store and an import. Set the answer as `MNEMOS_EMBED_MODEL`.
+
+| `MNEMOS_EMBED_MODEL` | For | Against |
+|---|---|---|
+| `bge-m3` (default) | Multilingual. 8192-token context. 1024 dimensions. MIT license. | 635 MB download. Slower on a CPU. Larger vectors take more storage. |
+| `nomic-embed-text-v1.5` | 146 MB download. Faster on a CPU and lighter on memory. 768 dimensions, 25% fewer vector components. Apache-2.0 license. | English only. |
+| `endpoint` | Any model, on a GPU or another machine; one server can serve several MNEMOS nodes. | Another service to run and keep up: while it is down, memories are stored without a vector and searches are lexical. Text leaves this host if the server is remote. |
+
+The embedder takes up to 8000 characters per text by default
+(`MNEMOS_EMBED_MAX_CHARS`). The first two models run inside NCZ MNEMOS.
+Ask whether the host may download from Hugging Face before starting the
+container or service. The server checks the download's SHA-256 and keeps
+the file. Persist `/data` across container replacements even with an external
+database. For offline setup, verify the file and place it in
+`MNEMOS_EMBED_MODEL_DIR` (`/data/models` in the image) before startup.
+See [Offline](docs/EMBEDDING_MODEL.md#offline).
+
+The server checks the local file's width and embeds waiting memories once
+its download finishes. Run
+`mnemos db backfill-embeddings --apply` by hand for memories stored without a
+vector at other times: while an endpoint or a custom model file was not
+available, or by an import that carried no usable vectors.
+
+For `endpoint`, ask for `MNEMOS_EMBED_HTTP_URL` and `MNEMOS_EMBED_HTTP_MODEL`.
+Set `MNEMOS_EMBEDDING_DIM` for an unknown model or a new store using shortened
+vectors. Suggest one of these servers if the operator has none. Both
+serve the OpenAI-compatible `/v1/embeddings`:
+
+- **llama.cpp**: small, mature, runs GGUF files on a CPU or GPU.
+- **hanzo server** (`hanzo-engine`): runs the original model files without a
+  GGUF conversion. `bge-m3` needs a build newer than release 1.7.116.
+
+Commands and settings for both are in
+[docs/EMBEDDING_MODEL.md](docs/EMBEDDING_MODEL.md). Check
+`embedding_model_state` with `curl -fsS http://localhost:5002/health`.
+A new download goes from `downloading` to `ready`. A cached file can be
+`ready` immediately. For `error`, check the server log. The field is null
+with `endpoint` and does not verify that server.
 
 ---
 

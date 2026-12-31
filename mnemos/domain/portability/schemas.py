@@ -19,6 +19,9 @@ MPF_VERSION_V0_3 = "0.3.0"
 MPF_VERSION_PREFIX_V0_3 = "0.3."
 MEMORY_PAYLOAD_VERSION = "mnemos-3.1"
 SOURCE_SYSTEM = "mnemos"
+# Import-only framing for the MIF CLI. A destination must recognize the
+# framing before it can accept any records with published concept identities.
+MIF_BRIDGE_VERSION = "mnemos-mif-bridge-1"
 
 
 class MPFRecord(BaseModel):
@@ -62,6 +65,7 @@ class MPFEnvelope(BaseModel):
     exported_at: Optional[str] = None
     record_count: Optional[int] = None
     records: List[MPFRecord] = Field(default_factory=list)
+    public_aliases: Optional[Dict[str, str]] = None
     kg_triples: Optional[List[Dict[str, Any]]] = None
     relations: Optional[List[Dict[str, Any]]] = None
     memory_versions: Optional[List[Dict[str, Any]]] = None
@@ -107,4 +111,16 @@ class ImportStats(BaseModel):
     sidecars_imported: Dict[str, int] = Field(default_factory=dict)
     sidecars_skipped: Dict[str, int] = Field(default_factory=dict)
     sidecars_failed: Dict[str, int] = Field(default_factory=dict)
+    # Records (also counted in ``skipped``) and dependent rows left out
+    # because the deletion log records the memory they belong to.
+    deleted_skipped: int = 0
+    sidecars_deleted_skipped: Dict[str, int] = Field(default_factory=dict)
+    # Records (also counted in ``skipped``) and dependent rows left out
+    # because the file marks them as vault data and the import is not a
+    # trusted restore.
+    vault_skipped: int = 0
+    sidecars_vault_skipped: Dict[str, int] = Field(default_factory=dict)
+    # Graph rows that belong to no memory, left out because the import did
+    # not ask for them.
+    kg_triples_unattached_skipped: int = 0
     errors: List[str] = Field(default_factory=list)

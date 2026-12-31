@@ -30,8 +30,7 @@ install time (extras chaining in `pyproject.toml`).
 ## Axis 2 — Published image (OCI layering)
 
 One image is published. The build is still layered — each stage is built `FROM`
-the one above, so the heavy base (llama-cpp-python compile + baked GGUF
-embedder) is built once — but the intermediate stages never reach the registry,
+the one above, so the heavy base (llama-cpp-python compile) is built once — but the intermediate stages never reach the registry,
 so the layering is a build-time optimization rather than a pull-time one.
 
 ```

@@ -10,6 +10,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Optional, Protocol
 from urllib.parse import urlparse
@@ -292,10 +293,7 @@ async def _drain_delivery_attempt_tasks() -> None:
 
 # DB config sourced from config.PG_CONFIG (env > config.toml > defaults)
 
-# Embedding generation is ALWAYS in-process — see
-# mnemos/runtime/embedder.py. Architectural decision
-# mem_1779334716543_f8ebd4 (operator-locked 2026-05-21). No HTTP
-# dependency on Ollama or any external embedding server.
+# Embeddings: mnemos/runtime/embedder.py.
 
 # ── Singleton globals ────────────────────────────────────────────────────────
 _pool: Optional[asyncpg.Pool] = None
@@ -310,10 +308,22 @@ def _build_postgres_backend(pool, settings):
     return ENGINES["postgres"].backend_class()(pool, settings)
 
 
+#: Whether opening a backend may create or upgrade its schema.
+_provision_schema: ContextVar[bool] = ContextVar("mnemos_provision_schema", default=True)
+
+
+async def _open_backend(backend) -> None:
+    """Open ``backend``; only a provisioning caller creates or upgrades its schema."""
+    if _provision_schema.get():
+        await backend.open()
+    else:
+        await backend.open_existing()
+
+
 async def _build_sqlite_backend(db_path, settings):
     """Build and open the SQLite persistence backend."""
     backend = ENGINES["sqlite"].backend_class()(db_path, settings)
-    await backend.open()
+    await _open_backend(backend)
     return backend
 
 
@@ -576,7 +586,7 @@ async def _build_db2_backend(dsn, settings):
         pool = await db2_module.create_db2_pool(dsn, min_size=min_size, max_size=max_size)
         backend = getattr(db2_module, spec.class_name)(pool, settings)
 
-    await backend.open()
+    await _open_backend(backend)
     return backend
 
 
@@ -612,9 +622,210 @@ async def _build_mariadb_backend(dsn: str, settings: Any):
     return await _open_pooled_backend(ENGINES["mariadb"], dsn, settings)
 
 
+async def open_existing_persistence_backend(
+    settings: Any | None = None, *, adds_vectors: bool = False
+) -> tuple[str, Any]:
+    """Open the configured backend as it is: no schema is created or upgraded.
+
+    ``adds_vectors`` is for work that embeds memories beside the stored
+    vectors: it is held to the store's model like a start of the server.
+    """
+    token = _provision_schema.set(False)
+    try:
+        opened = await _build_backend(
+            await settle_embedding_store(settings or get_settings(), maintenance=not adds_vectors)
+        )
+    finally:
+        _provision_schema.reset(token)
+    if adds_vectors:
+        from mnemos.persistence.stored_width import require_inline_vectors_repaired
+
+        try:
+            await require_inline_vectors_repaired(opened[1])
+        except BaseException:
+            await _close_quietly(opened[1])
+            raise
+    return opened
+
+
+async def settle_embedding_store(settings: Any, *, maintenance: bool = False) -> Any:
+    """Keep an existing store on the vector width and the model it has; return the settings to use.
+
+    The default model may change between releases. Without a configured width
+    and model, a store that holds vectors decides both. A configured model is
+    never replaced: one that the store's vectors do not come from is refused
+    before the store is opened for use, and nothing in the store is changed.
+    ``maintenance`` opens such a store all the same, for the commands that
+    inspect or move it.
+    """
+    from mnemos.core import config
+
+    if settings is not config.get_settings():
+        return settings  # the caller's own settings, not this process's
+    config.set_store_embedding_dim(None)
+    settings = config.get_settings()
+    problem = config.embed_model_choice_error(defer_implicit=True)
+    if problem is not None:
+        raise RuntimeError(problem)
+    stated = config.explicit_embedding_dim()
+    stored = await _stored_vectors(settings)
+    # Opening PostgreSQL can select HTTP embedding by detecting a standby.
+    if problem := config.embed_model_choice_error(defer_implicit=True):
+        raise RuntimeError(problem)
+    width = stated if stated is not None else stored.width
+    held = stored.populated or stored.claim is not None
+    # An empty vec0 table or a fixed Oracle or Db2 column still binds the
+    # store. PostgreSQL and the MySQL family can resize unused columns.
+    if stated is not None and not maintenance and (
+        held or _select_persistence_backend(settings) in {"sqlite", "oracle", "db2"}
+    ):
+        stored.refuse_width(stated, "the configured width of this server")
+    if stated is None and stored.width not in (None, settings.database.embedding_dim):
+        logger.info("[EMBED] the store is %d dimensions wide; keeping that width", stored.width)
+    # A claim binds the store when no memory in use holds a vector, too.
+    space = _space_of_store(stored, width, maintenance=maintenance) if held else None
+    config.set_store_embedding_dim(width, space)
+    producer = config.embed_producer_model_env()
+    settled = config.get_settings()
+    if not maintenance:
+        _refuse_contradiction(stored, width, space, producer, effective_width=settled.database.embedding_dim)
+        if config.embed_local_model_is_implicit() and config.embed_space_model_env():
+            if problem := config.embed_model_choice_error():
+                raise RuntimeError(problem)
+    config.note_database_width(width or getattr(settled.database, "embedding_dim", None))
+    if not maintenance and config.embed_local_model_selected():
+        from mnemos.runtime.embedder import verify_gguf_space
+
+        await verify_gguf_space(space, required_width=settled.database.embedding_dim)
+    return settled
+
+
+def _refuse_contradiction(
+    stored: Any, width: int | None, space: str | None, producer: str | None, *, effective_width: int | None = None
+) -> None:
+    """Refuse a configured model or store pin that cannot agree with the store, before anything is written."""
+    from mnemos.core import config
+    from mnemos.core.embedding_identity import (
+        can_have_width,
+        known_width,
+        space_satisfies,
+        vector_space,
+    )
+    from mnemos.persistence.stored_width import StoredVectorsError
+
+    if space is not None and producer is not None and not config.embed_producer_can_serve(producer, space):
+        raise RuntimeError(_other_model(vector_space(producer), stored))
+    pin = config.embed_space_model_env()
+    pinned = vector_space(pin)
+    spaces = stored.store_spaces
+    if pinned is not None and spaces and not any(space_satisfies(item, pinned) for item in spaces):
+        raise RuntimeError(_other_model(pinned, stored))
+    if (
+        width is None
+        and producer is not None
+        and producer.lower().endswith(".cix")
+        and known_width(producer) is None
+        and config.explicit_embedding_dim() is None
+    ):
+        raise StoredVectorsError(
+            f"the width of the compiled model {vector_space(producer)} is not known; set MNEMOS_EMBEDDING_DIM "
+            "to the number of dimensions it returns. Nothing was changed"
+        )
+    width = effective_width if effective_width is not None else width
+    if width is None:
+        return
+    if pinned is not None and not can_have_width(pin, width):
+        raise StoredVectorsError(f"MNEMOS_EMBED_SPACE_MODEL={pinned} does not support the database width of {width}")
+    if space is not None and not can_have_width(space, width):
+        raise StoredVectorsError(f"the recorded model {space} does not support the database width of {width}")
+    fits = can_have_width(producer, width) if config.embed_uses_http() else known_width(producer) in (None, width)
+    if not fits:
+        wide = f"this store is {width} wide" if stored.width is not None else f"the configured width is {width}"
+        raise StoredVectorsError(
+            f"the embedding model {vector_space(producer)} produces {known_width(producer)} dimensions and "
+            f"{wide}; nothing was changed. Name the model of this store "
+            "(MNEMOS_EMBED_MODEL, or MNEMOS_EMBED_HTTP_MODEL for an endpoint), or create a new store "
+            "(docs/EMBEDDING_MODEL.md)"
+        )
+
+
+def _other_model(space: str | None, stored: Any) -> str:
+    return (
+        f"the configured embedding model is {space} but the vectors of this store come from "
+        f"{stored.model_names()}; nothing was changed. Configure that model, or move the store with "
+        "`mnemos db reembed` (docs/EMBEDDING_MODEL.md)"
+    )
+
+
+def _space_of_store(stored: Any, width: int | None, *, maintenance: bool) -> str | None:
+    """The recorded space this store is used with, or ``None`` when its vectors name no model.
+
+    Raises when the store's model is not the configured one, or when nothing
+    says which model it is.
+    """
+    from mnemos.core import config
+    from mnemos.core.embedding_identity import vector_space
+    from mnemos.core.embedding_presets import NOMIC, PRESETS, preset_of_width
+
+    default = config.embed_model_is_default()
+    spaces = stored.store_spaces
+    if not spaces:
+        # Vectors of a version that kept no records. Those versions ran one
+        # model by default, the nomic file; any other model had to be named.
+        if not maintenance and not config.embed_historical_producer_known(width):
+            preset = next((item for item in PRESETS if item.width == width and item != NOMIC), None)
+            named = f"MNEMOS_EMBED_MODEL={preset.name} if it was {preset.name}, otherwise " if preset else ""
+            raise RuntimeError(
+                f"this store holds {width}-dimensional vectors that do not say which model produced them, and "
+                f"these settings do not establish it. Name it: {named}the settings of the model that was in use "
+                "(for example MNEMOS_EMBED_MODEL, MNEMOS_EMBED_BACKEND with its model setting, or "
+                "MNEMOS_EMBED_HTTP_MODEL) (docs/EMBEDDING_MODEL.md). Nothing was changed"
+            )
+        return None
+    implicit = default or (config.embed_space_model_env() and config.embed_local_model_is_implicit())
+    if implicit:
+        named = [item.name for item in PRESETS if item.name in spaces]
+        if len(named) == 1:
+            return named[0]
+    if maintenance:
+        return None  # the commands name their model, and compare it with the store themselves
+    producer = config.embed_producer_model_env()
+    if implicit and producer is not None and (preset := preset_of_width(width)) is not None:
+        producer = preset.name
+    if producer is None:
+        return spaces[0] if len(spaces) == 1 else None
+    shared = [space for space in spaces if config.embed_producer_can_serve(producer, space)]
+    exact = vector_space(producer)
+    if "@" in str(exact) and exact not in spaces and not config.embed_space_model_env():
+        raise RuntimeError(_other_model(exact, stored))
+    if shared:
+        return exact if exact in shared else shared[0] if len(shared) == 1 else None
+    raise RuntimeError(_other_model(exact, stored))
+
+
+async def _stored_vectors(settings: Any) -> Any:
+    """What the configured store holds, read without creating or upgrading it."""
+    from mnemos.persistence.stored_width import StoredVectors, read_stored_vectors
+
+    if _select_persistence_backend(settings) == "sqlite" and not Path(_sqlite_path_from_settings(settings)).is_file():
+        return StoredVectors()  # a new store
+    token = _provision_schema.set(False)
+    try:
+        _, backend = await _build_backend(settings)
+    finally:
+        _provision_schema.reset(token)
+    try:
+        return await read_stored_vectors(backend)
+    finally:
+        await _close_quietly(backend)
+
+
 async def build_configured_persistence_backend(settings: Any | None = None) -> tuple[str, Any]:
     """Open the configured persistence backend without starting the API lifespan."""
-    settings = settings or get_settings()
+    return await _build_backend(await settle_embedding_store(settings or get_settings()))
+
+
+async def _build_backend(settings: Any) -> tuple[str, Any]:
     backend_type = _select_persistence_backend(settings)
     spec = ENGINES[backend_type]
     connection = spec.connection(settings)
@@ -625,7 +836,11 @@ async def build_configured_persistence_backend(settings: Any | None = None) -> t
     from mnemos.persistence.pool import wrap_pool_with_timeout
 
     backend = spec.build(wrap_pool_with_timeout(raw_pool), settings)
-    await backend.open()
+    try:
+        await _open_backend(backend)
+    except BaseException:
+        await _close_quietly(backend)
+        raise
     return backend_type, backend
 
 
@@ -698,8 +913,22 @@ async def _open_pooled_backend(spec, dsn, settings):
         settings=settings,
     )
     backend = getattr(module, spec.class_name)(pool, settings)
-    await backend.open()
+    try:
+        await _open_backend(backend)
+    except BaseException:
+        # A refused open must not leave the pool behind: its connections can
+        # still hold an open transaction, and the metadata lock of that
+        # transaction blocks the schema statements of the next open.
+        await _close_quietly(backend)
+        raise
     return backend
+
+
+async def _close_quietly(backend) -> None:
+    try:
+        await backend.close()
+    except Exception:  # noqa: BLE001 - the open failure is the error to report
+        logger.warning("closing the backend failed", exc_info=True)
 
 
 ENGINES = {
@@ -875,6 +1104,37 @@ async def _log_federation_startup_guidance(pool: asyncpg.Pool | None) -> None:
             )
 
 
+async def _check_embedding_records(backend: Any) -> None:
+    """Complete older embedding-model records, then report vectors of mixed or unknown origin."""
+    try:
+        while True:
+            async with backend.transactional() as tx:
+                if not await backend.memories.complete_embedding_records(tx):
+                    break
+        # A store written before the claim was kept takes it from its vectors in use.
+        async with backend.transactional() as tx:
+            await backend.memories.adopt_embedding_claim(tx)
+        async with backend.transactional() as tx:
+            summary = await backend.memories.embedding_space_summary(tx)
+    except Exception:
+        logger.warning("[EMBED] could not check which models the stored vectors come from", exc_info=True)
+        return
+    spaces = sorted({str(item["vector_space"]) for item in summary["spaces"]})
+    if len(spaces) > 1:
+        logger.warning(
+            "[EMBED] the store holds vectors of %d models (%s); a search compares only its own model's. "
+            "See `mnemos db embedding-models`.",
+            len(spaces),
+            ", ".join(spaces),
+        )
+    if summary["without_model"]:
+        logger.warning(
+            "[EMBED] %d stored vector(s) have no recorded model. State it with "
+            "`mnemos db attribute-embeddings --model NAME` once you know it.",
+            summary["without_model"],
+        )
+
+
 # ── App lifespan ─────────────────────────────────────────────────────────────
 
 
@@ -907,7 +1167,7 @@ async def _lifespan_resources(app):
     logger.info("Starting MNEMOS API Server v3.0.0 (gateway + sessions + DAG + workers)")
 
     config = _load_config()
-    settings = get_settings()
+    settings = await settle_embedding_store(get_settings())
 
     backend_type = _select_persistence_backend(settings)
     try:
@@ -1047,6 +1307,24 @@ async def _lifespan_resources(app):
         logger.info("Row Level Security: DISABLED (personal profile)")
 
     await _log_federation_startup_guidance(_pool)
+
+    if _persistence_backend is not None:
+        from functools import partial
+
+        from mnemos.core.config import set_store_claim_reader
+        from mnemos.persistence.stored_width import store_spaces_when_free
+
+        set_store_claim_reader(partial(store_spaces_when_free, _persistence_backend))
+
+    # Writes (record completion), so never on a read-only standby.
+    if _persistence_backend is not None and not replica_mode_enabled():
+        _schedule_background(_check_embedding_records(_persistence_backend))
+
+        from mnemos.runtime.embed_model_fetch import provide_embedding_model
+
+        _schedule_background(
+            provide_embedding_model(_persistence_backend, validated_width=settings.database.embedding_dim)
+        )
 
     # No Redis cache. This block used to open an aioredis connection, ping it,
     # and publish it as app.state.cache -- which nothing ever read. It was a
@@ -1227,6 +1505,9 @@ async def _shutdown_resources(app):
         if _cache is not None:
             await close_one("cache", _cache.aclose)
     finally:
+        from mnemos.core.config import set_store_claim_reader
+
+        set_store_claim_reader(None)
         _persistence_backend = None
         _pool = None
         _pool_manager = None
@@ -1370,6 +1651,59 @@ async def _vis_epoch_get_incr() -> int:
     return epoch
 
 
+async def bump_visibility_epoch(
+    context: str,
+    *,
+    drop_stats_keys: tuple[str, ...] = (),
+) -> None:
+    """Best-effort post-mutation invalidation; never raises.
+
+    Drops any requested stats cache keys when a cache is configured, then
+    bumps the visibility epoch. The epoch invalidates the MCP principal-context
+    cache (role / namespace authorization inputs), so a failed bump is logged
+    at WARNING with the caller context instead of being swallowed silently.
+    """
+    if drop_stats_keys and _cache:
+        try:
+            for key in drop_stats_keys:
+                await _cache.delete(key)
+        except Exception:
+            logger.warning(
+                "failed to drop stats cache keys for %s",
+                context,
+                exc_info=True,
+            )
+    try:
+        await _vis_epoch_get_incr()
+    except Exception:
+        logger.warning(
+            "visibility epoch bump failed for %s",
+            context,
+            exc_info=True,
+        )
+
+
+async def stats_cache_get(key: str) -> Optional[str]:
+    """Read a stats cache entry when a cache is configured; never raises."""
+    if not _cache:
+        return None
+    try:
+        return await _cache.get(key)
+    except Exception as e:
+        logger.warning(f"[CACHE] /stats read error: {e}")
+        return None
+
+
+async def stats_cache_setex(key: str, ttl: int, value: str) -> None:
+    """Write a stats cache entry when a cache is configured; never raises."""
+    if not _cache:
+        return
+    try:
+        await _cache.setex(key, ttl, value)
+    except Exception as e:
+        logger.warning(f"[CACHE] /stats write error: {e}")
+
+
 def visibility_epoch_cached() -> int:
     """Read the last epoch this process has seen, WITHOUT any I/O.
 
@@ -1386,15 +1720,8 @@ def visibility_epoch_cached() -> int:
 async def _get_embedding(text: str) -> list:
     """Get embedding vector for `text`. Returns [] on failure.
 
-    Architectural decision (mem_1779334716543_f8ebd4, operator-locked 2026-05-21):
-    embedding generation is ALWAYS in-process. No HTTP dependency on Ollama or
-    any external embedding server. The model (nomic-embed-text-v1.5.Q8_0.gguf
-    by default, 768-dim) is loaded once per process via llama-cpp-python and
-    held in memory for the lifetime of the worker.
-
-    To switch model file, set MNEMOS_EMBED_MODEL_PATH. To switch dim, also
-    update the `memories.embedding vector(N)` column + pgvector index. See
-    mnemos/runtime/embedder.py for env knobs.
+    The process-wide embedder decides which backend and model produce it; see
+    ``mnemos/runtime/embedder.py`` and ``docs/EMBEDDING_MODEL.md``.
     """
     from mnemos.runtime.embedder import embed_text
 

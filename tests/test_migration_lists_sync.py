@@ -54,6 +54,11 @@ MASTER_POSTGRES_NUMBERED_ORDER = [
     "0092_retrieval_weight.sql",
     "0093_pinakes_schedule_store.sql",
     "0094_pinakes_compiled_audit.sql",
+    "0096_memory_embedding_models.sql",
+    "0098_embedding_vector_space.sql",
+    "0101_memory_version_groups_cleared.sql",
+    "0102_version_snapshot_live_parent.sql",
+    "0104_embedding_store_claim.sql",
 ]
 
 
@@ -265,78 +270,6 @@ def test_every_sqlite_migration_list_entry_exists_on_disk():
     assert not missing, f"SQLite migration entries reference files that don't exist: {missing}."
 
 
-def _extract_docker_compose_upgrade_psql_args(compose_path: Path) -> tuple[list[str], list[str]]:
-    """Return ``(mounted, applied)`` for the ``postgres-upgrade`` service.
-
-    ``mounted`` is the ordered list of ``/migrations/NN-name.sql`` targets the
-    service bind-mounts; ``applied`` is the ordered list of the same paths as
-    they appear after ``-f`` in the ``psql`` command line. Both are the
-    container-side paths, so a mismatch is directly meaningful: a mount that
-    no ``-f`` references is SQL that ships but never runs against an existing
-    volume (MN-23).
-    """
-    import re
-
-    text = compose_path.read_text()
-    # Isolate the postgres-upgrade service block: from its key to the next
-    # two-space-indented sibling service key.
-    try:
-        block = text.split("\n  postgres-upgrade:", 1)[1]
-    except IndexError as exc:
-        raise AssertionError(f"{compose_path} has no postgres-upgrade service") from exc
-    block = re.split(r"\n  [a-zA-Z0-9_.-]+:", block, maxsplit=1)[0]
-
-    # `- ./mnemos/db_migrations/<file>:<target>[:ro]` -> `<target>`.
-    # split(":", 2)[1] is the target field, so an optional `:ro` suffix on the
-    # mount never reaches the comparison against the `-f` paths.
-    mounted: list[str] = []
-    for line in block.splitlines():
-        stripped = line.strip()
-        if not stripped.startswith("- ./mnemos/db_migrations/"):
-            continue
-        if "/migrations/" not in stripped:
-            continue
-        mounted.append(stripped.split(":", 2)[1])
-    applied = re.findall(r"-f\s+(/migrations/\S+?\.sql)", block)
-    return mounted, applied
-
-
-def test_compose_upgrade_applies_every_mounted_migration():
-    """MN-23: the ``-f`` list must not stop short of what is mounted.
-
-    The upgrade service bind-mounts each Postgres migration into
-    ``/migrations/NN-name.sql`` and then ``psql -f`` each one in order.
-    Docker does not care whether a mounted file is referenced, so a mount can
-    exist with no matching ``-f``: the migration ships in the image context but
-    never runs against an already-initialized volume. The audit found the list
-    stopped at ``73-memory-tags.sql`` while ``74-api-keys-key-prefix.sql`` and
-    ``75-memory-index-hygiene.sql`` were mounted — meaning ``api_keys.key_prefix``
-    and the ``(updated, id)``/``(namespace, created DESC)`` indexes were missing
-    on every upgraded database.
-
-    ``test_docker_compose_migration_lists_match_installer`` only checks the
-    ``docker-entrypoint-initdb.d`` *mount* list (fresh volumes); it never looked
-    at the ``-f`` arguments, which is how the gap survived. This pins the two
-    lists together for both compose files, in order.
-    """
-    repo_root = Path(__file__).resolve().parents[1]
-    for compose_name in ("docker-compose.yml", "docker-compose.staging.yml"):
-        mounted, applied = _extract_docker_compose_upgrade_psql_args(repo_root / compose_name)
-        assert mounted, f"{compose_name}: no /migrations/ mounts found for postgres-upgrade"
-        assert applied, f"{compose_name}: no `-f` migrations found for postgres-upgrade"
-        unapplied = [path for path in mounted if path not in applied]
-        assert not unapplied, (
-            f"{compose_name}: postgres-upgrade mounts these migrations but never "
-            f"applies them with `-f` (they are skipped on an existing volume): "
-            f"{unapplied}"
-        )
-        assert mounted == applied, (
-            f"{compose_name}: postgres-upgrade `-f` order/list has drifted from "
-            f"its mounts.\n  mounted ({len(mounted)}): {mounted}\n"
-            f"  applied ({len(applied)}): {applied}"
-        )
-
-
 def _extract_docker_compose_migrations(compose_path: Path) -> list[str]:
     """Pull migration filenames from docker-compose volume
     mounts. Each mount looks like:
@@ -369,157 +302,23 @@ def test_docker_compose_migration_lists_match_installer():
         assert installer_list == compose_list, f"{compose_name} differs from the PostgreSQL bootstrap manifest"
 
 
-def test_compose_files_run_v3_5_upgrades_for_existing_volumes():
-    """The initdb mount only affects fresh Postgres volumes.
+@pytest.mark.parametrize("compose_name", ["docker-compose.yml", "docker-compose.staging.yml"])
+def test_compose_leaves_existing_volume_migrations_to_server_startup(compose_name):
+    import yaml
 
-    Dev and PROTEUS staging keep named postgres_data volumes, so the
-    v3.5 database patches also need an explicit compose-time upgrade
-    service that runs against already-initialized databases.
-    """
-    repo_root = Path(__file__).resolve().parents[1]
-    for compose_name in ("docker-compose.yml", "docker-compose.staging.yml"):
-        text = (repo_root / compose_name).read_text()
-
-        assert "postgres-upgrade:" in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_rls_group_select_unix_bits.sql:"
-            "/docker-entrypoint-initdb.d/25-rls-group-select-unix-bits.sql"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_retry_terminal_state.sql:"
-            "/docker-entrypoint-initdb.d/26-webhook-retry-terminal-state.sql"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_attempt_lease.sql:"
-            "/docker-entrypoint-initdb.d/27-webhook-attempt-lease.sql"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_writer_revision.sql:"
-            "/docker-entrypoint-initdb.d/28-webhook-writer-revision.sql"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_status_updated_at.sql:"
-            "/docker-entrypoint-initdb.d/29-webhook-status-updated-at.sql"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_superseded_marker.sql:"
-            "/docker-entrypoint-initdb.d/30-webhook-superseded-marker.sql"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_attempt_unique.sql:"
-            "/docker-entrypoint-initdb.d/31-webhook-attempt-unique.sql"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_succeeded_unique.sql:"
-            "/docker-entrypoint-initdb.d/32-webhook-succeeded-unique.sql"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_succeeded_terminal_trigger.sql:"
-            "/docker-entrypoint-initdb.d/33-webhook-succeeded-terminal-trigger.sql"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_entities_namespace_unique.sql:"
-            "/docker-entrypoint-initdb.d/34-entities-namespace-unique.sql"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_state_journal_namespace.sql:"
-            "/docker-entrypoint-initdb.d/35-state-journal-namespace.sql"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_session_compression_ratio_drop.sql:"
-            "/docker-entrypoint-initdb.d/36-session-compression-ratio-drop.sql"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_session_compression_legacy_drop.sql:"
-            "/docker-entrypoint-initdb.d/37-session-compression-legacy-drop.sql"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_sessions_consultations_namespace.sql:"
-            "/docker-entrypoint-initdb.d/38-sessions-consultations-namespace.sql"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_trigger_same_memory_parent.sql:"
-            "/migrations/24-trigger-same-memory-parent.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_rls_group_select_unix_bits.sql:"
-            "/migrations/25-rls-group-select-unix-bits.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_retry_terminal_state.sql:"
-            "/migrations/26-webhook-retry-terminal-state.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_attempt_lease.sql:"
-            "/migrations/27-webhook-attempt-lease.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_writer_revision.sql:"
-            "/migrations/28-webhook-writer-revision.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_status_updated_at.sql:"
-            "/migrations/29-webhook-status-updated-at.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_superseded_marker.sql:"
-            "/migrations/30-webhook-superseded-marker.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_attempt_unique.sql:"
-            "/migrations/31-webhook-attempt-unique.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_succeeded_unique.sql:"
-            "/migrations/32-webhook-succeeded-unique.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_webhook_succeeded_terminal_trigger.sql:"
-            "/migrations/33-webhook-succeeded-terminal-trigger.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_entities_namespace_unique.sql:"
-            "/migrations/34-entities-namespace-unique.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_state_journal_namespace.sql:"
-            "/migrations/35-state-journal-namespace.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_session_compression_ratio_drop.sql:"
-            "/migrations/36-session-compression-ratio-drop.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_session_compression_legacy_drop.sql:"
-            "/migrations/37-session-compression-legacy-drop.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations_v3_5_sessions_consultations_namespace.sql:"
-            "/migrations/38-sessions-consultations-namespace.sql:ro"
-        ) in text, compose_name
-        assert (
-            "./mnemos/db_migrations/migrations/0032_usage_ledger.sql:/migrations/62-usage-ledger.sql:ro"
-        ) in text, compose_name
-        assert "psql -h postgres -U mnemos_user -d mnemos" in text, compose_name
-        assert "-v ON_ERROR_STOP=1" in text, compose_name
-        assert "-f /migrations/24-trigger-same-memory-parent.sql" in text, compose_name
-        assert "-f /migrations/25-rls-group-select-unix-bits.sql" in text, compose_name
-        assert "-f /migrations/26-webhook-retry-terminal-state.sql" in text, compose_name
-        assert "-f /migrations/27-webhook-attempt-lease.sql" in text, compose_name
-        assert "-f /migrations/28-webhook-writer-revision.sql" in text, compose_name
-        assert "-f /migrations/29-webhook-status-updated-at.sql" in text, compose_name
-        assert "-f /migrations/30-webhook-superseded-marker.sql" in text, compose_name
-        assert "-f /migrations/31-webhook-attempt-unique.sql" in text, compose_name
-        assert "-f /migrations/32-webhook-succeeded-unique.sql" in text, compose_name
-        assert "-f /migrations/33-webhook-succeeded-terminal-trigger.sql" in text, compose_name
-        assert "-f /migrations/34-entities-namespace-unique.sql" in text, compose_name
-        assert "-f /migrations/35-state-journal-namespace.sql" in text, compose_name
-        assert "-f /migrations/36-session-compression-ratio-drop.sql" in text, compose_name
-        assert "-f /migrations/37-session-compression-legacy-drop.sql" in text, compose_name
-        assert "-f /migrations/38-sessions-consultations-namespace.sql" in text, compose_name
-        assert "-f /migrations/61b-morpheus-extract-failures.sql" in text, compose_name
-        assert "-f /migrations/62-usage-ledger.sql" in text, compose_name
-        assert "postgres-upgrade:\n        condition: service_completed_successfully" in text, compose_name
+    root = Path(__file__).resolve().parents[1]
+    services = yaml.safe_load((root / compose_name).read_text())["services"]
+    assert "postgres-upgrade" not in services
+    assert services["mnemos"]["command"] == ["mnemos", "serve"]
+    assert services["mnemos"]["depends_on"] == {"postgres": {"condition": "service_healthy"}}
+    env = services["mnemos"]["environment"]
+    assert env["MNEMOS_PROFILE"] == "server"
+    assert env["MNEMOS_AUTH_ENABLED"] == "true"
+    assert env["MNEMOS_API_KEY"].startswith("${MNEMOS_API_KEY:?")
+    for service in services.values():
+        for mount in service.get("volumes", ()):
+            if isinstance(mount, str) and "./mnemos/db_migrations/" in mount:
+                assert ":/docker-entrypoint-initdb.d/" in mount
 
 
 def _extract_trigger_delete_branch(sql: str) -> str:
@@ -593,9 +392,9 @@ def test_gitlab_ci_no_longer_references_stale_db_top_level_dir():
     # Sanity check the test premise: the stale directory is indeed
     # absent from the working tree.
     stale = repo_root / "db"
-    assert (
-        not stale.exists()
-    ), "Test premise broken: this repo somehow has a top-level db/ directory; the F18 fix may not apply"
+    assert not stale.exists(), (
+        "Test premise broken: this repo somehow has a top-level db/ directory; the F18 fix may not apply"
+    )
 
     stale_references: list[tuple[int, str]] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
@@ -701,61 +500,13 @@ def test_canonical_migration_helper_fails_on_missing_paths():
         Path(fake).unlink()
 
 
-@pytest.mark.parametrize(
-    "compose_path",
-    ["docker-compose.yml", "docker-compose.staging.yml"],
-)
-def test_postgres_upgrade_psql_command_is_well_formed(compose_path: str) -> None:
-    """The ``postgres-upgrade`` ``sh -c`` string must parse and be balanced.
-
-    A review round flagged the trailing ``"`` after ``75-memory-index-hygiene.sql``
-    as a YAML syntax error that would break ``docker compose``. It is not: the
-    command is a folded scalar ``sh -c "psql ... -f ...sql"`` where that final
-    ``"`` *closes* the shell string opened after ``sh -c``. Removing it would
-    leave the shell command unterminated and break the upgrade.
-
-    This pins both invariants the review cared about:
-      1. the compose file parses as YAML (so ``docker compose`` can load it), and
-      2. the folded command has balanced double quotes (so ``sh -c`` is valid).
-    """
-    import yaml
-
-    repo = Path(__file__).resolve().parents[1]
-    data = yaml.safe_load((repo / compose_path).read_text(encoding="utf-8"))
-    command = data["services"]["postgres-upgrade"]["command"]
-    assert isinstance(command, str), f"{compose_path}: command must fold to a string"
-    assert command.count('"') % 2 == 0, (
-        f"{compose_path}: unbalanced double quotes in postgres-upgrade command — "
-        f"the trailing quote after the last -f entry closes the sh -c string"
-    )
-    assert command.startswith("sh -c "), f"{compose_path}: command must be a sh -c invocation"
-    # The migration the review flagged must be present with no stray quote
-    # attached to the filename itself. The command's final `"` is the shell
-    # string closer (opened after `sh -c `), so strip it before inspecting
-    # the last -f argument — that stripped value is what psql actually sees.
-    body = command[len("sh -c ") :].rstrip()
-    assert body.startswith('"') and body.endswith(
-        '"'
-    ), f"{compose_path}: sh -c argument should be one double-quoted string"
-    inner = body[1:-1]
-    last_f = inner.rsplit("-f ", 1)[-1].strip()
-    assert last_f.endswith(".sql"), f"{compose_path}: last -f argument {last_f!r} should end in .sql"
-    assert '"' not in last_f, f"{compose_path}: a double quote leaked into the migration filename {last_f!r}"
-
-
-def test_compose_image_embedding_width_matches_bundled_model(monkeypatch):
-    import re
-
-    from mnemos.core.config import _DatabaseSettings
-
-    dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text()
-    values = dict(re.findall(r"^\s+(MNEMOS_EMBED\w+)=(\S+)", dockerfile, re.MULTILINE))
-    for key in ("PG_EMBEDDING_DIM", "MNEMOS_EMBEDDING_DIM", "MNEMOS_EMBED_HTTP_MODEL"):
-        monkeypatch.delenv(key, raising=False)
-    for key, value in values.items():
-        monkeypatch.setenv(key, value)
-    model = Path(values["MNEMOS_EMBED_MODEL_PATH"]).name
-    assert (model, _DatabaseSettings().embedding_dim) == ("nomic-embed-text-v1.5.Q8_0.gguf", 768)
+@pytest.mark.parametrize("dockerfile", ["Dockerfile", "Dockerfile.core", "Dockerfile.full"])
+def test_images_carry_no_model_and_leave_its_choice_open(dockerfile):
+    text = (Path(__file__).resolve().parents[1] / dockerfile).read_text()
+    assert ".gguf" not in text
+    assert "MNEMOS_EMBED_MODEL_DIR=/data/models" in text
+    for setting in ("MNEMOS_EMBEDDING_DIM=", "MNEMOS_EMBED_MODEL_PATH=", "MNEMOS_EMBED_MODEL="):
+        assert setting not in text
 
 
 def _extract_ci_multi_worker_heredoc() -> str:
@@ -810,7 +561,7 @@ def test_multi_worker_uses_canonical_postgres_bootstrap():
     ``docker-compose.staging.yml`` is also a REQUIRED repository file:
     the other guards in this suite
     (``test_docker_compose_migration_lists_match_installer`` and
-    ``test_postgres_upgrade_psql_command_is_well_formed``) read it
+    ``test_compose_leaves_existing_volume_migrations_to_server_startup``) read it
     unconditionally, so this guard does too. It is validated as an
     independent stack, never merged with the base into one dict where a
     staging-only mount could backfill a missing base entry.

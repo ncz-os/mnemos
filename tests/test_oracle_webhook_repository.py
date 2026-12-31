@@ -39,6 +39,13 @@ from mnemos.persistence.base import (
 )
 from mnemos.persistence.oracle import OracleWebhookRepository
 
+from tests.purge_prefix import scoped_like_pattern, unique_prefix  # noqa: E402
+
+#: Every owner this module creates carries this per-run prefix, so the
+#: fixture cleanup removes exactly the rows of this run and no test sees
+#: due deliveries left by an earlier one.
+_RUN_PREFIX = unique_prefix("webhook_repo")
+
 DSN = os.environ.get("MNEMOS_TEST_ORACLE")
 
 # Driver availability check (deferred — see test fixtures). The
@@ -282,9 +289,7 @@ async def oracle_pool() -> AsyncIterator[Any]:
     pytest.importorskip("oracledb")  # noqa: F811
     from mnemos.persistence.oracle import create_oracle_pool
 
-    from tests.purge_prefix import scoped_like_pattern, unique_prefix
-
-    pattern = scoped_like_pattern(unique_prefix("webhook_repo"))
+    pattern = scoped_like_pattern(_RUN_PREFIX)
     pool = await create_oracle_pool(DSN, min_size=1, max_size=4)
     await _ensure_webhook_schema(pool)
     try:
@@ -380,7 +385,7 @@ async def test_create_and_get_subscription_roundtrip(repo, oracle_pool):
             events=("memory.created", "consultation.completed"),
             secret="top-secret",
             description="my subscription",
-            owner_id="webhook_repo_create_user",
+            owner_id=f"{_RUN_PREFIX}create_user",
             namespace="default",
         )
     assert isinstance(record, WebhookSubscriptionRecord)
@@ -388,7 +393,7 @@ async def test_create_and_get_subscription_roundtrip(repo, oracle_pool):
     assert record.url == "https://example.com/hook"
     assert record.events == ("memory.created", "consultation.completed")
     assert record.description == "my subscription"
-    assert record.owner_id == "webhook_repo_create_user"
+    assert record.owner_id == f"{_RUN_PREFIX}create_user"
     assert record.namespace == "default"
     assert record.revoked is False
     assert record.revoked_at is None
@@ -398,7 +403,7 @@ async def test_create_and_get_subscription_roundtrip(repo, oracle_pool):
         fetched = await repo.get_subscription(
             tx,
             subscription_id=subscription_id,
-            owner_id="webhook_repo_create_user",
+            owner_id=f"{_RUN_PREFIX}create_user",
             namespace="default",
         )
     assert fetched == record
@@ -439,7 +444,7 @@ async def test_list_subscriptions_respects_revoked_flag_and_owner_scope(repo, or
             events=("memory.created",),
             secret="sa",
             description=None,
-            owner_id="webhook_repo_list_user",
+            owner_id=f"{_RUN_PREFIX}list_user",
             namespace="ns1",
         )
         await repo.create_subscription(
@@ -449,7 +454,7 @@ async def test_list_subscriptions_respects_revoked_flag_and_owner_scope(repo, or
             events=("memory.created",),
             secret="sb",
             description=None,
-            owner_id="webhook_repo_list_user",
+            owner_id=f"{_RUN_PREFIX}list_user",
             namespace="ns1",
         )
         await repo.create_subscription(
@@ -459,7 +464,7 @@ async def test_list_subscriptions_respects_revoked_flag_and_owner_scope(repo, or
             events=("memory.created",),
             secret="sc",
             description=None,
-            owner_id="webhook_repo_list_user",
+            owner_id=f"{_RUN_PREFIX}list_user",
             namespace="ns2",
         )
 
@@ -467,28 +472,28 @@ async def test_list_subscriptions_respects_revoked_flag_and_owner_scope(repo, or
         await repo.revoke_subscription(
             tx,
             subscription_id=sub_b,
-            owner_id="webhook_repo_list_user",
+            owner_id=f"{_RUN_PREFIX}list_user",
             namespace="ns1",
         )
 
     async with _tx(oracle_pool) as tx:
         live = await repo.list_subscriptions(
             tx,
-            owner_id="webhook_repo_list_user",
+            owner_id=f"{_RUN_PREFIX}list_user",
             namespace="ns1",
             include_revoked=False,
             limit=10,
         )
         all_in_ns1 = await repo.list_subscriptions(
             tx,
-            owner_id="webhook_repo_list_user",
+            owner_id=f"{_RUN_PREFIX}list_user",
             namespace="ns1",
             include_revoked=True,
             limit=10,
         )
         all_in_ns2 = await repo.list_subscriptions(
             tx,
-            owner_id="webhook_repo_list_user",
+            owner_id=f"{_RUN_PREFIX}list_user",
             namespace="ns2",
             include_revoked=False,
             limit=10,
@@ -514,7 +519,7 @@ async def test_revoke_subscription_is_idempotent_and_scoped(repo, oracle_pool):
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_revoke_user",
+            owner_id=f"{_RUN_PREFIX}revoke_user",
             namespace="default",
         )
 
@@ -522,7 +527,7 @@ async def test_revoke_subscription_is_idempotent_and_scoped(repo, oracle_pool):
         first = await repo.revoke_subscription(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_revoke_user",
+            owner_id=f"{_RUN_PREFIX}revoke_user",
             namespace="default",
         )
     assert first is True
@@ -531,7 +536,7 @@ async def test_revoke_subscription_is_idempotent_and_scoped(repo, oracle_pool):
         second = await repo.revoke_subscription(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_revoke_user",
+            owner_id=f"{_RUN_PREFIX}revoke_user",
             namespace="default",
         )
     assert second is False
@@ -547,7 +552,7 @@ async def test_revoke_subscription_is_idempotent_and_scoped(repo, oracle_pool):
         wrong_ns = await repo.revoke_subscription(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_revoke_user",
+            owner_id=f"{_RUN_PREFIX}revoke_user",
             namespace="other-ns",
         )
     assert wrong_owner is False
@@ -570,7 +575,7 @@ async def test_dispatch_event_creates_pending_deliveries(repo, oracle_pool):
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_dispatch_user",
+            owner_id=f"{_RUN_PREFIX}dispatch_user",
             namespace="default",
         )
 
@@ -579,7 +584,7 @@ async def test_dispatch_event_creates_pending_deliveries(repo, oracle_pool):
             tx,
             "memory.created",
             {"memory_id": "abc", "count": 7},
-            owner_id="webhook_repo_dispatch_user",
+            owner_id=f"{_RUN_PREFIX}dispatch_user",
             namespace="default",
         )
         delivery_ids = [intent.delivery_id for intent in _intents]
@@ -589,7 +594,7 @@ async def test_dispatch_event_creates_pending_deliveries(repo, oracle_pool):
         deliveries = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_dispatch_user",
+            owner_id=f"{_RUN_PREFIX}dispatch_user",
             namespace="default",
             limit=10,
         )
@@ -620,7 +625,7 @@ async def test_claim_delivery_returns_claim_and_blocks_concurrent_claim(repo, or
             events=("memory.created",),
             secret="hunter2",
             description=None,
-            owner_id="webhook_repo_claim_user",
+            owner_id=f"{_RUN_PREFIX}claim_user",
             namespace="default",
         )
 
@@ -631,7 +636,7 @@ async def test_claim_delivery_returns_claim_and_blocks_concurrent_claim(repo, or
                 tx,
                 "memory.created",
                 {"memory_id": "x"},
-                owner_id="webhook_repo_claim_user",
+                owner_id=f"{_RUN_PREFIX}claim_user",
                 namespace="default",
             )
         ]
@@ -677,7 +682,7 @@ async def test_claim_due_deliveries_returns_pending_in_order(repo, oracle_pool):
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_due_user",
+            owner_id=f"{_RUN_PREFIX}due_user",
             namespace="default",
         )
 
@@ -688,7 +693,7 @@ async def test_claim_due_deliveries_returns_pending_in_order(repo, oracle_pool):
                 tx,
                 "memory.created",
                 {"memory_id": "abc"},
-                owner_id="webhook_repo_due_user",
+                owner_id=f"{_RUN_PREFIX}due_user",
                 namespace="default",
             )
         ]
@@ -762,7 +767,7 @@ async def test_finalize_success_marks_row_succeeded_and_returns_applied(repo, or
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_fin_user",
+            owner_id=f"{_RUN_PREFIX}fin_user",
             namespace="default",
         )
 
@@ -773,7 +778,7 @@ async def test_finalize_success_marks_row_succeeded_and_returns_applied(repo, or
                 tx,
                 "memory.created",
                 {"memory_id": "abc"},
-                owner_id="webhook_repo_fin_user",
+                owner_id=f"{_RUN_PREFIX}fin_user",
                 namespace="default",
             )
         ]
@@ -805,7 +810,7 @@ async def test_finalize_success_marks_row_succeeded_and_returns_applied(repo, or
         deliveries = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_fin_user",
+            owner_id=f"{_RUN_PREFIX}fin_user",
             namespace="default",
             limit=10,
         )
@@ -827,7 +832,7 @@ async def test_finalize_wrong_lease_token_returns_not_applied(repo, oracle_pool)
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_fin2_user",
+            owner_id=f"{_RUN_PREFIX}fin2_user",
             namespace="default",
         )
     async with _tx(oracle_pool) as tx:
@@ -837,7 +842,7 @@ async def test_finalize_wrong_lease_token_returns_not_applied(repo, oracle_pool)
                 tx,
                 "memory.created",
                 {"memory_id": "x"},
-                owner_id="webhook_repo_fin2_user",
+                owner_id=f"{_RUN_PREFIX}fin2_user",
                 namespace="default",
             )
         ]
@@ -874,7 +879,7 @@ async def test_finalize_failure_enqueues_next_attempt_via_backoff(repo, oracle_p
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_fin3_user",
+            owner_id=f"{_RUN_PREFIX}fin3_user",
             namespace="default",
         )
     async with _tx(oracle_pool) as tx:
@@ -884,7 +889,7 @@ async def test_finalize_failure_enqueues_next_attempt_via_backoff(repo, oracle_p
                 tx,
                 "memory.created",
                 {"memory_id": "x"},
-                owner_id="webhook_repo_fin3_user",
+                owner_id=f"{_RUN_PREFIX}fin3_user",
                 namespace="default",
             )
         ]
@@ -916,7 +921,7 @@ async def test_finalize_failure_enqueues_next_attempt_via_backoff(repo, oracle_p
         deliveries = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_fin3_user",
+            owner_id=f"{_RUN_PREFIX}fin3_user",
             namespace="default",
             limit=10,
         )
@@ -939,7 +944,7 @@ async def test_repair_delivery_chains_terminalizes_obsolete_live_rows(repo, orac
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_repair_user",
+            owner_id=f"{_RUN_PREFIX}repair_user",
             namespace="default",
         )
 
@@ -991,7 +996,7 @@ async def test_repair_delivery_chains_terminalizes_obsolete_live_rows(repo, orac
         deliveries = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_repair_user",
+            owner_id=f"{_RUN_PREFIX}repair_user",
             namespace="default",
             limit=10,
         )
@@ -1014,7 +1019,7 @@ async def test_store_delivery_response_body_does_not_change_status(repo, oracle_
             events=("memory.created",),
             secret="s",
             description=None,
-            owner_id="webhook_repo_body_user",
+            owner_id=f"{_RUN_PREFIX}body_user",
             namespace="default",
         )
     async with _tx(oracle_pool) as tx:
@@ -1024,7 +1029,7 @@ async def test_store_delivery_response_body_does_not_change_status(repo, oracle_
                 tx,
                 "memory.created",
                 {"memory_id": "body"},
-                owner_id="webhook_repo_body_user",
+                owner_id=f"{_RUN_PREFIX}body_user",
                 namespace="default",
             )
         ]
@@ -1041,7 +1046,7 @@ async def test_store_delivery_response_body_does_not_change_status(repo, oracle_
         deliveries = await repo.list_deliveries(
             tx,
             subscription_id=sub_id,
-            owner_id="webhook_repo_body_user",
+            owner_id=f"{_RUN_PREFIX}body_user",
             namespace="default",
             limit=10,
         )

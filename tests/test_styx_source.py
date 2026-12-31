@@ -207,6 +207,7 @@ async def test_http_source_reads_large_chunked_multipage_stream_completely(tmp_p
         "stream": "true",
         "stream_records": "false",
         "include_sidecars": "true",
+        "include_unattached_kg": "true",
         "include_secrets": "true",
         "mpf_version": "0.2",
     }
@@ -251,11 +252,45 @@ def _dup_record(number, content="x" * 100):
     return {
         "id": f"mem_{number}",
         "kind": "memory",
+        "payload_version": "mnemos-3.1",
         "payload": {
             "created": "2026-10-01T00:00:00",
             "content": content,
         },
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared_cut", [False, True])
+async def test_http_source_checks_main_head_before_publishing(monkeypatch, tmp_path, declared_cut):
+    memory = _dup_record(1, content="retained body")
+    memory["payload"]["permission_mode"] = 400
+    history = {
+        "id": "version-one", "record_id": memory["id"], "version_num": 1,
+        "content": "retained body", "permission_mode": 600,
+    }
+    if declared_cut:
+        history["main_head_omitted"] = True
+    frames = [
+        {"records": [memory]},
+        {"records": [], "memory_versions": [history]},
+        {"export_complete": True, "record_count": 1},
+    ]
+    body = "\n".join(map(json.dumps, frames)).encode()
+
+    class Response(io.BytesIO):
+        headers: ClassVar[dict[str, str]] = {"Content-Type": "application/x-ndjson"}
+
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", lambda *_args, **_kwargs: Response(body))
+    config = _http_config(tmp_path, "http://127.0.0.1:5002/v1/export")
+    bundle = tmp_path / "bundle"
+    if declared_cut:
+        assert (await produce_bundle(config, bundle)).record_count == 1
+        assert (bundle / "export.mpf.json").exists()
+    else:
+        with pytest.raises(StyxError, match="main head differs"):
+            await produce_bundle(config, bundle)
+        assert not (bundle / "export.mpf.json").exists()
 
 
 @pytest.mark.asyncio
@@ -291,8 +326,7 @@ async def test_http_source_tolerates_byte_identical_duplicate_at_page_boundary(m
     assert warnings, f"expected a WARNING naming mem_1, got: {[r.getMessage() for r in records]}"
     dup_warnings = [r for r in records if r.levelname == "WARNING" and "byte-identical duplicate" in r.getMessage()]
     assert dup_warnings and "1 byte-identical duplicate" in dup_warnings[0].getMessage(), (
-        f"expected the WARNING to report exactly 1 repeat sighting, got: "
-        f"{[r.getMessage() for r in dup_warnings]}"
+        f"expected the WARNING to report exactly 1 repeat sighting, got: {[r.getMessage() for r in dup_warnings]}"
     )
 
 
@@ -324,8 +358,7 @@ async def test_http_source_counts_every_repeat_sighting_not_just_first(monkeypat
     assert result.record_count == 3, "unique identities, not wire frames"
     dup_warnings = [r for r in records if r.levelname == "WARNING" and "byte-identical duplicate" in r.getMessage()]
     assert dup_warnings and "2 byte-identical duplicate" in dup_warnings[0].getMessage(), (
-        f"expected the WARNING to report 2 repeat sightings, got: "
-        f"{[r.getMessage() for r in dup_warnings]}"
+        f"expected the WARNING to report 2 repeat sightings, got: {[r.getMessage() for r in dup_warnings]}"
     )
 
 
@@ -464,10 +497,59 @@ def _serve_body(body: bytes, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_empty_http_export_still_needs_confirmation_of_secret_inclusion(monkeypatch, tmp_path):
+    frames = [{"records": [], "deletion_log": []}, {"export_complete": True, "record_count": 0}]
+    _serve_body("\n".join(map(json.dumps, frames)).encode(), monkeypatch)
+    config = _http_config(tmp_path, "http://127.0.0.1:5002/v1/export")
+    result = await produce_bundle(config, tmp_path / "bundle")
+    assert not result.vault_included
+    assert result.warnings
+
+
+@pytest.mark.asyncio
+async def test_http_backup_keeps_unattached_graph_rows(monkeypatch, tmp_path):
+    triple = {"id": "kg_standalone", "subject": "city", "predicate": "has", "object": "park", "memory_id": None}
+    frames = [
+        {"records": [_dup_record(1)], "includes_secrets": True},
+        {"records": [], "kg_triples": [triple]},
+        {"export_complete": True, "record_count": 1},
+    ]
+    _serve_body("\n".join(map(json.dumps, frames)).encode(), monkeypatch)
+    config = _http_config(tmp_path, "http://127.0.0.1:5002/v1/export")
+    backup = await produce_bundle(config, tmp_path / "bundle")
+    envelope = json.loads((backup.path / "export.mpf.json").read_text())
+    assert envelope["kg_triples"] == [triple]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query, confirmed, vault, warn", [
+    ("", True, True, False),
+    ("?owner_id=alice", True, False, True),
+    ("?namespace=work", True, False, True),
+    ("?category=facts", True, False, True),
+    ("?deletion_log_cursor=next", True, True, True),
+    ("", False, False, True),
+])
+async def test_http_source_warns_retention_about_limited_exports(monkeypatch, tmp_path, query, confirmed, vault, warn):
+    frames = [
+        {"records": [_dup_record(1)], "includes_secrets": True},
+        {"records": [_dup_record(2)], "includes_secrets": confirmed},
+        {"records": [], "deletion_log": []},
+        {"export_complete": True, "record_count": 2},
+    ]
+    _serve_body("\n".join(map(json.dumps, frames)).encode(), monkeypatch)
+    endpoint = "http://127.0.0.1:5002/v1/export" + query
+    result = await produce_bundle(_http_config(tmp_path, endpoint), tmp_path / "bundle")
+    assert result.vault_included is vault
+    assert bool(result.warnings) is warn
+
+
+@pytest.mark.asyncio
 async def test_late_divergent_duplicate_fails_without_publishing_artifact(monkeypatch, tmp_path):
     """A divergence deep in the stream (page 1500 of 2000) must fail the
     backup and leave no wire capture, no materialized envelope, and no
     bundle metadata behind — including no leftover validator spool."""
+
     # Page i carries mem_{2i} and mem_{2i+1} plus a re-emission of the
     # previous page's last row mem_{2i-1} (seam overlap). Content is a
     # function of the page index, so the re-emitted boundary row at page
@@ -477,9 +559,11 @@ async def test_late_divergent_duplicate_fails_without_publishing_artifact(monkey
         return [_dup_record(n, content="v0" if i < 1500 else "v1") for n in ids]
 
     pages = (page(i) for i in range(2000))
-    body = "".join(
-        json.dumps({"records": p}, separators=(",", ":")) + "\n" for p in pages
-    ) + json.dumps({"export_complete": True, "record_count": 4000}) + "\n"
+    body = (
+        "".join(json.dumps({"records": p}, separators=(",", ":")) + "\n" for p in pages)
+        + json.dumps({"export_complete": True, "record_count": 4000})
+        + "\n"
+    )
     _serve_body(body.encode(), monkeypatch)
 
     with pytest.raises(StyxError, match="DIFFERENT payload"):
@@ -523,9 +607,11 @@ async def test_identical_page_seam_duplicate_exports_once_with_disk_spool(monkey
     page1 = [_dup_record(i) for i in range(10)]
     page2 = [_dup_record(9)] + [_dup_record(i) for i in range(10, 20)]  # seam overlap
     page3 = [_dup_record(19)] + [_dup_record(i) for i in range(20, 30)]
-    body = "".join(
-        json.dumps({"records": p}, separators=(",", ":")) + "\n" for p in (page1, page2, page3)
-    ) + json.dumps({"export_complete": True, "record_count": 30}) + "\n"
+    body = (
+        "".join(json.dumps({"records": p}, separators=(",", ":")) + "\n" for p in (page1, page2, page3))
+        + json.dumps({"export_complete": True, "record_count": 30})
+        + "\n"
+    )
     _serve_body(body.encode(), monkeypatch)
     captured = _capture_logs("mnemos.tools.styx.source")
     try:
@@ -539,3 +625,26 @@ async def test_identical_page_seam_duplicate_exports_once_with_disk_spool(monkey
     assert [r["id"] for r in exported["records"]] == [f"mem_{i}" for i in range(30)]
     warnings = [r for r in records if r.levelname == "WARNING" and "mem_9" in r.getMessage()]
     assert warnings, f"expected seam WARNING naming mem_9, got: {[r.getMessage() for r in records]}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", [
+    "legacy source",
+    {"kind": "url", "ref": "https://example.org/a", "retrieved_at": "0001-01-01T00:00:00+14:00"},
+    {"kind": "url", "ref": "https://example.org/a", "retrieved_at": "9999-12-31T23:59:59-14:00"},
+])
+async def test_http_source_refuses_a_memory_with_invalid_stored_origin(monkeypatch, tmp_path, origin):
+    memory = _dup_record(1, content="retained body")
+    memory["payload"]["metadata"] = {"origin": origin}
+    deletion = {"record_id": "mem_removed", "deleted_at": "2026-12-01T00:00:00Z"}
+    frames = [
+        {"records": [], "deletion_log": [deletion]},
+        {"records": [memory]},
+        {"export_complete": True, "record_count": 1},
+    ]
+    _serve_body("\n".join(map(json.dumps, frames)).encode(), monkeypatch)
+    bundle = tmp_path / "bundle"
+    with pytest.raises(StyxError, match=r"mem_1.*metadata\.origin validation failed"):
+        await produce_bundle(_http_config(tmp_path, "http://127.0.0.1:5002/v1/export"), bundle)
+    assert not (bundle / "export.mpf.json").exists()
+    assert not (bundle / "styx-source.json").exists()

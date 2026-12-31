@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import time
 
+from mnemos.persistence.branch_log import _branch_advisory_lock_key
 from mnemos.core import audit_chain
 import inspect
 import json
@@ -18,14 +19,23 @@ import logging
 import math
 import re
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 import asyncpg
 
 from mnemos.persistence import _epimone_path  # noqa: F401
+from mnemos.persistence.branch_log import LOG_COLUMNS, checked_branch_heads
+from mnemos.persistence.embedding_models import EmbeddingModelMixin
+from mnemos.persistence.memory_references import (
+    VAULT_DELETION_SOURCE,
+    prepare_direct_removal,
+    vault_designated_run_ids,
+)
+from mnemos.persistence.portability_rows import required_version_commit
+from mnemos.persistence.portability_state import BranchPortabilityMixin, MemoryLineagePortabilityMixin
 from mnemos.persistence.pinakes_source_impact import track_source_mutation
 from mnemos.persistence.supersession import SupersessionMixin
 from mnemos.persistence.agent_identity_sql import (
@@ -65,7 +75,7 @@ from mnemos.core.native_accel import load_hot_rs, log_hot_rs_fallback
 from mnemos.core.oauth import _mint_user_id
 from mnemos.core.provider_registry import GRAEAE_REGISTRY_MAP
 from mnemos.core.recommendation import choose_recommended_model
-from mnemos.core.secret_detection import VAULT_NAMESPACE
+from mnemos.core.secret_detection import VAULT_NAMESPACE, redact_recall_text
 from mnemos.core.visibility import (
     read_visibility_predicate as _core_read_visibility_predicate,
     version_visibility_predicate as _core_version_visibility_predicate,
@@ -173,6 +183,8 @@ from mnemos.persistence.types import (
 from mnemos.persistence.visibility import VisibilityFilter, VisibilityScope
 from mnemos.core import webhook_constants
 from mnemos.persistence import nats_events as persistence_nats_events
+from mnemos.persistence.deletion_log import DIRECT_DELETION_SYSTEM_ACTOR
+from mnemos.persistence.identity_lock import lock_memory_identities
 from mnemos.persistence.postgres_retention import PostgresRetentionRepository
 from mnemos.persistence.schema import ensure_postgres_schema
 from mnemos.core.replica_mode import (
@@ -189,7 +201,7 @@ logger = logging.getLogger(__name__)
 _RECENCY_E_FOLD_SECONDS = 7 * 24 * 60 * 60
 _FEDERATION_NATS_MEMORY_ROW_COLS = (
     "id, content, category, subcategory, created, updated, metadata, "
-    "quality_rating, verbatim_content, owner_id, namespace, permission_mode, "
+    "quality_rating, verbatim_content, compressed_content, owner_id, namespace, permission_mode, "
     "source_model, source_provider, source_session, source_agent, archived_at, "
     "federation_source, deleted_at, consolidated_into"
 )
@@ -222,7 +234,16 @@ _REPLICA_REQUIRED_TABLES = (
     "kg_triples",
     "memory_versions",
     "memory_compressed_variants",
+    "memory_embedding_models",
+    # Written by 0101. Until it has replayed, stored version groups are the
+    # ones that migration clears.
+    "memory_version_groups_cleared",
 )
+
+#: Columns semantic search reads that later migrations add to those tables.
+_REPLICA_REQUIRED_COLUMNS = {
+    "memory_embedding_models": ("memory_id", "vector_space", "vector_dimension", "attribution"),
+}
 
 
 async def verify_postgres_replica_schema(pool: Any, settings: Any | None = None) -> None:
@@ -232,7 +253,7 @@ async def verify_postgres_replica_schema(pool: Any, settings: Any | None = None)
     fails with "read-only transaction"). Instead we verify with pure
     SELECTs that the replicated catalog is usable:
 
-    * every required table exists;
+    * every required table exists, with the columns search reads;
     * the pgvector extension is present when this deployment uses it
       (``MNEMOS_EMBEDDING_DIM`` / the configured embedding dim implies it);
     * the ``memories.embedding`` column width matches the configured
@@ -245,15 +266,33 @@ async def verify_postgres_replica_schema(pool: Any, settings: Any | None = None)
     async with pool.acquire() as conn:
         missing: list[str] = []
         for table in _REPLICA_REQUIRED_TABLES:
-            row = await conn.fetchrow(
-                "SELECT 1 FROM information_schema.tables WHERE table_name = $1",
-                table,
-            )
+            # The relation the unqualified name resolves to, which is the one
+            # every query of this server uses.
+            row = await conn.fetchrow("SELECT 1 WHERE to_regclass($1) IS NOT NULL", table)
             if row is None:
                 missing.append(table)
+        for table, columns in _REPLICA_REQUIRED_COLUMNS.items():
+            for column in columns if table not in missing else ():
+                row = await conn.fetchrow(
+                    "SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1) "
+                    "AND attname = $2 AND attnum > 0 AND NOT attisdropped",
+                    table,
+                    column,
+                )
+                if row is None:
+                    missing.append(f"{table}.{column}")
+        # The catalog is readable by every role; prove the serving role can
+        # read what search reads. LIMIT 0 returns no rows.
+        for table, columns in _REPLICA_REQUIRED_COLUMNS.items():
+            if any(entry == table or entry.startswith(f"{table}.") for entry in missing):
+                continue
+            try:
+                await conn.fetchrow(f"SELECT {', '.join(columns)} FROM {table} LIMIT 0")
+            except asyncpg.exceptions.InsufficientPrivilegeError:
+                missing.append(f"SELECT privilege on {table}")
         if missing:
             raise RuntimeError(
-                "Replica schema verification failed: missing table(s) "
+                "Replica schema verification failed: missing table(s) or column(s) "
                 f"{', '.join(missing)}. The standby's WAL replay may be behind "
                 "the primary, or the primary has not applied the latest "
                 "migrations. Serve reads only after the schema catches up."
@@ -480,11 +519,11 @@ def _render_postgres_visibility(
         if not excl:
             return "", [], idx
         placeholders = [f"${idx + i}" for i in range(len(excl))]
-        return (
-            f"({p}namespace IS NULL OR {p}namespace NOT IN ({', '.join(placeholders)}))",
-            list(excl),
-            idx + len(excl),
-        )
+        clause = f"({p}namespace IS NULL OR {p}namespace NOT IN ({', '.join(placeholders)}))"
+        if VAULT_NAMESPACE in excl:
+            # The vault is the namespace or the marker; both are left out together.
+            clause = f"({clause} AND {_eligibility.unmarked_vault_sql(p + 'metadata', dialect='postgres')})"
+        return clause, list(excl), idx + len(excl)
 
     if visibility.scope == VisibilityScope.ROOT_BYPASS:
         if visibility.namespace is None:
@@ -599,6 +638,10 @@ class PostgresTransaction:
         self._tx = tx
         self._closed = False
         self._after_commit: list[Callable[[], Awaitable[None] | None]] = []
+        #: Memory IDs scheduled for publication, including new rows.
+        self.federation_pending: dict[str, None] = {}
+        self.federation_inserted: set[str] = set()
+        self.federation_prior: dict[str, _FederationPriorState] = {}
 
     @property
     def conn(self) -> asyncpg.Connection:
@@ -616,17 +659,9 @@ class PostgresTransaction:
     async def commit(self) -> None:
         if self._closed:
             return
+        await _build_federation_nats_events(self)
         await self._tx.commit()
-        self._closed = True
-        callbacks = self._after_commit
-        self._after_commit = []
-        for callback in callbacks:
-            try:
-                result = callback()
-                if inspect.isawaitable(result):
-                    await result
-            except Exception:
-                logger.warning("Postgres post-commit callback failed", exc_info=True)
+        await _finish_postgres_commit(self)
 
     async def rollback(self) -> None:
         if self._closed:
@@ -652,14 +687,34 @@ class PostgresTransaction:
             raise RuntimeError("cannot open a savepoint on a closed transaction")
         nested = self._conn.transaction()
         await nested.start()
+        # What the scope registers goes when its rows do.
+        callbacks = len(self._after_commit)
+        pending = dict(self.federation_pending)
+        inserted = set(self.federation_inserted)
+        prior = dict(self.federation_prior)
         try:
             yield self
         except BaseException:
             await nested.rollback()
+            del self._after_commit[callbacks:]
+            self.federation_pending = pending
+            self.federation_inserted = inserted
+            self.federation_prior = prior
             raise
         else:
             await nested.commit()
 
+    async def track_federation_memory_changes(self, memory_ids: Iterable[str]) -> None:
+        if self._tx is None or not persistence_nats_events.federation_nats_enabled():
+            return
+        for memory_id in sorted(set(memory_ids)):
+            await _note_federation_prior_state(self, memory_id)
+            self.federation_pending[memory_id] = None
+
+    def note_federation_insert(self, memory_id: str) -> None:
+        self.federation_inserted.add(memory_id)
+        if persistence_nats_events.federation_nats_enabled():
+            self.federation_pending[memory_id] = None
 
 def _postgres_tx(tx: Transaction) -> PostgresTransaction:
     if not isinstance(tx, PostgresTransaction):
@@ -674,6 +729,47 @@ def _pg_result_count(result: str | None) -> int:
         return int(str(result).rsplit(" ", 1)[-1])
     except (IndexError, ValueError):
         return 0
+
+
+async def _snapshot_consolidation_baselines(
+    conn: Any, memory_ids: Sequence[str], *, explicit_main: bool = False
+) -> None:
+    """Record locked originals for the update trigger or an explicit main commit."""
+    if not memory_ids:
+        return
+    await conn.execute(
+        """
+        WITH snapshot_settings AS (
+            SELECT CASE WHEN $2::boolean THEN 'main'
+                        ELSE COALESCE(NULLIF(current_setting('mnemos.current_branch', TRUE), ''), 'main')
+                   END AS branch,
+                   NULLIF(current_setting('mnemos.current_user_id', TRUE), '') AS actor
+        ), baseline AS (
+            INSERT INTO memory_versions (
+                memory_id, version_num, content, category, subcategory, metadata, verbatim_content,
+                owner_id, namespace, permission_mode, group_id, source_model, source_provider,
+                source_session, source_agent, snapshot_by, change_type, commit_hash, branch
+            )
+            SELECT m.id, 1, m.content, m.category, m.subcategory, m.metadata, m.verbatim_content,
+                   m.owner_id, m.namespace, m.permission_mode, m.group_id, m.source_model, m.source_provider,
+                   m.source_session, m.source_agent, s.actor, 'create',
+                   encode(sha256(convert_to(m.id || '|1|' || m.content || '|' || NOW()::text, 'UTF8')), 'hex'),
+                   s.branch
+              FROM memories m CROSS JOIN snapshot_settings s
+             WHERE m.id = ANY($1::text[])
+               AND ($2::boolean OR current_setting('mnemos.suppress_version_snapshot', TRUE) IS DISTINCT FROM '1')
+               AND NOT EXISTS (
+                   SELECT 1 FROM memory_versions v WHERE v.memory_id = m.id AND v.branch = s.branch
+               )
+            RETURNING memory_id, branch, id, snapshot_by
+        )
+        INSERT INTO memory_branches (memory_id, name, head_version_id, created_by)
+        SELECT memory_id, branch, id, snapshot_by FROM baseline
+        ON CONFLICT (memory_id, name) DO UPDATE
+            SET head_version_id = EXCLUDED.head_version_id, deleted_at = NULL
+        """,
+        list(memory_ids), explicit_main,
+    )
 
 
 def _pg_vector_text(embedding: Sequence[float]) -> str:
@@ -770,31 +866,93 @@ def _json_object(value: Any) -> dict[str, Any] | None:
 async def _queue_federation_nats_upsert_from_db(tx: PostgresTransaction, memory_id: str) -> None:
     if not persistence_nats_events.federation_nats_enabled():
         return
+    tx.federation_pending[memory_id] = None
+
+
+async def _note_federation_prior_state(tx: PostgresTransaction, memory_id: str) -> None:
+    """Record, once per transaction, how a row stood before its first change here."""
+    if not persistence_nats_events.federation_nats_enabled():
+        return
+    if memory_id in tx.federation_prior or memory_id in tx.federation_inserted:
+        return
     row = await tx.conn.fetchrow(
-        f"""
-        SELECT {_FEDERATION_NATS_MEMORY_ROW_COLS}
-        FROM memories
-        WHERE id = $1
-        """,
+        f"SELECT {_FEDERATION_NATS_MEMORY_ROW_COLS} FROM memories WHERE id = $1 FOR UPDATE",
         memory_id,
     )
-    _queue_federation_nats_upsert(tx, row)
-
-
-def _queue_federation_nats_upsert(tx: PostgresTransaction, row: Row | None) -> None:
-    if row is None or not persistence_nats_events.federation_nats_enabled():
+    if row is None:
         return
-    event = persistence_nats_events.federation_memory_upsert_event(row)
-    if event is None:
+    publishable = persistence_nats_events.is_federation_memory_publishable(row)
+    tx.federation_prior[memory_id] = _FederationPriorState(row["namespace"], row["category"], row["updated"], publishable)
+
+
+async def _build_federation_nats_events(tx: PostgresTransaction) -> None:
+    """Register the NATS events for the rows as this transaction leaves them.
+
+    Eligibility is read just before the commit: a later statement of the same
+    transaction can archive, delete or protect a row written earlier.
+    """
+    pending, tx.federation_pending = tx.federation_pending, {}
+    prior, tx.federation_prior = tx.federation_prior, {}
+    if not pending or not persistence_nats_events.federation_nats_enabled():
         return
-    tx.add_after_commit(lambda event=event: persistence_nats_events.publish_federation_memory_upsert_event(event))
+    for memory_id in pending:
+        before = None if memory_id in tx.federation_inserted else prior.get(memory_id)
+        row = await tx.conn.fetchrow(
+            f"""
+            SELECT {_FEDERATION_NATS_MEMORY_ROW_COLS}
+            FROM memories
+            WHERE id = $1
+            """,
+            memory_id,
+        )
+        # A deleted row has no final scope. Use a timestamp after its prior revision.
+        if row is None:
+            if before is None or not before.publishable:
+                continue
+            # The source clock can be behind a preserved revision from an import.
+            now = datetime.now(timezone.utc)
+            if before.updated is not None:
+                now = max(now, before.updated + timedelta(microseconds=1))
+            row = {"id": memory_id, "updated": now, "deleted_at": now}
+
+        # Build the final events while the affected rows are still locked.
+        queued = await _federation_nats_events_for_row(tx, memory_id, before, row)
+        # The callbacks publish only after a successful commit.
+        for event in queued:
+            tx.add_after_commit(
+                lambda event=event: persistence_nats_events.publish_federation_memory_upsert_event(event)
+            )
 
 
-class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
+def _version_root_exclusion(visibility: VisibilityFilter, start: int) -> tuple[str, list[Any]]:
+    """`` AND …`` fragment for a root version-history read (PostgreSQL).
+
+    Root skips the per-snapshot tenancy predicate but still honors an
+    explicit namespace pin and ``exclude_namespaces``, as the other engines'
+    version repositories do. Placeholders are numbered from ``start``.
+    Explicit vault reads clear the vault exclusion before reaching here.
+    """
+    clause = ""
+    params: list[Any] = []
+    if visibility.namespace is not None:
+        params.append(visibility.namespace)
+        clause += f" AND namespace = ${start}"
+    excluded = tuple(visibility.exclude_namespaces or ())
+    if excluded:
+        placeholders = ", ".join(f"${start + len(params) + i}" for i in range(len(excluded)))
+        clause += f" AND (namespace IS NULL OR namespace NOT IN ({placeholders}))"
+        params.extend(excluded)
+        if VAULT_NAMESPACE in excluded:
+            clause += f" AND {_eligibility.unmarked_vault_sql('metadata', dialect='postgres')}"
+    return clause, params
+
+
+class PostgresMemoryRepository(EmbeddingModelMixin, MemoryLineagePortabilityMixin, SupersessionMixin, MemoryRepository):
     # semantic_search emits ``similarity`` = 1 - (embedding <=> q) (pgvector
     # cosine similarity in [0,1], higher = better).
     SEMANTIC_SCORE_COLUMN = "similarity"
     SEMANTIC_SCORE_METRIC = "cosine_similarity"
+    _VECTOR_TEXT = "m.embedding::text"
 
     # Set by PostgresBackend on construction so search paths can fail
     # loudly on dim mismatches. None disables the check (e.g. tests
@@ -878,19 +1036,11 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             if not row:
                 raise PermissionError("Memory not found")
             return
-        vis_clause, vis_params = _core_read_visibility_predicate(
-            user.user_id,
-            list(user.group_ids),
-            2,
-        )
-        ns_ph = f"${len(vis_params) + 2}"
+        vis_clause, vis_params, _ = _render_postgres_visibility(VisibilityFilter.for_history(user), start_idx=2)
         row = await conn.fetchrow(
-            f"SELECT 1 FROM memories WHERE id = $1 "
-            f"AND deleted_at IS NULL AND {vis_clause} "
-            f"AND namespace = {ns_ph} LIMIT 1",
+            f"SELECT 1 FROM memories WHERE id = $1 AND deleted_at IS NULL AND {vis_clause} LIMIT 1",
             memory_id,
             *vis_params,
-            user.namespace,
         )
         if not row:
             raise PermissionError("Access denied")
@@ -903,71 +1053,16 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
         limit: int,
         user: UserContext,
     ) -> list[Row]:
-        conn = _postgres_tx(tx).conn
-        if user.role == "root":
-            anchor_scope = ""
-            recursive_scope = ""
-            params = (memory_id, branch, limit)
-        else:
-            vis_clause, vis_params = _core_version_visibility_predicate(
-                user.user_id,
-                user.group_ids,
-                start_param_idx=4,
-                table_alias="mv",
-            )
-            ns_ph = f"${len(vis_params) + 4}"
-            anchor_scope = f"AND {vis_clause} AND mv.namespace = {ns_ph}"
-            recursive_scope = f"AND {vis_clause} AND mv.namespace = {ns_ph}"
-            params = (memory_id, branch, limit, *vis_params, user.namespace)
+        from mnemos.persistence.dag_reads import fetch_postgres_log
 
-        rows = await conn.fetch(
-            f"""
-            WITH RECURSIVE commit_walk AS (
-                SELECT
-                    mv.id, mv.memory_id, mv.commit_hash, mv.parent_version_id,
-                    mv.version_num, mv.branch, mv.content, mv.category,
-                    mv.change_type, mv.snapshot_at, mv.snapshot_by,
-                    mv.owner_id, mv.namespace, mv.permission_mode,
-                    1 AS depth
-                FROM memory_versions mv
-                INNER JOIN memory_branches mb ON (
-                    mb.memory_id = mv.memory_id AND
-                    mb.name = $2 AND
-                    mb.head_version_id = mv.id
-                )
-                WHERE mv.memory_id = $1
-                  AND mv.deleted_at IS NULL
-                  AND mb.deleted_at IS NULL
-                  {anchor_scope}
-                UNION ALL
-                -- Same-memory predicate (mv.memory_id = cw.memory_id)
-                -- prevents corrupt parent_version_id from pulling another
-                -- memory's version into this memory's log. Mirrors the HTTP
-                -- log handler in api/routes/dag.py.
-                SELECT
-                    mv.id, mv.memory_id, mv.commit_hash, mv.parent_version_id,
-                    mv.version_num, mv.branch, mv.content, mv.category,
-                    mv.change_type, mv.snapshot_at, mv.snapshot_by,
-                    mv.owner_id, mv.namespace, mv.permission_mode,
-                    cw.depth + 1
-                FROM memory_versions mv
-                INNER JOIN commit_walk cw
-                    ON mv.id = cw.parent_version_id
-                   AND mv.memory_id = cw.memory_id
-                WHERE cw.depth < $3
-                  AND mv.deleted_at IS NULL
-                  {recursive_scope}
+        scope, params = "TRUE", []
+        if user.role != "root":
+            vis_clause, vis_params = _core_version_visibility_predicate(
+                user.user_id, user.group_ids, start_param_idx=1, table_alias="mv",
             )
-            SELECT
-                commit_hash, version_num, branch, category, change_type,
-                snapshot_at, snapshot_by, owner_id, namespace, permission_mode
-            FROM commit_walk
-            ORDER BY depth ASC
-            LIMIT $3
-            """,
-            *params,
-        )
-        return list(rows)
+            scope = re.sub(r"\$[1-3]\b", "?", vis_clause) + " AND mv.namespace = ? AND mv.namespace <> ?"
+            params = [*vis_params, user.namespace, VAULT_NAMESPACE]
+        return await fetch_postgres_log(tx, memory_id, branch, limit, LOG_COLUMNS, scope, params)
 
     async def fetch_diff_commit_pair(
         self,
@@ -980,7 +1075,7 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
         conn = _postgres_tx(tx).conn
         if user.role == "root":
             base_sql = (
-                "SELECT content, version_num FROM memory_versions "
+                "SELECT content, metadata, version_num, verbatim_content FROM memory_versions "
                 "WHERE memory_id = $1 AND commit_hash = $2 "
                 "AND deleted_at IS NULL"
             )
@@ -995,14 +1090,15 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             start_param_idx=3,
         )
         ns_ph = f"${len(vis_params) + 3}"
+        vault_ph = f"${len(vis_params) + 4}"
         gated_sql = (
-            "SELECT content, version_num FROM memory_versions "
+            "SELECT content, metadata, version_num, verbatim_content FROM memory_versions "
             "WHERE memory_id = $1 AND commit_hash = $2 "
-            f"AND deleted_at IS NULL AND {vis_clause} AND namespace = {ns_ph}"
+            f"AND deleted_at IS NULL AND {vis_clause} AND namespace = {ns_ph} AND namespace <> {vault_ph}"
         )
         return (
-            await conn.fetchrow(gated_sql, memory_id, commit_a, *vis_params, user.namespace),
-            await conn.fetchrow(gated_sql, memory_id, commit_b, *vis_params, user.namespace),
+            await conn.fetchrow(gated_sql, memory_id, commit_a, *vis_params, user.namespace, VAULT_NAMESPACE),
+            await conn.fetchrow(gated_sql, memory_id, commit_b, *vis_params, user.namespace, VAULT_NAMESPACE),
         )
 
     async def fetch_checkout_commit(
@@ -1018,7 +1114,7 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
                 """
                 SELECT
                     commit_hash, version_num, branch, category, subcategory,
-                    content, change_type, snapshot_at, snapshot_by
+                    content, metadata, change_type, snapshot_at, snapshot_by, verbatim_content
                 FROM memory_versions
                 WHERE memory_id = $1 AND commit_hash = $2
                   AND deleted_at IS NULL
@@ -1033,20 +1129,22 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             start_param_idx=3,
         )
         ns_ph = f"${len(vis_params) + 3}"
+        vault_ph = f"${len(vis_params) + 4}"
         return await conn.fetchrow(
             f"""
             SELECT
                 commit_hash, version_num, branch, category, subcategory,
-                content, change_type, snapshot_at, snapshot_by
+                content, metadata, change_type, snapshot_at, snapshot_by, verbatim_content
             FROM memory_versions
             WHERE memory_id = $1 AND commit_hash = $2
               AND deleted_at IS NULL
-              AND {vis_clause} AND namespace = {ns_ph}
+              AND {vis_clause} AND namespace = {ns_ph} AND namespace <> {vault_ph}
             """,
             memory_id,
             commit_hash,
             *vis_params,
             user.namespace,
+            VAULT_NAMESPACE,
         )
 
     async def fetch_memory_versions(
@@ -1066,7 +1164,7 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             return list(
                 await conn.fetch(
                     "SELECT version_num, snapshot_at, snapshot_by, change_type, "
-                    "content, branch, commit_hash, owner_id, namespace, "
+                    "content, metadata, branch, commit_hash, owner_id, namespace, verbatim_content, "
                     "permission_mode, group_id "
                     "FROM memory_versions WHERE memory_id = $1 AND branch = $2 "
                     "AND deleted_at IS NULL ORDER BY version_num ASC",
@@ -1080,18 +1178,20 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             start_param_idx=3,
         )
         ns_ph = f"${len(vis_params) + 3}"
+        vault_ph = f"${len(vis_params) + 4}"
         return list(
             await conn.fetch(
                 f"SELECT version_num, snapshot_at, snapshot_by, change_type, "
-                f"content, branch, commit_hash, owner_id, namespace, "
+                f"content, metadata, branch, commit_hash, owner_id, namespace, verbatim_content, "
                 f"permission_mode, group_id "
                 f"FROM memory_versions WHERE memory_id = $1 AND branch = $2 "
-                f"AND deleted_at IS NULL AND {vis_clause} AND namespace = {ns_ph} "
+                f"AND deleted_at IS NULL AND {vis_clause} AND namespace = {ns_ph} AND namespace <> {vault_ph} "
                 f"ORDER BY version_num ASC",
                 memory_id,
                 branch,
                 *vis_params,
                 user.namespace,
+                VAULT_NAMESPACE,
             )
         )
 
@@ -1124,6 +1224,7 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             start_param_idx=4,
         )
         ns_ph = f"${len(vis_params) + 4}"
+        vault_ph = f"${len(vis_params) + 5}"
         return await conn.fetchrow(
             "SELECT id, memory_id, version_num, content, category, "
             "subcategory, metadata, verbatim_content, owner_id, "
@@ -1132,12 +1233,13 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             "change_type, commit_hash, branch "
             "FROM memory_versions WHERE memory_id = $1 AND version_num = $2 "
             f"AND branch = $3 AND deleted_at IS NULL "
-            f"AND {vis_clause} AND namespace = {ns_ph}",
+            f"AND {vis_clause} AND namespace = {ns_ph} AND namespace <> {vault_ph}",
             memory_id,
             version_num,
             branch,
             *vis_params,
             user.namespace,
+            VAULT_NAMESPACE,
         )
 
     async def fetch_memory_export(
@@ -1185,7 +1287,7 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             "SELECT id, content, category, subcategory, created, updated, "
             "owner_id, group_id, namespace, permission_mode, quality_rating, "
             "source_model, source_provider, source_session, source_agent, "
-            "metadata, verbatim_content, archived_at, consolidated_into, embedding::text AS embedding, "
+            "metadata, verbatim_content, archived_at, consolidated_into, consolidated_at, superseded_by, embedding::text AS embedding, "
             # Provenance-bearing columns for MPF v0.2 emission. Morpheus
             # writes (provenance='morpheus_local', morpheus_run_id,
             # source_memories[]); federation pulls write
@@ -1211,6 +1313,7 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
         effective_owner: str | None,
         effective_ns: str | None,
         include_secrets: bool = False,
+        category: str | None = None,
     ) -> set[str]:
         if not memory_ids:
             return set()
@@ -1221,6 +1324,9 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             if value:
                 params.append(value)
                 conditions.append(f"{column} = ${len(params)}")
+        if category:
+            params.append(category)
+            conditions.append(f"category = ${len(params)}")
         if not include_secrets:
             params.append(VAULT_NAMESPACE)
             conditions.append(f"(namespace IS NULL OR namespace <> ${len(params)})")
@@ -1241,14 +1347,17 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
         export_as_of: Any = None,
         include_secrets: bool = False,
     ) -> list[Row]:
+        from mnemos.persistence.memory_references import POSTGRES_PUBLIC_DELETION_FILTER
+
         conn = _postgres_tx(tx).conn
         conditions: list[str] = []
         params: list[Any] = []
-        idx = 1
         if not include_secrets:
-            conditions.append(f"(namespace IS NULL OR namespace <> ${idx})")
-            params.append(VAULT_NAMESPACE)
-            idx += 1
+            # Apply the source and namespace scope before paging the log.
+            conditions.append(POSTGRES_PUBLIC_DELETION_FILTER)
+            params.extend((VAULT_NAMESPACE, VAULT_DELETION_SOURCE))
+        idx = len(params) + 1
+
         if effective_owner:
             conditions.append(f"owner_id = ${idx}")
             params.append(effective_owner)
@@ -1313,7 +1422,7 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
         *,
         memory_id: str,
         content: str,
-        category: str,
+        category: str | None,
         subcategory: str | None,
         metadata_json: str,
         quality_rating: int,
@@ -1403,6 +1512,7 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             *params,
         )
         if _pg_result_count(result) > 0:
+            pg_tx.federation_inserted.add(memory_id)
             await _queue_federation_nats_upsert_from_db(pg_tx, memory_id)
             return "INSERT 0 1"
         return "INSERT 0 0"
@@ -1589,17 +1699,21 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             # permission document from the real permission columns, and a
             # projection that omits group_id would leave that document
             # undeterminable on this engine.
-            "SELECT content, content_hash, category, subcategory, "
+            "SELECT id, content, content_hash, category, subcategory, "
             "metadata, quality_rating, verbatim_content, owner_id, "
             "namespace, permission_mode, group_id, "
             "source_model, source_provider, "
             "source_session, source_agent, "
-            "created, updated, "
+            "created, updated, archived_at, "
             "(SELECT MAX(v.version_num) FROM memory_versions v "
             "WHERE v.memory_id = memories.id AND v.branch = 'main' AND v.deleted_at IS NULL) AS pinakes_version "
             "FROM memories WHERE id = $1 AND deleted_at IS NULL",
             memory_id,
         )
+
+    async def _write_baseline_snapshot(self, tx: Transaction, *, memory_id: str, before: Row) -> None:
+        """Copy the locked row before an explicit supersession commit."""
+        await _snapshot_consolidation_baselines(_postgres_tx(tx).conn, [memory_id], explicit_main=True)
 
     async def set_suppress_version_snapshot(self, tx: Transaction) -> None:
         conn = _postgres_tx(tx).conn
@@ -1623,7 +1737,7 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
               ON b.memory_id = m.id AND b.name = 'main'
              AND b.deleted_at IS NULL
             LEFT JOIN memory_versions mv
-              ON mv.id = b.head_version_id
+              ON mv.id = b.head_version_id AND mv.memory_id = m.id
              AND mv.deleted_at IS NULL
             WHERE m.id = ANY($1::text[])
               AND m.deleted_at IS NULL
@@ -1659,7 +1773,9 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             )
             memories = await conn.fetch(
                 f"""
-                SELECT m.id, m.category, m.namespace,
+                SELECT m.id, m.category, m.namespace, m.metadata, m.verbatim_content,
+                       m.compressed_content AS stored_compressed_content,
+                       m.content AS raw_content, v.compressed_content IS NOT NULL AS variant_used,
                        COALESCE(v.compressed_content, m.content) AS content
                 FROM memories m
                 LEFT JOIN memory_compressed_variants v
@@ -1676,7 +1792,7 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             return [
                 {
                     "id": memory["id"],
-                    "content": memory["content"],
+                    "content": redact_recall_text(memory),
                     "namespace": memory["namespace"],
                 }
                 for memory in memories
@@ -1758,7 +1874,11 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
         lock_clause = " FOR UPDATE" if for_update else ""
         deleted_clause = "" if include_deleted else " AND deleted_at IS NULL"
         archived_clause = "" if include_archived else " AND archived_at IS NULL"
-        if visibility.scope == VisibilityScope.ROOT_BYPASS and visibility.namespace is None:
+        if (
+            visibility.scope == VisibilityScope.ROOT_BYPASS
+            and visibility.namespace is None
+            and not visibility.exclude_namespaces
+        ):
             return await conn.fetchrow(
                 f"SELECT {_MEMORY_COLS} FROM memories WHERE id=$1{deleted_clause}{archived_clause}{lock_clause}",
                 memory_id,
@@ -1862,11 +1982,16 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
         mutable_keys = [col for col in keys if col != "updated"]
         set_clauses = [f"{col}=${i + 2}" for i, col in enumerate(mutable_keys)]
         values = [fields[k] for k in mutable_keys]
-        if "updated" in keys and fields.get("updated") is not None:
-            set_clauses.append(f"updated=${len(values) + 2}")
+        explicit_updated = "updated" in keys and fields.get("updated") is not None
+        if explicit_updated:
+            updated = f"${len(values) + 2}::timestamptz"
             values.append(fields["updated"])
         else:
-            set_clauses.append("updated=NOW()")
+            updated = "clock_timestamp()"
+        # Direct federation compares these stored timestamps across transactions.
+        if not explicit_updated or persistence_nats_events.federation_nats_enabled():
+            updated = f"GREATEST({updated}, updated + INTERVAL '1 microsecond')"
+        set_clauses.append(f"updated={updated}")
         set_sql = ", ".join(set_clauses)
         vis_clause, vis_params, _ = _render_postgres_visibility(
             visibility,
@@ -1883,6 +2008,7 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
         if "consolidated_at" in fields:
             previous = await conn.fetchval("SELECT current_setting('mnemos.suppress_version_snapshot', true)")
             await self.set_suppress_version_snapshot(tx)
+        await _note_federation_prior_state(_postgres_tx(tx), memory_id)
         row = await conn.fetchrow(sql, memory_id, *values, *vis_params)
         if "consolidated_at" in fields:
             await conn.execute("SELECT set_config('mnemos.suppress_version_snapshot', $1, true)", previous or "")
@@ -1995,7 +2121,7 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
                        ),
                        'hex'
                    ),
-                   updated = NOW()
+                   updated = GREATEST(clock_timestamp(), m.updated + INTERVAL '1 microsecond')
               FROM candidates
              WHERE m.id = candidates.id
                AND m.content_hash IS NULL
@@ -2051,8 +2177,8 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
     ) -> int:
         if not duplicate_ids:
             return 0
-        # F-3: a replica is never a consolidation target, and never redirected
-        # into a local canonical row -- its lifecycle belongs to its source.
+        # A replica's lifecycle belongs to its source.
+        await _postgres_tx(tx).track_federation_memory_changes(set(duplicate_ids) - {canonical_id})
         fence = _eligibility.local_sweep_predicate("") or "TRUE"
         result = await _postgres_tx(tx).conn.execute(
             f"""
@@ -2060,7 +2186,7 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             SET consolidated_into = $1,
                 consolidated_at = NOW(),
                 deleted_at = COALESCE(deleted_at, NOW()),
-                updated = NOW()
+                updated = GREATEST(clock_timestamp(), updated + INTERVAL '1 microsecond')
             WHERE id = ANY($2::text[])
               AND id <> $1
               AND deleted_at IS NULL
@@ -2097,19 +2223,19 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
         _ = (requested_by, requested_at, request_kind, reason, source)
         conn = _postgres_tx(tx).conn
         vis_clause, vis_params, _include = _render_postgres_visibility(visibility, start_idx=2)
-        if vis_clause:
-            sql = (
-                "UPDATE memories SET deleted_at = COALESCE(deleted_at, NOW()), updated = NOW() "
-                f"WHERE id=$1 AND deleted_at IS NULL AND {vis_clause} "
-                "RETURNING owner_id, namespace, id, content, category, subcategory"
-            )
-            return await conn.fetchrow(sql, memory_id, *vis_params)
-        return await conn.fetchrow(
-            "UPDATE memories SET deleted_at = COALESCE(deleted_at, NOW()), updated = NOW() "
-            "WHERE id=$1 AND deleted_at IS NULL "
+        await _note_federation_prior_state(_postgres_tx(tx), memory_id)
+        where = f" AND {vis_clause}" if vis_clause else ""
+        row = await conn.fetchrow(
+            "UPDATE memories SET deleted_at = COALESCE(deleted_at, NOW()), "
+            "updated = GREATEST(clock_timestamp(), updated + INTERVAL '1 microsecond') "
+            f"WHERE id=$1 AND deleted_at IS NULL{where} "
             "RETURNING owner_id, namespace, id, content, category, subcategory",
             memory_id,
+            *vis_params,
         )
+        if row is not None:
+            await _queue_federation_nats_upsert_from_db(_postgres_tx(tx), memory_id)
+        return row
 
     @track_source_mutation("hard-delete")
     async def delete_memory(
@@ -2129,67 +2255,63 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             visibility,
             start_idx=2,
         )
-        if requested_by is not None:
-            target_where = "id=$1 AND deleted_at IS NULL"
-            if vis_clause:
-                target_where = f"{target_where} AND {vis_clause}"
-            audit_start = len(vis_params) + 2
-            source_array = list(source) if source is not None else None
-            return await conn.fetchrow(
-                f"""
-                WITH target AS (
-                    SELECT owner_id, namespace, id, content, category, subcategory
-                      FROM memories
-                     WHERE {target_where}
-                ), audit AS (
-                    INSERT INTO deletion_log (
-                        memory_id, content_hash, owner_id, namespace,
-                        requested_by, requested_at, request_kind, reason, source
-                    )
-                    SELECT
-                        id,
-                        encode(digest(COALESCE(content, ''), 'sha256'), 'hex'),
-                        owner_id,
-                        namespace,
-                        ${audit_start},
-                        COALESCE(${audit_start + 1}::timestamptz, NOW()),
-                        ${audit_start + 2},
-                        ${audit_start + 3},
-                        ${audit_start + 4}::text[]
-                      FROM target
-                    RETURNING 1
-                )
-                DELETE FROM memories m
-                 USING target
-                 WHERE m.id = target.id
-                RETURNING
-                    target.owner_id,
-                    target.namespace,
-                    target.id,
-                    target.content,
-                    target.category,
-                    target.subcategory
-                """,
-                memory_id,
-                *vis_params,
-                requested_by,
-                requested_at,
-                request_kind,
-                reason,
-                source_array,
-            )
+        target_where = "id=$1 AND deleted_at IS NULL"
         if vis_clause:
-            sql = (
-                "DELETE FROM memories "
-                f"WHERE id=$1 AND deleted_at IS NULL AND {vis_clause} "
-                "RETURNING owner_id, namespace, id, content, category, subcategory"
+            target_where = f"{target_where} AND {vis_clause}"
+        audit_start = len(vis_params) + 2
+        await lock_memory_identities(tx, [memory_id])
+        target = await conn.fetchrow(f"SELECT id FROM memories WHERE {target_where} FOR UPDATE", memory_id, *vis_params)
+        if target is None:
+            return None
+        await _note_federation_prior_state(_postgres_tx(tx), memory_id)
+        source = await prepare_direct_removal(tx, memory_id, removes_row=True, source=source)
+        # Graph rows attached to the memory go with it; the foreign key
+        # would otherwise leave them live with no memory_id.
+        await conn.execute("DELETE FROM kg_triples WHERE memory_id = $1", memory_id)
+        source_array = list(source) if source is not None else None
+        # The delete itself carries the visibility predicate and the log row
+        # is written from the rows it returns, so the record and the removal
+        # always describe the same row, whatever commits alongside.
+        row = await conn.fetchrow(
+            f"""
+            WITH removed AS (
+                DELETE FROM memories
+                 WHERE {target_where}
+                RETURNING owner_id, namespace, id, content, category, subcategory,
+                          metadata, verbatim_content, compressed_content
+            ), audit AS (
+                INSERT INTO deletion_log (
+                    memory_id, content_hash, owner_id, namespace,
+                    requested_by, requested_at, request_kind, reason, source
+                )
+                SELECT
+                    id,
+                    'not-recorded',
+                    owner_id,
+                    namespace,
+                    ${audit_start},
+                    COALESCE(${audit_start + 1}::timestamptz, NOW()),
+                    ${audit_start + 2},
+                    ${audit_start + 3},
+                    ${audit_start + 4}::text[]
+                  FROM removed
+                RETURNING 1
             )
-            return await conn.fetchrow(sql, memory_id, *vis_params)
-        return await conn.fetchrow(
-            "DELETE FROM memories WHERE id=$1 AND deleted_at IS NULL "
-            "RETURNING owner_id, namespace, id, content, category, subcategory",
+            SELECT owner_id, namespace, id, content, category, subcategory,
+                   metadata, verbatim_content, compressed_content
+              FROM removed
+            """,
             memory_id,
+            *vis_params,
+            requested_by or DIRECT_DELETION_SYSTEM_ACTOR,
+            requested_at,
+            request_kind,
+            reason,
+            source_array,
         )
+        if row is not None:
+            await _queue_federation_nats_upsert_from_db(_postgres_tx(tx), memory_id)
+        return row
 
     async def semantic_search(
         self,
@@ -2248,6 +2370,10 @@ class PostgresMemoryRepository(SupersessionMixin, MemoryRepository):
             if val is not None:
                 params.append(val)
                 conditions.append(f"{col}=${len(params)}")
+        space_condition, space_params = await self._vector_space_condition(tx, embedding, id_column="memories.id")
+        if space_condition:
+            params.extend(space_params)
+            conditions.append(space_condition.replace("?", f"${len(params)}"))
         if tags:
             params.append(list(tags))
             conditions.append(
@@ -2635,6 +2761,12 @@ class PostgresKGRepository(KGRepository):
 
 
 class PostgresVersionRepository(VersionRepository):
+    #: Version ids and parent references are UUID columns here and free text on
+    #: the other engines; a restore maps ids of any other shape first.
+    requires_uuid_ids = True
+    requires_commit_hash = True
+    requires_category = True
+
     async def fetch_memory_versions_for_export(
         self,
         tx: Transaction,
@@ -2662,7 +2794,7 @@ class PostgresVersionRepository(VersionRepository):
                 "source_session, source_agent, snapshot_at, snapshot_by, "
                 "change_type, commit_hash, "
                 "parent_version_id::text AS parent_version_id, branch, "
-                "merge_parents"
+                "merge_parents, group_id"
             ),
             memory_id_column="memory_id",
             memory_ids=memory_ids,
@@ -2708,12 +2840,30 @@ class PostgresVersionRepository(VersionRepository):
         parent_version_id: str | None,
         branch: str | None,
         merge_parents: Any,
+        group_id: str | None = None,
     ) -> str:
         # Postgres stores merge_parents as uuid[]; normalize JSON text or
         # tuples to the Python list shape asyncpg expects at the repo layer.
         merge_parent_ids = [str(parent) for parent in _json_list(merge_parents)]
+        if commit_hash is None:
+            commit_hash = required_version_commit(memory_id, version_id)
         metadata_text = metadata_json if isinstance(metadata_json, str) else json.dumps(metadata_json)
         conn = _postgres_tx(tx).conn
+        target_branch = branch or "main"
+        if version_num is not None and target_branch != "main":
+            # Only main has a unique index on the number. Take the lock the
+            # merge and revert writers take, then look for another holder.
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _branch_advisory_lock_key(memory_id, target_branch))
+            holder = await conn.fetchrow(
+                "SELECT 1 FROM memory_versions WHERE memory_id = $1 AND branch = $2 AND version_num = $3 "
+                "AND id <> $4::uuid",
+                memory_id,
+                target_branch,
+                version_num,
+                version_id,
+            )
+            if holder is not None:
+                return "INSERT 0 0"
         return await conn.execute(
             """
             INSERT INTO memory_versions (
@@ -2722,7 +2872,7 @@ class PostgresVersionRepository(VersionRepository):
                 owner_id, namespace, permission_mode,
                 source_model, source_provider, source_session, source_agent,
                 snapshot_at, snapshot_by, change_type,
-                commit_hash, parent_version_id, branch, merge_parents
+                commit_hash, parent_version_id, branch, merge_parents, group_id
             )
             VALUES (
                 $1::uuid, $2, $3, $4,
@@ -2730,7 +2880,7 @@ class PostgresVersionRepository(VersionRepository):
                 $9, $10, COALESCE($11, 600),
                 $12, $13, $14, $15,
                 COALESCE($16, NOW()), $17, COALESCE($18, 'create'),
-                $19, $20::uuid, COALESCE($21, 'main'), $22::uuid[]
+                $19, $20::uuid, $21, $22::uuid[], $23
             )
             ON CONFLICT (id) DO NOTHING
             """,
@@ -2754,8 +2904,9 @@ class PostgresVersionRepository(VersionRepository):
             change_type,
             commit_hash,
             parent_version_id,
-            branch,
+            target_branch,
             merge_parent_ids,
+            group_id,
         )
 
     async def fetch_memory_version_by_id(self, tx: Transaction, version_id: str) -> Row | None:
@@ -2789,13 +2940,15 @@ class PostgresVersionRepository(VersionRepository):
         # namespace pin, exactly as the route rendered it.
         conn = _postgres_tx(tx).conn
         if visibility.scope == VisibilityScope.ROOT_BYPASS:
+            scope, scope_params = _version_root_exclusion(visibility, 3)
             return list(
                 await conn.fetch(
-                    "SELECT version_num, snapshot_at, snapshot_by, change_type, content, branch "
+                    "SELECT version_num, snapshot_at, snapshot_by, change_type, content, branch, metadata, namespace, verbatim_content "
                     "FROM memory_versions WHERE memory_id = $1 AND branch = $2 "
-                    "AND deleted_at IS NULL ORDER BY version_num ASC",
+                    f"AND deleted_at IS NULL{scope} ORDER BY version_num ASC",
                     memory_id,
                     branch,
+                    *scope_params,
                 )
             )
         if visibility.namespace is None:
@@ -2827,7 +2980,7 @@ class PostgresVersionRepository(VersionRepository):
             params.extend(excl)
         return list(
             await conn.fetch(
-                "SELECT version_num, snapshot_at, snapshot_by, change_type, content, branch "
+                "SELECT version_num, snapshot_at, snapshot_by, change_type, content, branch, metadata, namespace, verbatim_content "
                 "FROM memory_versions WHERE memory_id = $1 AND branch = $2 "
                 f"AND deleted_at IS NULL AND {vis_clause} AND namespace = {ns_ph}{excl_sql} "
                 "ORDER BY version_num ASC",
@@ -2848,16 +3001,18 @@ class PostgresVersionRepository(VersionRepository):
         # :meth:`list_memory_versions`.
         conn = _postgres_tx(tx).conn
         if visibility.scope == VisibilityScope.ROOT_BYPASS:
+            scope, scope_params = _version_root_exclusion(visibility, 4)
             return await conn.fetchrow(
                 "SELECT id, memory_id, version_num, content, category, subcategory, metadata, "
                 "verbatim_content, owner_id, namespace, permission_mode, "
                 "source_model, source_provider, source_session, source_agent, "
-                "snapshot_at, snapshot_by, change_type "
+                "snapshot_at, snapshot_by, change_type, commit_hash "
                 "FROM memory_versions WHERE memory_id = $1 AND version_num = $2 "
-                "AND branch = $3 AND deleted_at IS NULL",
+                f"AND branch = $3 AND deleted_at IS NULL{scope}",
                 memory_id,
                 version_num,
                 branch,
+                *scope_params,
             )
         if visibility.namespace is None:
             return None
@@ -2883,7 +3038,7 @@ class PostgresVersionRepository(VersionRepository):
             "SELECT id, memory_id, version_num, content, category, subcategory, metadata, "
             "verbatim_content, owner_id, namespace, permission_mode, "
             "source_model, source_provider, source_session, source_agent, "
-            "snapshot_at, snapshot_by, change_type "
+            "snapshot_at, snapshot_by, change_type, commit_hash "
             "FROM memory_versions WHERE memory_id = $1 AND version_num = $2 AND branch = $3 "
             f"AND deleted_at IS NULL AND {vis_clause} AND namespace = {ns_ph}{excl_sql}",
             *params2,
@@ -2902,14 +3057,16 @@ class PostgresVersionRepository(VersionRepository):
         # :meth:`list_memory_versions`.
         conn = _postgres_tx(tx).conn
         if visibility.scope == VisibilityScope.ROOT_BYPASS:
+            scope, scope_params = _version_root_exclusion(visibility, 4)
             return list(
                 await conn.fetch(
-                    "SELECT version_num, content FROM memory_versions "
+                    "SELECT version_num, content, metadata, namespace, verbatim_content FROM memory_versions "
                     "WHERE memory_id = $1 AND version_num = ANY($2::int[]) "
-                    "AND branch = $3 AND deleted_at IS NULL",
+                    f"AND branch = $3 AND deleted_at IS NULL{scope} ORDER BY version_num ASC",
                     memory_id,
                     list(version_nums),
                     branch,
+                    *scope_params,
                 )
             )
         if visibility.namespace is None:
@@ -2940,15 +3097,26 @@ class PostgresVersionRepository(VersionRepository):
             params3.extend(excl)
         return list(
             await conn.fetch(
-                "SELECT version_num, content FROM memory_versions "
+                "SELECT version_num, content, metadata, namespace, verbatim_content FROM memory_versions "
                 "WHERE memory_id = $1 AND version_num = ANY($2::int[]) AND branch = $3 "
-                f"AND deleted_at IS NULL AND {vis_clause} AND namespace = {ns_ph}{excl_sql}",
+                f"AND deleted_at IS NULL AND {vis_clause} AND namespace = {ns_ph}{excl_sql} "
+                "ORDER BY version_num ASC",
                 *params3,
             )
         )
 
 
-class PostgresBranchRepository(BranchRepository):
+class PostgresBranchRepository(BranchPortabilityMixin, BranchRepository):
+    async def create_rest_branch(self, tx, memory_id, name, from_commit, user):
+        from mnemos.persistence.postgres_dag import create_rest_branch
+
+        return await create_rest_branch(tx, memory_id, name, from_commit, user)
+
+    async def merge_memory_branch(self, backend, tx, memory_id, source_branch, target_branch, strategy, user):
+        from mnemos.persistence.postgres_dag import merge_branch
+
+        return await merge_branch(backend, tx, memory_id, source_branch, target_branch, strategy, user)
+
     async def create_memory_branch(
         self,
         tx: Transaction,
@@ -2957,6 +3125,8 @@ class PostgresBranchRepository(BranchRepository):
         from_commit: str | None,
         user: UserContext,
     ) -> dict[str, Any]:
+        if not name:
+            return {"success": False, "error": "Branch name required"}
         conn = _postgres_tx(tx).conn
 
         async def _fetch_branch_start_by_commit() -> Any | None:
@@ -3098,6 +3268,7 @@ class PostgresBranchRepository(BranchRepository):
                 live = await conn.fetchrow(
                     "SELECT 1 FROM memories WHERE id = $1 "
                     "AND deleted_at IS NULL "
+                    f"AND {_eligibility.ordinary_history_sql('postgres')} "
                     "AND owner_id = $2 AND namespace = $3 FOR SHARE",
                     memory_id,
                     user.user_id,
@@ -3154,31 +3325,24 @@ class PostgresBranchRepository(BranchRepository):
         authorized_version_uuids: Sequence[str] | None = None,
     ) -> list[Row]:
         conn = _postgres_tx(tx).conn
+        params = [list(memory_ids)]
+        scope = ""
         if authorized_version_uuids is not None:
-            return await conn.fetch(
-                """
-                SELECT DISTINCT ON (memory_id, branch)
-                    memory_id, branch, id::text AS head_version_id
-                FROM memory_versions
-                WHERE memory_id = ANY($1::text[])
-                  AND id = ANY($2::uuid[])
-                  AND deleted_at IS NULL
-                ORDER BY memory_id, branch, version_num DESC
-                """,
-                list(memory_ids),
-                list(authorized_version_uuids),
-            )
-        return await conn.fetch(
-            """
+            scope = "AND id = ANY($2::uuid[])"
+            params.append(list(authorized_version_uuids))
+        rows = await conn.fetch(
+            f"""
             SELECT DISTINCT ON (memory_id, branch)
-                memory_id, branch, id::text AS head_version_id
+                memory_id, branch, id::text AS head_version_id, version_num,
+                COUNT(*) OVER (PARTITION BY memory_id, branch, version_num) AS holders
             FROM memory_versions
-            WHERE memory_id = ANY($1::text[])
-              AND deleted_at IS NULL
+            WHERE memory_id = ANY($1::text[]) {scope}
+              AND deleted_at IS NULL AND version_num IS NOT NULL
             ORDER BY memory_id, branch, version_num DESC
             """,
-            list(memory_ids),
+            *params,
         )
+        return checked_branch_heads(rows)
 
     async def upsert_memory_branch_head(
         self,
@@ -3194,7 +3358,10 @@ class PostgresBranchRepository(BranchRepository):
             INSERT INTO memory_branches (memory_id, name, head_version_id, created_by)
             VALUES ($1, $2, $3, NULL)
             ON CONFLICT (memory_id, name) DO UPDATE
-            SET head_version_id = EXCLUDED.head_version_id
+            SET head_version_id = EXCLUDED.head_version_id,
+                deleted_at = CASE
+                    WHEN EXISTS (SELECT 1 FROM memories m WHERE m.id = EXCLUDED.memory_id AND m.deleted_at IS NULL)
+                    THEN NULL ELSE memory_branches.deleted_at END
             """,
             memory_id,
             branch,
@@ -6988,9 +7155,9 @@ class PostgresFederationRepository(FederationRepository):
         prefer_compressed: bool,
         include_embedding: bool = False,
     ) -> list[Row]:
-        memory_query_parts = [_eligibility.eligible_for_federation("m")]
+        memory_query_parts = [_eligibility.eligible_for_federation("m", dialect="postgres")]
         tombstone_query_parts = [
-            _eligibility.eligible_for_federation_tombstone("m"),
+            _eligibility.eligible_for_federation_tombstone("m", dialect="postgres"),
             "m.consolidated_at IS NOT NULL",
         ]
         # F07: explicit withdrawal branch — rows that USED TO BE federated
@@ -6999,7 +7166,7 @@ class PostgresFederationRepository(FederationRepository):
         # NATS path already handles deletion correctly; this is the HTTP
         # counterpart so a polling replica gets an actionable tombstone
         # instead of silently losing the row on the next poll.
-        withdrawal_query_parts = [_eligibility.eligible_for_federation_withdrawal("m")]
+        withdrawal_query_parts = [_eligibility.eligible_for_federation_withdrawal("m", dialect="postgres")]
         args: list[Any] = []
         if since_updated is not None:
             args.append(since_updated)
@@ -7187,7 +7354,7 @@ class PostgresFederationRepository(FederationRepository):
         namespaces: Sequence[str],
         categories: Sequence[str],
     ) -> Row | None:
-        query_parts = [_eligibility.eligible_for_federation("m"), "m.id = $1"]
+        query_parts = [_eligibility.eligible_for_federation("m", dialect="postgres"), "m.id = $1"]
         args: list[Any] = [memory_id]
         if namespaces:
             args.append(list(namespaces))
@@ -7541,7 +7708,7 @@ class PostgresFederationRepository(FederationRepository):
         params.append(max(1, min(int(limit), 1000)))
         return list(
             await _postgres_tx(tx).conn.fetch(
-                "SELECT id AS id, content AS content, metadata AS metadata "
+                "SELECT id AS id, content AS content, metadata AS metadata, content_hash AS content_hash "
                 "FROM memories "
                 f"WHERE {' AND '.join(clauses)} "
                 f"ORDER BY id LIMIT ${len(params)}",
@@ -7608,7 +7775,7 @@ class PostgresFederationRepository(FederationRepository):
             SELECT m.id, m.content, m.updated
             FROM memories m
             WHERE {where}
-              AND {_eligibility.eligible_for_federation("m")}
+              AND {_eligibility.eligible_for_federation("m", dialect="postgres")}
             ORDER BY m.updated ASC, m.id ASC
             LIMIT {limit_placeholder}
             """,
@@ -7632,7 +7799,7 @@ class PostgresFederationRepository(FederationRepository):
 
     async def fetch_federated_memory_marker(self, tx: Transaction, local_id: str) -> Row | None:
         return await _postgres_tx(tx).conn.fetchrow(
-            "SELECT federation_remote_updated, deleted_at FROM memories WHERE id = $1",
+            "SELECT federation_remote_updated, deleted_at, id, federation_source FROM memories WHERE id = $1 FOR UPDATE",
             local_id,
         )
 
@@ -7645,9 +7812,9 @@ class PostgresFederationRepository(FederationRepository):
             return {}
         rows = await _postgres_tx(tx).conn.fetch(
             """
-            SELECT id, federation_remote_updated, deleted_at
+            SELECT id, federation_remote_updated, deleted_at, federation_source
             FROM memories
-            WHERE id = ANY($1::text[])
+            WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE
             """,
             list(local_ids),
         )
@@ -7685,6 +7852,9 @@ class PostgresFederationRepository(FederationRepository):
                AND (deleted_at IS NOT NULL
                     OR archived_at IS NOT NULL
                     OR consolidated_into IS NOT NULL)
+               AND (deleted_at IS NULL OR NOT EXISTS (
+                   SELECT 1 FROM deletion_log d WHERE d.memory_id = memories.id
+               ))
             """,
             local_id,
             peer_name,
@@ -7695,7 +7865,12 @@ class PostgresFederationRepository(FederationRepository):
             metadata_json,
             namespace,
         )
-        return _pg_result_count(result) > 0
+        if not _pg_result_count(result):
+            return False
+        from mnemos.persistence.memory_references import remove_replica_archive
+
+        await remove_replica_archive(tx, local_id)
+        return True
 
     async def insert_federated_memory(
         self,
@@ -7726,7 +7901,7 @@ class PostgresFederationRepository(FederationRepository):
                    federation_source, federation_remote_updated, created, updated)
                 VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, 'federation', $8, 644,
                         $9, $10, $11, $12, $13, $14::timestamptz, NOW(),
-                        $14::timestamptz)
+                        COALESCE($14::timestamptz, NOW()))
                 ON CONFLICT (id) DO NOTHING
                 """,
                 local_id,
@@ -7754,6 +7929,7 @@ class PostgresFederationRepository(FederationRepository):
         tx: Transaction,
         *,
         local_id: str,
+        peer_name: str,
         content: str,
         category: str,
         subcategory: str | None,
@@ -7770,8 +7946,9 @@ class PostgresFederationRepository(FederationRepository):
               metadata = $5::jsonb, verbatim_content = $6,
               quality_rating = $7, namespace = $8,
               federation_remote_updated = $9::timestamptz,
-              updated = $9::timestamptz
+              updated = COALESCE($9::timestamptz, NOW())
             WHERE id = $1
+              AND federation_source = $10
               AND deleted_at IS NULL
               AND (
                   federation_remote_updated IS NULL
@@ -7787,6 +7964,7 @@ class PostgresFederationRepository(FederationRepository):
             quality_rating,
             namespace,
             remote_updated,
+            peer_name,
         )
         return _pg_result_count(result) > 0
 
@@ -7801,41 +7979,48 @@ class PostgresFederationRepository(FederationRepository):
         canonical_remote_id: str,
         peer_name: str,
     ) -> bool:
-        result = await _postgres_tx(tx).conn.execute(
-            """
-            UPDATE memories
-            SET consolidated_into = $2,
-                consolidated_at = COALESCE($3::timestamptz, NOW()),
-                permission_mode = 400,
-                metadata = COALESCE(metadata, '{}'::jsonb)
-                    || jsonb_build_object(
-                        'federation_consolidation', jsonb_build_object(
-                            'remote_id', $4::text,
-                            'remote_consolidated_into', $5::text,
-                            'peer', $6::text
-                        )
-                    )
-            WHERE id = $1
+        conn = _postgres_tx(tx).conn
+        scope = """
+            id = $1 AND federation_source = $5::text
               AND deleted_at IS NULL
               AND consolidated_into IS DISTINCT FROM $2
               AND EXISTS (
                   SELECT 1 FROM memories
-                  WHERE id = $2 AND deleted_at IS NULL
+                  WHERE id = $2 AND deleted_at IS NULL AND federation_source = $5::text
               )
+        """
+        metadata = """
+            COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                'federation_consolidation', jsonb_build_object(
+                    'remote_id', $3::text, 'remote_consolidated_into', $4::text, 'peer', $5::text
+                )
+            )
+        """
+        args = (local_id, local_canonical_id, remote_id, canonical_remote_id, peer_name)
+        row = await conn.fetchrow(
+            f"SELECT (permission_mode IS DISTINCT FROM 400 OR metadata IS DISTINCT FROM ({metadata})) "
+            f"AS snapshot_changed FROM memories WHERE {scope} FOR UPDATE",
+            *args,
+        )
+        if row is None:
+            return False
+        if row["snapshot_changed"]:
+            await _snapshot_consolidation_baselines(conn, [local_id])
+        result = await conn.execute(
+            f"""
+            UPDATE memories
+               SET consolidated_into = $2,
+                   consolidated_at = COALESCE($6::timestamptz, NOW()),
+                   permission_mode = 400,
+                   metadata = {metadata}
+             WHERE {scope}
             """,
-            local_id,
-            local_canonical_id,
+            *args,
             consolidated_at,
-            remote_id,
-            canonical_remote_id,
-            peer_name,
         )
         return _pg_result_count(result) > 0
 
-    async def delete_federated_memory(self, tx: Transaction, peer_name: str, memory_id: str) -> int:
-        # A withdrawal owns the replica's whole lifecycle: deleting a row this
-        # node already soft-deleted is idempotent, and leaving it behind meant a
-        # ghost row that only SQLite did not have.
+    async def _delete_replica_row(self, tx: Transaction, peer_name: str, memory_id: str) -> int:
         local_id = f"fed:{peer_name}:{memory_id}"
         result = await _postgres_tx(tx).conn.execute(
             """
@@ -7926,21 +8111,6 @@ class PostgresFederationRepository(FederationRepository):
         )
         return _pg_result_count(result)
 
-    async def release_federation_consolidation_targets(
-        self,
-        tx: Transaction,
-        *,
-        local_id: str,
-        peer_name: str,
-    ) -> int:
-        result = await _postgres_tx(tx).conn.execute(
-            "UPDATE memories SET consolidated_into = NULL, consolidated_at = NULL "
-            "WHERE consolidated_into = $1 AND federation_source = $2",
-            local_id,
-            peer_name,
-        )
-        return _pg_result_count(result)
-
     # ── F-15 parity / reconcile (read-only, keyset-paged) ────────────────
 
     async def fetch_parity_page(
@@ -7986,7 +8156,7 @@ class PostgresFederationRepository(FederationRepository):
         after_id: str | None = None,
         limit: int = 500,
     ) -> list[Row]:
-        query_parts = [_eligibility.eligible_for_federation("m")]
+        query_parts = [_eligibility.eligible_for_federation("m", dialect="postgres")]
         args: list[Any] = []
         if after_id is not None:
             args.append(after_id)
@@ -8019,7 +8189,7 @@ class PostgresFederationRepository(FederationRepository):
         after_id: str | None = None,
         limit: int = 500,
     ) -> list[Row]:
-        query_parts = [_eligibility.eligible_for_federation_export("m")]
+        query_parts = [_eligibility.eligible_for_federation_export("m", dialect="postgres")]
         args: list[Any] = []
         if after_id is not None:
             args.append(after_id)
@@ -8057,7 +8227,7 @@ class PostgresFederationRepository(FederationRepository):
         # ``fetch_source_export_keyset_page`` applies -- so the two pages
         # agree by construction. Its difference from the CHARON page is the
         # F-2 "exportable but unservable" population.
-        query_parts = [_eligibility.eligible_for_federation("m")]
+        query_parts = [_eligibility.eligible_for_federation("m", dialect="postgres")]
         args: list[Any] = []
         if after_id is not None:
             args.append(after_id)
@@ -8088,7 +8258,7 @@ class PostgresFederationRepository(FederationRepository):
         namespaces: Sequence[str] = (),
         categories: Sequence[str] = (),
     ) -> int:
-        query_parts = [_eligibility.eligible_for_federation("m")]
+        query_parts = [_eligibility.eligible_for_federation("m", dialect="postgres")]
         args: list[Any] = []
         if namespaces:
             args.append(list(namespaces))
@@ -8991,6 +9161,8 @@ class PostgresMorpheusRepository(MorpheusRepository):
         audit + rollback commit or fail together inside the caller's
         transaction.
         """
+        # Rows this run created are removed and recorded below.
+        await lock_memory_identities(tx, None)
         conn = _postgres_tx(tx).conn
         from mnemos.persistence.morpheus_queue import MorpheusExecutionActive
 
@@ -9028,8 +9200,18 @@ class PostgresMorpheusRepository(MorpheusRepository):
         # — fixed string, matches the runner-side constant. Inline here to
         # keep the JSONB operators + key constant in one place.
         _PRE_CONSOLIDATE_PERMISSION_KEY = "pre_consolidate_permission_mode"
+        restore_scope = """
+            morpheus_run_id = $1::uuid AND deleted_at IS NULL
+            AND COALESCE(metadata, '{}'::jsonb) ? $2
+        """
+        originals = await conn.fetch(
+            f"SELECT id FROM memories WHERE {restore_scope} ORDER BY id FOR UPDATE",
+            run_id, _PRE_CONSOLIDATE_PERMISSION_KEY,
+        )
+        original_ids = await _track_morpheus_restorations(tx, originals)
+        await _snapshot_consolidation_baselines(conn, original_ids)
         restore = await conn.execute(
-            """
+            f"""
             UPDATE memories
             SET consolidated_into = NULL,
                 consolidated_at = NULL,
@@ -9037,21 +9219,21 @@ class PostgresMorpheusRepository(MorpheusRepository):
                     (metadata->>$2)::int,
                     permission_mode
                 ),
-                metadata = COALESCE(metadata, '{}'::jsonb) - $2,
+                metadata = COALESCE(metadata, '{{}}'::jsonb) - $2,
                 morpheus_run_id = NULL
-            WHERE morpheus_run_id = $1::uuid
-              AND deleted_at IS NULL
-              AND COALESCE(metadata, '{}'::jsonb) ? $2
+            WHERE {restore_scope} AND id = ANY($3::text[])
             """,
             run_id,
             _PRE_CONSOLIDATE_PERMISSION_KEY,
+            original_ids,
         )
-        # Audit-log the run-created memories the rollback is about to
-        # delete (matches the original runner behaviour — same row
-        # pattern as mnemos/db/deletion_log.py). Keeping this inline
-        # rather than calling the module-level helper because the
-        # original SQL uses Postgres-specific ::uuid and ::timestamptz
-        # casts that other backends can't round-trip.
+        # Audit-log the run-created memories before removal. The same
+        # transaction also records their federation scope while they exist.
+        await _track_morpheus_removals(
+            tx,
+            run_id,
+        )
+        designated = await vault_designated_run_ids(tx, run_id)
         await conn.execute(
             """
             INSERT INTO deletion_log (
@@ -9060,7 +9242,7 @@ class PostgresMorpheusRepository(MorpheusRepository):
             )
             SELECT
                 id,
-                encode(digest(COALESCE(content, ''), 'sha256'), 'hex'),
+                'not-recorded',
                 owner_id,
                 namespace,
                 $2,
@@ -9068,6 +9250,7 @@ class PostgresMorpheusRepository(MorpheusRepository):
                 'admin_purge',
                 $3,
                 ARRAY['morpheus.rollback', $1::text]
+                    || CASE WHEN id = ANY($4::text[]) THEN ARRAY[$5::text] ELSE ARRAY[]::text[] END
               FROM memories
              WHERE morpheus_run_id = $1::uuid
                AND provenance = 'morpheus_local'
@@ -9076,6 +9259,8 @@ class PostgresMorpheusRepository(MorpheusRepository):
             run_id,
             str(requested_by),
             f"MORPHEUS rollback {run_id}",
+            sorted(designated),
+            VAULT_DELETION_SOURCE,
         )
         del_result = await conn.execute(
             "DELETE FROM memories WHERE morpheus_run_id = $1::uuid "
@@ -9276,6 +9461,10 @@ class PostgresMorpheusRepository(MorpheusRepository):
         # F-3: MORPHEUS rewrites permission_mode and metadata -- a local,
         # derived decision -- so it must never touch a replica.
         fence_clause = f"AND {_eligibility.local_sweep_predicate('')}" if _eligibility.local_sweep_predicate("") else ""
+        consolidated_metadata = (
+            "jsonb_set(COALESCE(metadata, '{}'::jsonb), "
+            "'{pre_consolidate_permission_mode}', to_jsonb(permission_mode), true)"
+        )
         for cluster in clusters:
             member_ids = [str(mid) for mid in cluster.get("member_memory_ids", []) if mid]
             if len(member_ids) < min_size:
@@ -9285,7 +9474,12 @@ class PostgresMorpheusRepository(MorpheusRepository):
                     f"""
                     SELECT id, recall_count, created, permission_mode,
                            consolidated_into, morpheus_run_id, metadata,
-                           content, category, subcategory
+                           content, category, subcategory,
+                           (permission_mode IS DISTINCT FROM $3::int OR CASE
+                               WHEN jsonb_typeof(metadata) = 'object'
+                               THEN metadata IS DISTINCT FROM {consolidated_metadata}
+                               ELSE TRUE
+                            END) AS snapshot_changed
                       FROM memories
                      WHERE id = ANY($1::text[])
                        AND {eligibility_clause}
@@ -9295,6 +9489,7 @@ class PostgresMorpheusRepository(MorpheusRepository):
                     """,
                     member_ids,
                     namespace,
+                    int(consolidated_permission_mode),
                 )
             )
             if not rows:
@@ -9329,17 +9524,16 @@ class PostgresMorpheusRepository(MorpheusRepository):
             )
             if len(rows) + cluster_count < min_size:
                 continue
+            await _snapshot_consolidation_baselines(conn, [
+                row["id"] for row in rows
+                if str(row["id"]) != canonical_id and row["snapshot_changed"]
+                and row["consolidated_into"] is None and row["morpheus_run_id"] is None
+            ])
             changed_ids_in_cluster: list[str] = []
-            for row in rows:
-                member_id = str(row["id"])
+            for member_id in (str(row["id"]) for row in rows):
                 if member_id == canonical_id:
                     continue
-                # SQL text literals with braces cannot sit in this f-string
-                # (``{fence_clause}`` above is the interpolation); bind them
-                # through names so a future edit cannot silently swallow a
-                # placeholder or emit a literal one.
-                empty_jsonb = "'{}'::jsonb"
-                pre_consolidate_path = "'{pre_consolidate_permission_mode}'"
+                await _postgres_tx(tx).track_federation_memory_changes([member_id])
                 result = await conn.execute(
                     f"""
                     UPDATE memories
@@ -9347,16 +9541,7 @@ class PostgresMorpheusRepository(MorpheusRepository):
                            consolidated_at = NOW(),
                            permission_mode = $5,
                            morpheus_run_id = $3::uuid,
-                           metadata = CASE
-                               WHEN COALESCE(metadata, {empty_jsonb})
-                                    ? 'pre_consolidate_permission_mode'
-                               THEN COALESCE(metadata, {empty_jsonb})
-                               ELSE jsonb_set(
-                                   COALESCE(metadata, {empty_jsonb}),
-                                   {pre_consolidate_path},
-                                   to_jsonb(permission_mode), true
-                               )
-                           END
+                           metadata = {consolidated_metadata}
                      WHERE id = $1
                        AND deleted_at IS NULL AND archived_at IS NULL
                        AND consolidated_into IS NULL AND morpheus_run_id IS NULL
@@ -9484,8 +9669,7 @@ class PostgresMorpheusRepository(MorpheusRepository):
             VALUES ($1, $2, $3, 'morpheus-synthesis', $4::jsonb,
                     75, $2, $5, $6, 600, $7::uuid, $8::text[], 'morpheus_local')
             """,
-            memory_id,
-            content,
+            memory_id, content,
             category,
             json.dumps(dict(metadata)),
             owner_id,
@@ -9493,6 +9677,7 @@ class PostgresMorpheusRepository(MorpheusRepository):
             run_id,
             list(source_memory_ids),
         )
+        _postgres_tx(tx).note_federation_insert(memory_id)
 
     async def phase_extract_load(
         self,
@@ -10104,7 +10289,7 @@ class PostgresBackend:
         self._webhooks = PostgresWebhookRepository()
         self._nats_dispatch_log = PostgresNatsDispatchLogRepository()
         self._consultations_audit = PostgresConsultationAuditRepository()
-        self._admin_lifecycle = AdminLifecycleRepository()
+        self._admin_lifecycle = AdminLifecycleRepository(self._memories)
         self._deletion_fence = DeletionFenceAdapter()
         self._shared_lock = SharedLockRepository(self)
         self._pinakes_review = PinakesReviewAdapter()
@@ -10744,6 +10929,11 @@ class PostgresBackend:
             await ensure_postgres_lock_schema(self._pool)
         self._schema_ensured = True
 
+    async def open_existing(self) -> None:
+        """Open without creating or upgrading the schema, for reports and maintenance."""
+        self._schema_ensured = True
+        await self.open()
+
     async def open(self) -> None:
         """Lifecycle hook: detect replica mode, then ensure schema and validate
         connectivity.
@@ -10795,6 +10985,14 @@ class PostgresBackend:
                 await result
         self._closed = True
 
+    supports_mcp_audit = True
+
+    @property
+    def mcp_audit(self):
+        from mnemos.persistence.mcp_audit import MCPAuditWriter
+
+        return MCPAuditWriter(self, "postgres")
+
 
 def _coerce_timestamptz_param(value: Any) -> Any:
     """asyncpg binds ``$n::timestamptz`` only from ``datetime``/``date``.
@@ -10810,3 +11008,90 @@ def _coerce_timestamptz_param(value: Any) -> Any:
         parsed = datetime.fromisoformat(text)
         return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
     return value
+
+
+class _FederationPriorState(NamedTuple):
+    namespace: str | None
+    category: str | None
+    updated: datetime | None
+    publishable: bool
+
+
+@asynccontextmanager
+async def postgres_write_transaction(conn: Any) -> AsyncIterator[PostgresTransaction]:
+    """Track post-commit events on a borrowed connection's outer transaction."""
+    raw = conn.transaction()
+    tx = PostgresTransaction(conn, raw)
+    async with raw:
+        yield tx
+        await _build_federation_nats_events(tx)
+    await _finish_postgres_commit(tx)
+
+
+async def _finish_postgres_commit(tx: PostgresTransaction) -> None:
+    tx._closed = True
+    callbacks = tx._after_commit
+    tx._after_commit = []
+    for callback in callbacks:
+        try:
+            result = callback()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            logger.warning("Postgres post-commit callback failed", exc_info=True)
+
+
+async def _federation_nats_events_for_row(
+    tx: PostgresTransaction, memory_id: str, before: _FederationPriorState | None, row: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    publishable = persistence_nats_events.is_federation_memory_publishable(row)
+    if before is None:
+        upsert = persistence_nats_events.federation_memory_upsert_event(row) if publishable else None
+        return [upsert] if upsert is not None else []
+
+    scope_changed = before.publishable and publishable and (before.namespace, before.category) != (
+        row["namespace"], row["category"],
+    )
+    scope_transition = scope_changed or before.publishable != publishable
+    updated = row["updated"]
+    regressed = before.updated is not None and (updated is None or updated < before.updated)
+    if regressed or (scope_transition and (updated is None or updated == before.updated)):
+        # Keep source timestamps ordered through lifecycle and restore statements.
+        updated = await tx.conn.fetchval(
+            "UPDATE memories SET updated = GREATEST(clock_timestamp(), $2::timestamptz + INTERVAL '1 microsecond') "
+            "WHERE id = $1 RETURNING updated",
+            memory_id, before.updated,
+        )
+        row = {**dict(row), "updated": updated}
+    elif not scope_transition and updated == before.updated:
+        return []
+
+    old_namespace = before.namespace or "default"
+    if not publishable:
+        if not before.publishable:
+            return []
+        withdrawal = persistence_nats_events.federation_memory_withdrawal_event(row, namespace=old_namespace)
+        return [withdrawal] if withdrawal is not None else []
+    upsert = persistence_nats_events.federation_memory_upsert_event(row)
+    if upsert is None:
+        return []
+    if scope_changed:
+        return [upsert, persistence_nats_events.federation_memory_scope_change_event(upsert, old_namespace=old_namespace)]
+    return [upsert]
+
+
+async def _track_morpheus_restorations(tx: Transaction, rows: Iterable[Row]) -> list[str]:
+    ids = [row["id"] for row in rows]
+    await _postgres_tx(tx).track_federation_memory_changes(ids)
+    return ids
+
+
+async def _track_morpheus_removals(tx: Transaction, run_id: str) -> None:
+    if persistence_nats_events.federation_nats_enabled():
+        pg_tx = _postgres_tx(tx)
+        removed = await pg_tx.conn.fetch(
+            "SELECT id FROM memories WHERE morpheus_run_id = $1::uuid "
+            "AND provenance = 'morpheus_local' AND deleted_at IS NULL ORDER BY id FOR UPDATE",
+            run_id,
+        )
+        await pg_tx.track_federation_memory_changes(row["id"] for row in removed)

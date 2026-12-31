@@ -26,15 +26,25 @@ Knobs:
   MNEMOS_EMBED_OV_MODEL_ID   HF model id for openvino path    default nomic-ai/nomic-embed-text-v1.5
   MNEMOS_EMBED_OV_DEVICE     OpenVINO device (AUTO|GPU|CPU|NPU)  default AUTO
   MNEMOS_EMBED_TRUST_REMOTE_CODE allow HF remote code for custom models default false
-  MNEMOS_EMBED_MODEL_PATH    .gguf for llamacpp path          default /opt/mnemos/models/nomic-embed-text-v1.5.Q8_0.gguf
+  MNEMOS_EMBED_MODEL_PATH    .gguf for llamacpp path          default: the file of the chosen model
+  MNEMOS_EMBED_MODEL         bge-m3 | nomic-embed-text-v1.5 | endpoint   default bge-m3 for a new store
   MNEMOS_EMBED_N_CTX         llama_cpp n_ctx                  default 8192
   MNEMOS_EMBED_THREADS       llama_cpp n_threads              default os.cpu_count()
   MNEMOS_EMBED_GPU_LAYERS    llama_cpp n_gpu_layers           default 0
   MNEMOS_EMBED_MAX_CHARS     per-call input truncate          default 8000
+  MNEMOS_EMBED_SPACE_MODEL   model whose vector space the store holds  default the primary backend's
+  MNEMOS_EMBED_HTTP_URL_FALLBACK     comma-separated endpoints tried in order after the primary;
+                                     an entry may end in ;max_chars=N    default none
+  MNEMOS_EMBED_HTTP_CONNECT_TIMEOUT  seconds to connect, with fallbacks  default 2
+  MNEMOS_EMBED_HTTP_FALLBACK_BATCH   texts per fallback request (1-8)    default 8
 
-The default local backends produce 768-dim vectors. Set
-MNEMOS_EMBEDDING_DIM to match alternate embedding endpoints before the
-schema is provisioned.
+One process produces vectors of one space. A fallback or sidecar whose
+model differs from the primary's is not used: the call returns ``[]``, the
+row stays without a vector, and the backfill embeds it later.
+
+A new store uses bge-m3 (1024 dimensions), downloaded on the first start. An
+existing store keeps its width and the model of that width. See
+docs/EMBEDDING_MODEL.md.
 """
 
 from __future__ import annotations
@@ -43,17 +53,36 @@ import asyncio
 import concurrent.futures
 import logging
 import os
+import re
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
-from typing import Iterable
+from typing import Any, Iterable
 
+from mnemos.core.embedding_identity import (
+    ProducerCheck,
+    VectorIdentity,
+    checked_vector,
+    identity_record,
+    known_width,
+    local_producer_can_serve,
+    producer_can_serve,
+    space_satisfies,
+    tag_vector,
+    vector_identity,
+    vector_space,
+    width_only_from_name,
+)
 from mnemos.core.config import (
     embed_backend_env,
+    embed_backend_selected,
     embed_cix_max_seq_len_env,
     embed_cix_model_path_env,
     embed_cix_tokenizer_id_env,
     embed_gpu_layers_env,
     embed_http_concurrency_env,
+    embed_http_connect_timeout_env,
+    embed_http_fallback_batch_env,
     embed_http_model_env,
     embed_http_timeout_env,
     embed_http_url_env,
@@ -65,8 +94,14 @@ from mnemos.core.config import (
     embed_npu_threshold_chars_env,
     embed_ov_device_env,
     embed_ov_model_id_env,
+    embed_space_model_env,
     embed_threads_env,
     embed_trust_remote_code_env,
+    explicit_embedding_dim,
+    resolve_openvino_device,
+    store_claim_reader,
+    store_embedding_space,
+    database_width,
 )
 
 # Replica-mode item 5 (operator decision 2026-11-21/22): the CANONICAL
@@ -88,7 +123,6 @@ DEFAULT_CIX_TOKENIZER_ID = "BAAI/bge-small-zh-v1.5"
 DEFAULT_CIX_MAX_SEQ_LEN = 256
 DEFAULT_HYBRID = False
 DEFAULT_NPU_THRESHOLD_CHARS = 1000  # ~256 tokens at 4 chars/token
-DEFAULT_MODEL_PATH = "/opt/mnemos/models/nomic-embed-text-v1.5.Q8_0.gguf"
 # HTTP backend (mem_1779334716543_f8ebd4 EXCEPTION clause 2026-05-23):
 # A llama.cpp endpoint is the sanctioned HTTP embed backend.
 # The previous default pointed at a host that no longer exists, so the
@@ -145,18 +179,9 @@ class _OpenVINOBackend:
 
         core = ov.Core()
         available = core.available_devices
-        if self.device == "AUTO":
-            # Pick fastest available: GPU > NPU > CPU
-            for cand in ("GPU", "NPU", "CPU"):
-                if cand in available:
-                    resolved = cand
-                    break
-            else:
-                raise RuntimeError(f"No OpenVINO device available; saw {available}")
-        else:
-            if self.device not in available:
-                raise RuntimeError(f"OpenVINO device {self.device!r} not in available {available}")
-            resolved = self.device
+        resolved = resolve_openvino_device(self.device, available)
+        if resolved is None:
+            raise RuntimeError(f"OpenVINO device {self.device!r} cannot be used; available: {available}")
         self._resolved_device = resolved
         logger.info(
             "[EMBED][ov] loading model_id=%s device=%s (available=%s)",
@@ -237,10 +262,11 @@ class _LlamaCppBackend:
         if self._llm is not None:
             return
         path = Path(self.model_path)
-        if not path.exists():
+        if not path.is_file():
             raise FileNotFoundError(
                 f"GGUF model not found at {self.model_path}. Set "
-                "MNEMOS_EMBED_MODEL_PATH or bake the model into the image."
+                "MNEMOS_EMBED_MODEL_PATH, or let the server download it "
+                "(MNEMOS_EMBED_MODEL_AUTOFETCH)."
             )
         from llama_cpp import Llama
 
@@ -251,7 +277,7 @@ class _LlamaCppBackend:
             self.n_threads,
             self.n_gpu_layers,
         )
-        self._llm = Llama(
+        llm = Llama(
             model_path=str(path),
             n_ctx=self.n_ctx,
             n_threads=self.n_threads,
@@ -259,9 +285,20 @@ class _LlamaCppBackend:
             n_gpu_layers=self.n_gpu_layers,
             verbose=False,
         )
-        warmup = self._llm.create_embedding("warmup")
-        self._embed_dim = len(warmup["data"][0]["embedding"])
+        try:
+            warmup = llm.create_embedding("warmup")
+            self._embed_dim = len(checked_vector(warmup["data"][0]["embedding"]))
+        except Exception:
+            llm.close()
+            raise
+        self._llm = llm
         logger.info("[EMBED][llamacpp] loaded; embed_dim=%d", self._embed_dim)
+
+    def _close_sync(self) -> None:
+        """Release the model while retaining its measured width."""
+        llm, self._llm = self._llm, None
+        if llm is not None:
+            llm.close()
 
     def _embed_sync(self, text: str) -> list[float]:
         truncated = (text or "")[: self.max_chars]
@@ -435,6 +472,51 @@ def _endpoint_origin(url: str) -> str:
         return "(invalid endpoint)"
 
 
+@dataclass(frozen=True)
+class HttpFallbackEntry:
+    """One endpoint of ``MNEMOS_EMBED_HTTP_URL_FALLBACK``."""
+
+    url: str
+    #: Longest text the endpoint takes; ``None`` for no limit of its own.
+    max_chars: int | None = None
+
+
+def parse_http_fallbacks(raw: str | None, *, primary: str = "") -> list[HttpFallbackEntry]:
+    """Parse the fallback list, in order.
+
+    Entries are separated by commas. A comma counts as a separator only
+    when another ``http(s)://`` URL follows, so one URL that contains a
+    comma is still one URL. Repeats, and entries equal to ``primary``, are
+    dropped. An entry whose option is not understood is skipped with a
+    warning, not used without its limit.
+    """
+    entries: list[HttpFallbackEntry] = []
+    seen = {primary}
+    for position, item in enumerate(re.split(r",\s*(?=https?://)", (raw or "").strip()), start=1):
+        url, option = item.strip().rstrip(","), ""
+        # Only a trailing ``;name=value`` is an option; any other ``;`` is part of the URL.
+        match = re.fullmatch(r"(.+);\s*([A-Za-z_]+\s*=[^/?&;]*)", url)
+        if match:
+            url, option = match.groups()
+        limit: int | None = None
+        if option:
+            name, _, value = option.partition("=")
+            if name.strip().lower() != "max_chars" or not value.strip().isdecimal() or int(value) < 1:
+                logger.warning(
+                    "[EMBED][http] MNEMOS_EMBED_HTTP_URL_FALLBACK entry %d has an option that is not "
+                    "max_chars=<positive number>; the entry is not used",
+                    position,
+                )
+                continue
+            limit = int(value)
+        url = url.strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        entries.append(HttpFallbackEntry(url, limit))
+    return entries
+
+
 class _HttpBackend:
     """OpenAI-compatible /v1/embeddings HTTP backend.
 
@@ -466,8 +548,19 @@ class _HttpBackend:
         max_chars: int,
         cb_threshold: int = DEFAULT_HTTP_CB_THRESHOLD,
         cb_cooldown: float = DEFAULT_HTTP_CB_COOLDOWN,
+        connect_timeout: float | None = None,
+        text_limit: int | None = None,
+        expected_width: int | None = None,
+        producer: ProducerCheck | None = None,
     ) -> None:
         self.url = url
+        #: The model and width every answer must have, shared by the endpoints of one embedder.
+        self.producer = producer or ProducerCheck(model, width=expected_width)
+        #: Seconds to open a connection; ``None`` leaves ``timeout`` in charge.
+        self.connect_timeout = connect_timeout
+        #: Longest text this endpoint is sent; ``None`` for no limit.
+        self.text_limit = text_limit
+        self._refusal_logged = False
         self.model = model
         self.timeout = timeout
         self.max_chars = max_chars
@@ -530,7 +623,12 @@ class _HttpBackend:
         # not request data, so the provider policy applies rather than
         # the peer fence: no URL validation or DNS pin, and the response
         # body is read under PROVIDER_POLICY's byte bound.
-        self._client = make_provider_client(timeout=self.timeout)
+        timeout: Any = self.timeout
+        if self.connect_timeout is not None:
+            import httpx
+
+            timeout = httpx.Timeout(self.timeout, connect=min(self.connect_timeout, self.timeout))
+        self._client = make_provider_client(timeout=timeout)
         logger.info(
             "[EMBED][http] backend ready: url=%s model=%s timeout=%.1fs",
             _endpoint_origin(self.url),
@@ -581,6 +679,54 @@ class _HttpBackend:
     @property
     def embed_dim(self) -> int | None:
         return self._embed_dim
+
+    def accepts(self, text: str) -> bool:
+        """Whether ``text`` is within this endpoint's own length limit."""
+        return self.text_limit is None or len(text) <= self.text_limit
+
+    @property
+    def expected_width(self) -> int | None:
+        """The width every answer must have; ``None`` accepts the first one seen."""
+        return self.producer.width
+
+    def _accepted(self, data: Any, embeddings: list[Any]) -> list[Any]:
+        """The vectors of one answer, checked as a whole and tagged with their model.
+
+        Raises ``ValueError`` when the endpoint serves another model or any
+        vector cannot be stored. An empty list is a text the endpoint did not
+        embed; an answer with no vector at all is refused. Nothing is
+        remembered from a refused answer.
+        """
+        answered = data.get("model") if isinstance(data, dict) else None
+        try:
+            identity = self.producer.check(answered)
+            vectors: list[Any] = [
+                [] if isinstance(item, list) and not item else checked_vector(item) for item in embeddings
+            ]
+            widths = {len(vector) for vector in vectors if vector}
+            if not widths:
+                raise ValueError("the endpoint returned no vector")
+            if any(vector and identity_record(vector, identity) is None for vector in vectors):
+                raise ValueError("the model record of its vectors cannot be stored")
+            stated_width = known_width(answered) if width_only_from_name(answered) else None
+            expected = self.expected_width or stated_width or min(widths)
+            if widths != {expected}:
+                raise ValueError(
+                    f"the endpoint returned {', '.join(map(str, sorted(widths)))} dimensions "
+                    f"where {expected} are expected"
+                )
+            if self.expected_width is None:
+                self.producer.check_width(answered, identity.model, expected)
+        except ValueError as exc:
+            if not self._refusal_logged:
+                self._refusal_logged = True
+                logger.error("[EMBED][http] %s: %s; its vectors are not used", _endpoint_origin(self.url), exc)
+            raise
+        self.producer.settle(answered, identity, expected)
+        if self._embed_dim is None:
+            self._embed_dim = expected
+            logger.info("[EMBED][http] embed_dim=%d (discovered)", expected)
+        return [tag_vector(vector, identity) if vector else [] for vector in vectors]
 
     def _breaker_open(self) -> bool:
         """Return True iff breaker is currently open (block calls).
@@ -693,13 +839,16 @@ class _HttpBackend:
                     self._record_failure()
                     return []
                 data = await read_bounded_json(response, _provider_body_limit())
-            vec = data["data"][0]["embedding"]
-            if self._embed_dim is None:
-                self._embed_dim = len(vec)
-                logger.info("[EMBED][http] embed_dim=%d (discovered)", self._embed_dim)
+            rows = data["data"]
+            if not isinstance(rows, list) or len(rows) != 1:
+                raise ValueError("Invalid embedding count")
+            index = rows[0].get("index", 0)
+            if type(index) is not int or index != 0:
+                raise ValueError("Invalid embedding index")
+            vec = self._accepted(data, [rows[0]["embedding"]])[0]
             self._record_success()
             logger.debug("[EMBED][http] ok latency_ms=%.1f dim=%d", dt_ms, len(vec))
-            return list(vec)
+            return vec
         except asyncio.CancelledError:
             self._record_failure(probe_only=True)
             raise
@@ -787,9 +936,7 @@ class _HttpBackend:
                 if not isinstance(row["embedding"], list):
                     raise ValueError("Invalid embedding vector")
                 vecs[index] = row["embedding"]
-            if self._embed_dim is None and vecs:
-                self._embed_dim = len(vecs[0])
-                logger.info("[EMBED][http] embed_dim=%d (discovered, batch)", self._embed_dim)
+            vecs = self._accepted(data, vecs)
             self._record_success()
             logger.info(
                 "[EMBED][http] batch ok count=%d latency_ms=%.1f rate=%.1f emb/s",
@@ -813,50 +960,69 @@ class _HttpBackend:
             return [[] for _ in texts]
 
 
+#: The backends that can name their model (see :func:`backend_vector_identity`).
+_BACKEND_CLASSES = (_HttpBackend, _LlamaCppBackend, _OpenVINOBackend, _CixNpuBackend)
+
+
 def _cix_npu_available() -> bool:
-    """Return True if Cix NPU is usable on this host (device + library + model)."""
-    if not Path("/dev/aipu").exists():
-        return False
-    try:
-        import libnoe  # noqa: F401
-    except Exception:
-        return False
-    model_path = embed_cix_model_path_env()
-    if not Path(model_path).exists():
-        return False
-    return True
+    """Whether the CIX NPU is usable on this host (device, library and model)."""
+    return embed_backend_selected("auto")[0] == "cix-npu"
 
 
 def _select_backend(requested: str) -> tuple[str, str]:
-    """Resolve backend choice. Returns (backend_name, reason).
+    """Resolve the backend choice; returns ``(backend_name, reason)``.
 
-    auto-detect priority (highest accelerator wins, with fallback):
-      1. cix-npu  — /dev/aipu + libnoe + .cix model present (Sky1 only)
-      2. openvino — optimum-intel + transformers + any OV device (Intel CPU/iGPU/NPU)
-      3. llamacpp — GGUF + llama-cpp-python (portable CPU/CUDA)
+    The decision is :func:`mnemos.core.config.embed_backend_selected`, the
+    same one startup, the download and the federation fingerprint use.
 
     When MNEMOS_EMBED_HYBRID=true, cix-npu + (openvino|llamacpp) wrap into a
     HybridEmbedder that routes short inputs (<= MNEMOS_EMBED_NPU_THRESHOLD_CHARS,
     default 1000) to the NPU and longer ones to the fallback backend, so the NPU's
     fixed max-seq-len doesn't silently truncate.
     """
-    if requested != "auto":
-        return requested, f"explicit MNEMOS_EMBED_BACKEND={requested}"
+    return embed_backend_selected(requested)
 
-    if _cix_npu_available():
-        return "cix-npu", "/dev/aipu + libnoe + .cix model present"
 
-    try:
-        import openvino as ov  # noqa: F401
-        from optimum.intel import OVModelForFeatureExtraction  # noqa: F401
-        from transformers import AutoTokenizer  # noqa: F401
+def _file_label(path: Any) -> str | None:
+    """The file or directory name of a local model, never its host path."""
+    text = str(path or "").replace("\\", "/").rstrip("/")
+    return text.rsplit("/", 1)[-1] or None
 
-        core = ov.Core()
-        if core.available_devices:
-            return "openvino", f"openvino devices available: {core.available_devices}"
-    except Exception as exc:
-        logger.debug("[EMBED] openvino unavailable (%s); falling through", exc)
-    return "llamacpp", "openvino + cix-npu unavailable; using llama-cpp-python"
+
+def backend_vector_identity(backend: Any) -> VectorIdentity | None:
+    """Which model a backend's vectors come from, or ``None`` when not known.
+
+    HTTP: the configured model, with the version its endpoint states. In-process models: the
+    model's file name (a hub id is kept as written). The version is the
+    one the model file states; none of these backends reports another.
+    """
+    if isinstance(backend, _HttpBackend):
+        return backend.producer.identity
+    elif isinstance(backend, _LlamaCppBackend):
+        model = _file_label(backend.model_path)
+        metadata = getattr(backend._llm, "metadata", None)
+        version = metadata.get("general.version") if isinstance(metadata, dict) else None
+    elif isinstance(backend, _OpenVINOBackend):
+        model_id = str(backend.model_id or "")
+        model = _file_label(model_id) if os.path.isdir(model_id) else model_id
+        version = None
+    elif isinstance(backend, _CixNpuBackend):
+        model, version = _file_label(backend.model_path), None
+    else:
+        return None
+    if not isinstance(model, str) or not model.strip():
+        return None
+    return VectorIdentity(model=model.strip(), model_version=version if isinstance(version, str) else None)
+
+
+def _tagged(vector: Any, backend: Any) -> Any:
+    """``vector`` carrying the identity of the backend that produced it.
+
+    An endpoint's vectors are tagged with the identity of their own answer already.
+    """
+    if not vector or vector_identity(vector) is not None:
+        return vector
+    return tag_vector(vector, backend_vector_identity(backend))
 
 
 class InProcessEmbedder:
@@ -907,7 +1073,7 @@ class InProcessEmbedder:
         self.ov_device = (ov_device or embed_ov_device_env()).upper()
         self.trust_remote_code = trust_remote_code if trust_remote_code is not None else embed_trust_remote_code_env()
 
-        self.model_path = model_path or embed_model_path_env()
+        self.model_path = embed_model_path_env() if model_path is None else model_path
         self.cix_model_path = cix_model_path or embed_cix_model_path_env()
         self.cix_tokenizer_id = cix_tokenizer_id or embed_cix_tokenizer_id_env()
         self.cix_max_seq_len = int(cix_max_seq_len if cix_max_seq_len is not None else embed_cix_max_seq_len_env())
@@ -959,6 +1125,232 @@ class InProcessEmbedder:
         # One-shot latch for the "http backend with no endpoint at all"
         # ERROR line emitted by embed() (see its HTTP short-circuit).
         self._http_unconfigured_logged = False
+        self.http_connect_timeout = embed_http_connect_timeout_env()
+        self.http_fallback_batch = embed_http_fallback_batch_env()
+        #: The space every vector must be in: as configured, else the opened store's.
+        self.space_model = embed_space_model_env() or store_embedding_space()
+        #: The width the operator configured, or ``None``.
+        self.stated_width = explicit_embedding_dim()
+        #: What the endpoints must serve; the primary and its fallbacks are held to one model.
+        self._producer = ProducerCheck(
+            self.http_model,
+            store_space=vector_space(store_embedding_space()),
+            pinned_space=vector_space(embed_space_model_env()),
+            width=(
+                self.stated_width or database_width() or known_width(self.space_model) or known_width(self.http_model)
+            ),
+        )
+        self._http_fallback_remotes: list[_HttpBackend] = []
+        self._http_fallback: _LlamaCppBackend | None = None
+        self._refusals_logged: set[str] = set()
+        #: The one space all tiers of an HTTP deployment are held to, once the
+        #: store or the first accepted vector has established it. A store that
+        #: already records its model starts with that exact space, so no tier
+        #: can settle another one.
+        self._claim: str | None = vector_space(store_embedding_space())
+        #: Whether the store's own recorded model has been seen.
+        self._claim_read = store_embedding_space() is not None
+        #: Whether the model failed to load or pass verification.
+        self.load_failed = False
+        #: The verification error for a GGUF this process has refused.
+        self._gguf_refusal: str | None = None
+
+    @property
+    def _http_fallback_remote(self) -> _HttpBackend | None:
+        """The first remote fallback, or ``None``."""
+        return self._http_fallback_remotes[0] if self._http_fallback_remotes else None
+
+    @property
+    def vector_space(self) -> str | None:
+        """The one space this embedder's vectors belong to, or ``None`` when not known."""
+        if self._claim is not None:
+            return self._claim
+        identity = backend_vector_identity(self._backend)
+        actual = vector_space(identity.model, identity.model_version) if identity is not None else None
+        pinned = vector_space(self.space_model)
+        # A pin may leave out the version the primary's model file states.
+        return actual if pinned is None or space_satisfies(actual, pinned) else pinned
+
+    def _in_space(self, backend: Any, role: str) -> bool:
+        """Whether ``backend`` produces vectors of this embedder's space.
+
+        A backend of another class (a test double) is accepted. One of this
+        module's own that names no model is not when the space is pinned.
+        """
+        identity = backend_vector_identity(backend)
+        expected = self.vector_space
+        if expected is None:
+            return True
+        if isinstance(self._backend, _HttpBackend) and not producer_can_serve(
+            self._backend.producer.configured, expected, exact=self._claim is not None
+        ):
+            return self._refuse_space(vector_space(self._backend.producer.configured), role)
+        if identity is None:
+            if not self.space_model or not isinstance(backend, _BACKEND_CLASSES):
+                return True
+        actual = vector_space(identity.model, identity.model_version) if identity is not None else None
+        if actual == expected:
+            return True
+        if isinstance(backend, _HttpBackend) and not backend.producer.settled:
+            return True  # its answer states the version; each vector is checked again
+        if (
+            isinstance(backend, _LlamaCppBackend)
+            and not backend.loaded
+            and local_producer_can_serve(actual, expected, gguf=True)
+        ):
+            return True  # its file states the version once loaded; checked again then
+        return self._refuse_space(actual, role)
+
+    def _refuse_space(self, actual: str | None, role: str) -> bool:
+        expected = self.vector_space
+        if role not in self._refusals_logged:
+            self._refusals_logged.add(role)
+            logger.warning(
+                "[EMBED] %s not used: its model %s is not in the vector space %s of this store. "
+                "Rows it would have embedded stay pending for the backfill.",
+                role,
+                actual,
+                expected,
+            )
+        return False
+
+    @property
+    def expected_width(self) -> int | None:
+        """The width this store's vectors have: as configured, else the model's, else as first seen."""
+        return (
+            self.stated_width
+            or database_width()
+            or known_width(self.vector_space)
+            or getattr(self._backend, "embed_dim", None)
+        )
+
+    def _usable(self, vector: Any, backend: Any) -> Any:
+        """``vector`` tagged with its model, or ``[]`` when this store cannot use it."""
+        if not vector:
+            return []
+        try:
+            tagged = _tagged(checked_vector(vector), backend)
+        except ValueError as exc:
+            if "value" not in self._refusals_logged:
+                self._refusals_logged.add("value")
+                logger.error("[EMBED] %s; the vector is not used", exc)
+            return []
+        width = self.expected_width
+        if width and len(tagged) != width:
+            if "width" not in self._refusals_logged:
+                self._refusals_logged.add("width")
+                logger.error(
+                    "[EMBED] a backend returned %d dimensions where %s has %d; its vectors are not used",
+                    len(tagged),
+                    self.vector_space,
+                    width,
+                )
+            return []
+        identity = vector_identity(tagged)
+        if identity is not None and identity_record(tagged) is None:
+            if "record" not in self._refusals_logged:
+                self._refusals_logged.add("record")
+                logger.error(
+                    "[EMBED] the model record of a vector cannot be stored (the model's name or a value is too "
+                    "long); the vector is not used"
+                )
+            return []
+        pinned = vector_space(self.space_model)
+        if pinned is not None and identity is not None:
+            actual = vector_space(identity.model, identity.model_version)
+            if not space_satisfies(actual, pinned):
+                self._refuse_space(actual, "an answer")
+                return []
+        if identity is not None and isinstance(self._backend, _HttpBackend):
+            actual = vector_space(identity.model, identity.model_version)
+            if self._claim is None:
+                # The first usable vector of any tier settles the model for all.
+                self._claim = actual
+                self._backend.producer.claim(actual)
+            elif actual != self._claim:
+                self._refuse_space(actual, "an answer")
+                return []
+        return tagged
+
+    async def _read_store_claim(self) -> None:
+        """Take up the model the store's vectors are claimed by, once there is one.
+
+        Another process may have recorded the first vector since this one
+        looked. Read until a claim is seen; a store that cannot be read
+        leaves the decision to admission.
+        """
+        reader = store_claim_reader()
+        if self._claim_read or reader is None or not isinstance(self._backend, _HttpBackend):
+            return
+        try:
+            spaces = await asyncio.wait_for(reader(), timeout=2.0)
+        except Exception as exc:  # noqa: BLE001 - the vector is still checked when it is stored
+            logger.debug("[EMBED] the store's recorded model could not be read (%s)", type(exc).__name__)
+            return
+        if len(spaces) != 1:
+            return
+        # A claim made by another worker binds every tier, including a
+        # fallback prepared before this worker read the claim.
+        self._claim = spaces[0]
+        self._backend.producer.claim(spaces[0])
+        self._claim_read = True
+
+    async def _embed_remote_fallbacks(self, texts: list[str], vectors: list[Any]) -> None:
+        """Fill the empty rows of ``vectors`` from the remote fallbacks, in order.
+
+        Requests carry at most ``http_fallback_batch`` texts. An endpoint
+        that returns nothing for a whole request is left for the next one.
+        """
+        for position, backend in enumerate(self._http_fallback_remotes, start=1):
+            missing = [
+                i
+                for i, vector in enumerate(vectors)
+                if not vector and texts[i].strip() and backend.accepts(texts[i][: self.max_text_chars])
+            ]
+            if not missing:
+                continue
+            logger.warning(
+                "[EMBED][http] %d/%d text(s) without a vector; trying remote-fallback %d %s",
+                len(missing),
+                len(vectors),
+                position,
+                _endpoint_origin(backend.url),
+            )
+            for start in range(0, len(missing), self.http_fallback_batch):
+                rows = missing[start : start + self.http_fallback_batch]
+                async with self._http_semaphore:
+                    answers = await backend.embed_batch_async([texts[i] for i in rows])
+                filled = False
+                for i, answer in zip(rows, answers):
+                    vectors[i] = self._usable(answer, backend)
+                    filled = filled or bool(vectors[i])
+                if not filled:
+                    break
+
+    async def _embed_local_fallback(self, text: str) -> Any:
+        """One text through the in-process fallback. The caller holds ``_lock``."""
+        backend = self._http_fallback
+        if backend is None:
+            return []
+        if not backend.loaded:
+            await self._run_serial_sync(backend._load_sync)
+        # The model file states its version only once it is loaded, and the
+        # primary's may be stated after that: compared on every use.
+        if not self._in_space(backend, "in-process fallback"):
+            return []
+        vector = await self._run_serial_sync(backend._embed_sync, text)
+        return self._usable(vector, backend)
+
+    def _awaiting_download(self) -> bool:
+        """Whether this embedder's own model file is still being downloaded.
+
+        Rows written meanwhile get their vector from the backfill that follows.
+        """
+        if self.loaded:
+            return False
+        from mnemos.runtime.embed_model_fetch import awaiting_model
+
+        return awaiting_model(self.model_path)
 
     def _make_backend(self, name: str):
         if name == "openvino":
@@ -993,6 +1385,8 @@ class InProcessEmbedder:
                 model=self.http_model,
                 timeout=self.http_timeout,
                 max_chars=self.max_text_chars,
+                connect_timeout=self.http_connect_timeout if self._http_fallback_entries() else None,
+                producer=self._producer,
             )
         return _LlamaCppBackend(
             model_path=self.model_path,
@@ -1001,6 +1395,9 @@ class InProcessEmbedder:
             n_gpu_layers=self.n_gpu_layers,
             max_chars=self.max_text_chars,
         )
+
+    def _http_fallback_entries(self) -> list[HttpFallbackEntry]:
+        return parse_http_fallbacks(self.http_url_fallback, primary=self.http_url)
 
     def _build_backend(self) -> None:
         if self._backend is not None:
@@ -1035,27 +1432,36 @@ class InProcessEmbedder:
                 max_chars=self.max_text_chars,
                 trust_remote_code=self.trust_remote_code,
             )
+            if not self._in_space(self._npu_sidecar, "hybrid NPU sidecar"):
+                self._npu_sidecar = None
         # HTTP fallback chain (mem_1779334716543_f8ebd4 EXCEPTION clause):
         # the http backend falls through PRIMARY -> REMOTE-SECONDARY -> in-
         # process llamacpp when the remote endpoint is unreachable. Each
         # fallback is constructed lazily so missing GGUF on hosts that
         # intentionally have only http available doesn't fail startup.
-        self._http_fallback_remote: _HttpBackend | None = None
-        self._http_fallback: _LlamaCppBackend | None = None
+        self._http_fallback_remotes = []
+        self._http_fallback = None
         if resolved == "http":
-            if self.http_url_fallback and self.http_url_fallback != self.http_url:
-                self._http_fallback_remote = _HttpBackend(
-                    url=self.http_url_fallback,
-                    model=self.http_model,
-                    timeout=self.http_timeout,
-                    max_chars=self.max_text_chars,
+            for entry in self._http_fallback_entries():
+                self._http_fallback_remotes.append(
+                    _HttpBackend(
+                        url=entry.url,
+                        model=self.http_model,
+                        timeout=self.http_timeout,
+                        max_chars=self.max_text_chars,
+                        connect_timeout=self.http_connect_timeout,
+                        text_limit=entry.max_chars,
+                        producer=self._producer,
+                    )
                 )
                 logger.info(
-                    "[EMBED] http remote-fallback prepared: %s",
-                    _endpoint_origin(self.http_url_fallback),
+                    "[EMBED] http remote-fallback %d prepared: %s max_chars=%s",
+                    len(self._http_fallback_remotes),
+                    _endpoint_origin(entry.url),
+                    entry.max_chars or "(no limit)",
                 )
             try:
-                if Path(self.model_path).exists():
+                if self.model_path and Path(self.model_path).is_file():
                     self._http_fallback = _LlamaCppBackend(
                         model_path=self.model_path,
                         n_ctx=self.n_ctx,
@@ -1063,13 +1469,16 @@ class InProcessEmbedder:
                         n_gpu_layers=self.n_gpu_layers,
                         max_chars=self.max_text_chars,
                     )
-                    logger.info("[EMBED] http local-fallback prepared: %s", self.model_path)
-                else:
+                    if self._in_space(self._http_fallback, "in-process fallback"):
+                        logger.info("[EMBED] http local-fallback prepared: %s", self.model_path)
+                    else:
+                        self._http_fallback = None
+                elif self.model_path:
                     logger.warning(
                         "[EMBED] http backend has NO local fallback (%s missing); "
-                        "remote-fallback %s will be tried, then [] embeddings",
+                        "%d remote fallback(s) will be tried, then [] embeddings",
                         self.model_path,
-                        _endpoint_origin(self.http_url_fallback) or "(none configured)",
+                        len(self._http_fallback_remotes),
                     )
             except Exception:
                 logger.exception("[EMBED] http backend local-fallback prep failed")
@@ -1105,14 +1514,30 @@ class InProcessEmbedder:
         if self._backend and self._backend.loaded and (self._npu_sidecar is None or self._npu_sidecar.loaded):
             return
         async with self._lock:
-            if not (self._backend and self._backend.loaded):
+            if self._gguf_refusal is None:
+                await self._load_locked()
+
+    async def _load_locked(self) -> None:
+        """Load the backends while the caller holds the inference lock."""
+        if not (self._backend and self._backend.loaded):
+            try:
                 await self._run_serial_sync(self._load_sync)
-            if self._npu_sidecar and not self._npu_sidecar.loaded:
-                try:
-                    await self._run_serial_sync(self._npu_sidecar._load_sync)
-                except Exception:
-                    logger.warning("[EMBED] hybrid NPU sidecar failed to load; falling back to primary backend")
-                    self._npu_sidecar = None
+            except Exception as exc:
+                backend = self._backend
+                # An unavailable GGUF leaves the store's recorded space usable.
+                unavailable = isinstance(backend, _LlamaCppBackend) and (
+                    (isinstance(exc, FileNotFoundError) and not Path(backend.model_path).exists())
+                    or (isinstance(exc, ModuleNotFoundError) and exc.name == "llama_cpp")
+                )
+                self.load_failed = not unavailable
+                raise
+            self.load_failed = False
+        if self._npu_sidecar and not self._npu_sidecar.loaded:
+            try:
+                await self._run_serial_sync(self._npu_sidecar._load_sync)
+            except Exception:
+                logger.warning("[EMBED] hybrid NPU sidecar failed to load; falling back to primary backend")
+                self._npu_sidecar = None
 
     def _ensure_serial_executor(self) -> concurrent.futures.ThreadPoolExecutor:
         """Return the single-worker executor used for non-reentrant backends.
@@ -1199,7 +1624,7 @@ class InProcessEmbedder:
             regardless of asyncio-side cancellation (F15).
         """
         truncated = (text or "")[: self.max_text_chars]
-        if not truncated.strip():
+        if not truncated.strip() or self._gguf_refusal is not None or self._awaiting_download():
             return []
         # Lazy backend construction is gated on ``self._backend is None``;
         # ``_ensure_loaded`` re-checks inside a narrow ``_lock`` to avoid
@@ -1219,11 +1644,7 @@ class InProcessEmbedder:
             # refuse it before _ensure_loaded() can load a per-host model.
             # (_build_backend forces http for replicas, so this only fires
             # for a pre-existing singleton.) [] => lexical degrade.
-            if (
-                is_replica()
-                and self._backend is not None
-                and not isinstance(self._backend, _HttpBackend)
-            ):
+            if is_replica() and self._backend is not None and not isinstance(self._backend, _HttpBackend):
                 logger.warning(
                     "[EMBED][replica] local backend %s refused on read-only "
                     "standby; returning empty embedding (lexical degrade)",
@@ -1231,6 +1652,9 @@ class InProcessEmbedder:
                 )
                 return []
             await self._ensure_loaded()
+            await self._read_store_claim()
+            if not self._in_space(self._backend, "primary backend"):
+                return []
             if isinstance(self._backend, _HttpBackend):
                 # Nothing configured at all: primary URL empty AND no remote
                 # fallback AND no in-process GGUF fallback. Every tier would
@@ -1258,16 +1682,20 @@ class InProcessEmbedder:
                 # so we don't serialize these calls to one-at-a-time.
                 async with self._http_semaphore:
                     vec = await self._backend.embed_async(truncated)
+                vec = self._usable(vec, self._backend)
                 if vec:
                     return vec
                 # Empty -> breaker open or remote failed; try remote-fallback first.
-                if self._http_fallback_remote is not None:
+                for backend in self._http_fallback_remotes:
+                    if not backend.accepts(truncated):
+                        continue
                     logger.warning(
                         "[EMBED][http] primary failed -> remote-fallback %s",
-                        _endpoint_origin(self._http_fallback_remote.url),
+                        _endpoint_origin(backend.url),
                     )
                     async with self._http_semaphore:
-                        vec = await self._http_fallback_remote.embed_async(truncated)
+                        vec = await backend.embed_async(truncated)
+                    vec = self._usable(vec, backend)
                     if vec:
                         return vec
                 # Then in-process local llamacpp — non-reentrant, must run
@@ -1279,19 +1707,22 @@ class InProcessEmbedder:
                 if self._http_fallback is not None and not is_replica():
                     logger.warning("[EMBED][http] remote+fallback failed -> llamacpp local")
                     async with self._lock:
-                        return await self._run_serial_sync(self._http_fallback._embed_sync, truncated)
+                        return await self._embed_local_fallback(truncated)
                 return []
             # Non-HTTP path: the primary backend (or NPU sidecar) is
             # non-reentrant, so the whole serialize-and-dispatch lives
             # under ``_lock`` exactly as F15 left it.
             async with self._lock:
+                if self._gguf_refusal is not None:
+                    return []
                 use_npu = (
                     self._npu_sidecar is not None
                     and self._npu_sidecar.loaded
                     and len(truncated) <= self.npu_threshold_chars
                 )
                 backend = self._npu_sidecar if use_npu else self._backend
-                return await self._run_serial_sync(backend._embed_sync, truncated)
+                vec = await self._run_serial_sync(backend._embed_sync, truncated)
+                return self._usable(vec, backend)
         except asyncio.CancelledError:
             # Awaiter cancelled mid-call; the serial executor will
             # still finish the in-flight backend work before our lock
@@ -1300,10 +1731,13 @@ class InProcessEmbedder:
         except Exception:
             logger.exception("[EMBED] failed to embed text len=%d", len(truncated))
             # On hybrid NPU failure, retry on primary backend
-            if self._npu_sidecar and self._backend:
+            if self._npu_sidecar and self._backend and self._in_space(self._backend, "primary backend"):
                 async with self._lock:
+                    if self._gguf_refusal is not None:
+                        return []
                     try:
-                        return await self._run_serial_sync(self._backend._embed_sync, truncated)
+                        vec = await self._run_serial_sync(self._backend._embed_sync, truncated)
+                        return self._usable(vec, self._backend)
                     except Exception:
                         logger.exception("[EMBED] primary backend retry also failed")
             return []
@@ -1330,6 +1764,9 @@ class InProcessEmbedder:
             # block.
             try:
                 await self._ensure_loaded()
+                await self._read_store_claim()
+                if not self._in_space(self._backend, "primary backend"):
+                    return [[] for _ in texts_list]
                 if isinstance(self._backend, _HttpBackend):
                     if self._backend.is_disabled and self._http_fallback_remote is None and self._http_fallback is None:
                         # Same no-endpoint-at-all condition embed() handles:
@@ -1352,26 +1789,12 @@ class InProcessEmbedder:
                     # run in parallel up to ``http_concurrency``.
                     async with self._http_semaphore:
                         vecs = await self._backend.embed_batch_async(texts_list)
-                    # Remote-fallback first for failed rows (a fallback host :8090
-                    # when a GPU host primary failed). Batch only the failed
-                    # subset to keep wire payload tight. Also bounded by
-                    # the semaphore (one in-flight HTTP call at a time on
-                    # this branch, but other callers' HTTP primary calls
-                    # still run concurrently with us).
-                    if any(not v for v in vecs) and self._http_fallback_remote is not None:
-                        miss_idx = [i for i, v in enumerate(vecs) if not v]
-                        miss_texts = [texts_list[i] for i in miss_idx]
-                        logger.warning(
-                            "[EMBED][http] batch primary missed %d/%d; remote-fallback %s",
-                            len(miss_idx),
-                            len(vecs),
-                            _endpoint_origin(self._http_fallback_remote.url),
-                        )
-                        async with self._http_semaphore:
-                            remote_vecs = await self._http_fallback_remote.embed_batch_async(miss_texts)
-                        for j, i in enumerate(miss_idx):
-                            if remote_vecs[j]:
-                                vecs[i] = remote_vecs[j]
+                    # Each row remembers the backend that produced it.
+                    vecs = [self._usable(v, self._backend) for v in vecs]
+                    # Remote fallbacks first for the failed rows only, in
+                    # small requests, each bounded by the semaphore.
+                    if any(not v for v in vecs) and self._http_fallback_remotes:
+                        await self._embed_remote_fallbacks([t or "" for t in texts_list], vecs)
                     # Local fallback for any rows still empty — touches the
                     # non-reentrant local backend, so it goes back under
                     # ``_lock`` (and the single-worker executor serializes).
@@ -1379,14 +1802,15 @@ class InProcessEmbedder:
                     # stay empty and search degrades to lexical.
                     if any(not v for v in vecs) and self._http_fallback is not None and not is_replica():
                         async with self._lock:
-                            if not self._http_fallback.loaded:
-                                await self._run_serial_sync(self._http_fallback._load_sync)
                             for i, (v, t) in enumerate(zip(vecs, texts_list)):
                                 if not v and t and t.strip():
                                     logger.warning("[EMBED][http] batch local-fallback idx=%d", i)
-                                    vecs[i] = await self._run_serial_sync(
-                                        self._http_fallback._embed_sync, t[: self.max_text_chars]
-                                    )
+                                    try:
+                                        vecs[i] = await self._embed_local_fallback(t[: self.max_text_chars])
+                                    except Exception:
+                                        logger.exception("[EMBED][http] local fallback failed for row %d", i)
+                                        if not self._http_fallback.loaded:
+                                            break  # Keep the remote results and retry loading on the next request.
                     return vecs
             except Exception:
                 logger.exception("[EMBED] http batch failed; per-text fallback")
@@ -1402,6 +1826,119 @@ def get_embedder() -> InProcessEmbedder:
     if _embedder is None:
         _embedder = InProcessEmbedder()
     return _embedder
+
+
+async def verify_gguf_space(space: str | None, *, required_width: int, model_path: str | None = None) -> None:
+    """Check the loaded file's width and identity against the store and configured pin."""
+    path = embed_model_path_env() if model_path is None else model_path
+    if not path or not Path(path).exists():
+        return  # The loaded identity is checked when the file becomes available.
+    if not Path(path).is_file():
+        raise RuntimeError(f"the GGUF model path is not a file: {path}")
+    if model_path is None:
+        embedder = get_embedder()
+        async with embedder._lock:
+            if embedder._gguf_refusal is not None:
+                raise RuntimeError(embedder._gguf_refusal)
+            await embedder._load_locked()
+            backend = embedder._backend
+            try:
+                _check_gguf_space(backend_vector_identity(backend), embedder.embed_dim, space, required_width)
+            except RuntimeError as exc:
+                embedder._gguf_refusal = str(exc)
+                embedder.load_failed = True
+                if isinstance(backend, _LlamaCppBackend):
+                    try:
+                        await embedder._run_serial_sync(backend._close_sync)
+                    except Exception:
+                        logger.exception("[EMBED] could not close the refused GGUF model")
+                raise
+        return
+
+    def read_model() -> tuple[VectorIdentity | None, int | None]:
+        backend = InProcessEmbedder(model_path=path)._make_backend("llamacpp")
+        try:
+            backend._load_sync()
+            return backend_vector_identity(backend), backend.embed_dim
+        finally:
+            backend._close_sync()
+
+    try:
+        identity, measured_width = await asyncio.to_thread(read_model)
+    except ModuleNotFoundError as exc:
+        if exc.name != "llama_cpp":
+            raise
+        return  # The installer can run before the runtime is installed.
+    _check_gguf_space(identity, measured_width, space, required_width)
+
+
+def _check_gguf_space(
+    identity: VectorIdentity | None, measured_width: int | None, space: str | None, required_width: int
+) -> None:
+    if measured_width != required_width:
+        raise RuntimeError(
+            f"the GGUF file produces {measured_width} dimensions but this store requires {required_width}"
+        )
+    actual = vector_space(identity.model, identity.model_version) if identity is not None else None
+    if identity is None or (space is not None and actual != space) or _contradicts_pin(identity):
+        expected = space or vector_space(embed_space_model_env())
+        raise RuntimeError(
+            f"the GGUF file produces {actual or 'an unknown space'} but this store requires {expected}. "
+            "Configure that model, or move the store with `mnemos db reembed`"
+        )
+
+
+def producer_identity() -> VectorIdentity | None:
+    """The model and version of the running embedder, or ``None`` before it has stated them."""
+    embedder = _embedder
+    if embedder is None or embedder._gguf_refusal is not None:
+        return None
+    backend = embedder._backend
+    # An HTTP primary with no URL can still have a working fallback.
+    if not isinstance(backend, _HttpBackend) and not embedder.loaded:
+        return None
+    if isinstance(backend, _HttpBackend) and not backend.producer.settled:
+        # The endpoint has not answered. The store, or a fallback whose vector
+        # was accepted, may have established the space every tier is held to.
+        claim = embedder._claim
+        identity = VectorIdentity(claim) if claim and producer_can_serve(backend.producer.configured, claim) else None
+    else:
+        identity = backend_vector_identity(backend)
+    if identity is None or _contradicts_space(embedder, identity):
+        return None
+    return identity
+
+
+def _contradicts_pin(identity: VectorIdentity) -> bool:
+    pin = vector_space(embed_space_model_env())
+    return pin is not None and not space_satisfies(vector_space(identity.model, identity.model_version), pin)
+
+
+def _contradicts_space(embedder: InProcessEmbedder, identity: VectorIdentity) -> bool:
+    measured = embedder.embed_dim
+    return (
+        (measured is not None and measured != embedder.expected_width)
+        or _contradicts_pin(identity)
+        or (embedder._claim is not None and vector_space(identity.model, identity.model_version) != embedder._claim)
+    )
+
+
+def producer_unresolved() -> bool:
+    """Whether the running embedder shows that the configured name must not be trusted.
+
+    An error other than GGUF unavailability stopped the load, or the loaded
+    model contradicts the store's space or pin.
+    """
+    embedder = _embedder
+    if embedder is None:
+        return False
+    if embedder.load_failed:
+        return True
+    backend = embedder._backend
+    if not embedder.loaded or (isinstance(backend, _HttpBackend) and not backend.producer.settled):
+        return False
+    identity = backend_vector_identity(backend)
+    return identity is not None and _contradicts_space(embedder, identity)
 
 
 async def embed_text(text: str) -> list[float]:

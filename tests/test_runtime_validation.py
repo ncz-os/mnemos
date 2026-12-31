@@ -234,7 +234,7 @@ def test_redact_stored_header_spans_and_multiple_blocks():
     for result in (redact_field_with_stored(text, old_metadata, 'content'),
                    _content_redacted_for_embedding(text, classified),
                    _redacted_for_webhook(text, old_metadata),
-                   _redact_history_content(text, user)):
+                   _redact_history_content({"content": text, "metadata": old_metadata}, user)):
         assert 'YWJjZGVmZ2g=' not in result
         assert 'aWprbG1ub3A=' not in result
         assert 'Middle prose.' in result
@@ -323,20 +323,23 @@ def test_cli_maintenance_backend_ownership(monkeypatch, command, method, borrowe
     operation = AsyncMock(return_value=[] if method == 'find_duplicate_content_groups' else 0)
     repo = SimpleNamespace(**{method: operation})
     backend = SimpleNamespace(memories=repo, federation=repo, transactional=transactional, close=AsyncMock())
-    builder = AsyncMock(return_value=backend)
+    builder = AsyncMock(return_value=('mariadb', backend))
+    open_existing = AsyncMock(return_value=('mariadb', backend))
     settings = SimpleNamespace(database=SimpleNamespace(dsn='mariadb://example:example@localhost/example', url=''))
     monkeypatch.setattr(main, 'get_settings', lambda: settings)
     monkeypatch.setattr(lifecycle, '_persistence_backend', backend if borrowed else None)
-    monkeypatch.setattr(lifecycle, '_build_mariadb_backend', builder)
+    monkeypatch.setattr(lifecycle, 'build_configured_persistence_backend', builder)
+    monkeypatch.setattr(lifecycle, 'open_existing_persistence_backend', open_existing)
     result = CliRunner().invoke(main.app, command)
     assert result.exit_code == 0, result.output
     operation.assert_awaited_once()
+    builder.assert_not_awaited()
     if borrowed:
         backend.close.assert_not_awaited()
-        builder.assert_not_awaited()
+        open_existing.assert_not_awaited()
     else:
         backend.close.assert_awaited_once()
-        builder.assert_awaited_once()
+        open_existing.assert_awaited_once_with(settings, adds_vectors=False)
 
 
 @pytest.mark.asyncio
@@ -394,7 +397,7 @@ def test_direct_export_ignores_proxy_and_preserves_private_modes(tmp_path, monke
 def test_bundle_export_files_are_private(tmp_path):
     from mnemos.portability.charon import export_bundle, _write_jsonl
     root = tmp_path / 'bundle'
-    export_bundle([{'id': 'example', 'content': 'ordinary record', 'category': 'facts'}], root)
+    export_bundle([{'id': 'example', 'content': 'ordinary record', 'category': 'facts'}], root, mode='full')
     _write_jsonl([{'id': 'example', 'content': 'ordinary record'}], root / 'sidecars' / 'memories.jsonl')
     files = [path for path in root.rglob('*') if path.is_file()]
     assert len(files) >= 3

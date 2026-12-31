@@ -16,6 +16,14 @@ from __future__ import annotations
 from mnemos.persistence.db2 import _adapt_oracle_to_db2
 
 
+def test_optional_morpheus_namespace_has_a_typed_null_check():
+    sql = "SELECT id FROM memories WHERE id = :id AND (:ns IS NULL OR namespace = :ns)"
+    for namespace in (None, "work"):
+        adapted, params = _adapt_oracle_to_db2(sql, {"id": "member", "ns": namespace})
+        assert adapted == "SELECT id FROM memories WHERE id = ? AND (CAST(? AS VARCHAR(256)) IS NULL OR namespace = ?)"
+        assert params == ("member", namespace, namespace)
+
+
 def test_literal_with_systimestamp_is_preserved():
     """A1: String literal containing SYSTIMESTAMP must not be rewritten."""
     sql = "INSERT INTO state (value) VALUES (:v)"

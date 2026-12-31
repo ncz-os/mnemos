@@ -413,7 +413,14 @@ async def test_fetch_authorized_memories_uses_federation_memory_endpoint(monkeyp
     assert calls == [("https://peer.example", "feed-token", "mem_1", ["shared"], ["facts"])]
 
 
-async def test_pull_memory_by_id_uses_explicit_endpoint(monkeypatch):
+@pytest.mark.parametrize("mid", [".", "..", "a/b"])
+async def test_pull_memory_by_id_requires_one_path_segment(mid):
+    with pytest.raises(RuntimeError, match="by-id route"):
+        await federation_domain.pull_memory_by_id("https://peer.example", "feed-token", mid, None, None)
+
+
+@pytest.mark.parametrize("mid, encoded", [("mem_1", "mem_1"), ("item?x#2", "item%3Fx%232")])
+async def test_pull_memory_by_id_uses_explicit_endpoint(monkeypatch, mid, encoded):
     calls = []
 
     class _Response:
@@ -426,12 +433,12 @@ async def test_pull_memory_by_id_uses_explicit_endpoint(monkeypatch):
             pass
 
         def json(self):
-            return {"id": "mem_1", "content": "ok"}
+            return {"id": mid, "content": "ok"}
 
         async def aiter_bytes(self):
             # NG2-MN-004: the pull path reads the body as a STREAM under a
             # byte cap, so the stub answers the streaming API.
-            yield b'{"id": "mem_1", "content": "ok"}'
+            yield json.dumps(self.json()).encode()
 
     class _Stream:
         def __init__(self, response):
@@ -470,15 +477,15 @@ async def test_pull_memory_by_id_uses_explicit_endpoint(monkeypatch):
     memories = await federation_domain.pull_memory_by_id(
         "https://peer.example/",
         "feed-token",
-        "mem_1",
+        mid,
         ["shared"],
         ["facts"],
     )
 
-    assert memories == [{"id": "mem_1", "content": "ok"}]
+    assert memories == [{"id": mid, "content": "ok"}]
     assert calls == [
         (
-            "https://peer.example/v1/federation/memory/mem_1",
+            "https://peer.example/v1/federation/memory/" + encoded,
             {"namespace": "shared", "category": "facts"},
             {"Authorization": "Bearer feed-token"},
             # F1: make_safe_client is called with timeout + allow_private (the

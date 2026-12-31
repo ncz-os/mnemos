@@ -23,6 +23,11 @@ ARCHIVE_CONTENT_PREFIX = "ARCHIVED:"
 DEFAULT_ARCHIVED_BY = "system:persephone"
 
 
+def is_archive_stub(memory_id: Any, content: Any) -> bool:
+    """Whether ``content`` only says that the body of ``memory_id`` is archived."""
+    return content == f"{ARCHIVE_CONTENT_PREFIX}{memory_id}"
+
+
 def _json_default(value: Any) -> str:
     if isinstance(value, (datetime, date)):
         return value.isoformat()

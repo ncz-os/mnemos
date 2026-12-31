@@ -19,7 +19,7 @@ any kind: a peer that is asleep stays asleep.
 | --- | --- | --- |
 | 1 | `_check_peer_schema()` → `GET /v1/federation/schema` (10 s timeout) | connect refused / timeout / no-route → `{"ok": False, "transient": True}` |
 | 2 | strict-abort branch (`compat_mode == "strict"`) | logs `logger.error(...)`, `record_schema_abort(is_transient=True)`, raises `FederationSchemaTransient` |
-| 3 | `post_peer_fingerprint()` → `POST /v1/federation/fingerprint` | only reached when the schema probe answered |
+| 3 | `post_peer_fingerprint()` → `POST /v1/federation/fingerprint` | only for a peer with `copy_embeddings`, and only reached when the schema probe answered |
 | 4 | `_pull_batch()` → `GET /v1/federation/feed` (pages) | an asleep peer never gets here: step 2/3 already raised |
 | 5 | failure tail | `finish_sync_log(error=...)`, `record_sync_error()`, `record_consecutive_failures(n+1)`, `logger.exception(...)`, raises `FederationSyncError` |
 

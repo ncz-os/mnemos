@@ -125,7 +125,7 @@ class OracleScheduleStoreRepository(SqlScheduleStoreRepository):
             ("operation_id", operation_id, _ORACLE_TEXT_MAX),
             ("namespace", namespace, _ORACLE_TEXT_MAX),
             ("owner", owner, _ORACLE_TEXT_MAX),
-            ("reason", reason, 256),
+            ("reason", reason, 255),
             ("instant", instant, _ORACLE_INSTANT_MAX),
             *[(f"instant[{index}]", value, _ORACLE_INSTANT_MAX) for index, value in enumerate(instant_claim_instants)],
         ):
@@ -182,14 +182,14 @@ class OracleScheduleStoreRepository(SqlScheduleStoreRepository):
 
         self._assert_widths(schedule_key=schedule_key, instant=last_run_at)
         # Four parameters match the four placeholders in template order:
-        # source key, source instant, initial failures, and the 1/0 CASE flag.
+        # source key, source instant, the 1/0 CASE flag, and initial failures.
         initial_failures = 0 if ok else 1
         await ops.execute(
             UPSERT_RUN_SQL_ORACLE,
             schedule_key,
             last_run_at,
-            initial_failures,
             self._ok_flag(ok),
+            initial_failures,
         )
 
 
@@ -230,12 +230,12 @@ class Db2ScheduleStoreRepository(OracleScheduleStoreRepository):
 
         self._assert_widths(schedule_key=schedule_key, instant=last_run_at)
         # Four parameters match the four placeholders in template order:
-        # source key, source instant, initial failures, and the 1/0 CASE flag.
+        # source key, source instant, the 1/0 CASE flag, and initial failures.
         initial_failures = 0 if ok else 1
         await ops.execute(
             UPSERT_RUN_SQL_DB2,
             schedule_key,
             last_run_at,
-            initial_failures,
             self._ok_flag(ok),
+            initial_failures,
         )

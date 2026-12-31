@@ -356,6 +356,13 @@ def test_llm_pick_loader_tolerates_absent_embeddings_rerank_keys():
     assert routing.get("zeroclaw_fanout_routine", {}).get("primary")
 
 
+def test_compose_starts_ollama_only_with_its_profile():
+    services = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+    assert services["ollama"]["profiles"] == ["ollama"]
+    assert "ollama" not in services["mnemos"].get("depends_on", {})
+    assert "ollama pull" not in str(services["ollama"])
+
+
 def test_compose_embed_host_points_at_compose_ollama_service():
     """``INFERENCE_EMBED_HOST`` must address the ``ollama`` compose service.
 

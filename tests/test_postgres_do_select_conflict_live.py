@@ -56,13 +56,12 @@ pytestmark = pytest.mark.skipif(not DSN, reason="needs MNEMOS_TEST_POSTGRES_DSN"
 
 @pytest_asyncio.fixture
 async def backend(monkeypatch):
-    import mnemos.core.config as config
-    import mnemos.core.lifecycle as lifecycle
+    # The database is shared with the other live suites: build at the width
+    # its vector column already has.
+    from tests.persistence._embedding_dim import build_live_backend
 
-    monkeypatch.setenv("MNEMOS_EMBEDDING_DIM", "8")
-    monkeypatch.setattr(config, "_settings", None, raising=False)
-    monkeypatch.setenv("MNEMOS_DATABASE_DSN", DSN)
-    _, be = await lifecycle.build_configured_persistence_backend(config.get_settings())
+    monkeypatch.delenv("MNEMOS_EMBEDDING_DIM", raising=False)
+    be = await build_live_backend("postgres", DSN)
     try:
         yield be
     finally:
@@ -464,8 +463,8 @@ async def test_duplicate_import_on_live_postgres_counts_as_skipped(backend, tmp_
         md = f"concept-{index}.md"
         (src / md).write_text(
             f"""---
-id: urn:mif:test-{uuid.uuid4().hex[:8]}-{index}
-type: fact
+id: urn:mif:{uuid.uuid4()}
+type: semantic
 created: 2026-12-12T00:00:00+00:00
 namespace: default
 tags: [facts]
@@ -491,11 +490,11 @@ Duplicate-import bundle content {index}.
         encoding="utf-8",
     )
     try:
-        first = await charon.import_bundle_to_backend(backend, src)
+        first = await charon.import_bundle_to_backend(backend, src, preserve_owner=True)
         assert first["memories_inserted"] == size, f"first import must insert every memory: {first!r}"
         assert first["memories_skipped"] == 0, f"first import must skip nothing: {first!r}"
 
-        second = await charon.import_bundle_to_backend(backend, src)
+        second = await charon.import_bundle_to_backend(backend, src, preserve_owner=True)
         assert second["memories_inserted"] == 0, f"re-import must insert nothing: {second!r}"
         assert second["memories_skipped"] == size, f"re-import must skip every memory: {second!r}"
     finally:

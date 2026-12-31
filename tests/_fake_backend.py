@@ -21,7 +21,7 @@ import hashlib
 import json
 import re
 from datetime import datetime
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -58,6 +58,9 @@ class _FakeMemoryRepo:
             raise self._raises[method]
         return self._returns.get(method, default)
 
+    async def vector_refusal(self, tx, vector, identity=None) -> str | None:
+        return None  # this double has no store to disagree with
+
     async def list_memories(
         self,
         tx,
@@ -90,7 +93,9 @@ class _FakeMemoryRepo:
         )
         return self._resolve("list_memories", ([], 0))
 
-    async def get_memory(self, tx, memory_id, *, visibility, include_archived=False):
+    async def get_memory(
+        self, tx, memory_id, *, visibility, include_archived=False, for_update=False, include_deleted=False
+    ):
         self.calls.append(
             (
                 "get_memory",
@@ -98,6 +103,7 @@ class _FakeMemoryRepo:
                     "memory_id": memory_id,
                     "visibility": visibility,
                     "include_archived": include_archived,
+                    "for_update": for_update,
                 },
             )
         )
@@ -230,6 +236,9 @@ class _FakeMemoryRepo:
             {
                 "id": memory_id,
                 "content": "remember this",
+                "metadata": None,
+                "verbatim_content": None,
+                "compressed_content": None,
                 "category": "facts",
                 "subcategory": None,
                 "owner_id": "alice",
@@ -584,6 +593,7 @@ class FakeBackend:
         self.consultations_audit = _FakeRepo()
         self.federation = _FakeRepo()
         self.state_kv = _FakeRepo()
+        self.deletion_fence = SimpleNamespace(active_for_scope=AsyncMock(return_value=None))
         # Real adapter, not a fake: handler tests exercise the actual
         # AdminLifecycleRepository against the transaction's connection
         # double, so parameter binding and SQL are the production code
@@ -598,7 +608,7 @@ class FakeBackend:
 
     @asynccontextmanager
     async def transactional(self):
-        tx = SimpleNamespace(_fake=True, conn=SimpleNamespace())
+        tx = SimpleNamespace(_fake=True, conn=SimpleNamespace(), savepoint=nullcontext)
         try:
             yield tx
         except BaseException:
@@ -728,7 +738,9 @@ class _PoolBackedMemoryRepo:
             rows = matching
         return rows[offset : offset + limit], len(rows)
 
-    async def get_memory(self, tx, memory_id, *, visibility, include_archived=False):
+    async def get_memory(
+        self, tx, memory_id, *, visibility, include_archived=False, for_update=False, include_deleted=False
+    ):
         row = self._pool.state["memories"].get(memory_id)
         if row is None or not self._visible(row, visibility):
             return None

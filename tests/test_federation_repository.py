@@ -98,6 +98,28 @@ async def test_federation_repository_peer_crud_and_sync_log(backend_case: Backen
     assert deleted is True
 
 
+async def _sequence_pending_changes(backend_case: BackendCase, tx, namespace: str) -> None:
+    """Poll the feed until no change is waiting for a cursor position.
+
+    A poll sequences one bounded batch of pending changes, oldest first. On a
+    database shared with other suites the backlog can be larger than a batch,
+    so the changes written here are sequenced only after several polls.
+    """
+    for _ in range(10_000):
+        page = await backend_case.backend.federation.feed_query(
+            tx,
+            since_updated=None,
+            since_id=None,
+            namespaces=[namespace],
+            categories=[],
+            limit=1,
+            prefer_compressed=False,
+        )
+        if not getattr(page, "pending", False):
+            return
+    raise AssertionError("the federation change backlog was never sequenced")
+
+
 @pytest.mark.asyncio
 async def test_federation_repository_feed_cursor_and_sqlite_compressed_stub(backend_case: BackendCase):
     now = datetime(2026, 5, 3, 12, 0, tzinfo=timezone.utc)
@@ -124,6 +146,7 @@ async def test_federation_repository_feed_cursor_and_sqlite_compressed_stub(back
                 created=now + timedelta(seconds=idx),
                 updated=now + timedelta(seconds=idx),
             )
+        await _sequence_pending_changes(backend_case, tx, namespace)
         page1 = await backend_case.backend.federation.feed_query(
             tx,
             since_updated=None,

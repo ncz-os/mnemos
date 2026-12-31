@@ -15,6 +15,8 @@ These tests pin the comparison rule directly, so they do not need a live peer.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 
@@ -43,6 +45,14 @@ def test_identical_versions_still_compare_fingerprints():
     assert sig_match and same_minor, (
         "identical versions must still reach the migrations-fingerprint comparison"
     )
+
+
+def test_upgrade_notes_distinguish_schema_and_embedding_fingerprints():
+    notes = (Path(__file__).resolve().parents[1] / "CHANGELOG.md").read_text()
+    guidance = " ".join(notes.split()).split("Coordinate federation upgrades across peers.", 1)[1].split(" - ", 1)[0]
+    assert "8.0.6" in guidance and "Strict peers" in guidance
+    assert "stop synchronization on a schema fingerprint mismatch (409)" in guidance
+    assert "412 for the embedding fingerprint" in guidance and "continue without vectors" in guidance
 
 
 @pytest.mark.parametrize(

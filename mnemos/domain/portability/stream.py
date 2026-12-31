@@ -80,6 +80,8 @@ async def stream_export(backend, **options):
             previous_ids = set()
             while True:
                 envelope = await export_memories(backend, tx, **options)
+                # Unattached graph rows belong to no page: the first carries them.
+                options["include_unattached_kg"] = False
                 # The RAW `created` of the last row is internal state for
                 # the keyset advance below — capture it BEFORE the
                 # serialization that drops it (the wire envelope must not
@@ -343,6 +345,9 @@ async def stream_export_records(backend, **options):
                     deletion_log_from=options.get("deletion_log_from"),
                     deletion_log_to=options.get("deletion_log_to"),
                 )
+                # Unattached graph rows belong to no page: the first carries them.
+                include_unattached_kg = False
+                options["include_unattached_kg"] = False
                 boundary = {"records": []}
                 for surface in (
                     "kg_triples",

@@ -49,8 +49,8 @@ FROM python:3.13-slim
 WORKDIR /app
 
 # Install only runtime system deps. libgomp1 is required by
-# llama-cpp-python's libllama.so (OpenMP runtime); curl is needed to
-# fetch the embedding GGUF in the layer below.
+# llama-cpp-python's libllama.so (OpenMP runtime); curl fetches the
+# Intel packages below.
 RUN apt-get update && apt-get -y upgrade && apt-get install -y --no-install-recommends \
     libpq5 libgomp1 curl && \
     rm -rf /var/lib/apt/lists/*
@@ -67,6 +67,7 @@ ARG INTEL_COMPUTE_RUNTIME=26.18.38308.1
 ARG INTEL_IGC=2.34.4
 ARG INTEL_IGC_BUILD=21428
 RUN set -eux; \
+    if [ "$(dpkg --print-architecture)" != "amd64" ]; then exit 0; fi; \
     mkdir -p /tmp/intel-icd && cd /tmp/intel-icd; \
     BASE_CR="https://github.com/intel/compute-runtime/releases/download/${INTEL_COMPUTE_RUNTIME}"; \
     BASE_IGC="https://github.com/intel/intel-graphics-compiler/releases/download/v${INTEL_IGC}"; \
@@ -110,21 +111,9 @@ RUN python -m pip install --no-cache-dir setuptools
 # from requirements.txt above.
 RUN python -m pip install --no-deps --no-build-isolation .
 
-# In-process embedding model. Architectural decision
-# mem_1779334716543_f8ebd4 (operator-locked 2026-05-21): MNEMOS embed
-# generation is in-process — no Ollama, no llama-server HTTP. The
-# default GGUF is nomic-embed-text-v1.5.Q8_0 (768-dim), matching the
-# existing `memories.embedding vector(768)` pgvector column. Override
-# via MNEMOS_EMBED_MODEL_PATH at runtime (and bake an alternate model
-# into the image at build time by replacing this layer) — but if the
-# replacement model does not emit 768 dimensions, MNEMOS_EMBEDDING_DIM
-# must be overridden to match it, or the vector column width will not
-# match the embeddings being written.
-ARG MNEMOS_EMBED_MODEL_SHA256=3e24342164b3d94991ba9692fdc0dd08e3fd7362e0aacc396a9a5c54a544c3b7
-RUN mkdir -p /opt/mnemos/models && \
-    curl -fsSL -o /opt/mnemos/models/nomic-embed-text-v1.5.Q8_0.gguf \
-      https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q8_0.gguf && \
-    echo "${MNEMOS_EMBED_MODEL_SHA256}  /opt/mnemos/models/nomic-embed-text-v1.5.Q8_0.gguf" | sha256sum -c -
+# The embedding model is not part of the image. The server downloads it on the
+# first start, checks its SHA-256 and keeps it under /data (docs/EMBEDDING_MODEL.md).
+RUN mkdir -p /opt/mnemos
 
 # Environment variables. MNEMOS_EMBED_OV_DEVICE defaults to AUTO so the
 # in-process embedder picks GPU > NPU > CPU at startup. Operator overrides
@@ -138,8 +127,7 @@ RUN mkdir -p /opt/mnemos/models && \
 ENV PG_USER=mnemos_user \
     PG_DATABASE=mnemos \
     PG_HOST=postgres \
-    MNEMOS_EMBEDDING_DIM=768 \
-    MNEMOS_EMBED_MODEL_PATH=/opt/mnemos/models/nomic-embed-text-v1.5.Q8_0.gguf \
+    MNEMOS_EMBED_MODEL_DIR=/data/models \
     MNEMOS_EMBED_OV_DEVICE=AUTO \
     OV_CACHE_DIR=/opt/mnemos/ov_cache \
     MNEMOS_BIND=0.0.0.0 \
@@ -153,6 +141,8 @@ RUN useradd --uid 10001 --gid 0 --no-create-home --home-dir /home/mnemos \
     chmod -R g=u /app /home/mnemos /data /opt/mnemos
 USER 10001:0
 ENV HOME=/home/mnemos
+
+VOLUME ["/data"]
 
 EXPOSE 5002
 

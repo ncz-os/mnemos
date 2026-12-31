@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from typing import Any, AsyncIterator
 
 import pytest
@@ -56,10 +55,11 @@ async def _backend() -> AsyncIterator[Any]:
     import asyncpg
 
     from mnemos.persistence.postgres import PostgresBackend
+    from tests.persistence._embedding_dim import live_settings
 
     dsn = _dsn_or_skip()
     pool = await asyncpg.create_pool(dsn, min_size=1, max_size=2)
-    backend = PostgresBackend(pool, SimpleNamespace(database=SimpleNamespace(embedding_dim=8)))
+    backend = PostgresBackend(pool, await live_settings("postgres", pool))
     try:
         await backend.open()
         yield backend

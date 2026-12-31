@@ -9,6 +9,9 @@ import asyncio
 import contextlib
 import hashlib
 
+from mnemos.core.eligibility import ordinary_history_sql, unmarked_vault_sql
+from mnemos.persistence.branch_log import LOG_COLUMNS, USABLE_HEAD_SQL, branch_commit_ids, commits_in_walk_order
+from mnemos.persistence.deletion_log import record_direct_deletion
 from mnemos.core import audit_chain
 import inspect
 import json
@@ -35,7 +38,15 @@ from mnemos.core.auth_context import UserContext
 from mnemos.core.config import embed_http_model_override, hot_rs_enabled
 from mnemos.core.native_accel import load_hot_rs
 from mnemos.core.oauth import _mint_user_id
-from mnemos.core.secret_detection import VAULT_NAMESPACE
+from mnemos.core.secret_detection import VAULT_NAMESPACE, redact_recall_text
+from mnemos.persistence.embedding_models import EmbeddingModelMixin
+from mnemos.persistence.memory_references import (
+    VAULT_DELETION_SOURCE,
+    prepare_direct_removal,
+    vault_designated_run_ids,
+)
+from mnemos.persistence.stored_width import SQLITE_STORED_WIDTHS, one_stored_width
+from mnemos.persistence.portability_state import BranchPortabilityMixin, MemoryLineagePortabilityMixin
 from mnemos.persistence.pinakes_source_impact import track_source_mutation
 from mnemos.persistence.supersession import SupersessionMixin
 from mnemos.persistence.agent_identity_sql import (
@@ -78,6 +89,7 @@ from mnemos.persistence.kronos_repository import (
     source_from_event_rows,
 )
 from mnemos.persistence.export_snapshot import ExportSnapshotAdapter
+from mnemos.persistence.version_snapshot import VERSIONED_COLUMNS, _versioned_value_changed, new_version_id
 from mnemos.persistence.pinakes_review import PinakesReviewAdapter
 from mnemos.persistence.base import CompiledRecordRepository, ExportSnapshotRepository, PinakesReviewRepository
 from mnemos.persistence.pinakes_records import CompiledRecordAdapter
@@ -182,6 +194,11 @@ _RECENCY_E_FOLD_SECONDS = 7 * 24 * 60 * 60
 
 _SQLITE_MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "db_migrations" / "migrations_sqlite"
 SQLITE_MIGRATION_FILES = read_manifest(_SQLITE_MIGRATIONS_DIR / "manifest.txt")
+_UPGRADE_COMPLETE = "complete:" + SQLITE_MIGRATION_FILES[-1]
+
+
+class SchemaNotUpgradedError(RuntimeError):
+    """The store has migrations of this version still to run."""
 
 
 def _dict_factory(cursor: sqlite3.Cursor, row: tuple[Any, ...]) -> dict[str, Any]:
@@ -207,6 +224,16 @@ def _deletion_timestamp(value: Any) -> str:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _kg_sort_timestamp(value: str | None) -> str | None:
+    """Normalize timestamps from existing triples to one UTC sort key."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return _deletion_timestamp(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _isoformat_for_compare(value: Any) -> str:
@@ -405,33 +432,6 @@ def _like_contains_pattern(text: str) -> str:
     return f"%{escaped}%"
 
 
-def _read_visibility_clause(
-    user: UserContext,
-    params: list[Any],
-    *,
-    table_alias: str = "",
-) -> str:
-    p = f"{table_alias}." if table_alias else ""
-    params.append(user.user_id)
-    group_ids = list(user.group_ids)
-    if group_ids:
-        group_clause = f"{p}group_id IN ({_placeholders(group_ids)})"
-        params.extend(group_ids)
-    else:
-        group_clause = "0"
-    acl_clause = _acl_exists_clause(acl_principals(user.user_id, group_ids), params, table_alias=table_alias)
-    return (
-        "("
-        f"{p}owner_id = ?"
-        f" OR {p}federation_source IS NOT NULL"
-        f" OR ({p}permission_mode % 10) >= 4"
-        f" OR ((({p}permission_mode / 10) % 10) >= 4 "
-        f"AND {p}group_id IS NOT NULL AND {group_clause})"
-        f"{acl_clause}"
-        ")"
-    )
-
-
 def _acl_exists_clause(
     principals: Sequence[str],
     params: list[Any],
@@ -489,7 +489,9 @@ def _version_visibility_clause(
     bits as 0, so it is reachable through the owner / ACL disjuncts but
     never through a NULL arithmetic comparison.
     """
-    p = f"{table_alias}." if table_alias else ""
+    # Without an alias the columns are qualified by the table name: inside the
+    # ACL subquery a bare ``memory_id`` would resolve to the grant row itself.
+    p = f"{table_alias}." if table_alias else "memory_versions."
     params.append(user.user_id)
     group_ids = list(user.group_ids)
     if group_ids:
@@ -516,9 +518,26 @@ def _version_visibility_clause(
     )
     # The namespace pin is part of this clause — appended here so the
     # placeholder and its bind travel together (see docstring).
-    clause = f"{clause} AND {p}namespace = ?"
+    clause = f"{clause} AND {unmarked_vault_sql(p + 'metadata')} AND {p}namespace = ?"
     params.append(user.namespace)
     return clause
+
+
+def _version_user_clause(user: UserContext, params: list[Any], *, table_alias: str = "") -> str:
+    """`` AND …`` fragment scoping one ``memory_versions`` read to ``user``.
+
+    Empty for root, which reads every undeleted snapshot. Everyone else is
+    limited to the snapshots their own tenancy admits, never the vault, and a
+    caller without a namespace reads nothing.
+    """
+    if _is_root(user):
+        return ""
+    if user.namespace is None:
+        return " AND 0=1"
+    p = f"{table_alias}." if table_alias else "memory_versions."
+    clause = _version_visibility_clause(user, params, table_alias=table_alias)
+    params.append(VAULT_NAMESPACE)
+    return f" AND {clause} AND {p}namespace <> ?"
 
 
 def _version_exclude_namespaces_clause(
@@ -541,12 +560,17 @@ def _version_exclude_namespaces_clause(
     let the ``OR`` swallow every preceding conjunct.
     """
     excluded = tuple(visibility.exclude_namespaces or ())
-    # An explicit pin to an otherwise-excluded namespace (the root-only
-    # vault opt-in) is the one way it becomes visible; subtracting it too
-    # would render an empty read.
-    if not excluded or visibility.namespace in excluded:
+    # A namespace pin narrows the read independently of the exclusions.
+    # When both name the same namespace, the version cannot match both.
+    # Explicit vault reads use a filter without the vault exclusion, as
+    # established by the caller's visibility factory.
+    if not excluded:
         return "", []
-    return f"(namespace IS NULL OR namespace NOT IN ({_placeholders(excluded)}))", list(excluded)
+    clause = f"(namespace IS NULL OR namespace NOT IN ({_placeholders(excluded)}))"
+    if VAULT_NAMESPACE in excluded:
+        # A marked snapshot is vault data wherever the vault is left out.
+        clause += f" AND {unmarked_vault_sql('metadata')}"
+    return clause, list(excluded)
 
 
 def _snapshot_vault_hidden(row: Row, user: UserContext) -> bool:
@@ -607,10 +631,8 @@ def _render_sqlite_visibility(
     ``ROOT_BYPASS`` with no namespace pin so callers can omit the WHERE
     entirely.
 
-    Mirrors the existing ``_read_visibility_clause`` shape (the
-    v1_multiuser RLS read predicate, expanded inline because SQLite has
-    no RLS), but takes a backend-neutral ``VisibilityFilter`` so the
-    repository surface stays dialect-agnostic.
+    This is the v1_multiuser read predicate, expanded inline because SQLite
+    has no row-level security.
     """
     p = f"{table_alias}." if table_alias else ""
 
@@ -626,7 +648,11 @@ def _render_sqlite_visibility(
             return ""
         ph = _placeholders(excl)
         params.extend(excl)
-        return f"({p}namespace IS NULL OR {p}namespace NOT IN ({ph}))"
+        clause = f"({p}namespace IS NULL OR {p}namespace NOT IN ({ph}))"
+        if VAULT_NAMESPACE in excl:
+            # The vault is the namespace or the marker; both are left out together.
+            clause = f"({clause} AND {unmarked_vault_sql(p + 'metadata')})"
+        return clause
 
     if visibility.scope == VisibilityScope.ROOT_BYPASS:
         if visibility.namespace is None:
@@ -784,37 +810,6 @@ def _audit_key_for_sqlite(memory_id: Any) -> str:
     ids in the application. Mirrors :func:`mnemos.persistence.base.memory_id_audit_key`.
     """
     return memory_id_audit_key(str(memory_id)).hex()
-
-
-def _versioned_value_changed(old: Any, new: Any, column: str) -> bool:
-    """IS DISTINCT FROM for the eight versioned columns.
-
-    Mirrors the Postgres trigger's UPDATE guard: NULL is distinct from
-    any non-NULL, and for ``metadata`` (stored TEXT, callers pass dicts
-    or JSON strings) both sides are compared in canonical JSON form so
-    ``{"a": 1}`` vs ``'{"a": 1}'`` is not a phantom change. Everything
-    else compares as text, matching the trigger's row-type comparison.
-    """
-    if column == "metadata":
-        return _metadata_canonical(old) != _metadata_canonical(new)
-    if old is None or new is None:
-        return old is not new
-    return str(old) != str(new)
-
-
-def _metadata_canonical(value: Any) -> str:
-    """Canonical JSON for metadata comparison; unparseable stays raw."""
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        try:
-            return json.dumps(json.loads(value), sort_keys=True, separators=(",", ":"))
-        except (json.JSONDecodeError, ValueError):
-            return value
-    try:
-        return json.dumps(value, sort_keys=True, separators=(",", ":"))
-    except (TypeError, ValueError):
-        return str(value)
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -975,6 +970,29 @@ def _sqlite_tx(tx: Transaction) -> SqliteTransaction:
 _PRICED_SQL = "(price_in IS NOT NULL OR price_out IS NOT NULL OR price_cached IS NOT NULL)"
 
 
+async def _native_index_complete(conn: Any) -> bool:
+    try:
+        return bool(await _fetch_val(conn, "SELECT complete FROM memory_embedding_index_state WHERE id=1"))
+    except sqlite3.OperationalError:
+        return False
+
+
+async def _drop_native_vectors(conn: Any, memory_ids: Sequence[str], *, was_complete: bool) -> None:
+    """Finish a hard deletion in the same transaction as the canonical rows."""
+    if not memory_ids or not await _fetch_val(conn, "SELECT 1 FROM sqlite_master WHERE name='memory_embedding_vec'"):
+        return
+    try:
+        for memory_id in memory_ids:
+            await _execute(conn, "DELETE FROM memory_embedding_vec WHERE memory_id = ?", (memory_id,))
+    except sqlite3.OperationalError as exc:
+        # All connections check this flag before using the native index.
+        await _execute(conn, "UPDATE memory_embedding_index_state SET complete=0 WHERE id=1")
+        logger.warning("SQLite native vector cleanup incomplete. Index repair required for this store: %s", exc)
+        return
+    if was_complete:
+        await _execute(conn, "UPDATE memory_embedding_index_state SET complete=1 WHERE id=1")
+
+
 class _SqliteRepository:
     @staticmethod
     def _conn(tx: Transaction) -> Any:
@@ -997,7 +1015,17 @@ def _vec_cosine_safe(values: Sequence[float]) -> bool:
         return False
 
 
-class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryRepository):
+class SqliteMemoryRepository(
+    EmbeddingModelMixin, MemoryLineagePortabilityMixin, SupersessionMixin, _SqliteRepository, MemoryRepository
+):
+    # Search reads the join table first and the inline mirror when it has no row.
+    # Semantic search reads the join table; ``memories.embedding`` mirrors it.
+    _VECTOR_FROM = "memories m JOIN memory_embeddings me ON me.memory_id = m.id"
+    _VECTOR_COLUMN = "me.embedding"
+    _VECTOR_TEXT = "me.embedding"
+    _PENDING_FROM = "memories m LEFT JOIN memory_embeddings me ON me.memory_id = m.id"
+    _PENDING_CONDITION = "me.embedding IS NULL"
+
     async def embedding_column_dim(self, tx: Transaction) -> int | None:
         """The live width of SQLite's embedding storage.
 
@@ -1047,14 +1075,18 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
     async def assert_memory_readable(self, tx: Transaction, memory_id: str, user: UserContext) -> None:
         conn = self._conn(tx)
         if _is_root(user):
-            row = await _fetch_one(conn, "SELECT 1 FROM memory_versions WHERE memory_id = ? LIMIT 1", (memory_id,))
-        else:
-            params: list[Any] = [memory_id]
-            vis_clause = _read_visibility_clause(user, params)
-            params.append(user.namespace)
             row = await _fetch_one(
                 conn,
-                f"SELECT 1 FROM memories WHERE id = ? AND {vis_clause} AND namespace = ? LIMIT 1",
+                "SELECT 1 FROM memory_versions WHERE memory_id = ? AND deleted_at IS NULL LIMIT 1",
+                (memory_id,),
+            )
+        else:
+            params: list[Any] = [memory_id]
+            vis_clause = _render_sqlite_visibility(VisibilityFilter.for_history(user), params)
+            row = await _fetch_one(
+                conn,
+                "SELECT 1 FROM memories WHERE id = ? AND deleted_at IS NULL "
+                f"AND {vis_clause} LIMIT 1",
                 params,
             )
         if not row:
@@ -1068,53 +1100,17 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         limit: int,
         user: UserContext,
     ) -> list[Row]:
+        commit_ids = await branch_commit_ids(tx, memory_id, branch)
+        if not commit_ids:
+            return []
+        params: list[Any] = [memory_id]
+        scope = _version_user_clause(user, params)
         rows = await _fetch_all(
             self._conn(tx),
-            """
-            WITH RECURSIVE commit_walk AS (
-                SELECT
-                    mv.id, mv.memory_id, mv.commit_hash, mv.parent_version_id,
-                    mv.version_num, mv.branch, mv.content, mv.category,
-                    mv.change_type, mv.snapshot_at, mv.snapshot_by,
-                    mv.owner_id, mv.namespace, mv.permission_mode,
-                    1 AS depth
-                FROM memory_versions mv
-                INNER JOIN memory_branches mb ON (
-                    mb.memory_id = mv.memory_id AND
-                    mb.name = ? AND
-                    mb.head_version_id = mv.id
-                )
-                WHERE mv.memory_id = ?
-                UNION ALL
-                SELECT
-                    mv.id, mv.memory_id, mv.commit_hash, mv.parent_version_id,
-                    mv.version_num, mv.branch, mv.content, mv.category,
-                    mv.change_type, mv.snapshot_at, mv.snapshot_by,
-                    mv.owner_id, mv.namespace, mv.permission_mode,
-                    cw.depth + 1
-                FROM memory_versions mv
-                INNER JOIN commit_walk cw
-                    ON mv.id = cw.parent_version_id
-                   AND mv.memory_id = cw.memory_id
-                WHERE cw.depth < ?
-            )
-            SELECT
-                commit_hash, version_num, branch, category, change_type,
-                snapshot_at, snapshot_by, owner_id, namespace, permission_mode
-            FROM commit_walk
-            ORDER BY depth ASC
-            LIMIT ?
-            """,
-            (branch, memory_id, limit, limit),
+            f"SELECT {LOG_COLUMNS} FROM memory_versions WHERE memory_id = ? AND deleted_at IS NULL{scope}",
+            params,
         )
-        if _is_root(user):
-            return rows
-        return [
-            row
-            for row in rows
-            if row["namespace"] == user.namespace
-            and (row["owner_id"] == user.user_id or (row["permission_mode"] % 10) >= 4)
-        ]
+        return commits_in_walk_order(commit_ids, rows, limit)
 
     async def fetch_diff_commit_pair(
         self,
@@ -1125,25 +1121,16 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         user: UserContext,
     ) -> tuple[Row | None, Row | None]:
         conn = self._conn(tx)
-        if _is_root(user):
-            sql = "SELECT content, version_num FROM memory_versions WHERE memory_id = ? AND commit_hash = ?"
-            return (
-                await _fetch_one(conn, sql, (memory_id, commit_a)),
-                await _fetch_one(conn, sql, (memory_id, commit_b)),
-            )
-        params_a: list[Any] = [memory_id, commit_a]
-        # Clause renders the namespace pin internally — no second bind.
-        vis_clause = _version_visibility_clause(user, params_a)
+        scope_params: list[Any] = []
+        scope = _version_user_clause(user, scope_params)
         sql = (
-            f"SELECT content, version_num FROM memory_versions WHERE memory_id = ? AND commit_hash = ? AND {vis_clause}"
+            "SELECT content, metadata, version_num, verbatim_content FROM memory_versions "
+            f"WHERE memory_id = ? AND commit_hash = ? AND deleted_at IS NULL{scope}"
         )
-        params_b: list[Any] = [memory_id, commit_b]
-        vis_clause_b = _version_visibility_clause(user, params_b)
-        sql_b = (
-            "SELECT content, version_num FROM memory_versions "
-            f"WHERE memory_id = ? AND commit_hash = ? AND {vis_clause_b}"
+        return (
+            await _fetch_one(conn, sql, [memory_id, commit_a, *scope_params]),
+            await _fetch_one(conn, sql, [memory_id, commit_b, *scope_params]),
         )
-        return (await _fetch_one(conn, sql, params_a), await _fetch_one(conn, sql_b, params_b))
 
     async def fetch_checkout_commit(
         self,
@@ -1152,20 +1139,13 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         commit_hash: str,
         user: UserContext,
     ) -> Row | None:
-        conn = self._conn(tx)
-        select = (
-            "SELECT commit_hash, version_num, branch, category, subcategory, "
-            "content, change_type, snapshot_at, snapshot_by "
-            "FROM memory_versions "
-        )
-        if _is_root(user):
-            return await _fetch_one(conn, select + "WHERE memory_id = ? AND commit_hash = ?", (memory_id, commit_hash))
         params: list[Any] = [memory_id, commit_hash]
-        # Clause renders the namespace pin internally — no second bind.
-        vis_clause = _version_visibility_clause(user, params)
+        scope = _version_user_clause(user, params)
         return await _fetch_one(
-            conn,
-            select + f"WHERE memory_id = ? AND commit_hash = ? AND {vis_clause}",
+            self._conn(tx),
+            "SELECT commit_hash, version_num, branch, category, subcategory, "
+            "content, metadata, change_type, snapshot_at, snapshot_by, verbatim_content "
+            f"FROM memory_versions WHERE memory_id = ? AND commit_hash = ? AND deleted_at IS NULL{scope}",
             params,
         )
 
@@ -1186,7 +1166,7 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
             return await _fetch_all(
                 self._conn(tx),
                 "SELECT version_num, snapshot_at, snapshot_by, change_type, "
-                "content, branch, commit_hash, owner_id, namespace, "
+                "content, metadata, branch, commit_hash, owner_id, namespace, verbatim_content, "
                 "permission_mode, group_id "
                 "FROM memory_versions "
                 "WHERE memory_id = ? AND branch = ? AND deleted_at IS NULL "
@@ -1199,7 +1179,7 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         rows = await _fetch_all(
             self._conn(tx),
             "SELECT version_num, snapshot_at, snapshot_by, change_type, "
-            "content, branch, commit_hash, owner_id, namespace, "
+            "content, metadata, branch, commit_hash, owner_id, namespace, verbatim_content, "
             "permission_mode, group_id "
             "FROM memory_versions "
             "WHERE memory_id = ? AND branch = ? AND deleted_at IS NULL "
@@ -1298,9 +1278,10 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
             "SELECT id, content, category, subcategory, created, updated, "
             "owner_id, group_id, namespace, permission_mode, quality_rating, "
             "source_model, source_provider, source_session, source_agent, "
-            "metadata, verbatim_content, archived_at, consolidated_into, embedding, "
+            "metadata, verbatim_content, archived_at, consolidated_into, consolidated_at, embedding, "
             "provenance AS prov_kind, morpheus_run_id, "
-            "source_memory_ids, federation_source "
+            # MORPHEUS writes source_memories; older rows use source_memory_ids.
+            "COALESCE(source_memories, source_memory_ids) AS source_memory_ids, federation_source "
             f"FROM memories {where} ORDER BY created ASC, id ASC LIMIT ? OFFSET ?",
             params,
         )
@@ -1313,6 +1294,7 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         effective_owner: str | None,
         effective_ns: str | None,
         include_secrets: bool = False,
+        category: str | None = None,
     ) -> set[str]:
         if not memory_ids:
             return set()
@@ -1324,6 +1306,9 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         if effective_ns:
             conditions.append("namespace = ?")
             params.append(effective_ns)
+        if category:
+            conditions.append("category = ?")
+            params.append(category)
         if not include_secrets:
             conditions.append("(namespace IS NULL OR namespace <> ?)")
             params.append(VAULT_NAMESPACE)
@@ -1353,6 +1338,8 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         if not include_secrets:
             conditions.append("(namespace IS NULL OR namespace <> ?)")
             params.append(VAULT_NAMESPACE)
+            conditions.append("(source IS NULL OR instr(source, ?) = 0)")
+            params.append(VAULT_DELETION_SOURCE)
         if effective_owner:
             conditions.append("owner_id = ?")
             params.append(effective_owner)
@@ -1395,7 +1382,7 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         if not referenced_ids:
             return []
         params: list[Any] = []
-        conditions = [_in_clause("id", list(referenced_ids), params)]
+        conditions = [_in_clause("id", list(referenced_ids), params), "deleted_at IS NULL"]
         if scope_owner is not None:
             conditions.append("owner_id = ?")
             params.append(scope_owner)
@@ -1414,7 +1401,7 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         *,
         memory_id: str,
         content: str,
-        category: str,
+        category: str | None,
         subcategory: str | None,
         metadata_json: str,
         quality_rating: int,
@@ -1479,6 +1466,10 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         )
         if inserted is None:
             raise DuplicateMemoryError(f"memory id already exists: {memory_id}")
+        if embedding:
+            # Semantic search reads the join table and the KNN index, not the
+            # inline column, so all three are written together.
+            await self._sync_embedding_side_tables(self._conn(tx), memory_id, embedding_json, embedding)
         await self._write_version_snapshot(
             tx,
             memory_id=memory_id,
@@ -1508,6 +1499,23 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         except (TypeError, AttributeError):
             return False
 
+    async def _read_versioned_image(self, tx: Transaction, memory_id: str) -> Row | None:
+        return await _fetch_one(
+            self._conn(tx),
+            "SELECT content, category, subcategory, metadata, verbatim_content, "
+            "owner_id, namespace, permission_mode, source_model, source_provider, "
+            "source_session, source_agent, group_id FROM memories WHERE id = ?",
+            (memory_id,),
+        )
+
+    async def _write_baseline_snapshot(self, tx: Transaction, *, memory_id: str, before: Row) -> None:
+        """Start empty main history before an explicit supersession commit."""
+        conn = self._conn(tx)
+        if not await _fetch_val(
+            conn, "SELECT 1 FROM memory_versions WHERE memory_id = ? AND branch = 'main' LIMIT 1", (memory_id,)
+        ):
+            await self._append_version_snapshot(conn, memory_id, "main", "create", None, before, 1, None)
+
     async def _write_version_snapshot(
         self,
         tx: Transaction,
@@ -1516,21 +1524,24 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         branch: str,
         change_type: str,
         snapshot_by: str | None,
+        before: Row | None = None,
     ) -> None:
         """Write one ``memory_versions`` row + advance the branch HEAD.
 
         SQLite analog of the Postgres ``mnemos_version_snapshot()``
         trigger (INSERT/UPDATE branches): each version row captures the
         post-write state (``NEW.*``), numbered one past the branch max,
-        parented to the previous HEAD.
+        parented to the previous HEAD. A versioned change with a pre-write
+        image starts empty history with that image.
 
         Per-write cost (NG2-MN-019, pinned by
         ``tests/test_ng2_mn_019_sqlite_versions.py``): a versioned-field
-        update emits 8 statements in the caller's transaction (1
-        pre-write SELECT for the IS DISTINCT FROM gate + 1 UPDATE + 4
-        SELECTs + 1 version INSERT + 1 branch UPSERT); a non-versioned
-        update emits 1 (no snapshot, same rule as the trigger's UPDATE
-        branch). The create path emits 7 — the same 4 snapshot SELECTs,
+        update with existing history emits 7 statements (1 pre-write SELECT
+        for the IS DISTINCT FROM gate + 1 UPDATE + 3 SELECTs + 1 version
+        INSERT + 1 branch UPSERT). An empty main history adds a version
+        INSERT and a branch UPSERT for the pre-write image, plus a group
+        correction if the insert inherits a new group. A non-versioned
+        update emits 1 statement. The create path emits 6 — the same 3 snapshot SELECTs,
         1 version INSERT and 1 branch UPSERT behind the caller's 1
         INSERT, with no gate SELECT because the trigger's INSERT branch
         snapshots unconditionally. Unlike Postgres, where the
@@ -1542,37 +1553,44 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         if await self._version_snapshot_suppressed(tx):
             return
         conn = self._conn(tx)
-        live = await _fetch_one(
-            conn,
-            "SELECT content, category, subcategory, metadata, verbatim_content, "
-            "owner_id, namespace, permission_mode, source_model, source_provider, "
-            "source_session, source_agent, group_id FROM memories WHERE id = ?",
-            (memory_id,),
-        )
+        live = await self._read_versioned_image(tx, memory_id)
         if live is None:
+            return
+        if before is not None and not any(
+            _versioned_value_changed(before.get(column), live.get(column), column) for column in VERSIONED_COLUMNS
+        ):
             return
         next_num = await _fetch_val(
             conn,
             "SELECT COALESCE(MAX(version_num), 0) + 1 FROM memory_versions WHERE memory_id = ? AND branch = ?",
             (memory_id, branch),
         )
-        head = await _fetch_one(
-            conn,
-            "SELECT head_version_id FROM memory_branches WHERE memory_id = ? AND name = ?",
-            (memory_id, branch),
-        )
-        parent_id = head["head_version_id"] if head else None
-        if parent_id is None:
-            # Memories created before this snapshot path existed (or via
-            # a suppressed import) have history rows but no branch row:
-            # parent to the latest version on the branch so the DAG
-            # stays linked like the Postgres trigger's HEAD lookup.
-            parent_id = await _fetch_val(
-                conn,
-                "SELECT id FROM memory_versions WHERE memory_id = ? AND branch = ? ORDER BY version_num DESC LIMIT 1",
-                (memory_id, branch),
+        parent_id = await _fetch_val(conn, USABLE_HEAD_SQL, (branch, memory_id, branch))
+        if before is not None and next_num == 1:
+            parent_id = await self._append_version_snapshot(
+                conn, memory_id, branch, "create", snapshot_by, before, 1, None,
             )
-        version_id = f"mv_{uuid.uuid4().hex}"
+            if before.get("group_id") is None and live.get("group_id") is not None:
+                # The insert trigger inherits the current group when the
+                # pre-edit image has no group. Restore the original value.
+                await _execute(conn, "UPDATE memory_versions SET group_id = NULL WHERE id = ?", (parent_id,))
+            next_num = 2
+        await self._append_version_snapshot(
+            conn, memory_id, branch, change_type, snapshot_by, live, next_num, parent_id,
+        )
+
+    async def _append_version_snapshot(
+        self,
+        conn: Any,
+        memory_id: str,
+        branch: str,
+        change_type: str,
+        snapshot_by: str | None,
+        live: Row,
+        next_num: int,
+        parent_id: str | None,
+    ) -> str:
+        version_id = new_version_id()
         # KNOWN LIMITATION (documented in KNOWN_LIMITATIONS.md): the
         # ``MAX(version_num)`` read above and the INSERT below are two
         # separate statements inside the caller's transaction, so two
@@ -1635,9 +1653,10 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
             conn,
             "INSERT INTO memory_branches (memory_id, name, head_version_id, created_by) "
             "VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(memory_id, name) DO UPDATE SET head_version_id = excluded.head_version_id",
+            "ON CONFLICT(memory_id, name) DO UPDATE SET head_version_id = excluded.head_version_id, deleted_at = NULL",
             (memory_id, branch, version_id, snapshot_by),
         )
+        return version_id
 
     async def replace_memory_tags(
         self,
@@ -1704,10 +1723,10 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
             # permission document from the real permission columns, and a
             # projection that omits group_id would leave that document
             # undeterminable on this engine.
-            "SELECT content, content_hash, category, subcategory, metadata, quality_rating, "
+            "SELECT id, content, content_hash, category, subcategory, metadata, quality_rating, "
             "verbatim_content, owner_id, "
             "namespace, permission_mode, group_id, source_model, source_provider, source_session, "
-            "source_agent, created, updated, "
+            "source_agent, created, updated, archived_at, "
             "(SELECT MAX(v.version_num) FROM memory_versions v "
             "WHERE v.memory_id = memories.id AND v.branch = 'main' AND v.deleted_at IS NULL) AS pinakes_version "
             "FROM memories "
@@ -1743,8 +1762,10 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
             "SELECT m.id, m.content AS memory_content, mv.content AS head_content "
             "FROM memories m "
             "LEFT JOIN memory_branches b ON b.memory_id = m.id AND b.name = 'main' "
-            "LEFT JOIN memory_versions mv ON mv.id = b.head_version_id "
-            f"WHERE {condition}",
+            "AND b.deleted_at IS NULL "
+            "LEFT JOIN memory_versions mv ON mv.id = b.head_version_id AND mv.memory_id = m.id "
+            "AND mv.deleted_at IS NULL "
+            f"WHERE {condition} AND m.deleted_at IS NULL",
             params,
         )
 
@@ -1769,7 +1790,7 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         # ``_render_sqlite_visibility`` returns "" or a complete boolean
         # expression, never a dangling ``AND``; only join it when present so
         # the WHERE clause is built from parts rather than string-concatenated.
-        clauses: list[str] = []
+        clauses: list[str] = ["m.deleted_at IS NULL", "m.archived_at IS NULL"]
         vis_clause = _render_sqlite_visibility(visibility, params, table_alias="m")
         if vis_clause:
             clauses.append(vis_clause)
@@ -1777,14 +1798,16 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         params.extend([like_q, *categories, limit])
         rows = await _fetch_all(
             conn,
-            "SELECT m.id, m.namespace, COALESCE(v.compressed_content, m.content) AS content "
+            "SELECT m.id, m.namespace, m.metadata, m.verbatim_content, m.content AS raw_content, "
+            "NULL AS stored_compressed_content, "
+            "v.compressed_content IS NOT NULL AS variant_used, COALESCE(v.compressed_content, m.content) AS content "
             "FROM memories m "
             "LEFT JOIN memory_compressed_variants v ON v.memory_id = m.id "
             f"WHERE {' AND '.join(clauses)} "
             "ORDER BY m.updated DESC LIMIT ?",
             params,
         )
-        return [{"id": row["id"], "content": row["content"], "namespace": row["namespace"]} for row in rows]
+        return [{"id": row["id"], "content": redact_recall_text(row), "namespace": row["namespace"]} for row in rows]
 
     async def upsert_memory_embedding(self, tx: Transaction, memory_id: str, embedding: Sequence[float]) -> None:
         self._require_dim(embedding, "upsert_memory_embedding")
@@ -2101,7 +2124,7 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         # unauthorized row that scores well in vec0 cannot leak into
         # the final result. This is the correctness-critical split:
         # vec0 knows vectors, NOT row-level access control.
-        filter_conditions: list[str] = ["me.embedding IS NOT NULL"]
+        filter_conditions: list[str] = ["me.embedding IS NOT NULL", "m.deleted_at IS NULL"]
         filter_params: list[Any] = []
         tag_params: list[Any] = []
         if not include_archived:
@@ -2118,6 +2141,10 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
             if val is not None:
                 filter_conditions.append(f"m.{col} = ?")
                 filter_params.append(val)
+        space_condition, space_params = await self._vector_space_condition(tx, embedding)
+        if space_condition:
+            filter_conditions.append(space_condition)
+            filter_params.extend(space_params)
         if tags:
             tag_condition = _in_clause("mt.tag", list(tags), tag_params)
             filter_conditions.append(
@@ -2384,7 +2411,7 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
                 conn,
                 f"SELECT {select_cols} FROM memories m "
                 f"WHERE {' AND '.join(like_conditions)} "
-                "ORDER BY m.updated DESC, m.id ASC LIMIT ?",
+                "ORDER BY m.created DESC, m.id ASC LIMIT ?",
                 like_params,
             )
 
@@ -2484,7 +2511,11 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         deleted_clause = "" if include_deleted else " AND deleted_at IS NULL"
         archived_clause = "" if include_archived else " AND archived_at IS NULL"
         # M6 parity with postgres: a soft-deleted row is invisible to get.
-        if visibility.scope == VisibilityScope.ROOT_BYPASS and visibility.namespace is None:
+        if (
+            visibility.scope == VisibilityScope.ROOT_BYPASS
+            and visibility.namespace is None
+            and not visibility.exclude_namespaces
+        ):
             return await _fetch_one(
                 conn,
                 f"SELECT {_sqlite_memory_cols()} FROM memories WHERE id = ?{deleted_clause}{archived_clause}",
@@ -2579,26 +2610,8 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         # OLD row). Needed for the IS DISTINCT FROM gate below; fetched
         # only when a versioned column is touched so non-versioned
         # writes stay single-statement.
-        versioned = (
-            "content",
-            "category",
-            "subcategory",
-            "metadata",
-            "verbatim_content",
-            "permission_mode",
-            "namespace",
-            "owner_id",
-        )
-        touched = [c for c in versioned if c in keys]
-        pre: Row | None = None
-        if touched:
-            pre = await _fetch_one(
-                conn,
-                "SELECT content, category, subcategory, metadata, "
-                "verbatim_content, permission_mode, namespace, owner_id "
-                "FROM memories WHERE id = ?",
-                (memory_id,),
-            )
+        touched = [c for c in VERSIONED_COLUMNS if c in keys]
+        pre = await self._read_versioned_image(tx, memory_id) if touched else None
         set_clauses = [f"{col} = ?" for col in keys if col != "updated"]
         values: list[Any] = [fields[k] for k in keys if k != "updated"]
         if "content" in fields:
@@ -2615,10 +2628,8 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         # Postgres impl.
         params: list[Any] = [*values, memory_id]
         vis_clause = _render_sqlite_visibility(visibility, params)
-        if vis_clause:
-            sql = f"UPDATE memories SET {set_sql} WHERE id = ? AND {vis_clause} RETURNING {_sqlite_memory_cols()}"
-        else:
-            sql = f"UPDATE memories SET {set_sql} WHERE id = ? RETURNING {_sqlite_memory_cols()}"
+        where = "id = ? AND deleted_at IS NULL" + (f" AND {vis_clause}" if vis_clause else "")
+        sql = f"UPDATE memories SET {set_sql} WHERE {where} RETURNING {_sqlite_memory_cols()}"
         row = await _fetch_one(conn, sql, params)
         # SQLite analog of the trigger's UPDATE branch: snapshot only
         # when a versioned field's VALUE actually changes (content,
@@ -2661,6 +2672,7 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
                     branch="main",
                     change_type="update",
                     snapshot_by=None,
+                    before=pre,
                 )
         return row
 
@@ -2910,15 +2922,39 @@ class SqliteMemoryRepository(SupersessionMixin, _SqliteRepository, MemoryReposit
         conn = self._conn(tx)
         params: list[Any] = [memory_id]
         vis_clause = _render_sqlite_visibility(visibility, params)
+        target_where = "id = ? AND deleted_at IS NULL"
         if vis_clause:
-            sql = (
-                "DELETE FROM memories "
-                f"WHERE id = ? AND {vis_clause} "
-                "RETURNING owner_id, namespace, id, content, category, subcategory"
+            target_where = f"{target_where} AND {vis_clause}"
+        if await _fetch_one(conn, f"SELECT id FROM memories WHERE {target_where}", params) is None:
+            return None
+        source = await prepare_direct_removal(tx, memory_id, removes_row=True, source=source)
+        # Graph rows attached to the memory go with it. The foreign key would
+        # otherwise null their memory_id, leaving them indistinguishable from
+        # rows that were created standalone.
+        await _execute(
+            conn,
+            f"DELETE FROM kg_triples WHERE memory_id IN (SELECT id FROM memories WHERE {target_where})",
+            params,
+        )
+        sql = (
+            f"DELETE FROM memories WHERE {target_where} "
+            "RETURNING owner_id, namespace, id, content, category, subcategory, "
+            "metadata, verbatim_content, NULL AS compressed_content"
+        )
+        was_complete = await _native_index_complete(conn)
+        row = await _fetch_one(conn, sql, params)
+        if row is not None:
+            await _drop_native_vectors(conn, [memory_id], was_complete=was_complete)
+            await record_direct_deletion(
+                tx,
+                row,
+                requested_by=requested_by,
+                requested_at=requested_at,
+                request_kind=request_kind,
+                reason=reason,
+                source=source,
             )
-        else:
-            sql = "DELETE FROM memories WHERE id = ? RETURNING owner_id, namespace, id, content, category, subcategory"
-        return await _fetch_one(conn, sql, params)
+        return row
 
     async def gather_stats(self, tx: Transaction) -> MemoryStatsRow:
         # Every count is limited to live rows: a soft-deleted memory is not part
@@ -2994,6 +3030,8 @@ class SqliteKGRepository(_SqliteRepository, KGRepository):
             conditions.append("memory_id IS NULL")
         else:
             return []
+        conditions.append("deleted_at IS NULL")
+        conditions.append("(memory_id IS NULL OR memory_id IN (SELECT id FROM memories WHERE deleted_at IS NULL))")
         if effective_owner:
             conditions.append("owner_id = ?")
             params.append(effective_owner)
@@ -3173,6 +3211,11 @@ async def _fetch_sidecar(
         if not memory_ids:
             return []
         conditions.append(_in_clause(memory_id_column, list(memory_ids), params))
+        conditions.append(f"{memory_id_column} IN (SELECT id FROM memories WHERE deleted_at IS NULL)")
+    # Rows that carry their own tombstone are excluded whatever the parent's
+    # state; memory_compressed_variants has no such column.
+    if table in {"kg_triples", "memory_versions"}:
+        conditions.append("deleted_at IS NULL")
     if effective_owner:
         conditions.append("owner_id = ?")
         params.append(effective_owner)
@@ -3205,7 +3248,7 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
                 "subcategory, metadata, verbatim_content, owner_id, "
                 "namespace, permission_mode, source_model, source_provider, "
                 "source_session, source_agent, snapshot_at, snapshot_by, "
-                "change_type, commit_hash, parent_version_id, branch, merge_parents"
+                "change_type, commit_hash, parent_version_id, branch, merge_parents, group_id"
             ),
             memory_id_column="memory_id",
             memory_ids=memory_ids,
@@ -3253,6 +3296,7 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
         parent_version_id: str | None,
         branch: str | None,
         merge_parents: Any,
+        group_id: str | None = None,
     ) -> str:
         affected = await _execute_count(
             self._conn(tx),
@@ -3263,7 +3307,7 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
                 owner_id, namespace, permission_mode,
                 source_model, source_provider, source_session, source_agent,
                 snapshot_at, snapshot_by, change_type,
-                commit_hash, parent_version_id, branch, merge_parents
+                commit_hash, parent_version_id, branch, merge_parents, group_id
             )
             VALUES (
                 ?, ?, ?, ?,
@@ -3271,7 +3315,7 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
                 ?, ?, COALESCE(?, 600),
                 ?, ?, ?, ?,
                 COALESCE(?, CURRENT_TIMESTAMP), ?, COALESCE(?, 'create'),
-                ?, ?, COALESCE(?, 'main'), ?
+                ?, ?, COALESCE(?, 'main'), ?, ?
             )
             """,
             (
@@ -3297,6 +3341,7 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
                 parent_version_id,
                 branch,
                 _json_text(merge_parents, default=[]),
+                group_id,
             ),
         )
         return "INSERT 0 1" if affected else "INSERT 0 0"
@@ -3402,7 +3447,7 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
             # namespace-None non-root caller: fail closed before any SQL.
             return []
         conn = self._conn(tx)
-        cols = "version_num, snapshot_at, snapshot_by, change_type, content, branch"
+        cols = "version_num, snapshot_at, snapshot_by, change_type, content, branch, metadata, namespace, verbatim_content"
         where = "memory_id = ? AND branch = ? AND deleted_at IS NULL"
         if clause:
             where = f"{where} AND ({clause})"
@@ -3438,7 +3483,7 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
             "id, memory_id, version_num, content, category, subcategory, metadata, "
             "verbatim_content, owner_id, namespace, permission_mode, "
             "source_model, source_provider, source_session, source_agent, "
-            "snapshot_at, snapshot_by, change_type"
+            "snapshot_at, snapshot_by, change_type, commit_hash"
         )
         where = "memory_id = ? AND version_num = ? AND branch = ? AND deleted_at IS NULL"
         if clause:
@@ -3477,7 +3522,7 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
         if principal is None:
             return []
         conn = self._conn(tx)
-        cols = "version_num, content"
+        cols = "version_num, content, metadata, namespace, verbatim_content"
         # ``_placeholders`` emits only ``?`` tokens (one per element, no
         # values), so ``ph`` carries no user data into the SQL text; every
         # value below travels through the positional bind list. The clause
@@ -3498,7 +3543,7 @@ class SqliteVersionRepository(_SqliteRepository, VersionRepository):
         return rows
 
 
-class SqliteBranchRepository(_SqliteRepository, BranchRepository):
+class SqliteBranchRepository(BranchPortabilityMixin, _SqliteRepository, BranchRepository):
     async def create_memory_branch(
         self,
         tx: Transaction,
@@ -3507,13 +3552,16 @@ class SqliteBranchRepository(_SqliteRepository, BranchRepository):
         from_commit: str | None,
         user: UserContext,
     ) -> dict[str, Any]:
+        if not name:
+            return {"success": False, "error": "Branch name required"}
         conn = self._conn(tx)
         if _is_root(user):
-            live = await _fetch_one(conn, "SELECT 1 FROM memories WHERE id = ?", (memory_id,))
+            live = await _fetch_one(conn, "SELECT 1 FROM memories WHERE id = ? AND deleted_at IS NULL", (memory_id,))
         else:
             live = await _fetch_one(
                 conn,
-                "SELECT 1 FROM memories WHERE id = ? AND owner_id = ? AND namespace = ?",
+                "SELECT 1 FROM memories WHERE id = ? AND deleted_at IS NULL AND owner_id = ? AND namespace = ? "
+                f"AND {ordinary_history_sql('sqlite')}",
                 (memory_id, user.user_id, user.namespace),
             )
         if not live:
@@ -3528,7 +3576,7 @@ class SqliteBranchRepository(_SqliteRepository, BranchRepository):
             if not start:
                 return {"success": False, "error": "main branch not found"}
 
-        await _execute(
+        inserted = await _execute_count(
             conn,
             "INSERT OR IGNORE INTO memory_branches (memory_id, name, head_version_id, created_by) VALUES (?, ?, ?, ?)",
             (memory_id, name, start["id"], user.user_id),
@@ -3549,7 +3597,7 @@ class SqliteBranchRepository(_SqliteRepository, BranchRepository):
                 "branch": name,
                 "commit_hash": existing["commit_hash"],
                 "created_by": user.user_id,
-                "idempotent": existing["head_version_id"] != start["id"],
+                "idempotent": inserted == 0,
             }
         return {
             "success": False,
@@ -3563,38 +3611,24 @@ class SqliteBranchRepository(_SqliteRepository, BranchRepository):
         from_commit: str,
         user: UserContext,
     ) -> Row | None:
-        if _is_root(user):
-            return await _fetch_one(
-                conn,
-                "SELECT id, commit_hash FROM memory_versions WHERE memory_id = ? AND commit_hash = ?",
-                (memory_id, from_commit),
-            )
         params: list[Any] = [memory_id, from_commit]
-        # Clause renders the namespace pin internally — no second bind.
-        vis_clause = _version_visibility_clause(user, params)
+        scope = _version_user_clause(user, params)
         return await _fetch_one(
             conn,
-            f"SELECT id, commit_hash FROM memory_versions WHERE memory_id = ? AND commit_hash = ? AND {vis_clause}",
+            "SELECT id, commit_hash FROM memory_versions "
+            f"WHERE memory_id = ? AND commit_hash = ? AND deleted_at IS NULL{scope}",
             params,
         )
 
     async def _fetch_main_branch_start(self, conn: Any, memory_id: str, user: UserContext) -> Row | None:
-        if _is_root(user):
-            return await _fetch_one(
-                conn,
-                "SELECT mv.id, mv.commit_hash FROM memory_versions mv "
-                "INNER JOIN memory_branches mb ON mb.memory_id = mv.memory_id AND mb.head_version_id = mv.id "
-                "WHERE mv.memory_id = ? AND mb.name = 'main'",
-                (memory_id,),
-            )
         params: list[Any] = [memory_id]
-        # Clause renders the namespace pin internally — no second bind.
-        vis_clause = _version_visibility_clause(user, params, table_alias="mv")
+        scope = _version_user_clause(user, params, table_alias="mv")
         return await _fetch_one(
             conn,
             "SELECT mv.id, mv.commit_hash FROM memory_versions mv "
             "INNER JOIN memory_branches mb ON mb.memory_id = mv.memory_id AND mb.head_version_id = mv.id "
-            f"WHERE mv.memory_id = ? AND mb.name = 'main' AND {vis_clause}",
+            "WHERE mv.memory_id = ? AND mb.name = 'main' "
+            f"AND mv.deleted_at IS NULL AND mb.deleted_at IS NULL{scope}",
             params,
         )
 
@@ -3605,28 +3639,15 @@ class SqliteBranchRepository(_SqliteRepository, BranchRepository):
         name: str,
         user: UserContext,
     ) -> Row | None:
-        if _is_root(user):
-            return await _fetch_one(
-                conn,
-                "SELECT mb.head_version_id, mv.commit_hash FROM memory_branches mb "
-                "INNER JOIN memory_versions mv ON mv.id = mb.head_version_id AND mv.memory_id = mb.memory_id "
-                "WHERE mb.memory_id = ? AND mb.name = ?",
-                (memory_id, name),
-            )
         params: list[Any] = [memory_id, name]
-        # Clause renders the namespace pin internally — no second bind.
-        # Placeholder order in the SQL is: clause binds (owner, groups...,
-        # acl principals..., namespace), then the WHERE-base binds
-        # (memory_id, name).
-        vis_clause = _version_visibility_clause(user, params, table_alias="mv")
-        clause_params = params[2:]
+        scope = _version_user_clause(user, params, table_alias="mv")
         return await _fetch_one(
             conn,
             "SELECT mb.head_version_id, mv.commit_hash FROM memory_branches mb "
             "INNER JOIN memory_versions mv ON mv.id = mb.head_version_id AND mv.memory_id = mb.memory_id "
-            f"AND {vis_clause} "
-            "WHERE mb.memory_id = ? AND mb.name = ?",
-            clause_params + params[:2],
+            "WHERE mb.memory_id = ? AND mb.name = ? "
+            f"AND mb.deleted_at IS NULL AND mv.deleted_at IS NULL{scope}",
+            params,
         )
 
     async def delete_memory_branches_for_memories(self, tx: Transaction, memory_ids: Sequence[str]) -> None:
@@ -3646,7 +3667,7 @@ class SqliteBranchRepository(_SqliteRepository, BranchRepository):
         if not memory_ids:
             return []
         params: list[Any] = []
-        conditions = [_in_clause("memory_id", list(memory_ids), params)]
+        conditions = ["deleted_at IS NULL", "version_num IS NOT NULL", _in_clause("memory_id", list(memory_ids), params)]
         if authorized_version_uuids is not None:
             conditions.append(_in_clause("id", list(authorized_version_uuids), params))
         return await _fetch_all(
@@ -3672,7 +3693,9 @@ class SqliteBranchRepository(_SqliteRepository, BranchRepository):
         await _execute(
             self._conn(tx),
             "INSERT INTO memory_branches (memory_id, name, head_version_id, created_by) VALUES (?, ?, ?, NULL) "
-            "ON CONFLICT(memory_id, name) DO UPDATE SET head_version_id = excluded.head_version_id",
+            "ON CONFLICT(memory_id, name) DO UPDATE SET head_version_id = excluded.head_version_id, "
+            "deleted_at = CASE WHEN EXISTS (SELECT 1 FROM memories m WHERE m.id = excluded.memory_id "
+            "AND m.deleted_at IS NULL) THEN NULL ELSE memory_branches.deleted_at END",
             (memory_id, branch, head_version_id),
         )
 
@@ -3808,9 +3831,8 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
     SQLite's pre-11a ``morpheus_runs`` was a stub table with 8 columns
     versus Postgres's canonical 19. Item 11a's
     ``migrations_v6_3_morpheus_runs_parity_sqlite.sql`` adds the
-    missing columns + fixes ``namespace`` NULL semantic + aligns the
-    ``status`` default; this ABC impl reads/writes the canonical
-    shape uniformly.
+    missing columns and allows a NULL ``namespace``. The repository
+    writes the initial ``status`` explicitly.
 
     SQLite uses ``BEGIN IMMEDIATE`` (single-writer) via
     ``SqliteBackend.transactional()``, so all 8 methods are already
@@ -4262,7 +4284,16 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
         # permission_mode recovery). Rows without the audit key are
         # skipped by the ``json_type`` check.
         n_extract_reset = len(affected_ids)
-        await _execute(
+        memory_repo = SqliteMemoryRepository()
+        key = self._PRE_CONSOLIDATE_PERMISSION_KEY
+        members = await _fetch_all(
+            conn,
+            "SELECT id FROM memories WHERE morpheus_run_id = ? AND deleted_at IS NULL "
+            "AND json_type(metadata, ?) IS NOT NULL",
+            (run_id, f'$."{key}"'),
+        )
+        before = {row["id"]: await memory_repo._read_versioned_image(tx, row["id"]) for row in members}
+        restored = await _fetch_all(
             conn,
             """
             UPDATE memories
@@ -4281,6 +4312,7 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
              WHERE morpheus_run_id = ?
                AND deleted_at IS NULL
                AND json_type(metadata, '$."' || ? || '"') IS NOT NULL
+            RETURNING id
             """,
             (
                 self._PRE_CONSOLIDATE_PERMISSION_KEY,
@@ -4290,6 +4322,11 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
                 self._PRE_CONSOLIDATE_PERMISSION_KEY,
             ),
         )
+        for row in restored:
+            await memory_repo._write_version_snapshot(
+                tx, memory_id=row["id"], branch="main", change_type="update", snapshot_by=None,
+                before=before[row["id"]],
+            )
         # Step 5: audit-log the run-created memories about to be deleted.
         # SQLite's hex+length for SHA-256 (no ``encode(digest(...))`` UDF
         # like Postgres), so we use the lower(hex(...)) emulation that
@@ -4307,6 +4344,7 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
             (run_id,),
         )
         if run_created:
+            designated = await vault_designated_run_ids(tx, run_id)
             for row in run_created:
                 if isinstance(row, dict):
                     mid, _owner_id, _namespace = (
@@ -4324,7 +4362,7 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
                         requested_by, requested_at, request_kind, reason, source
                     )
                     SELECT ?, id,
-                           mnemos_content_sha256(COALESCE(content, '')),
+                           'not-recorded',
                            owner_id, namespace,
                            ?, CURRENT_TIMESTAMP, 'admin_purge', ?,
                            ?
@@ -4337,16 +4375,20 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
                         str(uuid.uuid4()),
                         str(requested_by),
                         f"MORPHEUS rollback {run_id}",
-                        f"morpheus.rollback,{run_id}",
+                        f"morpheus.rollback,{run_id}" + (f",{VAULT_DELETION_SOURCE}" if mid in designated else ""),
                         mid,
                     ),
                 )
         # Step 6: delete the run-created memories.
+        was_complete = await _native_index_complete(conn)
         n_deleted = await _execute_count(
             conn,
             "DELETE FROM memories WHERE morpheus_run_id = ? AND provenance = 'morpheus_local' AND deleted_at IS NULL",
             (run_id,),
         )
+        if n_deleted:
+            ids = [row["id"] if isinstance(row, dict) else row[0] for row in run_created]
+            await _drop_native_vectors(conn, ids, was_complete=was_complete)
         # Step 7: flip the run row.
         n_run = await _execute_count(
             conn,
@@ -4553,6 +4595,7 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
         sweep_fence = _eligibility.local_sweep_predicate("")
         fence_clause = f"AND {sweep_fence}" if sweep_fence else ""
         audit_path = '$."pre_consolidate_permission_mode"'
+        memory_repo = SqliteMemoryRepository()
         memories_consolidated = 0
         clusters_consolidated = 0
         from mnemos.persistence.base import MorpheusConsolidationMemory
@@ -4609,17 +4652,14 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
                 member_id = str(row["id"])
                 if member_id == canonical_id:
                     continue
+                before = await memory_repo._read_versioned_image(tx, member_id)
                 updated = await _execute_count(
                     conn,
                     f"""
                     UPDATE memories
                        SET consolidated_into = ?, consolidated_at = CURRENT_TIMESTAMP,
                            permission_mode = ?, morpheus_run_id = ?,
-                           metadata = CASE
-                               WHEN json_type(COALESCE(metadata, '{{}}'), ?) IS NOT NULL
-                               THEN COALESCE(metadata, '{{}}')
-                               ELSE json_set(COALESCE(metadata, '{{}}'), ?, permission_mode)
-                           END
+                           metadata = json_set(COALESCE(metadata, '{{}}'), ?, permission_mode)
                      WHERE id = ? AND deleted_at IS NULL AND archived_at IS NULL
                        AND consolidated_into IS NULL AND morpheus_run_id IS NULL
                        {fence_clause}
@@ -4630,13 +4670,15 @@ class SqliteMorpheusRepository(_SqliteRepository, MorpheusRepository):
                         int(consolidated_permission_mode),
                         run_id,
                         audit_path,
-                        audit_path,
                         member_id,
                         namespace,
                         namespace,
                     ),
                 )
                 if updated:
+                    await memory_repo._write_version_snapshot(
+                        tx, memory_id=member_id, branch="main", change_type="update", snapshot_by=None, before=before,
+                    )
                     changed_ids_in_cluster.append(member_id)
                 cluster_count += updated
             if cluster_count:
@@ -8606,7 +8648,6 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
             "m.deleted_at IS NULL",
             "m.archived_at IS NULL",
             "m.consolidated_into IS NULL",
-            "m.embedding IS NULL",
         ]
         params: list[Any] = []
         if after_id is not None:
@@ -8618,7 +8659,7 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
         params.append(max(1, min(int(limit), 1000)))
         return await _fetch_all(
             self._conn(tx),
-            "SELECT m.id AS id, m.content AS content, m.metadata AS metadata "
+            "SELECT m.id AS id, m.content AS content, m.metadata AS metadata, m.content_hash AS content_hash "
             "FROM memories m "
             "LEFT JOIN memory_embeddings me ON me.memory_id = m.id "
             f"WHERE {' AND '.join(clauses)} "
@@ -8639,7 +8680,6 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
             "m.deleted_at IS NULL",
             "m.archived_at IS NULL",
             "m.consolidated_into IS NULL",
-            "m.embedding IS NULL",
         ]
         params: list[Any] = []
         if peer_name is not None:
@@ -8760,7 +8800,7 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
     async def fetch_federated_memory_marker(self, tx: Transaction, local_id: str) -> Row | None:
         return await _fetch_one(
             self._conn(tx),
-            "SELECT federation_remote_updated, deleted_at FROM memories WHERE id = ?",
+            "SELECT federation_remote_updated, deleted_at, id, federation_source FROM memories WHERE id = ?",
             (local_id,),
         )
 
@@ -8779,16 +8819,14 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
     ) -> bool:
         """F-3: restore a replica that a LOCAL sweep damaged, in place.
 
-        Narrow by design: one conditional UPDATE, only while the row still
-        belongs to ``peer_name``, and only when the row is actually damaged
-        (so a healthy replica is a pure no-op and does not echo back).
+        Update a damaged row owned by the peer, then discard its obsolete archive.
         """
-        return (
-            await _execute_count(
-                self._conn(tx),
-                """
+        restored = await _execute_count(
+            self._conn(tx),
+            """
             UPDATE memories
                SET content = ?,
+                   content_hash = ?,
                    verbatim_content = ?,
                    category = ?,
                    subcategory = ?,
@@ -8803,20 +8841,28 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
                AND (deleted_at IS NOT NULL
                     OR archived_at IS NOT NULL
                     OR consolidated_into IS NOT NULL)
+               AND (deleted_at IS NULL OR NOT EXISTS (
+                   SELECT 1 FROM deletion_log d WHERE d.memory_id = memories.id
+               ))
             """,
-                (
-                    content,
-                    verbatim_content,
-                    category,
-                    subcategory,
-                    metadata_json,
-                    namespace,
-                    local_id,
-                    peer_name,
-                ),
-            )
-            > 0
+            (
+                content,
+                _content_hash_for_sqlite(content),
+                verbatim_content,
+                category,
+                subcategory,
+                metadata_json,
+                namespace,
+                local_id,
+                peer_name,
+            ),
         )
+        if not restored:
+            return False
+        from mnemos.persistence.memory_references import remove_replica_archive
+
+        await remove_replica_archive(tx, local_id)
+        return True
 
     async def insert_federated_memory(
         self,
@@ -8847,7 +8893,7 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
                    source_model, source_provider, source_session, source_agent,
                    federation_source, federation_remote_updated, created, updated)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 'federation', ?, 644,
-                        ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
+                        ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, COALESCE(?, CURRENT_TIMESTAMP))
                 """,
                 (
                     local_id,
@@ -8876,6 +8922,7 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
         tx: Transaction,
         *,
         local_id: str,
+        peer_name: str,
         content: str,
         category: str,
         subcategory: str | None,
@@ -8898,8 +8945,9 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
               quality_rating = ?,
               namespace = ?,
               federation_remote_updated = ?,
-              updated = ?
+              updated = COALESCE(?, CURRENT_TIMESTAMP)
             WHERE id = ?
+              AND federation_source = ?
               -- Parity with Postgres/MySQL/Oracle/Db2: a replica this node
               -- has soft-deleted is never written back by a sync. The
               -- receiver counts the skip (``skipped_deleted``) and does not
@@ -8921,6 +8969,7 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
                     remote_updated,
                     remote_updated,
                     local_id,
+                    peer_name,
                     remote_updated,
                 ),
             )
@@ -8938,7 +8987,9 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
         canonical_remote_id: str,
         peer_name: str,
     ) -> bool:
-        return (
+        memory_repo = SqliteMemoryRepository()
+        before = await memory_repo._read_versioned_image(tx, local_id)
+        updated = (
             await _execute_count(
                 self._conn(tx),
                 """
@@ -8956,11 +9007,12 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
                     )
                 )
             WHERE id = ?
+              AND federation_source = ?
               AND deleted_at IS NULL
               AND (consolidated_into IS NULL OR consolidated_into <> ?)
               AND EXISTS (
                   SELECT 1 FROM memories
-                  WHERE id = ? AND deleted_at IS NULL
+                  WHERE id = ? AND deleted_at IS NULL AND federation_source = ?
               )
             """,
                 (
@@ -8970,17 +9022,26 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
                     canonical_remote_id,
                     peer_name,
                     local_id,
+                    peer_name,
                     local_canonical_id,
                     local_canonical_id,
+                    peer_name,
                 ),
             )
             > 0
         )
+        if updated:
+            await memory_repo._write_version_snapshot(
+                tx, memory_id=local_id, branch="main", change_type="update", snapshot_by=None, before=before,
+            )
+        return updated
 
-    async def delete_federated_memory(self, tx: Transaction, peer_name: str, memory_id: str) -> int:
+    async def _delete_replica_row(self, tx: Transaction, peer_name: str, memory_id: str) -> int:
         local_id = f"fed:{peer_name}:{memory_id}"
-        return await _execute_count(
-            self._conn(tx),
+        conn = self._conn(tx)
+        was_complete = await _native_index_complete(conn)
+        deleted = await _execute_count(
+            conn,
             """
             DELETE FROM memories
             WHERE id = ?
@@ -8988,6 +9049,9 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
             """,
             (local_id, peer_name),
         )
+        if deleted:
+            await _drop_native_vectors(conn, [local_id], was_complete=was_complete)
+        return deleted
 
     # ── MN-24: repair rows fenced before the replica fence existed ───────
 
@@ -9060,20 +9124,6 @@ class SqliteFederationRepository(_SqliteRepository, FederationRepository):
             self._conn(tx),
             "DELETE FROM memory_archive WHERE id = ?",
             (local_id,),
-        )
-
-    async def release_federation_consolidation_targets(
-        self,
-        tx: Transaction,
-        *,
-        local_id: str,
-        peer_name: str,
-    ) -> int:
-        return await _execute_count(
-            self._conn(tx),
-            "UPDATE memories SET consolidated_into = NULL, consolidated_at = NULL "
-            "WHERE consolidated_into = ? AND federation_source = ?",
-            (local_id, peer_name),
         )
 
     # ── F-15 parity / reconcile ───────────────────────────────────────────
@@ -10051,13 +10101,10 @@ class SqliteBackend:
     supports_federation_local_embed = True
     uses_sqlite_vec = True
     uses_fts5 = True
-    # On SQLite, insert_memory writes memories.embedding but semantic_search
-    # reads the separate memory_embeddings table, which is only populated by
-    # upsert_memory_embedding / backfill — so an inline-embedded row is NOT
-    # semantically searchable until then. Column-based backends (Oracle/DB2/
-    # MySQL/Postgres) write+read the same memories.embedding and default this
-    # to True via getattr. (issue #38 / review gate 2026-06-23)
-    inline_embedding_searchable = False
+    # insert_memory writes the vector to memories.embedding and to the
+    # memory_embeddings table (with its KNN index) that semantic_search reads,
+    # in one transaction, so an inline-embedded row is searchable at once.
+    inline_embedding_searchable = True
 
     def __init__(self, db_path: Path | str, settings: Any):
         self._db_path = Path(db_path)
@@ -10078,7 +10125,7 @@ class SqliteBackend:
         self._webhooks = SqliteWebhookRepository()
         self._nats_dispatch_log = SqliteNatsDispatchLogRepository()
         self._consultations_audit = SqliteConsultationAuditRepository()
-        self._admin_lifecycle = AdminLifecycleRepository()
+        self._admin_lifecycle = AdminLifecycleRepository(self._memories)
         self._deletion_fence = DeletionFenceAdapter()
         self._shared_lock = SharedLockRepository(self)
         self._pinakes_review = PinakesReviewAdapter()
@@ -10664,6 +10711,63 @@ class SqliteBackend:
             est_cost_usd=Decimal(str(row["est_cost_usd"] if isinstance(row, dict) else row[1])),
         )
 
+    async def open_existing(self) -> None:
+        """Open without creating or upgrading the schema, for reports and maintenance."""
+        if self._conn is not None:
+            return
+        if not self._db_path.is_file():
+            raise RuntimeError(f"there is no SQLite database at {self._db_path}")
+        conn = await aiosqlite.connect(str(self._db_path)) if aiosqlite is not None else sqlite3.connect(self._db_path)
+        try:
+            conn.row_factory = _dict_factory
+            await self._check_sqlite_version(conn)
+            await _execute(conn, "PRAGMA foreign_keys=ON")
+            await self._register_functions(conn)
+            await self._load_sqlite_vec(conn)
+        except BaseException:
+            self._vec_loaded = False
+            await _call(conn.close)
+            raise
+        self._memories._expected_embedding_dim = self._resolve_embedding_dim()
+        self._conn = conn
+
+    async def require_current_schema(self) -> None:
+        """Refuse a store this version has not upgraded, without changing it.
+
+        Check the completed replay, the one-time history conversion and the
+        claim schema in the same snapshot as the inline vector copy.
+        """
+        async with self.transactional(isolation="repeatable_read", readonly=True) as tx:
+            try:
+                applied = await _fetch_val(
+                    tx.conn,
+                    """SELECT 1 FROM schema_marker WHERE name = ? AND applied = 1
+                       AND EXISTS (SELECT 1 FROM schema_marker WHERE applied = 1
+                                   AND name = '0101_memory_version_groups_cleared.sql')""",
+                    (_UPGRADE_COMPLETE,),
+                )
+                if applied:
+                    applied = await _fetch_one(
+                        tx.conn,
+                        "SELECT claim_id, vector_space, claimed_at FROM embedding_store_claim WHERE claim_id = 1",
+                    )
+                if applied and await _fetch_val(
+                    tx.conn,
+                    "SELECT 1 FROM memories m WHERE m.embedding IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM memory_embeddings me WHERE me.memory_id = m.id) LIMIT 1",
+                ):
+                    applied = None  # the copy of its stored vectors has not finished
+            except sqlite3.OperationalError as exc:
+                if not any(reason in str(exc).lower() for reason in ("no such table", "no such column")):
+                    raise
+                applied = None
+        if not applied:
+            raise SchemaNotUpgradedError(
+                f"the database at {self._db_path} has not been upgraded by this version. Back it up with the "
+                "version that wrote it, or copy it with `sqlite3 <database> '.backup <copy>'`, then start the "
+                "server once to upgrade it. Nothing was changed"
+            )
+
     async def open(self) -> None:
         self._validate_migration_manifest()
         if self._conn is not None:
@@ -10685,13 +10789,22 @@ class SqliteBackend:
     async def _initialize_connection(self, conn: Any) -> None:
         conn.row_factory = _dict_factory
         await self._check_sqlite_version(conn)
+        # Check the existing declaration before changing the upgrade marker.
+        await self._check_vec_table_dim(conn)
         await _execute(conn, "PRAGMA journal_mode=WAL")
         await _execute(conn, "PRAGMA foreign_keys=ON")
         await self._register_functions(conn)
         await self._load_sqlite_vec(conn)
+        # A distinct key leaves replayable migrations eligible on every open.
+        if await _fetch_val(conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_marker'"):
+            await _execute(conn, "DELETE FROM schema_marker WHERE name = ?", (_UPGRADE_COMPLETE,))
+            await _commit(conn)
         await self._apply_migrations(conn)
         await ensure_sqlite_lock_schema(conn)
         await self._ensure_repository_columns(conn)
+        await self._repair_inline_only_embeddings(conn)
+        await _execute(conn, "INSERT OR REPLACE INTO schema_marker(name, applied) VALUES (?, 1)", (_UPGRADE_COMPLETE,))
+        await _commit(conn)
         await self._create_vec_virtual_table(conn)
         # Wire the configured dim into the memory repository so the runtime
         # search + upsert paths can enforce the same invariant the startup
@@ -10711,6 +10824,39 @@ class SqliteBackend:
         self._memories._vec_candidate_cap = self._SQLITE_VEC_CANDIDATE_CAP
         await _commit(conn)
 
+    _INLINE_REPAIR_BATCH = 1000
+    _VEC_REPAIR_BATCH = 500
+
+    async def _repair_inline_only_embeddings(self, conn: Any) -> None:
+        """Copy vectors that only the inline column holds into the table search reads.
+
+        Earlier versions stored the vector of a single created memory inline
+        only. The width of the inline column is checked first, with the
+        other schema checks.
+        """
+        await self._check_embedding_dimension(conn)
+        repaired = 0
+        after = ""
+        # One bounded transaction per batch: an interrupted copy keeps what it
+        # did and continues at the next open.
+        while True:
+            copied = await _fetch_all(
+                conn,
+                "INSERT INTO memory_embeddings(memory_id, embedding) "
+                "SELECT m.id, m.embedding FROM memories m WHERE m.id >= ? AND m.embedding IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM memory_embeddings me WHERE me.memory_id = m.id) "
+                "ORDER BY m.id LIMIT ? RETURNING memory_id",
+                (after, self._INLINE_REPAIR_BATCH),
+            )
+            # Also after the last, empty pass: it must not leave a transaction open.
+            await _commit(conn)
+            if not copied:
+                break
+            after = max(row["memory_id"] for row in copied)
+            repaired += len(copied)
+        if repaired:
+            logger.info("made %d stored vectors available to semantic search", repaired)
+
     async def _check_sqlite_version(self, conn: Any) -> None:
         raw_version = await _fetch_val(conn, "SELECT sqlite_version()")
         version = tuple(int(part) for part in str(raw_version).split(".")[:3])
@@ -10722,6 +10868,7 @@ class SqliteBackend:
         await _call(conn.create_function, "mnemos_cosine_similarity", 2, _cosine_similarity)
         await _call(conn.create_function, "mnemos_content_sha256", 1, _content_hash_for_sqlite)
         await _call(conn.create_function, "mnemos_deletion_timestamp", 1, _deletion_timestamp)
+        await _call(conn.create_function, "mnemos_kg_sort_timestamp", 1, _kg_sort_timestamp)
         await _call(conn.create_function, "mnemos_audit_key", 1, _audit_key_for_sqlite)
 
     async def _load_sqlite_vec(self, conn: Any) -> None:
@@ -10765,6 +10912,21 @@ class SqliteBackend:
 
     async def _apply_migrations(self, conn: Any) -> None:
         migrations_dir = self._validate_migration_manifest()
+        # Older runs could stop immediately after renaming this column.
+        # The first manifest entry indexes it under its original name.
+        run_columns = {
+            row["name"]: row["notnull"] for row in await _fetch_all(conn, "PRAGMA table_info(morpheus_runs)")
+        }
+        if "namespace_legacy" in run_columns and "namespace" not in run_columns:
+            await _execute(conn, "ALTER TABLE morpheus_runs RENAME COLUMN namespace_legacy TO namespace")
+            run_columns["namespace"] = run_columns.pop("namespace_legacy")
+        # An existing journal already captures writes. Keep its definitions
+        # until 0105 replaces the full set in one transaction. In particular,
+        # 0072 split the update trigger into content and metadata triggers.
+        installed_journal = await _fetch_val(
+            conn, "SELECT 1 FROM sqlite_master WHERE type = 'trigger' "
+            "AND name = 'fed_journal_insert'",
+        )
         for migration_name in SQLITE_MIGRATION_FILES:
             migration_path = migrations_dir / migration_name
             # Item 11/11a: idempotency marker — destructive migrations
@@ -10774,8 +10936,7 @@ class SqliteBackend:
             # The migration body inserts a row into ``schema_marker``
             # with key = filename and applied = 1 at the end. We skip
             # the file when that row is already present. Pre-marker
-            # migrations don't participate — the swallow below keeps
-            # them idempotent against duplicate columns / objects.
+            # migrations can resume after existing columns below.
             marker_key = migration_name
             try:
                 already_applied = await _fetch_val(
@@ -10796,22 +10957,90 @@ class SqliteBackend:
                 )
                 continue
             try:
-                await _executescript(conn, migration_path.read_text())
+                sql = migration_path.read_text()
+                if migration_name == "migrations_v6_3_morpheus_runs_parity_sqlite.sql" and run_columns:
+                    # Resume the copy if both columns exist. A store with the
+                    # nullable column alone has already completed that step.
+                    rename = "ALTER TABLE morpheus_runs RENAME COLUMN namespace TO namespace_legacy;"
+                    drop = "ALTER TABLE morpheus_runs DROP COLUMN namespace_legacy;"
+                    if "namespace_legacy" in run_columns:
+                        sql = sql.replace(rename, "").replace("ALTER TABLE morpheus_runs ADD COLUMN namespace TEXT;", "")
+                    elif run_columns.get("namespace") == 0:
+                        sql = sql[: sql.index(rename)] + sql[sql.index(drop) + len(drop) :]
+                    sql = re.sub(
+                        r"^ALTER TABLE morpheus_runs ADD COLUMN (\w+) [^;]+;",
+                        lambda m: "" if m[1] != "namespace" and m[1] in run_columns else m[0],
+                        sql, flags=re.MULTILINE,
+                    )
+                if installed_journal and migration_name in {
+                    "0062_federation_journal.sql",
+                    "0064_federation_journal_dialects.sql",
+                    "migrations_v7_2_federation_journal_narrow_trigger_sqlite.sql",
+                    "migrations_v7_5_federation_journal_metadata_only_sqlite.sql",
+                }:
+                    sql = re.sub(
+                        r"^DROP TRIGGER IF EXISTS fed_journal_\w+;\n"
+                        r"|^CREATE TRIGGER (?:IF NOT EXISTS )?fed_journal_\w+\b.*?^END;\n",
+                        "", sql, flags=re.MULTILINE | re.DOTALL,
+                    )
+                await _executescript(conn, sql)
             except sqlite3.OperationalError as exc:
                 # SQLite ``ALTER TABLE ADD COLUMN`` cannot be wrapped
                 # in IF NOT EXISTS and re-running it on a column that
                 # already exists raises ``duplicate column name``.
-                # Treat that specific error as a no-op so upgrade
-                # migrations stay idempotent — every other operational
-                # error still propagates.
-                if "duplicate column name" in str(exc).lower():
-                    logger.debug(
-                        "sqlite migration %s: column already present, skipping (%s)",
-                        migration_name,
-                        exc,
-                    )
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+                # executescript may have started an explicit transaction.
+                await _rollback(conn)
+                if migration_name == "migrations_v6_3_morpheus_runs_parity_sqlite.sql":
+                    # A concurrent conversion may have completed after our
+                    # initial probe. Only its committed marker proves success.
+                    if not await _fetch_val(
+                        conn, "SELECT 1 FROM schema_marker WHERE name = ? AND applied = 1", (migration_name,),
+                    ):
+                        raise
                     continue
-                raise
+                if migration_name in {
+                    "0038_oauth_sessions_consultations.sql",
+                    "0048_memory_versions_visibility.sql",
+                    "0067_federation_sync_counters.sql",
+                    "0069_federation_sync_skipped_deleted.sql",
+                    "0081_federation_peer_power_managed.sql",
+                    "0083_memory_audit_key.sql",
+                    "0087_retrieval_weight.sql",
+                    "0092_embedding_vector_space.sql",
+                    "migrations_v4_2_morpheus_consolidate_sqlite.sql",
+                    "migrations_v4_2_morpheus_extract_sqlite.sql",
+                    "migrations_v4_2_persephone.sql",
+                    "migrations_v5_0_consolidated_at_sqlite.sql",
+                    "migrations_v5_0_2_artemis_dedup_sqlite.sql",
+                    "migrations_v7_1_model_registry_repository_sqlite.sql",
+                    "migrations_v7_4_federation_replica_health_sqlite.sql",
+                    "migrations_v7_5_federation_journal_metadata_only_sqlite.sql",
+                }:
+                    # These additive scripts have more work after ADD COLUMN.
+                    # Keep the remaining columns, indexes, triggers and backfills.
+                    # The separate rename/drop migration uses its own marker.
+                    additions = re.compile(r"^ALTER TABLE (\w+)\s+ADD COLUMN (\w+) [^;]+;", re.MULTILINE)
+                    for match in additions.finditer(sql):
+                        if await _fetch_val(
+                            conn, "SELECT 1 FROM pragma_table_info(?) WHERE name = ? COLLATE NOCASE", match.groups(),
+                        ):
+                            sql = sql.replace(match.group(), "", 1)
+                    # These scripts create their final index after backfill.
+                    # Keep completed upgrades free of full-table updates.
+                    completed_index = {
+                        "migrations_v5_0_consolidated_at_sqlite.sql": "idx_memories_consolidated_at",
+                        "migrations_v5_0_2_artemis_dedup_sqlite.sql": "idx_memories_owner_namespace_content_hash_active",
+                        "0083_memory_audit_key.sql": "idx_memories_audit_key",
+                    }.get(migration_name)
+                    if completed_index and await _fetch_val(
+                        conn, "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (completed_index,),
+                    ):
+                        sql = re.sub(r"^UPDATE memories\b[^;]+;", "", sql, count=1, flags=re.MULTILINE)
+                    await _executescript(conn, sql)
+                else:
+                    logger.debug("sqlite migration %s: column already present (%s)", migration_name, exc)
 
     async def _ensure_repository_columns(self, conn: Any) -> None:
         # PINAKES source trust: the review adapter's column list names
@@ -10822,6 +11051,32 @@ class SqliteBackend:
         # duplicate-column migration) must not depend on that alone; the probe
         # is idempotent and cheap.
         await self._ensure_columns(conn, "pinakes_review", {"source_metadata": "source_metadata TEXT"})
+        # Verify the full 0092 contract even on a database with a marker.
+        await self._ensure_columns(
+            conn,
+            "memory_embedding_models",
+            {
+                "vector_space": "vector_space TEXT",
+                "vector_dimension": "vector_dimension INTEGER",
+                "attribution": "attribution TEXT NOT NULL DEFAULT 'recorded'",
+            },
+        )
+        await _execute(
+            conn,
+            "CREATE INDEX IF NOT EXISTS ix_memory_embedding_models_space ON memory_embedding_models (vector_space)",
+        )
+        for name, event in (
+            ("update", "UPDATE OF embedding ON memory_embeddings WHEN OLD.embedding IS NOT NEW.embedding"),
+            ("delete", "DELETE ON memory_embeddings"),
+            # INSERT OR REPLACE removes the old row without a delete trigger.
+            ("insert", "INSERT ON memory_embeddings"),
+        ):
+            row = "NEW" if name == "insert" else "OLD"
+            await _execute(
+                conn,
+                f"CREATE TRIGGER IF NOT EXISTS embedding_model_forget_{name} AFTER {event} BEGIN "
+                f"DELETE FROM memory_embedding_models WHERE memory_id = {row}.memory_id; END",
+            )
         for table in (
             "memory_versions",
             "kg_triples",
@@ -11020,23 +11275,9 @@ class SqliteBackend:
                 f"AFTER {operation} ON memory_embeddings BEGIN "
                 "UPDATE memory_embedding_index_state SET complete=0 WHERE id=1; END",
             )
+        await _commit(conn)
         dim = self._resolve_embedding_dim()
-        # Guard 1: if the vec0 virtual table already exists at a different dim,
-        # the CREATE ... IF NOT EXISTS DDL would be a silent no-op and the
-        # service would run searches against the wrong dim. Fatal — operator
-        # must explicitly migrate.
-        existing_vec_dim = await self._existing_vec_table_dim(conn)
-        if existing_vec_dim is not None and existing_vec_dim != dim:
-            raise RuntimeError(
-                f"SQLite vec0 dimension mismatch: memory_embedding_vec exists "
-                f"at dim={existing_vec_dim} but MNEMOS_EMBEDDING_DIM resolves "
-                f"to {dim}. The vec0 virtual table cannot be re-sized in place. "
-                f"To migrate: stop this service, run "
-                f"`sqlite3 {self._db_path} 'DROP TABLE memory_embedding_vec; "
-                f"DELETE FROM memory_embeddings;'`, then restart the service to "
-                f"recreate the table at the new dim and re-embed all memories. "
-                f"Refusing to start to prevent silent search degradation."
-            )
+        existing_vec_dim = await self._check_vec_table_dim(conn)
         # Rebuild legacy metadata-only/L2 vec0 schemas with an indexed text
         # identity and cosine distance. Keep canonical embeddings for backfill.
         if existing_vec_dim is not None and self._vec_loaded:
@@ -11068,12 +11309,8 @@ class SqliteBackend:
                 f"SQLite fallback embedding dimension mismatch: "
                 f"memory_embeddings has {sum(bad_dims.values())} rows at "
                 f"non-configured dims ({shape}); MNEMOS_EMBEDDING_DIM "
-                f"resolves to {dim}. Searching new-dim queries against "
-                f"stale-dim rows produces meaningless cosine scores. To "
-                f"migrate: stop this service, run "
-                f"`sqlite3 {self._db_path} 'DELETE FROM memory_embeddings;'`, "
-                f"then restart and re-embed all memories at the new dim. "
-                f"Refusing to start to prevent silent search degradation."
+                f"resolves to {dim}. Keep the existing width or stop writers, back up the database, "
+                "export a full bundle and import it into a new store (docs/EMBEDDING_MODEL.md)."
             )
         if not self._vec_loaded:
             return
@@ -11085,15 +11322,55 @@ class SqliteBackend:
                 f"CREATE VIRTUAL TABLE IF NOT EXISTS memory_embedding_vec "
                 f"USING vec0(memory_id TEXT PRIMARY KEY, embedding float[{dim}] distance_metric=cosine)",
             )
-            # Enable native candidates only after canonical vectors are synced.
-            self._memories._vec_index_complete = await self._backfill_vec_table(conn)
-            if self._memories._vec_index_complete:
-                await _execute(conn, "UPDATE memory_embedding_index_state SET complete=1 WHERE id=1")
+            await _commit(conn)
+            self._memories._vec_index_complete = await self._repair_vec_index(conn)
         except Exception as exc:
+            await _rollback(conn)
             self._vec_loaded = False
             logger.debug("sqlite-vec virtual table creation failed; using fallback memory_embeddings table: %s", exc)
 
-    async def _backfill_vec_table(self, conn: Any) -> bool:
+    @staticmethod
+    async def _begin_vec_batch(conn: Any, version: int) -> bool:
+        """Hold the writer slot only for a batch selected from an unchanged store."""
+        await _execute(conn, "BEGIN IMMEDIATE")
+        # data_version changes on commits from other connections only.
+        if await _fetch_val(conn, "PRAGMA data_version") != version:
+            await _rollback(conn)
+            return False
+        return True
+
+    async def _repair_vec_index(self, conn: Any) -> bool:
+        """Commit each repair page with native search disabled until verification."""
+        version = await _fetch_val(conn, "PRAGMA data_version")
+        stale_sql = """
+            SELECT v.memory_id AS memory_id FROM memory_embedding_vec v
+            WHERE NOT EXISTS (SELECT 1 FROM memory_embeddings m WHERE m.memory_id = v.memory_id)
+            LIMIT ?
+        """
+        while stale := await _fetch_all(conn, stale_sql, (self._VEC_REPAIR_BATCH,)):
+            if not await self._begin_vec_batch(conn, version):
+                return False
+            for row in stale:
+                await _execute(conn, "DELETE FROM memory_embedding_vec WHERE memory_id = ?", (row["memory_id"],))
+            await _commit(conn)
+        if not await self._backfill_vec_table(conn, version=version):
+            return False
+        # Check both directions before taking the final, short publication lock.
+        if await _fetch_one(conn, stale_sql, (1,)) or await _fetch_one(
+            conn,
+            """SELECT 1 FROM memory_embeddings m WHERE NOT EXISTS (
+                   SELECT 1 FROM memory_embedding_vec v
+                   WHERE v.memory_id = m.memory_id AND v.embedding = vec_f32(m.embedding))
+               LIMIT 1""",
+        ):
+            return False
+        if not await self._begin_vec_batch(conn, version):
+            return False
+        await _execute(conn, "UPDATE memory_embedding_index_state SET complete=1 WHERE id=1")
+        await _commit(conn)
+        return True
+
+    async def _backfill_vec_table(self, conn: Any, *, version: int | None = None) -> bool:
         """Repair missing/stale vectors in bounded pages; preserve unchanged rows.
 
         Any failure keeps native candidates disabled until a complete rebuild.
@@ -11133,14 +11410,16 @@ class SqliteBackend:
                     "WHERE me.memory_id > ? AND NOT EXISTS ("
                     "SELECT 1 FROM memory_embedding_vec v WHERE v.memory_id = me.memory_id "
                     "AND v.embedding = vec_f32(me.embedding)) "
-                    "ORDER BY me.memory_id LIMIT 500",
-                    (after,),
+                    "ORDER BY me.memory_id LIMIT ?",
+                    (after, self._VEC_REPAIR_BATCH),
                 )
             except sqlite3.OperationalError as exc:
                 logger.warning("sqlite-vec backfill unavailable; using authoritative scan: %s", exc)
                 return False
             if not rows:
                 break
+            if version is not None and not await self._begin_vec_batch(conn, version):
+                return False
             for row in rows:
                 memory_id = row["memory_id"] if isinstance(row, dict) else row[0]
                 embedding = row["embedding"] if isinstance(row, dict) else row[1]
@@ -11159,12 +11438,29 @@ class SqliteBackend:
                 except sqlite3.OperationalError as exc:
                     complete = False
                     logger.warning("sqlite-vec backfill skipped %s; using authoritative scan: %s", memory_id, exc)
+            if version is not None:
+                await _commit(conn)
+                if not complete:
+                    return False
         if synced:
             logger.debug(
                 "sqlite-vec backfill complete: synced=%d rows into memory_embedding_vec",
                 synced,
             )
         return complete
+
+    async def _check_vec_table_dim(self, conn: Any) -> int | None:
+        """A vec0 declaration fixes the width even when it holds no vectors."""
+        existing = await self._existing_vec_table_dim(conn)
+        dim = self._resolve_embedding_dim()
+        if existing is not None and existing != dim:
+            raise RuntimeError(
+                f"SQLite vec0 dimension mismatch: memory_embedding_vec exists "
+                f"at dim={existing} but MNEMOS_EMBEDDING_DIM resolves "
+                f"to {dim}. Keep the existing width or stop writers, back up the database, "
+                "export a full bundle and import it into a new store (docs/EMBEDDING_MODEL.md)."
+            )
+        return existing
 
     async def _existing_vec_table_dim(self, conn: Any) -> Optional[int]:
         """Return the embedded float[N] dim of memory_embedding_vec if it exists.
@@ -11253,20 +11549,9 @@ class SqliteBackend:
         names = {(row.get("name") if isinstance(row, dict) else row[1]) for row in columns}
         if "embedding" not in names:
             return
-        row = await _fetch_one(
-            conn,
-            "SELECT embedding FROM memories WHERE embedding IS NOT NULL LIMIT 1",
-        )
-        if not row:
-            return
-        raw = row.get("embedding") if isinstance(row, dict) else row[0]
-        if raw is None:
-            return
-        if isinstance(raw, (bytes, bytearray, memoryview)):
-            raw = bytes(raw).decode("utf-8", "replace")
-        try:
-            width = len(json.loads(raw))
-        except (TypeError, ValueError):
+        rows = await _fetch_all(conn, SQLITE_STORED_WIDTHS.format(table="memories"))
+        width = one_stored_width({-1 if row["width"] is None else int(row["width"]) for row in rows})
+        if width is None:
             return
         if warn_embedding_dimension_mismatch(configured, width):
             # M8: a structured mismatch on EVERY engine, not a plain
@@ -11276,7 +11561,7 @@ class SqliteBackend:
             error = embedding_dim_mismatch_error(configured, width, engine="sqlite")
             if error is not None:
                 raise error
-            # Unreachable: width is an int (from len(json.loads(raw))), so
+            # Unreachable: width is an int, so
             # embedding_dim_mismatch_error will return non-None. The fallback
             # is removed to satisfy the requirement that ALL engines raise
             # EmbeddingDimMismatch.
@@ -11403,7 +11688,8 @@ class SqliteBackend:
                 "default isolation (BEGIN IMMEDIATE) for writes."
             )
         async with self._lock:
-            await self.open()
+            if self._conn is None:
+                await self.open()
             assert self._conn is not None
             conn = self._conn
             tx = SqliteTransaction(conn)
@@ -11445,17 +11731,13 @@ class SqliteBackend:
 
         There is no separate database server, so "DB time" and "app time" are
         by definition identical here and the skew this accessor guards against
-        on client/server backends cannot occur. We still route through SQLite
-        (rather than returning ``datetime.now``) so the value is produced the
-        same way the rows' own timestamps are, and we attach UTC explicitly --
-        ``CURRENT_TIMESTAMP`` yields a naive ``'YYYY-MM-DD HH:MM:SS'`` string
-        in UTC, and handing back a naive datetime would defeat the contract.
+        on client/server backends cannot occur. The process clock is read
+        directly, at microsecond precision: ``CURRENT_TIMESTAMP`` resolves to
+        whole seconds, and an anchor coarser than the timestamps the rows
+        carry would leave out rows written earlier in the same second.
         """
-        raw = await _fetch_val(_sqlite_tx(tx).conn, "SELECT CURRENT_TIMESTAMP")
-        if isinstance(raw, datetime):
-            return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
-        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        _ = tx
+        return datetime.now(timezone.utc)
 
     async def insert_pantheon_routing_audit(
         self,
@@ -11626,3 +11908,12 @@ class SqliteBackend:
             await _call(self._conn.close)
         self._conn = None
         self._closed = True
+
+    supports_mcp_audit = True
+
+    @property
+    def mcp_audit(self):
+        from mnemos.persistence.mcp_audit import MCPAuditWriter
+
+        path = None if self._db_path == Path(":memory:") else self._db_path
+        return MCPAuditWriter(self, "sqlite", sqlite_path=path)

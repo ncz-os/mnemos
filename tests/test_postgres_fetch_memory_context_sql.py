@@ -144,7 +144,9 @@ async def test_placeholders_are_contiguous_and_densely_bound():
 
 async def test_rows_are_mapped_with_namespace():
     conn = _CapturingConn(
-        rows=[{"id": "m1", "category": "facts", "namespace": "alice-ns", "content": "ctx"}]
+        rows=[{"id": "m1", "category": "facts", "namespace": "alice-ns", "content": "ctx",
+               "raw_content": "ctx", "verbatim_content": None, "metadata": None,
+               "stored_compressed_content": None, "variant_used": False}]
     )
     repo = PostgresMemoryRepository()
 

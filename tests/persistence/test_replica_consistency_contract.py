@@ -77,10 +77,14 @@ async def consistency_case(request: Any, tmp_path: Any, monkeypatch: Any) -> Any
             pytest.skip("db2: ibm_db driver unavailable on this host/arch")
     import mnemos.core.config as config
     import mnemos.core.lifecycle as lifecycle
+    from tests.persistence._embedding_dim import no_embedder, selection_extra_env
 
     monkeypatch.setattr(config, "_settings", None, raising=False)
     monkeypatch.setenv("MNEMOS_DATABASE_DSN", dsn)
-    _, backend = await lifecycle.build_configured_persistence_backend(config.get_settings())
+    for key, value in (selection_extra_env(engine, dsn) or {}).items():
+        monkeypatch.setenv(key, value)
+    with no_embedder():
+        _, backend = await lifecycle.build_configured_persistence_backend(config.get_settings())
     try:
         yield (engine, backend, backend.replica_consistency)
     finally:

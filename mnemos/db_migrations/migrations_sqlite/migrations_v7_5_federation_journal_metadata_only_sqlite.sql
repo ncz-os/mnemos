@@ -1,3 +1,5 @@
+BEGIN IMMEDIATE;
+
 -- 0072: do not journal writes that cannot change federated content (SQLite).
 -- Mirror of migrations/0072_federation_journal_metadata_only.sql; the
 -- rationale, the cause breakdown and the measured counts live there and in
@@ -78,3 +80,4 @@ CREATE TRIGGER fed_journal_delete AFTER DELETE ON memories WHEN (OLD.federation_
 BEGIN
  INSERT INTO federation_changes(memory_id,changed_at,old_namespace,old_category,old_public,old_exportable,new_namespace,new_category,new_public,new_exportable,event_kind) SELECT OLD.id,strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),OLD.namespace,OLD.category,CASE WHEN (OLD.permission_mode % 10)>=4 THEN 1 ELSE 0 END,CASE WHEN OLD.federation_source IS NULL AND (OLD.namespace IS NULL OR OLD.namespace<>'vault') AND OLD.deleted_at IS NULL AND OLD.archived_at IS NULL AND OLD.consolidated_into IS NULL THEN 1 ELSE 0 END,NULL,NULL,0,0,'content';
 END;
+COMMIT;

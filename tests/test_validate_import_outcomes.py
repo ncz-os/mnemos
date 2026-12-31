@@ -3,17 +3,22 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from mnemos.portability import charon
+from mnemos.portability import charon, mif
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("duplicate_exception", [False, True])
 async def test_import_skips_existing_rows_and_sidecars(tmp_path, monkeypatch, duplicate_exception):
     rows = [
-        dict(id=mid, content="note", category="facts", owner_id="alice", namespace="notes", group_id="group")
+        dict(
+            id=mid, content="note", category="facts", owner_id="alice", namespace="notes",
+            group_id="group", permission_mode=600,
+        )
         for mid in ["existing", "new"]
     ]
-    monkeypatch.setattr(charon, "import_bundle", lambda src: rows)
+    loaded = charon._LoadedConcepts()
+    loaded.extend((dict(row), mif.concept_urn(row["id"]), "", []) for row in rows)
+    monkeypatch.setattr(charon, "_load_bundle", lambda _src: loaded)
     monkeypatch.setattr(charon, "_declared_sidecars", lambda manifest: {"memories": "rows", "kg_triples": "kg"})
 
     def sidecars(src, declared, name, filename):
@@ -39,14 +44,24 @@ async def test_import_skips_existing_rows_and_sidecars(tmp_path, monkeypatch, du
     async def transactional():
         yield object()
 
+    # The stored row is the memory the bundle holds, so its triple is replayed.
+    memories = SimpleNamespace(
+        insert_memory=insert,
+        update_memory=AsyncMock(),
+        fetch_memory_by_id=AsyncMock(return_value=dict(rows[0])),
+    )
     backend = SimpleNamespace(
         transactional=transactional,
-        memories=SimpleNamespace(insert_memory=insert, update_memory=AsyncMock()),
+        memories=memories,
         kg_triples=SimpleNamespace(insert_kg_triple=AsyncMock()),
         memory_versions=SimpleNamespace(),
+        memory_branches=SimpleNamespace(fetch_memory_branch_heads=AsyncMock(return_value=[])),
         compression=SimpleNamespace(),
     )
-    report = await charon.import_bundle_to_backend(backend, tmp_path)
+    # A trusted restore: the group carried by the file is applied after the
+    # insert. An ordinary import assigns ownership itself and has no such
+    # follow-up write.
+    report = await charon.import_bundle_to_backend(backend, tmp_path, preserve_owner=True)
     assert report["memories_inserted"] == 1 and report["memories_skipped"] == 1
     # The post-insert update applies only to the genuinely inserted row.
     assert [call.args[1] for call in backend.memories.update_memory.await_args_list] == ["new"]

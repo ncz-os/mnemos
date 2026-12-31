@@ -114,7 +114,7 @@ async def test_oracle_insert_memory_persists_normalized_content_hash():
     repo = OracleMemoryRepository()
 
     result = await repo.insert_memory(
-        SimpleNamespace(conn=_Conn(cursor)),
+        SimpleNamespace(conn=_Conn(cursor), _suppress_version_snapshot=True),
         memory_id="mem-1",
         content="line1\r\nline2",
         category="notes",
@@ -151,7 +151,7 @@ async def test_oracle_update_memory_refreshes_content_hash_atomically():
     )
 
     row = await repo.update_memory(
-        SimpleNamespace(conn=_Conn(cursor)),
+        SimpleNamespace(conn=_Conn(cursor), _suppress_version_snapshot=True),
         "mem-1",
         visibility=visibility,
         fields={"content": "new body"},

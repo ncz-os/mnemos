@@ -28,8 +28,7 @@ failures are collected, never raised: one bad id must not stop the run, as
 
 Storage goes through the ``FederationRepository`` ABC
 (``fetch_fenced_damaged_replicas``, ``clear_federation_receive_fence``,
-``clear_federation_peer_cursors``, ``delete_federated_archive_blob`` plus the
-existing ``delete_federated_memory``) -- never raw ``_lc._pool`` access.
+``clear_federation_peer_cursors`` and ``remove_replica_for_repair``).
 """
 
 from __future__ import annotations
@@ -259,12 +258,9 @@ async def repair_fenced_replicas(
     if dry_run:
         return result
 
-    from mnemos.workers.audit_sealer import audit_chain_enabled
-
     for cand in _repair_order(result["candidates"]):
         name = cand["peer"]
         remote_id = cand["remote_id"]
-        local_id = cand["local_id"]
         try:
             async with backend.transactional() as tx:
                 repo = backend.federation
@@ -309,46 +305,12 @@ async def repair_fenced_replicas(
                 if _is_peer_consolidated(metadata):
                     result["skipped_consolidated"] += 1
                     continue
-                snapshot = None
-                if audit_chain_enabled():
-                    from mnemos.audit.route_helper import (
-                        fetch_audit_snapshot,
-                    )
-
-                    snapshot = await fetch_audit_snapshot(tx, local_id)
-                # Release any SAME-PEER consolidation pointer that targets
-                # THIS row before deleting it: ``memories.consolidated_into``
-                # references ``memories(id)``, so a row still pointing at
-                # this one makes the DELETE fail with a FOREIGN KEY error.
-                # Without this the repair of a damaged canonical silently
-                # fails (the error is collected, not raised) and the row
-                # stays damaged for good. Only replicas of the same peer
-                # are detached -- a LOCAL row (or another peer's replica)
-                # that points at the target keeps its pointer, and if that
-                # still blocks the DELETE the row fails loudly in
-                # ``failed`` instead of being silently detached. The
-                # detached count is surfaced so the operator sees the blast
-                # radius in both the dry run report shape and the apply
-                # result. The next sync re-pulls detached replicas anyway
-                # through the normal write path.
-                detached = await repo.release_federation_consolidation_targets(
-                    tx, local_id=local_id, peer_name=name
-                )
-                result["detached_pointers"] += int(detached or 0)
-                await repo.delete_federated_archive_blob(tx, local_id=local_id)
-                await repo.delete_federated_memory(tx, name, remote_id)
+                deleted, detached = await repo.remove_replica_for_repair(tx, name, remote_id)
+                if not deleted:
+                    continue
                 await repo.clear_federation_receive_fence(tx, peer_name=name, remote_id=remote_id)
-                if snapshot is not None:
-                    from mnemos.audit.route_helper import write_transaction_audit
-
-                    await write_transaction_audit(
-                        tx,
-                        op="delete",
-                        memory_id_str=local_id,
-                        snapshot=snapshot,
-                        writer_id=f"fed:{name}",
-                    )
-                result["repaired"] += 1
+            result["detached_pointers"] += detached
+            result["repaired"] += deleted
         except Exception as exc:  # noqa: BLE001 -- collected, never raised
             logger.warning(
                 "[federation/repair] peer=%s id=%s repair failed: %s",

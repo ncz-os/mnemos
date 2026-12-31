@@ -471,10 +471,11 @@ def cmd_jsonl(args: argparse.Namespace) -> None:
 
 
 def cmd_mif(args: argparse.Namespace) -> None:
-    """Export memories as a MIF 1.0 bundle (a directory of `<type>/<uuid>.md`
+    """Export memories as a MIF 1.5 bundle (a directory of `<type>/<uuid>.md`
     concept files + a manifest), via the mnemos-core CHARON MIF primitives.
     `--out` is the bundle directory."""
     from mnemos.portability import charon as mif_charon
+    from mnemos.tools.mpf_records import project_mif_derivation
 
     memories = _fetch_memories_flat(
         args.endpoint,
@@ -485,11 +486,23 @@ def cmd_mif(args: argparse.Namespace) -> None:
         namespace=getattr(args, "namespace", None),
     )
     try:
-        manifest = mif_charon.export_bundle(memories, Path(args.out), stream_manifest=True)
+        manifest = mif_charon.export_bundle(
+            (project_mif_derivation(memory) for memory in memories),
+            Path(args.out),
+            stream_manifest=True,
+            mode="full" if getattr(args, "full", False) else "shareable",
+        )
     finally:
         if hasattr(memories, "close"):
             memories.close()
     print(f"Wrote {manifest['count']} concepts as a MIF {manifest['mif_version']} bundle → {args.out}")
+    if manifest.get("skipped_empty"):
+        print(f"Skipped {manifest['skipped_empty']} memories with an empty body")
+    if getattr(args, "corpus", None):
+        from mnemos.portability.container import pack_container
+
+        counts = pack_container(args.out, args.corpus)
+        print(f"Wrote {counts['memories']} memory records as a MIF container → {args.corpus}")
 
 
 def cmd_markdown(args: argparse.Namespace) -> None:
@@ -646,9 +659,20 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_jsonl.set_defaults(func=cmd_jsonl)
 
-    p_mif = sub.add_parser("mif", help="Emit a MIF 1.0 bundle (directory of concept files + manifest)")
+    p_mif = sub.add_parser("mif", help="Emit a MIF 1.5 bundle (directory of concept files + manifest)")
     _add_common(p_mif)
     _add_fetch_args(p_mif)
+    p_mif.add_argument(
+        "--full",
+        action="store_true",
+        help="Keep ids, ownership and internal provenance, for an authorized restore (default: shareable)",
+    )
+    p_mif.add_argument(
+        "--corpus",
+        default=None,
+        metavar="FILE.corpus.json",
+        help="Also write the bundle as one MIF Container Profile file",
+    )
     p_mif.set_defaults(func=cmd_mif)
 
     p_md = sub.add_parser("markdown", help="Emit Markdown (human-readable)")

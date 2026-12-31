@@ -5,7 +5,7 @@ import struct
 
 import pytest
 
-from tests.test_federation_journal import backend as _backend_fixture, insert, mutate
+from tests.test_federation_journal import backend as _backend_fixture, insert, mutate, padded_vector
 
 backend = _backend_fixture
 from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect, sweep_for_archival
@@ -17,9 +17,11 @@ def audit_policy(monkeypatch):
     from mnemos.core import config
 
     monkeypatch.setenv("MNEMOS_AUDIT_CHAIN", "required")
-    monkeypatch.setattr(
-        config, "get_settings", lambda: SimpleNamespace(server=SimpleNamespace(session_secret="x" * 32))
-    )
+    monkeypatch.setenv("MNEMOS_SESSION_SECRET", "x" * 32)
+    monkeypatch.setenv("MNEMOS_NATS_FEDERATION_ENABLED", "false")
+    settings = config.Settings()
+    monkeypatch.setattr(config, "get_settings", lambda: settings)
+    return settings
 
 
 async def state(backend):
@@ -83,7 +85,26 @@ async def test_actual_archive_hash_covers_driver_vector(backend, audit_policy, m
     from mnemos.audit import route_helper
 
     await insert(backend)
-    await mutate(backend, "UPDATE memories SET embedding = ? WHERE id = ?", "[1,0,0]", "journal_one")
+    async with backend.transactional(readonly=True) as tx:
+        vector = await padded_vector(backend, tx, [1.0, 0.0, 0.0])
+    text = "[" + ",".join(str(int(value)) for value in vector) + "]"
+    if type(backend).__name__ == "MariadbBackend":
+        # MariaDB keeps the vector in the memory_embeddings join table.
+        await mutate(
+            backend,
+            "INSERT INTO memory_embeddings (memory_id, embedding) VALUES (?, VEC_FromText(?))",
+            "journal_one",
+            text,
+        )
+    elif type(backend).__name__ == "MysqlBackend":
+        # A MySQL VECTOR column takes no implicit conversion from text.
+        await mutate(backend, "UPDATE memories SET embedding = STRING_TO_VECTOR(?) WHERE id = ?", text, "journal_one")
+    elif type(backend).__name__ in ("Db2Backend", "Db2BackendNative"):
+        # A Db2 VECTOR column takes no implicit conversion from text.
+        sql = f"UPDATE memories SET embedding = VECTOR(?, {len(vector)}, FLOAT32) WHERE id = ?"
+        await mutate(backend, sql, text, "journal_one")
+    else:
+        await mutate(backend, "UPDATE memories SET embedding = ? WHERE id = ?", text, "journal_one")
     seen = []
     original = route_helper.canonical_payload_hash
 
@@ -94,7 +115,7 @@ async def test_actual_archive_hash_covers_driver_vector(backend, audit_policy, m
     monkeypatch.setattr(route_helper, "canonical_payload_hash", spy)
     route = install_route(backend, monkeypatch)
     await route.persephone_archive_memory("journal_one", SimpleNamespace(user_id="root"))
-    assert seen == [struct.pack("<3f", 1, 0, 0)]
+    assert seen == [struct.pack(f"<{len(vector)}f", *vector)]
     async with backend.transactional() as tx:
         row = await backend.audit_chain.get_latest_audit_entry(tx, memory_id_to_audit_bytes("journal_one"))
         assert row["op"] == "archive"
@@ -112,11 +133,10 @@ async def test_required_archival_worker_rolls_back(backend, audit_policy, monkey
 
 @pytest.mark.asyncio
 async def test_required_missing_secret_does_not_commit_archive(backend, audit_policy, monkeypatch):
-    from mnemos.core import config
     from fastapi import HTTPException
 
     await insert(backend)
-    monkeypatch.setattr(config, "get_settings", lambda: SimpleNamespace(server=SimpleNamespace(session_secret="")))
+    audit_policy.server.session_secret = ""
     route = install_route(backend, monkeypatch)
     with pytest.raises(HTTPException) as error:
         await route.persephone_archive_memory("journal_one", SimpleNamespace(user_id="root"))

@@ -1,3 +1,5 @@
+BEGIN IMMEDIATE;
+
 -- F-4: narrow the federation journal update trigger.
 --
 -- The 0062 predicate fires on every UPDATE that touches ``subcategory``,
@@ -52,3 +54,4 @@ BEGIN
 END;
 
 CREATE INDEX IF NOT EXISTS idx_fed_changes_memory_changed ON federation_changes(memory_id, changed_at);
+COMMIT;

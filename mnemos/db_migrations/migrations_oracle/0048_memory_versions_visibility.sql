@@ -1,3 +1,5 @@
+-- Versions that exist before the column get no group: the one they were taken
+-- under was not recorded.
 DECLARE
   column_count NUMBER;
 BEGIN
@@ -5,8 +7,6 @@ BEGIN
    WHERE table_name = 'MEMORY_VERSIONS' AND column_name = 'GROUP_ID';
   IF column_count = 0 THEN
     EXECUTE IMMEDIATE 'ALTER TABLE memory_versions ADD group_id VARCHAR2(100)';
-    EXECUTE IMMEDIATE 'UPDATE memory_versions mv SET group_id = (SELECT m.group_id FROM memories m WHERE m.id = mv.memory_id)
-                       WHERE group_id IS NULL';
   END IF;
 END;
 /

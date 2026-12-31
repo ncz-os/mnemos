@@ -462,7 +462,7 @@ async def test_root_diff_reads_both_commits_with_the_same_unscoped_sql() -> None
     sqls = [sql for called, sql, _ in conn.calls]
     assert len(set(sqls)) == 1
     assert "owner_id=" not in _compact(sqls[0])
-    assert "SELECT content, version_num" in _compact(sqls[0])
+    assert "SELECT content, metadata, version_num" in _compact(sqls[0])
 
 
 @pytest.mark.asyncio
@@ -495,7 +495,7 @@ async def test_diff_returns_none_for_missing_commits_in_place() -> None:
 
 
 @pytest.mark.asyncio
-async def test_root_checkout_selects_the_nine_columns_unscoped() -> None:
+async def test_root_checkout_selects_snapshot_metadata_and_content_unscoped() -> None:
     conn = _Rec(router=lambda sql, args: {"commit_hash": args[1]})
 
     row = await mcp_repo.fetch_checkout_commit(conn, "mem-1", "abc", _root())
@@ -509,6 +509,7 @@ async def test_root_checkout_selects_the_nine_columns_unscoped() -> None:
         "category",
         "subcategory",
         "content",
+        "metadata",
         "change_type",
         "snapshot_at",
         "snapshot_by",

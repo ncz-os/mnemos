@@ -228,6 +228,7 @@ async def _build_backend_or_failure_text(engine: str, monkeypatch: Any) -> str |
     """
     import mnemos.core.config as config
     import mnemos.core.lifecycle as lifecycle
+    from tests.persistence._embedding_dim import no_embedder
 
     # Per-backend environment shortcuts (ORACLE_DSN / DB2_DSN select those backends)
     dsn_select_env = {
@@ -245,7 +246,8 @@ async def _build_backend_or_failure_text(engine: str, monkeypatch: Any) -> str |
     monkeypatch.setenv(dsn_select_env[engine], dsn)
 
     try:
-        _, be = await lifecycle.build_configured_persistence_backend(config.get_settings())
+        with no_embedder():
+            _, be = await lifecycle.build_configured_persistence_backend(config.get_settings())
     except Exception as exc:
         # A configured DSN that cannot connect FAILS, not skips: only an
         # unset DSN (above) or a missing driver skips. A green run with
@@ -265,6 +267,7 @@ async def _delete_row_by_id(backend: Any, memory_id: str) -> None:
 
     try:
         async with backend.transactional() as tx:
+            await backend.memories.clear_memory_embedding(tx, memory_id)
             await backend.memories.delete_memory(tx, memory_id, visibility=VisibilityFilter.for_system())
     except Exception:
         # The row is gone from the test's point of view if the delete

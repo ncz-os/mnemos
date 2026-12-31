@@ -1,6 +1,8 @@
 -- 0093: PINAKES scheduler schedule store — IBM Db2 12.1 (Oracle Compat mode).
 -- Mirrors migrations/0093_pinakes_schedule_store.sql with Db2-compatible
--- VARCHAR types and CREATE TABLE IF NOT EXISTS guards.
+-- VARCHAR types and CREATE TABLE IF NOT EXISTS guards. Db2 has no
+-- CREATE INDEX IF NOT EXISTS: the indexes are created plainly and the
+-- runner treats SQLSTATE 42710 (name already exists) as a replay.
 
 CREATE TABLE IF NOT EXISTS pinakes_schedule_history (
     schedule_key VARCHAR(255) NOT NULL,
@@ -26,7 +28,7 @@ CREATE TABLE IF NOT EXISTS pinakes_schedule_claims (
     CONSTRAINT pk_pinakes_schedule_claims PRIMARY KEY (due_window_key)
 );
 
-CREATE INDEX IF NOT EXISTS ix_pinakes_schedule_claims_expiry
+CREATE INDEX ix_pinakes_schedule_claims_expiry
     ON pinakes_schedule_claims (lease_expires_at, due_window_key);
 
 CREATE TABLE IF NOT EXISTS pinakes_schedule_audit (
@@ -39,5 +41,5 @@ CREATE TABLE IF NOT EXISTS pinakes_schedule_audit (
     CONSTRAINT pk_pinakes_schedule_audit PRIMARY KEY (operation_id)
 );
 
-CREATE INDEX IF NOT EXISTS ix_pinakes_schedule_audit_recorded
+CREATE INDEX ix_pinakes_schedule_audit_recorded
     ON pinakes_schedule_audit (recorded_at, operation_id);

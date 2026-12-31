@@ -2,20 +2,31 @@
 
 from __future__ import annotations
 
-import json
-from typing import Any, Dict
+from decimal import Decimal
 
-from mnemos.core.secret_detection import redact_content
-from mnemos.domain.memory_origin import extract_origin, validate_origin
+import hashlib
+import hmac
+import json
+import math
+import re
+import secrets
+from typing import Any, Dict, Optional, Sequence
+
+from mnemos.core.json_depth import load_stored_json
+from mnemos.core.secret_detection import SECRET_CLEAN_MARKER_KEY, redact_content, redact_derived_text, redact_transfer_field
+from mnemos.domain.memory_origin import OriginValidationError, extract_origin, validate_origin
+from mnemos.domain.models import redact_metadata_with_stored
+from mnemos.persistence.memory_references import deletion_source_entries
 from mnemos.persistence.row_types import NonIntegralValueError, normalize_integer_row_value
 
+from .archives import ARCHIVE_FIELD, is_archive_stub, read_archive, read_protected_memories, redact_archive
 from .schemas import (
     MEMORY_PAYLOAD_VERSION,
     MPF_VERSION_PREFIX_V0_2,
     MPF_VERSION_PREFIX_V0_3,
     MPFRecord,
 )
-from .timestamps import _iso
+from .timestamps import _iso, _parse_iso
 
 
 # Mapping of MNEMOS source_provider / source_agent string fragments to
@@ -31,15 +42,6 @@ _ACTIVITY_TYPE_HINTS = (
     ("graeae", "etl_job"),
     ("docling", "etl_job"),
     ("ingest", "etl_job"),
-)
-
-_REDACTABLE_MEMORY_TEXT_FIELDS = (
-    "category",
-    "subcategory",
-    "source_model",
-    "source_provider",
-    "source_session",
-    "source_agent",
 )
 
 
@@ -58,7 +60,7 @@ def _int_field(field: str, value: Any) -> Any:
         return normalize_integer_row_value(field, value)
     except NonIntegralValueError as exc:
         raise ValueError(
-            f"{field} is not an integer (got {value!r}); refusing to round " "a fractional value into an integer field"
+            f"{field} is not an integer (got {value!r}); refusing to round a fractional value into an integer field"
         ) from exc
 
 
@@ -70,12 +72,105 @@ def _int_field(field: str, value: Any) -> Any:
 _MPF_V0_2_RECORD_FIELDS_METADATA_KEY = "_mnemos_charon_mpf_v0_2_record_fields"
 
 
+#: Free-text columns that a default (not secret-inclusive) export redacts on
+#: memory and memory-version rows. One list for the MPF serializer and the
+#: MIF bundle writer, so the two formats apply the same policy.
+REDACTABLE_TEXT_FIELDS = (
+    "category",
+    "subcategory",
+    "source_model",
+    "source_provider",
+    "source_session",
+    "source_agent",
+)
+
+#: Free-text columns of a compression row. They are written by whoever stored
+#: the variant, so they are redacted like any other free text.
+REDACTABLE_COMPRESSION_TEXT_FIELDS = (
+    "engine_id",
+    "engine_version",
+    "scoring_profile",
+    "judge_model",
+)
+
+#: Additional free-text columns on dependent rows (graph, history and
+#: compression) that the same policy covers.
+REDACTABLE_SIDECAR_TEXT_FIELDS = (
+    "subject",
+    "predicate",
+    "object",
+    "subject_type",
+    "object_type",
+    "snapshot_by",
+    "change_type",
+    *REDACTABLE_COMPRESSION_TEXT_FIELDS,
+)
+
+
+def decode_json_container(value: Any) -> Any:
+    """Return the parsed form of a JSON array or object stored as text.
+
+    Some engines hand JSON columns back as text. Callers that iterate the
+    value need the container, not its characters. Anything that is not a
+    JSON array or object is returned unchanged.
+    """
+    if not isinstance(value, str):
+        return value
+    stripped = value.strip()
+    if not stripped or stripped[0] not in "[{":
+        return value
+    try:
+        return json.loads(stripped)
+    except (TypeError, ValueError):
+        return value
+
+
+#: Fields of a row's carried restore state that hold free text. A default
+#: export redacts them; ids and times in the state are left as they are.
+_RESTORE_STATE_TEXT_FIELDS = ("derivation", "memory_tags", "source_memory_ids", "source_memories")
+
+#: Row columns the v0.2 provenance block quotes.
+_PROVENANCE_TEXT_COLUMNS = ("federation_source", "morpheus_run_id", "prov_kind", "provenance")
+
+
+def redact_restore_state(row: dict[str, Any]) -> None:
+    """Apply the same text and time policy to MPF payloads and MIF rows."""
+    for name in (*_RESTORE_STATE_TEXT_FIELDS, *_PROVENANCE_TEXT_COLUMNS):
+        if row.get(name) is not None:
+            row[name] = _redact_secret_strings(_plain(row[name]))
+    for name in ("consolidated_at", "federation_remote_updated"):
+        if row.get(name) is not None:
+            try:
+                if _parse_iso(_iso(row[name])) is None:
+                    row.pop(name)
+            except (ValueError, OverflowError):
+                row.pop(name)
+
+
+def _plain(value: Any) -> Any:
+    """``value`` with tuples and sets as lists, so it serializes as JSON."""
+    return list(value) if isinstance(value, (tuple, set, frozenset)) else value
+
+
 def _redact_secret_strings(value: Any) -> Any:
-    """Recursively redact credential-shaped spans from JSON-ish export data."""
+    """Recursively redact credential-shaped spans from JSON-ish export data.
+
+    Mapping keys are redacted as well as values. Two keys that redact to the
+    same text are kept apart with a numeric suffix, so no entry is dropped.
+    """
     if isinstance(value, str):
         return redact_content(value)
     if isinstance(value, dict):
-        return {k: _redact_secret_strings(v) for k, v in value.items()}
+        out: Dict[Any, Any] = {}
+        for key, item in value.items():
+            clean_key = redact_content(key) if isinstance(key, str) and key else key
+            if clean_key != key:
+                base, serial = clean_key, 2
+                while clean_key in out or clean_key in value:
+                    clean_key = f"{base}_{serial}"
+                    serial += 1
+            out[clean_key] = _redact_secret_strings(item)
+        return out
     if isinstance(value, list):
         return [_redact_secret_strings(v) for v in value]
     if isinstance(value, tuple):
@@ -96,6 +191,95 @@ def _derive_prov_activity_type(row) -> str:
         if hint in haystack:
             return activity_type
     return "chat_session"
+
+
+#: Metadata key that carries a graph confidence outside the published range.
+RAW_CONFIDENCE_KEY = "_mnemos_raw_confidence"
+
+#: Used when no session secret is configured; names then agree within a process.
+_BRANCH_NAME_FALLBACK_KEY = secrets.token_bytes(32)
+
+
+def redact_branch_name(name: Any, memory_id: Any) -> Any:
+    """A branch name for a default export: as stored, or a keyed stand-in.
+
+    Text redaction would map different names to the same text and join their
+    histories. The stand-in is derived from the memory and the name with the
+    server's own key, so version rows and branch heads of one branch agree on
+    every page, and different branches stay different.
+    """
+    if not isinstance(name, str) or redact_content(name) == name:
+        return name
+    from mnemos.core.config import get_settings
+
+    configured = getattr(get_settings().server, "session_secret", "") or ""
+    key = str(configured).encode("utf-8") or _BRANCH_NAME_FALLBACK_KEY
+    message = json.dumps(["export-branch-name", str(memory_id), name]).encode("utf-8")
+    return "redacted-" + hmac.new(key, message, hashlib.sha256).hexdigest()[:16]
+
+
+def redact_metadata(metadata: Any, *, source: Any = None) -> Any:
+    """Apply recorded paths and current classification before exporting metadata."""
+    if isinstance(metadata, (str, bytes, bytearray)):
+        try:
+            metadata = load_stored_json(metadata)
+        except ValueError:
+            return None
+    if not isinstance(metadata, dict):
+        return _redact_secret_strings(metadata)
+    original = metadata
+    metadata = redact_metadata_with_stored(metadata)
+    # An imported MIF concept can retain its own summary and embedding
+    # source text alongside the variant table. Apply the body's coordinates
+    # before stripping the recorded spans or projecting the concept again.
+    envelope = metadata.get("mif")
+    if isinstance(envelope, dict):
+        row = {**dict(source or {}), "metadata": original}
+        sources = [row]
+        archive = row.get(ARCHIVE_FIELD)
+        if isinstance(archive, dict) and isinstance(archive.get("memory"), dict):
+            sources.append(archive["memory"])
+        envelope = dict(envelope)
+        if isinstance(envelope.get("summary"), str):
+            summary = redact_derived_text(envelope["summary"], *sources)
+            envelope["summary"] = "[REDACTED]" if summary is None else summary
+        embedding = envelope.get("embedding")
+        if isinstance(embedding, dict) and isinstance(embedding.get("sourceText"), str):
+            text = redact_derived_text(embedding["sourceText"], *sources)
+            envelope["embedding"] = {**embedding, "sourceText": "[REDACTED]" if text is None else text}
+        metadata = {**metadata, "mif": envelope}
+    # These markers describe the original text and metadata paths. The
+    # exported copy may have different offsets, keys and classification.
+    markers = {"secret_redact_fields", "secret_redact_spans", "secret_redact_metadata", SECRET_CLEAN_MARKER_KEY}
+    metadata = _redact_secret_strings({key: value for key, value in metadata.items() if key not in markers})
+    # The origin block's own string fields (ref, title, ...) were just
+    # redacted along with the rest of the metadata. Rebuild the block
+    # from the redacted values and re-validate it, so that a default export
+    # carries only redacted text in the origin block.
+    #
+    # The optional content_hash is always dropped here: it is a sha256
+    # hex digest, which the redactor masks as a credential-shaped span,
+    # so it cannot survive validation and is never emitted by a
+    # non-secret-inclusive export anyway. The rest of the block is
+    # re-validated; if redaction left it malformed (e.g. a ref that was
+    # entirely a secret), the block is dropped rather than emitted
+    # unredacted or invalid.
+    stored_origin = metadata.get("origin")
+    if isinstance(stored_origin, dict):
+        redacted_origin = {key: value for key, value in stored_origin.items() if key != "content_hash"}
+        try:
+            validated = validate_origin(redacted_origin)
+        except OriginValidationError:
+            # A stored block that no longer validates is left out of the
+            # export; the rest of the metadata is still emitted.
+            validated = None
+        if validated is not None:
+            metadata["origin"] = validated
+        else:
+            metadata.pop("origin", None)
+    elif stored_origin is not None:
+        metadata.pop("origin", None)
+    return metadata
 
 
 def _record_provenance_v0_2(row) -> Dict[str, Any]:
@@ -208,8 +392,8 @@ def _memory_to_record(
     (defaults to created), and optional ``valid_time_start`` /
     ``valid_time_end`` (sourced from metadata.valid_time.* if present).
     """
-    metadata = row.get("metadata") or {}
-    if isinstance(metadata, str):
+    metadata = row.get("metadata") or row.get("metadata_json") or {}
+    if not redact_secrets and isinstance(metadata, str):
         try:
             metadata = json.loads(metadata)
         except Exception:
@@ -218,39 +402,16 @@ def _memory_to_record(
     if isinstance(metadata, dict):
         metadata = dict(metadata)
 
-    if redact_secrets:
-        metadata = _redact_secret_strings(metadata)
-        # The origin block's own string fields (ref, title, ...) were just
-        # redacted along with the rest of the metadata. Rebuild the block
-        # from the redacted values and re-validate it. Restoring a
-        # pre-redaction origin verbatim would reintroduce credential-shaped
-        # spans the generic redaction removed, leaking them through the
-        # origin block of a non-secret-inclusive export.
-        #
-        # The optional content_hash is always dropped here: it is a sha256
-        # hex digest, which the redactor masks as a credential-shaped span,
-        # so it cannot survive validation and is never emitted by a
-        # non-secret-inclusive export anyway. The rest of the block is
-        # re-validated; if redaction left it malformed (e.g. a ref that was
-        # entirely a secret), the block is dropped rather than emitted
-        # unredacted or invalid.
-        stored_origin = metadata.get("origin")
-        if isinstance(stored_origin, dict):
-            redacted_origin = {key: value for key, value in stored_origin.items() if key != "content_hash"}
-            validated = validate_origin(redacted_origin)
-            if validated is not None:
-                metadata["origin"] = validated
-            else:
-                metadata.pop("origin", None)
     content = row.get("content")
-    if redact_secrets:
-        content = redact_content(content)
     verbatim_content = row.get("verbatim_content")
-    if redact_secrets and verbatim_content is not None:
-        verbatim_content = redact_content(verbatim_content)
+    if redact_secrets:
+        content = redact_transfer_field(row, "content")
+        if verbatim_content is not None:
+            verbatim_content = redact_transfer_field(row, "verbatim_content")
+        metadata = redact_metadata(metadata, source=row) or {}
     text_fields = {
         field: _redact_secret_strings(row.get(field)) if redact_secrets else row.get(field)
-        for field in _REDACTABLE_MEMORY_TEXT_FIELDS
+        for field in REDACTABLE_TEXT_FIELDS
     }
 
     payload: Dict[str, Any] = {
@@ -263,6 +424,9 @@ def _memory_to_record(
         "owner_id": row.get("owner_id"),
         "namespace": row.get("namespace"),
         "permission_mode": _int_field("permission_mode", row.get("permission_mode")),
+        # Group ownership is part of who can read the row; a trusted restore
+        # puts it back, any other import ignores it.
+        "group_id": row.get("group_id"),
         "quality_rating": _int_field("quality_rating", row.get("quality_rating")),
         "source_model": text_fields["source_model"],
         "source_provider": text_fields["source_provider"],
@@ -275,11 +439,27 @@ def _memory_to_record(
     origin_block = extract_origin(metadata)
     if origin_block is not None:
         payload["origin"] = origin_block
+    if row.get(ARCHIVE_FIELD) is not None:
+        payload[ARCHIVE_FIELD] = redact_archive(row[ARCHIVE_FIELD]) if redact_secrets else row[ARCHIVE_FIELD]
+    elif row.get("archived_at") is not None:
+        # No entry to travel with it: the row still states that it is archived.
+        payload["archived_at"] = _iso(row.get("archived_at"))
+    elif (
+        "archived_at" in row.keys()
+        and row["archived_at"] is None
+        and is_archive_stub(row["id"], row.get("content"))
+    ):
+        # The text reads like the archive placeholder and is the memory's own.
+        payload["archive_state"] = "live"
+    state = row.get("restore_state")
+    if state:
+        payload.update(state)
+        if redact_secrets and row.get("archived_at"):
+            # A default export states only known archive fields.
+            payload.pop("derivation", None)
+        if redact_secrets:
+            redact_restore_state(payload)
     payload = {k: v for k, v in payload.items() if v is not None}
-
-    provenance_row = row
-    if redact_secrets:
-        provenance_row = {**row, **text_fields}
 
     record_kwargs: Dict[str, Any] = dict(
         id=row["id"],
@@ -297,6 +477,12 @@ def _memory_to_record(
         # import builds as a v0.2 record-field bridge.  It cannot authenticate
         # provenance.  Preserve it as payload metadata, but
         # never promote values from it into trusted record-level fields.
+        provenance_row = {**row, **((state or {}).get("derivation") or {})}
+        if state and "federation_source" in state:
+            provenance_row["federation_source"] = state["federation_source"]
+        if redact_secrets:
+            provenance_row.update(text_fields)
+            redact_restore_state(provenance_row)
         record_kwargs["provenance"] = _record_provenance_v0_2(provenance_row)
         record_kwargs["transaction_time"] = _iso(row.get("created"))
         valid_time_meta = metadata.get("valid_time") if isinstance(metadata, dict) else None
@@ -318,26 +504,36 @@ def _normalize_confidence_for_mpf(raw: Any) -> tuple[Any, Any]:
     Returns (normalized, original_if_clamped_else_None). DB-side rows can
     legitimately carry out-of-range values (e.g. accumulated weight
     rather than a probability) — preserve the original in metadata so
-    importers that round-trip back can recover. NaN/Infinity are rejected:
-    JSON has no representation for them and FastAPI/Starlette would 500
-    on the response. The original is stringified for stash so it stays
-    JSON-safe.
+    importers that round-trip back can recover. A stored value that is not a
+    finite number is no confidence at all and is left out. Only the name of a
+    float (``nan``, ``inf``) is noted; text is never copied into the metadata.
     """
-    import math
-
-    if raw is None:
-        return (None, None)
-    try:
-        f = float(raw)
-    except (TypeError, ValueError):
-        return (None, raw)  # drop the field, stash the raw
-    if not math.isfinite(f):
-        # NaN / +Inf / -Inf: stringify so the metadata stash is JSON-safe.
-        return (None, str(raw) if not isinstance(raw, str) else raw)
+    f = finite_confidence(raw)
+    if f is None:
+        return (None, str(raw) if isinstance(raw, float) else None)
     if 0.0 <= f <= 1.0:
         return (f, None)
-    clamped = 0.0 if f < 0.0 else 1.0
-    return (clamped, raw)
+    return (0.0 if f < 0.0 else 1.0, f)
+
+
+def is_confidence(value: Any) -> bool:
+    """Whether a file states a usable confidence: a finite number, not text."""
+    return isinstance(value, (int, float)) and finite_confidence(value) is not None
+
+
+def finite_confidence(raw: Any) -> Any:
+    """A stored or stated confidence as a finite float, or ``None``.
+
+    An engine with untyped columns can hold anything here; only a number is
+    exported or stored.
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def _kg_triple_to_entry(
@@ -364,29 +560,33 @@ def _kg_triple_to_entry(
     is_v0_2 = mpf_version.startswith(MPF_VERSION_PREFIX_V0_2) or mpf_version.startswith(MPF_VERSION_PREFIX_V0_3)
     if is_v0_2:
         norm_conf, raw_conf = _normalize_confidence_for_mpf(row.get("confidence"))
-        if raw_conf is not None and (
-            not isinstance(metadata, dict) or metadata.get("_mnemos_raw_confidence") != raw_conf
-        ):
+        if raw_conf is not None and (not isinstance(metadata, dict) or metadata.get(RAW_CONFIDENCE_KEY) != raw_conf):
             if not isinstance(metadata, dict):
                 metadata = {}
-            metadata = {**metadata, "_mnemos_raw_confidence": raw_conf}
+            metadata = {**metadata, RAW_CONFIDENCE_KEY: raw_conf}
         confidence_value = norm_conf
     else:
-        confidence_value = row.get("confidence")
+        confidence_value = finite_confidence(row.get("confidence"))
 
     subject_literal = row.get("subject")
     object_literal = row.get("object")
+    predicate = row["predicate"]
+    subject_type = row.get("subject_type")
+    object_type = row.get("object_type")
     if redact_secrets:
         subject_literal = redact_content(subject_literal)
         object_literal = redact_content(object_literal)
+        predicate = redact_content(predicate)
+        subject_type = _redact_secret_strings(subject_type)
+        object_type = _redact_secret_strings(object_type)
 
     entry: Dict[str, Any] = {
         "id": row["id"],
-        "predicate": row["predicate"],
+        "predicate": predicate,
         "subject_literal": subject_literal,
         "object_literal": object_literal,
-        "subject_type": row.get("subject_type"),
-        "object_type": row.get("object_type"),
+        "subject_type": subject_type,
+        "object_type": object_type,
         "memory_id": row.get("memory_id"),
         "confidence": confidence_value,
         "valid_from": _iso(row.get("valid_from")),
@@ -411,8 +611,8 @@ def _normalize_change_type_for_mpf(raw: Any) -> Any:
     merge, branch}. MNEMOS's internal compression DAG also uses 'compress',
     which would fail validation. Normalize unrecognized values to 'update'
     (the closest semantic — a row mutation that produced a new version)
-    so v0.2 envelopes stay schema-conformant. Capture the raw value in
-    metadata if needed for future round-trip fidelity.
+    so v0.2 envelopes stay schema-conformant. The version's
+    `native_change_type` field carries the original value.
     """
     if raw is None:
         return None
@@ -431,49 +631,50 @@ def _memory_version_to_entry(
 
     v0.1.x emits change_type verbatim (backward-compat — the v0.1 schema
     didn't restrict the value set). v0.2.x normalizes unrecognized
-    values to 'update' and stashes the original in
-    metadata._mnemos_change_type for round-trip fidelity.
+    values to 'update' and carries the original in a version field.
     """
-    metadata = row.get("metadata") or {}
-    if isinstance(metadata, str):
+    metadata = row.get("metadata") or row.get("metadata_json") or {}
+    if not redact_secrets and isinstance(metadata, str):
         try:
             metadata = json.loads(metadata)
         except Exception:
             metadata = {"_raw": metadata}
+    content = row["content"]
+    verbatim_content = row.get("verbatim_content")
+    commit_hash = row.get("commit_hash")
     if redact_secrets:
-        metadata = _redact_secret_strings(metadata)
-    merge_parents = row.get("merge_parents") or None
+        content = redact_transfer_field(row, "content")
+        if verbatim_content is not None:
+            verbatim_content = redact_transfer_field(row, "verbatim_content")
+        metadata = redact_metadata(metadata, source=row)
+        if not isinstance(commit_hash, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", commit_hash):
+            commit_hash = None
+    merge_parents = decode_json_container(row.get("merge_parents")) or None
     if merge_parents is not None:
+        if isinstance(merge_parents, (str, bytes)) or not hasattr(merge_parents, "__iter__"):
+            merge_parents = [merge_parents]
         merge_parents = [str(p) for p in merge_parents]
     parent_version_id = row.get("parent_version_id")
     if parent_version_id is not None:
         parent_version_id = str(parent_version_id)
     raw_change_type = row.get("change_type")
+    if redact_secrets:
+        raw_change_type = _redact_secret_strings(raw_change_type)
     is_v0_2 = mpf_version.startswith(MPF_VERSION_PREFIX_V0_2) or mpf_version.startswith(MPF_VERSION_PREFIX_V0_3)
     if is_v0_2:
         change_type_out = _normalize_change_type_for_mpf(raw_change_type)
-        if raw_change_type is not None and raw_change_type != change_type_out:
-            if not isinstance(metadata, dict):
-                metadata = {}
-            metadata = {**metadata, "_mnemos_change_type": raw_change_type}
     else:
         change_type_out = raw_change_type
-    content = row["content"]
-    verbatim_content = row.get("verbatim_content")
-    if redact_secrets:
-        content = redact_content(content)
-        if verbatim_content is not None:
-            verbatim_content = redact_content(verbatim_content)
     text_fields = {
         field: _redact_secret_strings(row.get(field)) if redact_secrets else row.get(field)
-        for field in _REDACTABLE_MEMORY_TEXT_FIELDS
+        for field in REDACTABLE_TEXT_FIELDS
     }
     entry: Dict[str, Any] = {
         "id": str(row["id"]),
         "record_id": row["memory_id"],
         "version_num": _int_field("version_num", row["version_num"]),
-        "commit_hash": row.get("commit_hash"),
-        "branch": row.get("branch"),
+        "commit_hash": commit_hash,
+        "branch": redact_branch_name(row.get("branch"), row["memory_id"]) if redact_secrets else row.get("branch"),
         "parent_version_id": parent_version_id,
         "merge_parents": merge_parents,
         "content": content,
@@ -489,10 +690,27 @@ def _memory_version_to_entry(
         "source_session": text_fields["source_session"],
         "source_agent": text_fields["source_agent"],
         "snapshot_at": _iso(row.get("snapshot_at")),
-        "snapshot_by": row.get("snapshot_by"),
+        "snapshot_by": _redact_secret_strings(row.get("snapshot_by")) if redact_secrets else row.get("snapshot_by"),
         "change_type": change_type_out,
+        "native_change_type": raw_change_type if raw_change_type != change_type_out else None,
+        "group_id": row.get("group_id"),
     }
     return {k: v for k, v in entry.items() if v is not None}
+
+
+_MAX_TOKEN_COUNT = 2**31 - 1
+
+
+def token_count(raw: Any) -> Optional[int]:
+    """``raw`` as a stored token count, or ``None``: the column may hold other text.
+
+    ``-1`` is the earlier sentinel for "not measured".
+    """
+    if isinstance(raw, Decimal) and raw.is_finite() and raw == raw.to_integral_value():
+        raw = int(raw)
+    if not isinstance(raw, int) or isinstance(raw, bool) or not -1 <= raw <= _MAX_TOKEN_COUNT:
+        return None
+    return raw
 
 
 def _clamp_non_negative_int(raw: Any) -> Any:
@@ -503,13 +721,8 @@ def _clamp_non_negative_int(raw: Any) -> Any:
     those to None so the field is omitted from the envelope rather than
     failing schema validation. Non-numeric values become None too.
     """
-    if raw is None:
-        return None
-    try:
-        n = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return n if n >= 0 else None
+    n = token_count(raw)
+    return n if n is not None and n >= 0 else None
 
 
 def _deletion_log_to_entry(
@@ -529,7 +742,7 @@ def _deletion_log_to_entry(
         executed_at -> deleted_at (when MNEMOS recorded the deletion)
         requested_by-> deleted_by (the user/agent that asked)
         reason      -> reason (verbatim)
-        content_hash-> tombstone_hash (final-state hash before tombstone)
+        content_hash is not emitted: no digest of erased content is exported.
 
     Extra MNEMOS-specific fields (request_kind, requested_at, source[])
     go in metadata for round-trip fidelity. v0.1 emission is a no-op
@@ -551,9 +764,8 @@ def _deletion_log_to_entry(
         "id": str(row["id"]),
         "record_id": row["memory_id"],
         "deleted_at": deleted_at,
-        "deleted_by": row.get("requested_by"),
+        "deleted_by": _redact_secret_strings(row.get("requested_by")) if redact_secrets else row.get("requested_by"),
         "reason": reason,
-        "tombstone_hash": row.get("content_hash"),
     }
     # Extra context for round-trip / audit replay.
     extra_metadata: Dict[str, Any] = {}
@@ -562,13 +774,42 @@ def _deletion_log_to_entry(
     if row.get("requested_at"):
         extra_metadata["_mnemos_requested_at"] = _iso(row.get("requested_at"))
     if row.get("source"):
-        source = list(row["source"])
+        source = deletion_source_entries(row["source"])
         if redact_secrets:
             source = _redact_secret_strings(source)
         extra_metadata["_mnemos_source"] = source
+    # The scope the deleted memory lived in. A trusted restore needs it to
+    # put the record back where scoped exports and deletion checks find it.
+    if row.get("owner_id"):
+        extra_metadata["_mnemos_owner_id"] = row["owner_id"]
+    if row.get("namespace"):
+        extra_metadata["_mnemos_namespace"] = row["namespace"]
     if extra_metadata:
         entry["metadata"] = extra_metadata
     return {k: v for k, v in entry.items() if v is not None}
+
+
+async def redact_compression_variants(
+    backend: Any, tx: Any, rows: Sequence[Any], *, withheld: str | None = "[REDACTED]",
+) -> list[dict[str, Any]]:
+    """Read source text and classification in the same snapshot as its variants."""
+    if not rows:
+        return []
+    parents = await read_protected_memories(backend, tx, (str(row["memory_id"]) for row in rows))
+    out = []
+    for row in rows:
+        parent, protected = parents[str(row["memory_id"])]
+        if protected:
+            continue
+        try:
+            archive = read_archive(parent)
+        except ValueError:
+            content = None
+        else:
+            sources = (parent, archive["memory"]) if archive else (parent,)
+            content = redact_derived_text(row.get("compressed_content"), *sources)
+        out.append({**dict(row), "compressed_content": content if content is not None else withheld})
+    return out
 
 
 def _compression_variant_to_entry(
@@ -590,21 +831,25 @@ def _compression_variant_to_entry(
     if is_v0_2:
         compressed_tokens_out = _clamp_non_negative_int(row.get("compressed_tokens"))
     else:
-        compressed_tokens_out = row.get("compressed_tokens")
+        compressed_tokens_out = token_count(row.get("compressed_tokens"))
     compressed_content = row.get("compressed_content")
     if redact_secrets:
         compressed_content = redact_content(compressed_content)
+    text_fields = {
+        field: _redact_secret_strings(row.get(field)) if redact_secrets else row.get(field)
+        for field in REDACTABLE_COMPRESSION_TEXT_FIELDS
+    }
     entry: Dict[str, Any] = {
         "record_id": row["memory_id"],
-        "engine_id": row["engine_id"],
-        "engine_version": row.get("engine_version"),
+        "engine_id": text_fields["engine_id"],
+        "engine_version": text_fields["engine_version"],
         "compressed_content": compressed_content,
         "compressed_tokens": compressed_tokens_out,
-        "compression_ratio": row.get("compression_ratio"),
-        "quality_score": row.get("quality_score"),
-        "composite_score": row.get("composite_score"),
-        "scoring_profile": row.get("scoring_profile"),
-        "judge_model": row.get("judge_model"),
+        "compression_ratio": finite_confidence(row.get("compression_ratio")),
+        "quality_score": finite_confidence(row.get("quality_score")),
+        "composite_score": finite_confidence(row.get("composite_score")),
+        "scoring_profile": text_fields["scoring_profile"],
+        "judge_model": text_fields["judge_model"],
         "selected_at": _iso(row.get("selected_at")),
         "winner_contest_id": winner_id,
         "owner_id": row.get("owner_id"),

@@ -91,7 +91,7 @@ async def sqlite_backend(tmp_path, monkeypatch):
         await instance.close()
 
 
-async def _seed(backend, content: str, *, memory_id: str | None = None, ts: Any = None) -> str:
+async def _seed(backend, content: str, *, memory_id: str | None = None, ts: Any = None, embedding=None) -> str:
     mid = memory_id or f"lf_{uuid.uuid4().hex[:12]}"
     stamp = ts if ts is not None else datetime.now(timezone.utc)
     async with backend.transactional() as tx:
@@ -111,7 +111,7 @@ async def _seed(backend, content: str, *, memory_id: str | None = None, ts: Any 
             source_session=None,
             source_agent=None,
             verbatim_content=content,
-            embedding=None,
+            embedding=embedding,
             created=stamp,
             updated=stamp,
         )
@@ -225,6 +225,30 @@ async def test_sqlite_like_fallback_ties_break_on_id(sqlite_backend):
     # "ebreak tok" is no FTS token, so the LIKE fallback answers.
     got = await _fts_ids(sqlite_backend, "ebreak tok")
     assert got == sorted(ids)
+
+
+@pytest.mark.asyncio
+async def test_sqlite_substring_results_follow_creation_time(sqlite_backend):
+    older = await _seed(sqlite_backend, "20% discount", ts="2026-11-01 00:00:00")
+    newer = await _seed(sqlite_backend, "10% discount", ts="2026-11-02 00:00:00")
+    async with sqlite_backend.transactional() as tx:
+        await sqlite_backend.memories.update_memory(
+            tx, older, visibility=_vis(), fields={"updated": "2026-11-03 00:00:00"},
+        )
+    assert await _fts_ids(sqlite_backend, "%") == [newer, older]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_semantic_search_excludes_deleted_rows_with_a_vector(sqlite_backend):
+    vector = [1.0, 0.0, 0.0]
+    mid = await _seed(sqlite_backend, "indexed note", embedding=vector)
+    async with sqlite_backend.transactional() as tx:
+        visible = await sqlite_backend.memories.semantic_search(tx, embedding=vector, limit=1, visibility=_vis())
+        assert [row["id"] for row in visible] == [mid]
+        await tx.conn.execute("UPDATE memories SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?", (mid,))
+        async with tx.conn.execute("SELECT memory_id FROM memory_embeddings WHERE memory_id = ?", (mid,)) as cursor:
+            assert await cursor.fetchone() is not None
+        assert await sqlite_backend.memories.semantic_search(tx, embedding=vector, limit=1, visibility=_vis()) == []
 
 
 # ─────────────────────────── F3: SQLite session ordering ────────────────────
@@ -457,6 +481,19 @@ class _MysqlConnSpy:
                 return False
 
         return _CM()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", ["mysql", "mariadb"])
+async def test_mysql_family_substring_order_uses_creation_time(dialect):
+    from mnemos.persistence.mariadb import MariadbMemoryRepository
+
+    calls: list[str] = []
+    tx = mysql_mod._MysqlTransaction(_MysqlConnSpy(calls))
+    repo = MysqlMemoryRepository() if dialect == "mysql" else MariadbMemoryRepository()
+    await repo.fts_search(tx, query="%", limit=5, visibility=_vis())
+    [sql] = calls
+    assert "ORDER BY m.created DESC, m.id ASC LIMIT %s" in sql
 
 
 @pytest.mark.asyncio

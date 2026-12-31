@@ -356,6 +356,7 @@ async def _postgres_handle() -> AsyncIterator[EngineHandle]:
     import asyncpg
 
     from mnemos.persistence.postgres import PostgresBackend
+    from tests.persistence._embedding_dim import live_settings
 
     pool = await asyncpg.create_pool(os.environ[POSTGRES_DSN_ENV], min_size=1, max_size=2)
     # Everything after the pool exists — backend open, handle build — runs
@@ -364,7 +365,7 @@ async def _postgres_handle() -> AsyncIterator[EngineHandle]:
     backend: Any = None
     handle: EngineHandle | None = None
     try:
-        backend = PostgresBackend(pool, SimpleNamespace())
+        backend = PostgresBackend(pool, await live_settings("postgres", pool))
         await backend.open()
         handle = EngineHandle(
             backend_name="postgres",

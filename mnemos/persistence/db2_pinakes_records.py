@@ -48,7 +48,7 @@ from mnemos.persistence.base import (
     Transaction,
 )
 from mnemos.persistence.oracle_helpers import _call, _materialize_value
-from mnemos.persistence.pinakes_compiled_audit import CompiledAuditMixin
+from mnemos.persistence.pinakes_compiled_audit import CompiledAuditMixin, recorded_vault_state
 from mnemos.persistence.pinakes_records import (
     _CLAIM_COLUMNS,
     _MAX_STALE_MARK_PARAMS,
@@ -249,7 +249,7 @@ class Db2CompiledRecordRepository(CompiledAuditMixin, CompiledRecordRepository):
         return [_materialize_source(row) for row in rows]
 
     async def records_for_source(
-        self, tx: Transaction, *, source_memory_id: str, namespace: str | None = None
+        self, tx: Transaction, *, source_memory_id: str, namespace: str | None = None, current: bool = False
     ) -> list[dict[str, Any]]:
         ops = self._ops(tx)
         sql = (
@@ -261,6 +261,8 @@ class Db2CompiledRecordRepository(CompiledAuditMixin, CompiledRecordRepository):
             sql += " AND namespace = ?"
             params.append(namespace)
         sql += " ORDER BY namespace, slug"
+        if current:
+            sql += " WITH CS"
         rows = await ops.fetchall(sql, *params)
         # The projection carries no permission column, so the rows are not
         # given one: fabricating ``permission: None`` would let a caller read
@@ -306,6 +308,7 @@ class Db2CompiledRecordRepository(CompiledAuditMixin, CompiledRecordRepository):
         # Every claim/source check runs BEFORE the first write statement, so a
         # compile carrying a claim without text or a duplicate provenance id
         # is refused with the previously stored record untouched.
+        sources = [{**source, "vault_state": recorded_vault_state(source.get("vault_state"))} for source in sources]
         _validate_write_inputs(claims, sources, namespace=namespace)
         now = compiled_at if compiled_at is not None else _now()
 
@@ -382,6 +385,7 @@ class Db2CompiledRecordRepository(CompiledAuditMixin, CompiledRecordRepository):
             audit=audit,
             prior_content_hash=prior.get("content_hash") if prior else None,
             stale=bool(prior and prior.get("stale_at") is not None),
+            state=resolved_state,
         )
 
         row = await self.get_record(tx, namespace=namespace, slug=slug)

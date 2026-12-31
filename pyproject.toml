@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 # Intentional split rename: the deploy unit is the built image, not a PyPI mnemos-os dist.
 name = "mnemos-core"
-version = "8.0.6"
+version = "8.1.0"
 description = "NCZ MNEMOS core: agent memory OS base with GDPR right-to-be-forgotten, PERSEPHONE archival, KRONOS recall observability, multi-backend persistence, and multi-worker support"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -256,6 +256,7 @@ include-package-data = true
 [tool.setuptools.package-data]
 "mnemos.db_migrations" = ["*.sql", "**/*.sql", "postgres_manifest.txt", "migrations_sqlite/manifest.txt"]
 "mnemos.domain.portability" = ["vendor/*.json"]
+"mnemos.portability" = ["mif_schemas/*.json", "mif_schemas/definitions/*.json"]
 
 [tool.setuptools.packages.find]
 # Include the coherent v4 Python package tree. Top-level db/ remains a SQL
@@ -417,7 +418,6 @@ ignore_imports = [
   # The shared backend guards below are route-local shims over
   # mnemos.api.persistence_helpers (they only add the per-route 503 label),
   # not handlers: they carry no request or auth state.
-  "mnemos.api.routes.dag -> mnemos.api.routes._postgres_only",
   "mnemos.api.routes.entities -> mnemos.api.routes._postgres_only",
   "mnemos.api.routes.morpheus -> mnemos.api.routes._postgres_only",
   # GET /v1/memories/{id}?format=... renders a narration body through the
@@ -426,7 +426,6 @@ ignore_imports = [
   "mnemos.api.routes.memories -> mnemos.api.routes.narrate",
   # revert_memory's feature-branch path takes the same advisory lock as
   # merge_branch; the key derivation is pure and shared by design.
-  "mnemos.api.routes.versions -> mnemos.api.routes.dag",
 ]
 
 [[tool.importlinter.contracts]]

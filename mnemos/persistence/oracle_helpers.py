@@ -20,6 +20,20 @@ async def _call(value: Any, *args: Any, **kwargs: Any) -> Any:
     return await result if inspect.isawaitable(result) else result
 
 
+async def clob_filter_value(conn: Any, value: Any) -> Any:
+    """Return ``value`` in a form usable as a CLOB operand in ``WHERE``.
+
+    A ``str`` over 32767 bytes cannot be bound directly to a function
+    argument (ORA-01460), even when declared as CLOB; it has to be passed
+    as a temporary LOB. Shorter values are bound unchanged.
+    """
+    if isinstance(value, str) and len(value.encode("utf-8")) > 32767:
+        import oracledb
+
+        return await _call(conn.createlob, oracledb.DB_TYPE_CLOB, value)
+    return value
+
+
 async def _materialize_value(value: Any) -> Any:
     """Resolve oracledb async LOBs into plain strings/bytes.
 

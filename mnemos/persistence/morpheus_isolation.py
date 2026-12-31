@@ -3,7 +3,7 @@
 from collections import defaultdict
 from typing import Any
 
-from .worker_lifecycle import _Ops, transaction_dialect
+from .worker_lifecycle import _Ops, row_lock, transaction_dialect
 
 
 async def partition_consolidation_clusters(tx: Any, clusters: list[dict], *, dialect: str | None = None) -> list[dict]:
@@ -20,9 +20,8 @@ async def partition_consolidation_clusters(tx: Any, clusters: list[dict], *, dia
     for offset in range(0, len(ids), 400):
         batch = ids[offset : offset + 400]
         placeholders = ",".join("?" for _ in batch)
-        lock = "" if dialect == "sqlite" else " FOR UPDATE"
         rows = await ops.fetchall(
-            f"SELECT id, owner_id, namespace FROM memories WHERE id IN ({placeholders}) ORDER BY id{lock}",
+            f"SELECT id, owner_id, namespace FROM memories WHERE id IN ({placeholders}) ORDER BY id{row_lock(ops)}",
             *batch,
         )
         owners.update({str(row["id"]): (row["owner_id"], row["namespace"]) for row in rows})

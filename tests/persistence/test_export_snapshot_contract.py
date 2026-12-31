@@ -19,6 +19,7 @@ import json
 import os
 import re
 from typing import Any
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -164,8 +165,7 @@ def _backend_params() -> list[Any]:
 _CONTRACT_SNAPSHOT_IDS = ("snap-1", "snap-2", "snap-old", "snap-new", "snap-bad", "snap-a", "snap-b")
 
 
-async def _wipe_contract_snapshots(backend: Any) -> None:
-    """Live databases persist rows across runs: remove this contract's snapshots."""
+async def _delete_contract_snapshots(backend: Any) -> None:
     repo = backend.export_snapshots
     async with backend.transactional() as tx:
         for snapshot_id in _CONTRACT_SNAPSHOT_IDS:
@@ -173,7 +173,7 @@ async def _wipe_contract_snapshots(backend: Any) -> None:
 
 
 @pytest_asyncio.fixture
-async def snapshot_backend(request: Any, tmp_path: Any) -> Any:
+async def snapshot_backend(request: Any, tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     name = request.param
     if name == "sqlite":
         backend = await _sqlite_backend(tmp_path)
@@ -184,11 +184,14 @@ async def snapshot_backend(request: Any, tmp_path: Any) -> Any:
         return
     backend = await _live_backend(name)
     try:
-        await _wipe_contract_snapshots(backend)
+        # A retention sweep covers the whole snapshot scope, including other suites' rows.
+        monkeypatch.setattr(
+            "mnemos.persistence.export_snapshot._EXPORT_SNAPSHOT_NAMESPACE", f"snapshot-contract-{uuid4().hex}"
+        )
         yield backend
     finally:
         try:
-            await _wipe_contract_snapshots(backend)
+            await _delete_contract_snapshots(backend)
         finally:
             await _close_live(backend)
 

@@ -7,8 +7,10 @@ from uuid import uuid4
 
 from mnemos.core.stored_metadata import normalize_stored_metadata
 from mnemos.persistence.base import Transaction
+from mnemos.persistence.branch_log import usable_branch_head
 from mnemos.persistence.types import Row
 from mnemos.persistence.visibility import VisibilityFilter, VisibilityScope
+from mnemos.persistence.worker_lifecycle import transaction_dialect
 
 
 class SupersessionNotFound(Exception):
@@ -21,6 +23,10 @@ class SupersessionForbidden(Exception):
 
 class SupersessionConflict(Exception):
     pass
+
+
+class SupersessionHistoryConflict(Exception):
+    """The version recording the change could not be stored; nothing was changed."""
 
 
 class SupersessionMixin:
@@ -93,6 +99,9 @@ async def _change_supersession(repository, tx, old_id, new_id, reason, actor, vi
     else:
         timestamp = datetime.now(timezone.utc)
         metadata["supersession"] = {"by": new_id, "at": timestamp.isoformat(), "reason": reason, "actor": actor}
+    # Supersession writes its own attributed commit. Keep the locked original
+    # first, just as for a first edit through the automatic snapshot writer.
+    await repository._write_baseline_snapshot(tx, memory_id=old_id, before=old)
     row = await repository.update_memory(
         tx,
         old_id,
@@ -113,16 +122,14 @@ async def _change_supersession(repository, tx, old_id, new_id, reason, actor, vi
 async def _commit_version(repository, tx, memory_id, row, metadata, actor, message):
     versions = repository._supersession_versions
     branches = repository._supersession_branches
-    heads = await branches.fetch_memory_branch_heads(tx, [memory_id])
-    parent_id = next((str(head["head_version_id"]) for head in heads if head["branch"] == "main"), None)
-    parent = await versions.fetch_memory_version_by_id(tx, parent_id) if parent_id else None
+    parent_id = await usable_branch_head(tx, memory_id, "main", locking=transaction_dialect(tx) == "mysql")
     version_id = str(uuid4())
     commit_hash = hashlib.sha256(f"{version_id}:{parent_id}:{message}".encode()).hexdigest()
-    await versions.insert_memory_version(
+    status = await versions.insert_memory_version(
         tx,
         version_id=version_id,
         memory_id=memory_id,
-        version_num=parent["version_num"] + 1 if parent else 1,
+        version_num=await versions.next_memory_version_number(tx, memory_id, "main"),
         content=row["content"],
         category=row.get("category"),
         subcategory=row.get("subcategory"),
@@ -143,4 +150,7 @@ async def _commit_version(repository, tx, memory_id, row, metadata, actor, messa
         branch="main",
         merge_parents=[],
     )
+    if status != "INSERT 0 1":
+        # A head may only name a stored version.
+        raise SupersessionHistoryConflict(memory_id)
     await branches.upsert_memory_branch_head(tx, memory_id=memory_id, branch="main", head_version_id=version_id)

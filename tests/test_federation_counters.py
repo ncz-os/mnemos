@@ -376,6 +376,72 @@ def test_peer_lock_is_usable_from_a_second_event_loop():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replay", [False, True])
+async def test_earlier_source_checkpoint_preserves_withdrawal_and_cursor(backend, monkeypatch, replay):
+    from mnemos.persistence import federation_journal as journal
+
+    peer = await _make_peer(backend)
+    when = fed._parse_cursor_timestamp("2020-01-02T00:00:00Z")
+    saved = fed._encode_feed_cursor(when, "journal:42")
+    signature = _filter_signature(peer)
+    async with backend.transactional() as tx:
+        await journal.accept_event(tx, peer["name"], "one", sequence=42, remote_updated=None, withdrawn=True)
+        if not replay:
+            await journal.save_peer_cursor(tx, peer["id"], saved, signature)
+
+    async def checkpoint(tx, peer_id, peer_name):
+        return saved, 40
+
+    if replay:
+        monkeypatch.setattr(journal, "replay_checkpoint", checkpoint)
+    calls = []
+    page = {
+        "memories": [_wire_row("one", sequence=20), _wire_row("two", sequence=19)],
+        "next_cursor": fed._encode_feed_cursor(when, "journal:20"),
+        "has_more": False,
+    }
+    _install_pull(monkeypatch, [page], calls=calls)
+    with pytest.raises(fed.FederationSyncError, match="checkpoint"):
+        await fed.sync_peer(backend, peer["id"])
+    assert [cursor.memory_id for cursor in calls] == ["journal:42"]
+    async with backend.transactional() as tx:
+        assert await journal.is_withdrawn(tx, peer["name"], "one")
+        assert await journal._ops(tx).scalar("SELECT COUNT(*) FROM memories") == 0
+        assert await journal.load_peer_cursor(tx, peer["id"], signature) == (None if replay else saved)
+
+
+@pytest.mark.asyncio
+async def test_replay_retains_prior_checkpoint_until_caught_up(backend, monkeypatch):
+    from mnemos.persistence import federation_journal as journal
+
+    peer = await _make_peer(backend)
+    when = fed._parse_cursor_timestamp("2020-01-02T00:00:00Z")
+    saved = fed._encode_feed_cursor(when, "journal:42")
+    async with backend.transactional() as tx:
+        await journal.save_peer_cursor(tx, peer["id"], saved, journal.LEGACY_CURSOR_SCOPE)
+
+    async def checkpoint(tx, peer_id, peer_name):
+        return await journal.load_peer_cursor(tx, peer_id, journal.LEGACY_CURSOR_SCOPE), 42
+
+    monkeypatch.setattr(journal, "replay_checkpoint", checkpoint)
+    probe = {"memories": [], "next_cursor": saved}
+    first = {
+        "memories": [_wire_row("two", sequence=2)],
+        "next_cursor": fed._encode_feed_cursor(when, "journal:2"),
+        "has_more": True,
+    }
+    _install_pull(monkeypatch, [probe, first, {**first, "has_more": False}])
+    with pytest.raises(fed.FederationSyncError, match="checkpoint"):
+        await fed.sync_peer(backend, peer["id"])
+    async with backend.transactional() as tx:
+        assert await journal.load_peer_cursor(tx, peer["id"], journal.LEGACY_CURSOR_SCOPE) == saved
+    _install_pull(monkeypatch, [probe, first, probe])
+    assert await fed.sync_peer(backend, peer["id"]) == (0, 0, 0)
+    async with backend.transactional() as tx:
+        assert await journal.load_peer_cursor(tx, peer["id"], _filter_signature(peer)) == saved
+
+
+@pytest.mark.asyncio
 async def test_sync_without_journal_cursor_warns_and_bootstraps_cursor(backend, monkeypatch, caplog):
     """A legacy (timestamp) cursor must warn loudly and be replaced.
 

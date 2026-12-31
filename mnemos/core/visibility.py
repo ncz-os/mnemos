@@ -20,6 +20,9 @@ from typing import List, NoReturn, Tuple
 
 from fastapi import HTTPException
 
+from mnemos.core.eligibility import unmarked_vault_sql
+from mnemos.core.secret_detection import VAULT_NAMESPACE
+
 # Unix-style permission bits reused by the per-principal ACL escape hatch
 # (memory_acl.perm). read=4, write=2 — execute/1 is unused for memories.
 ACL_READ_BIT = 4
@@ -134,7 +137,7 @@ def version_visibility_predicate(
     into v1, later relaxed to public (mode 644) lets every reader of
     v2+ also fetch the v1 private snapshot via ``list_versions`` /
     ``get_version`` / ``diff_versions``. The frozen-on-snapshot
-    ``group_id`` (backfilled by migration 0048) provides the same
+    ``group_id`` (NULL on versions older than the column) provides the same
     group-readable semantics the live memory has — a reader in
     ``team-a`` sees snapshots taken while ``group_id = 'team-a'``
     AND group bits were set, but never snapshots taken under a
@@ -156,7 +159,9 @@ def version_visibility_predicate(
     expected to be added by the caller alongside this clause.
     """
     n = start_param_idx
-    p = f"{table_alias}." if table_alias else ""
+    # Without an alias the columns are qualified by the table name: inside the
+    # ACL subquery a bare ``memory_id`` would resolve to the grant row itself.
+    p = f"{table_alias}." if table_alias else "memory_versions."
     clause = (
         "("
         f"{p}owner_id=${n}"
@@ -169,7 +174,12 @@ def version_visibility_predicate(
         f"AND macl.principal = ANY(${n + 2}::text[]) "
         f"AND (macl.perm & {ACL_READ_BIT}) <> 0)"
         ")"
+        # A snapshot taken in the vault is outside history for these callers,
+        # whatever its mode and whatever the live memory's namespace is now.
+        f" AND {p}namespace IS DISTINCT FROM '{VAULT_NAMESPACE}'"
+        f" AND {unmarked_vault_sql(p + 'metadata', dialect='postgres')}"
     )
+    clause = f"({clause})"
     return clause, [user_id, list(group_ids), acl_principals(user_id, group_ids)]
 
 

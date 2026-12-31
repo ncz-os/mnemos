@@ -21,13 +21,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from mnemos.db.deletion_log import log_target_memory_deletions
+from mnemos.persistence.identity_lock import lock_all_identities_on_postgres
 from mnemos.persistence.base import PersistenceBackend
 from mnemos.persistence.deletion_ops import (
     bind_args,
     _HARD_DELETE_SQL,
     _LIVE_ROW_COUNT_SQL,  # noqa: F401  re-exported: tests read it off this module
     _OWNER_NAMESPACE_SOFT_DELETE_SQL,  # noqa: F401  re-exported: tests read it off this module
-    _RESTORE_OWNER_NAMESPACE_SQL,
+    restore_soft_deleted_target_pg,
     _SOFT_DELETE_SQL,  # noqa: F401  re-exported: tests read it off this module
     DEFAULT_VERIFY_ATTEMPTS,
     _parse_update_count,
@@ -39,7 +40,6 @@ logger = logging.getLogger(__name__)
 DEFAULT_BATCH_SIZE = 10
 DEFAULT_CHECK_INTERVAL_SECONDS = 30.0
 RESTORE_GRACE_DAYS = 30
-
 
 
 @dataclass(frozen=True)
@@ -64,24 +64,10 @@ async def restore_soft_deleted_target(
     *,
     invalidate_cache: bool = True,
 ) -> dict[str, int]:
-    from mnemos.workers.audit_sealer import audit_chain_enabled
-
-    if audit_chain_enabled():
-        from mnemos.persistence.postgres import PostgresTransaction
-        from mnemos.persistence.worker_lifecycle import _Ops, _audit_scope
-
-        await _audit_scope(
-            _Ops(PostgresTransaction(conn, None), "postgres"),
-            target_user_id,
-            target_namespace,
-            "deleted_at = ?",
-            "update",
-            soft_deleted_at,
-        )
-    counts: dict[str, int] = {}
-    for label, _table, sql in _RESTORE_OWNER_NAMESPACE_SQL:
-        result = await conn.execute(sql, *bind_args(sql, target_user_id, target_namespace, soft_deleted_at))
-        counts[label] = _parse_update_count(result)
+    # Restoring a sweep makes its identities live again. Serialize that
+    # transition with imports and deletion records before taking row locks.
+    await lock_all_identities_on_postgres(conn)
+    counts = await restore_soft_deleted_target_pg(conn, target_user_id, target_namespace, soft_deleted_at)
     if invalidate_cache:
         await invalidate_deletion_scope_caches(target_user_id, target_namespace)
     return counts
@@ -101,6 +87,8 @@ async def hard_delete_target(
 ) -> dict[str, int]:
     from mnemos.workers.audit_sealer import audit_chain_enabled
 
+    # Hold the same identities through audit, reference release and removal.
+    await lock_all_identities_on_postgres(conn)
     if audit_chain_enabled():
         from mnemos.persistence.postgres import PostgresTransaction
         from mnemos.persistence.worker_lifecycle import _Ops, _audit_scope
@@ -111,8 +99,13 @@ async def hard_delete_target(
             target_namespace,
             "deleted_at IS NOT NULL",
             "delete",
+            include_replicas=True,  # these statements carry no replica fence
         )
     counts: dict[str, int] = {}
+    from mnemos.persistence.memory_references import release_swept_references_on_postgres
+
+    # Before history is switched off: memories that stay keep theirs.
+    await release_swept_references_on_postgres(conn, target_user_id, target_namespace)
     await conn.execute("SET LOCAL mnemos.suppress_version_snapshot = '1'")
     await log_target_memory_deletions(
         conn,
@@ -127,6 +120,9 @@ async def hard_delete_target(
     for label, _table, sql in _HARD_DELETE_SQL:
         result = await conn.execute(sql, *bind_args(sql, target_user_id, target_namespace))
         counts[label] = _parse_update_count(result)
+    from mnemos.persistence.worker_lifecycle import _Ops, _hard_delete_identity_rows
+
+    counts.update(await _hard_delete_identity_rows(_Ops(conn, "postgres"), target_user_id, target_namespace))
     if invalidate_cache:
         await invalidate_deletion_scope_caches(target_user_id, target_namespace)
     return counts

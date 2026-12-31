@@ -21,6 +21,10 @@ __pycache__/
 .env.*
 !.env.example
 
+# GGUF models and partial downloads belong on the runtime volume.
+**/*.gguf
+**/*.gguf.part
+
 # Test caches + IDE noise
 .pytest_cache/
 .ruff_cache/

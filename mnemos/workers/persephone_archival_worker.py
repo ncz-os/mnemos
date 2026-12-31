@@ -1,15 +1,8 @@
 """Optional PERSEPHONE archival worker.
 
-The standalone ``main`` is now backend-neutral: it builds the configured
-persistence backend (any of Postgres / SQLite / Oracle / Db2 / MySQL /
-MariaDB) and hands the backend to the archival loop, which delegates the
-cold-set sweep to :func:`mnemos.persistence.worker_lifecycle.sweep_for_archival`
-when given an object that exposes ``transactional``. The legacy asyncpg-pool
-call shape is preserved for the API lifespan, which still passes an
-asyncpg pool from the Postgres-only legacy path; ``sweep_for_archival``
-dispatches on ``hasattr(handle, "transactional") and not
-hasattr(handle, "acquire")`` so both shapes are accepted without code
-changes at the call site.
+The API lifespan and standalone entry point pass the configured persistence
+backend to the archival loop, which delegates the cold-set sweep to
+:func:`mnemos.persistence.worker_lifecycle.sweep_for_archival`.
 """
 
 from __future__ import annotations
@@ -33,10 +26,7 @@ async def persephone_archival_worker_loop(
 ) -> None:
     """Run periodic PERSEPHONE archival sweeps when explicitly enabled.
 
-    ``pool`` may be either a :class:`PersistenceBackend` (the standalone
-    main path and every non-Postgres backend) or an asyncpg pool (the
-    legacy API lifespan path); the underlying ``sweep_for_archival``
-    dispatches on the handle's surface so the same loop works for both.
+    ``pool`` accepts the persistence backend or a legacy asyncpg pool.
     """
     if not is_extra_installed("persephone"):
         logger.info("PERSEPHONE worker disabled (extra not installed)")

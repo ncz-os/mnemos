@@ -1,6 +1,6 @@
 # NCZ MNEMOS Specification
 
-**Version**: v8.0.6 current (major release; continues the v6.0.0
+**Version**: v8.1.0 current (major release; continues the v6.0.0
 split-distribution line and supersedes the v5.0.1 / v5.0.0 GA line from
 2026-05-02). Oracle AI Database 26ai, IBM Db2 12.1.5, MySQL and MariaDB
 backends sit behind the EPIMONE `PersistenceBackend` ABC alongside PostgreSQL and SQLite.
@@ -124,7 +124,7 @@ exercised by the shared parity test suite. Apache-2.0.
   loop-prevention via `federation_source`.
 - **Webhooks**: SSRF-hardened outbound delivery with HMAC signing, persisted
   leases, retry-chain convergence, and terminal-success database guard.
-- **Portability**: MIF 1.0 and MPF export/import with sidecars, migrate-in
+- **Portability**: MIF v1.5.0 and MPF export/import with sidecars, migrate-in
   adapters, universal ingest, and STYX encrypted backups. Docling-based
   document conversion remains an optional extra.
 - **Observability**: request-ID ContextVar, Prometheus `/metrics`,
@@ -649,19 +649,22 @@ Read contract:
 - A caller must first be allowed to read the live memory through
   `read_visibility_predicate` unless root.
 - Each historical row is then filtered by `version_visibility_predicate`
-  against the snapshot's own `owner_id`, `namespace`, and
-  `permission_mode`. `memory_versions` does not carry `group_id` or
-  `federation_source`, so group/federation historical visibility is
+  against the snapshot's own `owner_id`, `namespace`, `permission_mode`
+  and `group_id` (the group the memory had when the version was taken),
+  plus any grant on the memory in `memory_acl`. `memory_versions` does not
+  carry `federation_source`, so federation historical visibility is
   intentionally not inferred.
-- Recursive log CTEs only follow parents whose `memory_id` matches the
-  original memory. `parent_hash` is omitted when the immediate parent is
-  invisible rather than bridging to the next visible ancestor.
+- Commit logs follow only undeleted parents of the same memory. PostgreSQL
+  stops once it finds the requested number of visible commits. A log includes
+  `parent_hash` only when the immediate parent is in the returned page.
 
 Write contract:
 
-- `merge_branch` and feature-branch `revert_memory` take the shared
-  `(memory_id, branch)` advisory lock from `mnemos/api/routes/dag.py`
-  before row locks.
+- Branch creation and merging use the branch repository on all six
+  backends. The write transaction locks the live memory and rechecks write
+  access before selecting the starting version or changing a branch head.
+- On PostgreSQL, `merge_branch` and feature-branch `revert_memory` take
+  the same `(memory_id, branch)` advisory lock before locking the live row.
 - Main-branch revert mutates `memories` under the trigger after checking
   live row drift against the current main HEAD.
 - Feature-branch revert is a pure `memory_versions` insert and advances
@@ -973,9 +976,11 @@ Plus non-`MNEMOS_`-prefixed standards: `GPU_PROVIDER_HOST`,
   group-read bit is set for one of the caller's groups; namespace still
   pins non-root reads. Root bypasses.
 - **Snapshot visibility**: `memory_versions` reads pass only when the
-  snapshot itself is owned by the caller or world-readable in the
-  caller's namespace. This is narrower than live memory visibility
-  because historical rows lack `group_id` and `federation_source`.
+  snapshot itself is owned by the caller, world-readable, group-readable
+  for one of the caller's groups (by the group recorded on the snapshot)
+  or covered by a grant on the memory, in the caller's namespace. This is
+  narrower than live memory visibility because historical rows lack
+  `federation_source`.
 - **Role allowlist**: `user`, `root`, `federation`. Federation role
   bounded to cross-instance-pull calls.
 - **Per-memory federation opt-in**: pulls land under
@@ -1004,7 +1009,12 @@ Plus non-`MNEMOS_`-prefixed standards: `GPU_PROVIDER_HOST`,
   application visibility after
   `mnemos/db_migrations/migrations_v3_5_rls_group_select_unix_bits.sql`.
 
-### 10.4 Known gaps (as of v8.0.6)
+Namespace-scoped deletion removes API keys in the requested namespace. Legacy
+keys without a separate namespace use the account namespace. OAuth sessions,
+linked sign-in identities, and group memberships are account-wide and are
+removed with the account during full deletion.
+
+### 10.4 Known gaps (as of v8.1.0)
 
 - GDPR deletion requests can still hit the documented final-verify race or
   sweep-verifying exhaustion under sustained target writes; see

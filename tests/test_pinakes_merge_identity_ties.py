@@ -142,8 +142,8 @@ def _effective_audience(permission: dict[str, object] | None) -> int:
 
     Mirrors the read predicate's extracts: world read is the ones digit at or
     above the read bit; group read is the tens digit at or above the read bit
-    TOGETHER WITH a non-NULL ``group_id`` — a group-read mode with no
-    ``group_id`` is owner-only in effect.
+    TOGETHER WITH a non-empty ``group_id`` — a group-read mode with no group
+    name is owner-only in effect.
     """
     if permission is None:
         return 0
@@ -153,7 +153,8 @@ def _effective_audience(permission: dict[str, object] | None) -> int:
     value = int(mode)  # type: ignore[arg-type]
     if value % 10 >= 4:
         return 2
-    if (value // 10) % 10 >= 4 and permission.get("group_id") is not None:
+    group_id = permission.get("group_id")
+    if (value // 10) % 10 >= 4 and group_id is not None and str(group_id) != "":
         return 1
     return 0
 
@@ -185,6 +186,15 @@ def test_a_group_read_mode_with_a_null_group_id_ranks_as_owner_only() -> None:
 
     assert _permission_mode_rank(_document(640, group=None)) == _permission_mode_rank(_document(600))
     assert _permission_mode_rank(_document(640, group="A")) == _permission_mode_rank(_document(640)) - 1
+
+
+def test_a_group_read_mode_with_an_empty_group_id_ranks_as_owner_only() -> None:
+    """An empty string names no principal and cannot widen a mode to group read."""
+    from mnemos.domain.pinakes.compiler import _AUDIENCE_OWNER_ONLY, _effective_audience, _permission_mode_rank
+
+    permission = _document(640, group="")
+    assert _effective_audience(permission) == _AUDIENCE_OWNER_ONLY
+    assert _permission_mode_rank(permission) == _permission_mode_rank(_document(600))
 
 
 def test_a_group_read_mode_with_no_group_id_merged_with_a_group_readable_keeps_owner_only() -> None:

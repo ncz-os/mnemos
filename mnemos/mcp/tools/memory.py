@@ -7,6 +7,15 @@ from typing import Any
 from mnemos.core.auth_context import UserContext
 from mnemos.core.config import connector_default_namespace
 from mnemos.core.injection_defense import defend as _defend_untrusted
+from mnemos.domain.memory_citations import (
+    CITATION_ROLES,
+    CITATION_TYPES,
+    CITATIONS_MAX_ITEMS,
+    CUSTOM_TERM_PATTERN,
+    CitationValidationError,
+    reject_malformed_reserved_citations,
+    validate_citations,
+)
 from mnemos.domain.memory_origin import (
     ORIGIN_KINDS,
     OriginValidationError,
@@ -144,7 +153,7 @@ def _explicit_namespace(
         )
     if user.role != "root" and explicit != user.namespace:
         raise PermissionError(
-            "namespace is outside the caller's scope: only " f"{user.namespace!r} is readable on this principal"
+            f"namespace is outside the caller's scope: only {user.namespace!r} is readable on this principal"
         )
     return explicit
 
@@ -239,6 +248,60 @@ def _check_metadata_reserved_origin(metadata: Any) -> None:
         reject_malformed_reserved_origin(metadata, field="metadata.origin")
     except OriginValidationError as exc:
         raise ValueError(f"metadata.{exc.field}: {exc}") from exc
+    try:
+        reject_malformed_reserved_citations(metadata, field="metadata.citations")
+    except CitationValidationError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _validate_citations(citations: Any) -> list[dict[str, Any]] | None:
+    """Validate an MCP ``citations`` argument through the shared helper.
+
+    The same validator the REST surfaces use. Required fields are never
+    filled in here: an incomplete citation is refused.
+    """
+    try:
+        return validate_citations(citations)
+    except CitationValidationError as exc:
+        raise ValueError(f"citations{exc.field}: {exc}") from exc
+
+
+def _citations_schema(*, update: bool = False) -> dict[str, Any]:
+    """JSON-schema fragment for the tool manifest's ``citations`` argument."""
+
+    def terms(known: tuple[str, ...]) -> dict[str, Any]:
+        return {"anyOf": [{"enum": list(known)}, {"type": "string", "pattern": CUSTOM_TERM_PATTERN}]}
+
+    return {
+        "type": "array",
+        "maxItems": CITATIONS_MAX_ITEMS,
+        "description": (
+            "Optional. Sources the content rests on, as MIF Citation objects. "
+            "Each entry needs citationType, citationRole, title and url; they "
+            "are never defaulted and an incomplete entry is rejected. Optional: "
+            "author, date and accessed (YYYY-MM-DD), relevance (0 to 1), note."
+            + (" Replaces the stored list; [] removes it." if update else "")
+        ),
+        "items": {
+            "type": "object",
+            "required": ["citationType", "citationRole", "title", "url"],
+            "additionalProperties": False,
+            "properties": {
+                "@type": {"const": "Citation"},
+                "citationType": terms(CITATION_TYPES),
+                "citationRole": terms(CITATION_ROLES),
+                "title": {"type": "string", "minLength": 1},
+                "url": {"type": "string", "format": "uri"},
+                "author": {
+                    "anyOf": [{"type": "string"}, {"type": "object"}, {"type": "array", "items": {"type": "object"}}]
+                },
+                "date": {"type": "string", "format": "date"},
+                "accessed": {"type": "string", "format": "date"},
+                "relevance": {"type": "number", "minimum": 0, "maximum": 1},
+                "note": {"type": "string", "maxLength": 1000},
+            },
+        },
+    }
 
 
 def _origin_schema() -> dict[str, Any]:
@@ -342,6 +405,7 @@ async def tool_update_memory(
     origin: dict[str, Any] | None = None,
     permission_mode: int | None = None,
     user: UserContext | None = None,
+    citations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {}
     category = _validate_optional_filter(category, label="category")
@@ -364,6 +428,10 @@ async def tool_update_memory(
             body[key] = value
     if origin_block is not None:
         body["origin"] = origin_block
+    # Omitted/None keeps the stored citations; a list (even empty) replaces them.
+    citation_list = _validate_citations(citations)
+    if citation_list is not None:
+        body["citations"] = citation_list
     safe_id = _safe_path_segment(memory_id, label="memory_id")
     return await _rest_post(f"/v1/memories/{safe_id}", body, method="PATCH")
 
@@ -437,6 +505,7 @@ async def tool_create_memory(
     origin: dict[str, Any] | None = None,
     permission_mode: int | None = None,
     user: UserContext | None = None,
+    citations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if category is None:
         category = "facts"
@@ -455,6 +524,9 @@ async def tool_create_memory(
         body["metadata"] = metadata
     if origin_block is not None:
         body["origin"] = origin_block
+    citation_list = _validate_citations(citations)
+    if citation_list is not None:
+        body["citations"] = citation_list
     if permission_mode is not None:
         body["permission_mode"] = permission_mode
     ns = _connector_namespace()
@@ -627,6 +699,13 @@ async def tool_bulk_create_memories(
             item["origin"] = _validate_origin(item["origin"])
         else:
             item.pop("origin", None)
+        if item.get("citations") is not None:
+            try:
+                item["citations"] = _validate_citations(item["citations"])
+            except ValueError as exc:
+                raise ValueError(f"memories[{i}].{exc}") from exc
+        else:
+            item.pop("citations", None)
         if item.get("category") is None:
             item["category"] = "facts"
         normalized.append(item)
@@ -735,8 +814,12 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "items": {"type": "string", "maxLength": MAX_TAG_LENGTH},
                 "description": "Replacement tag set; [] clears all tags",
             },
-            "metadata": {"type": "object", "description": "New metadata (replaces existing)"},
+            "metadata": {
+                "type": "object",
+                "description": "New metadata (replaces the caller's keys; keys the server maintains are kept)",
+            },
             "origin": _origin_schema(),
+            "citations": _citations_schema(update=True),
             "permission_mode": {
                 "type": "integer",
                 "description": "Unix-style octal permission digits, e.g. 600 or 644",
@@ -786,6 +869,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             },
             "metadata": {"type": "object"},
             "origin": _origin_schema(),
+            "citations": _citations_schema(),
             "permission_mode": {
                 "type": "integer",
                 "description": "Unix-style octal permission digits, e.g. 600 or 644",
@@ -897,6 +981,7 @@ TOOLS: dict[str, dict[str, Any]] = {
                         ),
                         "metadata": _nullable_schema({"type": "object"}),
                         "origin": _nullable_schema(_origin_schema()),
+                        "citations": _nullable_schema(_citations_schema()),
                         "verbatim_content": _nullable_schema({"type": "string"}),
                         "permission_mode": _nullable_schema(
                             {

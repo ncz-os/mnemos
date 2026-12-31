@@ -18,10 +18,12 @@ async def postgres_registry(monkeypatch):
         pytest.skip("set MNEMOS_TEST_DB for live PostgreSQL model-registry tests")
     from mnemos.core.config import _reset_settings_for_tests, get_settings
     from mnemos.core.lifecycle import build_configured_persistence_backend
+    from tests.persistence._embedding_dim import no_embedder
 
     monkeypatch.setenv("MNEMOS_DATABASE_DSN", dsn)
-    _reset_settings_for_tests()
-    backend_type, backend = await build_configured_persistence_backend(get_settings())
+    with no_embedder():
+        _reset_settings_for_tests()
+        backend_type, backend = await build_configured_persistence_backend(get_settings())
     assert backend_type == "postgres"
     provider = f"t-{uuid.uuid4().hex[:12]}"
     yield backend, provider

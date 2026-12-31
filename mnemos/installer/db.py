@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -86,7 +88,16 @@ def _psql_superuser(sql: str, dbname: str = "postgres", timeout: int = 30) -> tu
     )
 
 
-def _psql_superuser_file(filepath: str, dbname: str, timeout: int = 120) -> tuple[int, str, str]:
+def _migration_timeout_seconds() -> int:
+    """Time allowed for one migration file (``MNEMOS_MIGRATION_TIMEOUT_SECONDS``, default 120).
+
+    A large version history makes some rewrites slower than the default.
+    """
+    raw = os.environ.get("MNEMOS_MIGRATION_TIMEOUT_SECONDS", "").strip()
+    return int(raw) if raw.isdecimal() and int(raw) > 0 else 120
+
+
+def _psql_superuser_file(filepath: str, dbname: str, timeout: int | None = None) -> tuple[int, str, str]:
     """Run a SQL file as postgres superuser.
 
     Uses `-v ON_ERROR_STOP=1` so psql exits non-zero on the first SQL
@@ -94,11 +105,13 @@ def _psql_superuser_file(filepath: str, dbname: str, timeout: int = 120) -> tupl
     would emit a warning and continue, leaving partial schema while
     psql reports success. Codex round-20 HIGH.
     """
+    from mnemos.db_migrations import postgres_replay_sql
+
     with open(filepath, encoding="utf-8") as f:
-        sql = f.read()
+        sql = postgres_replay_sql(Path(filepath), f.read())
     return _run(
         ["sudo", "-u", "postgres", "psql", "-d", dbname, "-f", "-", "--no-password", "-v", "ON_ERROR_STOP=1"],
-        timeout=timeout,
+        timeout=timeout if timeout is not None else _migration_timeout_seconds(),
         input=sql,
     )
 
@@ -159,6 +172,146 @@ def verify_connection(config: Config) -> bool:
     return False
 
 
+async def _sqlite_stored_vectors(db_path: Path):
+    """Inspect the existing store without opening it for provisioning."""
+    from mnemos.persistence.sqlite import SqliteBackend
+    from mnemos.persistence.stored_width import read_stored_vectors
+
+    backend = SqliteBackend(db_path, None)
+    try:
+        await backend.open_existing()
+        return await read_stored_vectors(backend)
+    finally:
+        await backend.close()
+
+
+def _postgres_stored_vectors(config: Config):
+    """Inspect the same local database and role used by the migration files."""
+    from mnemos.core.embedding_identity import vector_space
+    from mnemos.persistence.stored_width import StoredVectors
+
+    # psql conditionals keep absent tables out of the parser on older stores.
+    rc, out, err = _psql_superuser(
+        r"""
+\set QUIET 1
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT to_regclass('memories') IS NOT NULL AS has_store,
+       to_regclass('memory_embedding_models') IS NOT NULL AS has_models,
+       to_regclass('embedding_store_claim') IS NOT NULL AS has_claim \gset
+\if :has_store
+SELECT json_build_object('type', format_type(atttypid, atttypmod),
+                         'rows', EXISTS (SELECT 1 FROM memories),
+                         'vectors', EXISTS (SELECT 1 FROM memories WHERE embedding IS NOT NULL))
+  FROM pg_attribute WHERE attrelid = 'memories'::regclass AND attname = 'embedding' AND NOT attisdropped;
+\if :has_models
+SELECT json_build_object('models', json_agg(DISTINCT jsonb_build_array(e.model, e.model_version)))
+  FROM memory_embedding_models e JOIN memories m ON m.id = e.memory_id
+ WHERE m.deleted_at IS NULL AND m.archived_at IS NULL AND m.embedding IS NOT NULL;
+\if :has_claim
+SELECT json_build_object('claim', vector_space) FROM embedding_store_claim
+ WHERE claim_id = 1 AND EXISTS (SELECT 1 FROM memory_embedding_models);
+\endif
+\endif
+\else
+SELECT '{"empty":true}';
+\endif
+COMMIT;
+""",
+        dbname=config.db_name,
+        timeout=_migration_timeout_seconds(),
+    )
+    if rc:
+        raise RuntimeError(f"could not inspect the PostgreSQL store: {err.strip()}")
+    state = {}
+    for line in out.splitlines():
+        if line.startswith("{"):
+            state.update(json.loads(line))
+    if state.get("empty"):
+        return StoredVectors()
+    shape = re.fullmatch(r"vector\((\d+)\)", state.get("type", ""))
+    if not shape:
+        raise RuntimeError("could not determine the width of memories.embedding")
+    spaces = {vector_space(name, version) or str(name) for name, version in state.get("models") or []}
+    return StoredVectors(
+        width=int(shape[1]) if state["rows"] else None,
+        populated=state["vectors"],
+        claim=state.get("claim"),
+        spaces=tuple(sorted(spaces)),
+    )
+
+
+def embedding_width_error(width: int, *, defer_implicit: bool = False) -> str | None:
+    """Validate a width supplied by the operator or inherited from a database."""
+    from mnemos.core import config
+    from mnemos.core.embedding_identity import can_have_width
+    from mnemos.core.embedding_presets import preset_of_width
+
+    if width <= 0:
+        return "The embedding width must be a positive integer."
+    implicit = config.embed_local_model_is_implicit()
+    problem = config.embed_model_choice_error(defer_implicit=defer_implicit, store_width=width)
+    if problem:
+        return problem
+    pin = config.embed_space_model_env()
+    if pin and not can_have_width(pin, width):
+        return f"MNEMOS_EMBED_SPACE_MODEL={pin} does not support the database width of {width}"
+    if implicit:
+        # The installer may run before llama.cpp is installed. The server
+        # selects the local preset from the database width.
+        fits = preset_of_width(width) is not None
+    else:
+        fits = config.embed_producer_fits(width)
+    if not fits:
+        return (
+            f"The selected embedding model cannot produce {width} dimensions. Choose a compatible "
+            "MNEMOS_EMBED_MODEL or configure the matching model file or endpoint (docs/EMBEDDING_MODEL.md)."
+        )
+    return None
+
+
+def _adopt_embedding_width(config: Config, width: int) -> None:
+    if problem := embedding_width_error(width):
+        raise ValueError(problem)
+    config.embedding_dim = width
+
+
+def _check_existing_vectors(config: Config, stored, *, sqlite: bool = False) -> None:
+    """Apply the server's model checks before any migration or ownership changes."""
+    from mnemos.core import config as settings
+    from mnemos.core.embedding_presets import preset_of_width
+    from mnemos.core.lifecycle import _refuse_contradiction, _space_of_store
+
+    width = getattr(config, "embedding_dim", 768)
+    if not getattr(config, "embedding_dim_stated", True) and stored.width is not None:
+        _adopt_embedding_width(config, stored.width)
+        width = config.embedding_dim
+    elif problem := embedding_width_error(width):
+        raise ValueError(problem)
+    if sqlite or stored.populated or stored.claim:
+        stored.refuse_width(width, "the requested embedding width")
+    space = None
+    if stored.populated or stored.claim:
+        space = _space_of_store(stored, width, maintenance=False)
+        if settings.embed_local_model_is_implicit():
+            # The installer has not set a process-wide width. Resolve the
+            # local preset from this database, just as the server will.
+            preset = preset_of_width(width)
+            if preset is None:
+                raise RuntimeError("Set the embedding model that produced this store (docs/EMBEDDING_MODEL.md).")
+            producer = preset.name
+        else:
+            producer = settings.embed_producer_model_env() or settings.embed_model_reference()
+        _refuse_contradiction(stored, width, space, producer)
+    if settings.embed_local_model_selected():
+        import asyncio
+
+        from mnemos.runtime.embedder import verify_gguf_space
+
+        asyncio.run(
+            verify_gguf_space(space, required_width=width, model_path=settings.embed_model_path_env(store_width=width))
+        )
+
+
 def setup_sqlite_database(config: Config) -> bool:
     """Create and migrate the SQLite database through the SQLite backend.
 
@@ -175,6 +328,14 @@ def setup_sqlite_database(config: Config) -> bool:
     from mnemos.persistence.sqlite import SqliteBackend
 
     db_path = Path(config.sqlite_path).expanduser()
+    try:
+        from mnemos.persistence.stored_width import StoredVectors
+
+        stored = asyncio.run(_sqlite_stored_vectors(db_path)) if db_path.is_file() else StoredVectors()
+        _check_existing_vectors(config, stored, sqlite=True)
+    except Exception as exc:
+        print(f"[db] ERROR checking SQLite store: {exc}", file=sys.stderr)
+        return False
     embedding_dim = getattr(config, "embedding_dim", 768)
     print(f"[db] Initializing SQLite database at {db_path} (embedding dim: {embedding_dim})...")
 
@@ -490,6 +651,7 @@ _MIGRATION_GROUP_BY_NAME: dict[str, str] = {
     "0070_memory_metadata_eq_index.sql": "core",
     "0071_federation_replica_health.sql": "federation",
     "0072_federation_journal_metadata_only.sql": "federation",
+    "0105_federation_publication_scope.sql": "federation",
     "0073_model_registry_repository_phase2.sql": "core",
     "0074_model_registry_phase2_schema_repair.sql": "core",
     "0080_pinakes_source_metadata.sql": "core",
@@ -654,6 +816,16 @@ def run_migrations(config: Config) -> bool:
             print(f"[db] ERROR: Missing required migration {path.name}", file=sys.stderr)
             return False
 
+    try:
+        _check_existing_vectors(config, _postgres_stored_vectors(config))
+        if not 1 <= getattr(config, "embedding_dim", 768) <= 2000:
+            raise ValueError("the PostgreSQL embedding width must be between 1 and 2000")
+    except Exception as exc:
+        print(f"[db] ERROR checking PostgreSQL store: {exc}", file=sys.stderr)
+        return False
+    if not _record_postgres_objects(config, migration_files):
+        return False
+
     print("[db] Running migrations...")
 
     # Round-21: fail FAST on the first migration error. The migration
@@ -681,6 +853,9 @@ def run_migrations(config: Config) -> bool:
             return False
         print("OK")
 
+    if not _align_postgres_ownership(config, migration_files):
+        return False
+
     # Postgres parallel of the SQLite embed-dim story: reconcile the
     # pgvector column and ANN index against the configured dim even when
     # it is the default. The DSN-aware runtime path performs the same
@@ -690,15 +865,184 @@ def run_migrations(config: Config) -> bool:
     return _alter_postgres_embedding_dim(config, embedding_dim)
 
 
+_FUNCTION_SIGNATURE_RE = re.compile(
+    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:public\.)?\"?(\w+)\"?\s*\(([^)]*)\)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_TYPE_ALIASES = {"int": "integer", "int4": "integer", "int8": "bigint", "bool": "boolean"}
+_OWNERSHIP_ARGUMENT_TYPES = {"text", "integer", "bigint", "boolean"}
+
+
+def _created_function_signatures(sql: str) -> set[str]:
+    """``name(type, ...)`` of every function ``sql`` creates, as ``oidvectortypes`` writes it."""
+    found = set()
+    for name, arguments in _FUNCTION_SIGNATURE_RE.findall(sql):
+        types = []
+        for argument in filter(None, (part.strip() for part in arguments.split(","))):
+            words = re.split(r"\s+DEFAULT\s+|=", argument, flags=re.IGNORECASE)[0].split()
+            if words and words[0].upper() in {"IN", "INOUT", "VARIADIC"}:
+                words = words[1:]
+            kind = " ".join(words[1:] if len(words) > 1 else words).lower()
+            kind = _TYPE_ALIASES.get(kind, kind)
+            # The installer writes these signatures inside a psql DO block.
+            # Only recognized catalog type names can enter its literal list.
+            if kind not in _OWNERSHIP_ARGUMENT_TYPES:
+                raise ValueError(f"Unsupported argument type in migration function {name}")
+            types.append(kind)
+        found.add(f"{name.lower()}({', '.join(types)})")
+    return found
+
+
+_CREATED_RELATION_RE = re.compile(
+    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:UNLOGGED\s+)?(?:MATERIALIZED\s+)?(TABLE|VIEW|SEQUENCE|FUNCTION)\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?\"?(\w+)\"?",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+#: What existed before an upgrade began. On retry the difference includes
+#: both partially applied migrations and any intervening schema changes.
+_BASELINE = "public.mnemos_upgrade_baseline"
+
+#: Every relation and function of the schema by catalog identity, which an
+#: overload or a re-created object of the same name does not share.
+_SCHEMA_OBJECTS = (
+    "SELECT 'pg_class'::regclass::oid AS catalog, oid AS object FROM pg_class\n"
+    "  WHERE relnamespace = 'public'::regnamespace\n"
+    "UNION ALL SELECT 'pg_proc'::regclass::oid, oid FROM pg_proc WHERE pronamespace = 'public'::regnamespace"
+)
+
+
+def _ownership_candidates(migration_files: list[Path]) -> tuple[str, str]:
+    """Identify migration objects and their eligibility for ownership transfer."""
+    names: dict[str, set[str]] = {"relation": set(), "function": set()}
+    for path in migration_files:
+        sql = path.read_text(encoding="utf-8")
+        for kind, name in _CREATED_RELATION_RE.findall(sql):
+            if kind.upper() != "FUNCTION":
+                names["relation"].add(name.lower())
+        names["function"] |= _created_function_signatures(sql)
+    arrays = {
+        kind: "ARRAY[" + ", ".join(f"'{name}'" for name in sorted(found)) + "]::text[]" for kind, found in names.items()
+    }
+    created = f"NOT EXISTS (SELECT 1 FROM {_BASELINE} b WHERE b.catalog = '%s'::regclass AND b.object = %s.oid)"
+    relations = (
+        "SELECT c.oid::regclass AS name, c.relkind, c.relowner AS owner,\n"
+        f"    ({created % ('pg_class', 'c')} AND pg_get_userbyid(c.relowner) = current_user\n"
+        "      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid\n"
+        "        AND (d.deptype = 'e' OR (c.relkind = 'S' AND d.deptype IN ('a', 'i'))))) AS eligible\n"
+        "    FROM pg_class c\n"
+        "    WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'S')\n"
+        f"      AND c.relname = ANY ({arrays['relation']})\n"
+    )
+    functions = (
+        "SELECT p.oid::regprocedure AS name, p.proowner AS owner,\n"
+        f"    ({created % ('pg_proc', 'p')} AND pg_get_userbyid(p.proowner) = current_user\n"
+        "      AND NOT p.prosecdef) AS eligible FROM pg_proc p\n"
+        "    WHERE p.pronamespace = 'public'::regnamespace AND p.prokind = 'f'\n"
+        "      AND p.proname || '(' || oidvectortypes(p.proargtypes) || ')'\n"
+        f"        = ANY ({arrays['function']})\n"
+    )
+    return relations, functions
+
+
+def _record_postgres_objects(config: Config, migration_files: list[Path]) -> bool:
+    """Record the schema, or require reconciliation before replaying ambiguous DDL."""
+    relations, functions = _ownership_candidates(migration_files)
+    rc, _, err = _psql_superuser(
+        "DO $$\n"
+        "DECLARE\n"
+        f"  baseline oid := to_regclass('{_BASELINE}');\n"
+        "  pending text;\n"
+        "BEGIN\n"
+        "  IF baseline IS NULL THEN\n"
+        f"    CREATE TABLE {_BASELINE} AS {_SCHEMA_OBJECTS};\n"
+        f"    REVOKE ALL ON {_BASELINE} FROM PUBLIC;\n"
+        "  ELSIF (SELECT pg_get_userbyid(relowner) <> current_user FROM pg_class WHERE oid = baseline) THEN\n"
+        f"    RAISE EXCEPTION '{_BASELINE} was not written by this installer; remove it and run the upgrade again';\n"
+        "  ELSIF EXISTS (SELECT 1 FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner\n"
+        "                WHERE c.oid = to_regclass('public.memories') AND NOT r.rolsuper) THEN\n"
+        "    SELECT string_agg(name, ', ' ORDER BY name) INTO pending FROM (\n"
+        f"      SELECT name::text AS name FROM ({relations}) rel WHERE eligible\n"
+        f"      UNION ALL SELECT name::text FROM ({functions}) fn WHERE eligible\n"
+        "    ) candidates;\n"
+        "    IF pending IS NOT NULL THEN\n"
+        "      RAISE EXCEPTION 'Review ownership before retrying the interrupted upgrade. Verify %', pending;\n"
+        "    END IF;\n"
+        # Include objects whose eligibility can change during replay.
+        f"    INSERT INTO {_BASELINE} SELECT * FROM ({_SCHEMA_OBJECTS}) current_objects\n"
+        f"      EXCEPT SELECT catalog, object FROM {_BASELINE};\n"
+        "  END IF;\n"
+        "END;\n"
+        "$$;",
+        dbname=config.db_name,
+    )
+    if rc != 0:
+        print(f"[db] ERROR: could not record the objects of this database:\n{err}", file=sys.stderr)
+        return False
+    return True
+
+
+def _align_postgres_ownership(config: Config, migration_files: list[Path]) -> bool:
+    """Give the objects these migrations created to the role that owns the schema.
+
+    The migrations run here as the cluster superuser, but the server replays
+    them at startup as its own role, and only an owner may alter a table. A
+    database whose ``memories`` table belongs to an ordinary role keeps one
+    owner for the whole schema. Only an object that a migration names and that
+    was not there before the upgrade began changes hands. One that was there
+    keeps its owner, whatever its name, and is listed when the server will not
+    be able to alter it. Where the superuser owns ``memories``, nothing changes.
+    """
+    relations, functions = _ownership_candidates(migration_files)
+    rc, _, err = _psql_superuser(
+        "DO $$\n"
+        "DECLARE\n"
+        "  target oid; item record; kept text;\n"
+        "BEGIN\n"
+        "  SELECT r.oid INTO target FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner\n"
+        "   WHERE c.oid = to_regclass('public.memories') AND NOT r.rolsuper;\n"
+        "  IF target IS NOT NULL THEN\n"
+        f"  FOR item IN SELECT * FROM ({relations}) rel WHERE eligible\n"
+        "  LOOP\n"
+        "    EXECUTE format('ALTER %s %s OWNER TO %s', CASE item.relkind WHEN 'v' THEN 'VIEW'\n"
+        "        WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, item.name, target::regrole);\n"
+        "  END LOOP;\n"
+        f"  FOR item IN SELECT * FROM ({functions}) fn WHERE eligible\n"
+        "  LOOP\n"
+        "    EXECUTE format('ALTER FUNCTION %s OWNER TO %s', item.name, target::regrole);\n"
+        "  END LOOP;\n"
+        "  SELECT string_agg(format('%s %s (owner %s)', kind, name, owner::regrole), ', ' ORDER BY kind, name)\n"
+        "    INTO kept FROM (\n"
+        f"      SELECT 'relation' AS kind, name::text AS name, owner FROM ({relations}) rel\n"
+        f"      UNION ALL SELECT 'function', name::text, owner FROM ({functions}) fn\n"
+        "    ) objects WHERE NOT pg_has_role(target, owner, 'USAGE');\n"
+        "  IF kept IS NOT NULL THEN\n"
+        "    RAISE WARNING 'role % cannot alter the following migration objects: %', target::regrole, kept;\n"
+        "  END IF;\n"
+        "  END IF;\n"
+        f"  DROP TABLE {_BASELINE};\n"
+        "END;\n"
+        "$$;",
+        dbname=config.db_name,
+    )
+    if rc != 0:
+        print(f"[db] ERROR: could not give the new tables to the owner of memories:\n{err}", file=sys.stderr)
+        return False
+    if "WARNING" in err:
+        print(
+            f"[db] {err}\n[db] Review these objects and reconcile their ownership before starting NCZ MNEMOS.",
+            file=sys.stderr,
+        )
+    return True
+
+
 def _alter_postgres_embedding_dim(config: Config, embedding_dim: int) -> bool:
     """Re-size `memories.embedding` to vector(<dim>) and ensure HNSW index.
 
     Idempotent: queries the actual stored dim via `format_type(atttypid, atttypmod)`
-    and short-circuits if the column already matches. Safe on a fresh install
-    (table has no rows; ALTER is cheap). On an existing install with rows at
-    a different dim, pgvector refuses the implicit cast and the operator must
-    drop+rebuild — same posture as the SQLite path. We detect that explicitly
-    and refuse with a postgres-correct migration instruction set.
+    and short-circuits if the column already matches. Resize only while the
+    table holds no vectors. A populated store keeps its width.
 
     Postgres-specific constraints:
     - pgvector HNSW indexes over the ``vector`` type support up to 2000
@@ -732,13 +1076,25 @@ def _alter_postgres_embedding_dim(config: Config, embedding_dim: int) -> bool:
             "AND attname = 'embedding';",
             dbname=config.db_name,
         )
-        current_type = ""
-        if rc == 0 and out.strip():
-            for line in out.strip().splitlines():
-                line = line.strip()
-                if line.startswith("vector("):
-                    current_type = line
-                    break
+        if rc != 0:
+            print(f"[db] ERROR reading the embedding width: {err.strip()}", file=sys.stderr)
+            return False
+        current_type = out.strip()
+        if not re.fullmatch(r"vector\(\d+\)", current_type):
+            print("[db] ERROR reading the embedding width of memories.embedding", file=sys.stderr)
+            return False
+        if current_type != f"vector({embedding_dim})" and not getattr(config, "embedding_dim_stated", True):
+            # Nothing states a width: a store that holds memories keeps its own.
+            rc, out, err = _psql_superuser("SELECT EXISTS (SELECT 1 FROM memories);", dbname=config.db_name)
+            if rc != 0:
+                print(f"[db] ERROR reading memories: {err.strip() or '(no detail)'}", file=sys.stderr)
+                return False
+            if "t" in out.split():
+                embedding_dim = int(current_type[len("vector(") : -1])
+                if not 1 <= embedding_dim <= 2000:
+                    raise ValueError("the PostgreSQL embedding width must be between 1 and 2000")
+                _adopt_embedding_width(config, embedding_dim)
+                print(f"[db] keeping the vector width of this database ({embedding_dim})")
         target_type = f"vector({embedding_dim})"
         if current_type == target_type:
             print(f"[db] memories.embedding already at {target_type}; ensuring HNSW index")
@@ -763,10 +1119,7 @@ def _alter_postgres_embedding_dim(config: Config, embedding_dim: int) -> bool:
             "  SELECT COUNT(*) INTO cnt FROM memories WHERE embedding IS NOT NULL;\n"
             "  IF cnt > 0 THEN\n"
             "    RAISE EXCEPTION 'MNEMOS_EMBED_DIM_REFUSE: memories.embedding has % "
-            "non-null rows at the existing dim; cannot ALTER to {target_type} via "
-            "USING NULL without destroying data. Run the documented BEGIN; "
-            "UPDATE … SET embedding=NULL; ALTER … TYPE {target_type} USING NULL; "
-            "COMMIT; recovery on a quiesced DB instead.', cnt;\n"
+            "non-null rows at the existing width. Keep this width or migrate to a new store.', cnt;\n"
             "  END IF;\n"
             "  DROP INDEX IF EXISTS idx_memories_embedding;\n"
             "  ALTER TABLE memories ALTER COLUMN embedding TYPE {target_type} USING NULL;\n"
@@ -790,13 +1143,8 @@ def _alter_postgres_embedding_dim(config: Config, embedding_dim: int) -> bool:
                 print(
                     f"[db] ERROR memories.embedding is {current_type or 'unknown'} "
                     f"with {rows_str} non-null rows. Cannot re-size to "
-                    f"{target_type} without re-embedding. To migrate: stop "
-                    f"this service, then run "
-                    f'`psql -d {config.db_name} -c "BEGIN; '
-                    f"UPDATE memories SET embedding=NULL; "
-                    f"ALTER TABLE memories ALTER COLUMN embedding TYPE "
-                    f'{target_type} USING NULL; COMMIT;"`, restart the '
-                    f"service, and re-embed all memories.",
+                    f"{target_type} in place. Stop writers, back up the database, export a full bundle "
+                    "and import it into a new store. See docs/EMBEDDING_MODEL.md.",
                     file=sys.stderr,
                 )
             else:

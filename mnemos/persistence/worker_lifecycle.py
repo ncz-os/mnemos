@@ -2,8 +2,7 @@
 
 The workers call this repository when handed a persistence backend instead of
 an asyncpg pool.  Every operation runs inside ``backend.transactional()``;
-SQLite's ``BEGIN IMMEDIATE`` and the server backends' row locks make claims
-atomic across processes rather than relying on process-local worker state.
+SQLite's ``BEGIN IMMEDIATE`` and server row locks make claims atomic across processes.
 """
 
 from __future__ import annotations
@@ -11,10 +10,13 @@ from __future__ import annotations
 import inspect
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from mnemos.persistence import nats_events
+from mnemos.persistence.deletion_log import CONTENT_NOT_RECORDED
 from mnemos.persistence.deletion_ops import (
     DEFAULT_VERIFY_ATTEMPTS,
     _has_live_rows,
@@ -63,8 +65,10 @@ async def _await(value: Any) -> Any:
 class _Ops:
     def __init__(self, tx: Any, dialect: str) -> None:
         self.tx = tx
-        self.conn = tx.conn
+        # The Oracle and Db2 snapshot paths also pass bare connections.
+        self.conn = getattr(tx, "conn", tx)
         self.dialect = dialect
+        self.oracle_clob_index: int | None = None
 
     def sql(self, template: str) -> str:
         if self.dialect == "postgres":
@@ -100,6 +104,17 @@ class _Ops:
             raise TypeError("asyncpg operations do not use DB-API cursors")
         cursor = self.conn.cursor()
         cursor = await _await(cursor)
+        if self.dialect == "oracle" and self.oracle_clob_index is not None:
+            import oracledb
+
+            sizes = [None] * len(params)
+            sizes[self.oracle_clob_index] = oracledb.DB_TYPE_CLOB
+            from mnemos.persistence.oracle_helpers import clob_filter_value
+
+            bound = list(params)
+            bound[self.oracle_clob_index] = await clob_filter_value(self.conn, bound[self.oracle_clob_index])
+            params = tuple(bound)
+            cursor.setinputsizes(*sizes)
         await _await(cursor.execute(self.sql(sql), params))
         return cursor
 
@@ -200,104 +215,129 @@ _RELATED_TABLES = (
 )
 
 
-# Identity / credential tables. These DO NOT carry the ``owner_id`` /
-# ``namespace`` / ``deleted_at`` triple that the rest of the deletion
-# scope uses, so they are deleted directly during the hard-delete phase
-# (no soft-delete fence). The backend-neutral path dispatches via
-# ``_identity_scope`` so the same call shape works on every dialect.
-_IDENTITY_TABLES: tuple[str, ...] = (
-    "api_keys",
-    "oauth_sessions",
-    "oauth_identities",
-    "user_groups",
-)
+_ACCOUNT_IDENTITY_TABLES = ("oauth_sessions", "oauth_identities", "user_groups")
 
 
-def _identity_scope(dialect: str, table: str) -> tuple[str, bool]:
-    """Return ``(subject column, has namespace column)`` for an identity table.
+async def _api_key_scope(ops: _Ops, user_id: str, namespace: str | None) -> tuple[str, list[str]] | None:
+    """Resolve the API keys in scope while holding the account namespace stable."""
+    from mnemos.core.identity_sql import identity_comparison
 
-    Only ``api_keys`` was ported with the owner/namespace pair, and only on
-    Oracle / Db2 (``migrations_oracle/0003_api_keys.sql``). ``oauth_sessions``,
-    ``oauth_identities`` and ``user_groups`` key on ``user_id`` on every
-    backend and have no ``namespace`` column (``0005:41``, ``0006:38``,
-    ``0008:4``), so filtering them by ``owner_id AND namespace`` raised
-    ORA-00904 / SQL0206N and rolled the whole erasure back. MySQL / MariaDB
-    carry neither column set -- the OAUTH capability is not advertised there
-    and the deletion worker should never reach this code path.
-    """
-    if table != "api_keys":
-        return "user_id", False
-    if dialect in {"oracle", "db2"}:
-        return "owner_id", True
-    return "user_id", False
+    enterprise = ops.dialect in {"oracle", "db2"}
+    owner = "owner_id" if enterprise else "user_id"
+    params = [user_id]
+    scope = f"{owner} = ?"
+    if namespace is not None:
+        scope = identity_comparison(owner, "?", ops.dialect)
+        # These four engines resolve key scope through the user at sign-in.
+        # On Oracle and Db2 a key can instead have its own explicit scope.
+        user_match = identity_comparison("id", "?", ops.dialect)
+        principal = await ops.fetchone(
+            f"SELECT namespace FROM users WHERE {user_match}{row_lock(ops)}", user_id,
+        )
+        in_user_namespace = principal is not None and principal["namespace"] == namespace
+        if enterprise:
+            match = identity_comparison("namespace", "?", ops.dialect)
+            scope += f" AND ({match} OR namespace IS NULL)" if in_user_namespace else f" AND {match}"
+            params.append(namespace)
+        elif not in_user_namespace:
+            return None
+
+    return scope, params
 
 
 async def _hard_delete_identity_rows(ops: _Ops, user_id: str, namespace: str | None) -> dict[str, int]:
-    """Revoke / delete every subject-owned credential and identity row.
-
-    GDPR erasure must not stop at the memory graph: email, raw OAuth
-    claims, IP addresses, user-agent strings, and active API keys belong
-    to the subject and must be removed before the request is marked
-    complete. The api_keys row is revoked AND deleted (the revoke protects
-    any in-flight auth check that has already loaded the row from
-    accepting the credential after the DELETE commits).
-    """
-    counts: dict[str, int] = {}
-    # Revoke api_keys first so any concurrent auth check that has already
-    # read the row sees the revocation before the DELETE runs. The Oracle / Db2
-    # port spells the flag ``revoked_at`` (TIMESTAMP, the revocation instant)
-    # and the usage stamp ``last_used_at``; only the Postgres / SQLite / MySQL
-    # table has boolean ``revoked`` + ``last_used``.
-    if ops.dialect in {"oracle", "db2"}:
-        revoke_sql = (
-            "UPDATE api_keys SET revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP), "
-            "last_used_at = NULL WHERE owner_id = ?"
-        )
-    else:
-        revoke_sql = "UPDATE api_keys SET revoked = TRUE, last_used = NULL WHERE user_id = ?"
-    if ops.dialect in {"oracle", "db2"} and namespace is not None:
-        revoke_sql += " AND namespace = ?"
-    params: tuple[Any, ...] = (user_id,)
-    if ops.dialect in {"oracle", "db2"} and namespace is not None:
-        params = params + (namespace,)
-    counts["api_keys_revoked"] = await ops.execute(revoke_sql, *params)
-    for table in _IDENTITY_TABLES:
-        column, namespaced = _identity_scope(ops.dialect, table)
-        sql = f"DELETE FROM {table} WHERE {column} = ?"
-        params = (user_id,)
-        if namespaced and namespace is not None:
-            sql += " AND namespace = ?"
-            params = params + (namespace,)
-        counts[table] = await ops.execute(sql, *params)
-    # The user row itself is only removed on an all-namespace deletion.
+    """Erase credentials in scope and remove account-wide identity on full deletion."""
+    keys = await _api_key_scope(ops, user_id, namespace)
+    if keys is None:
+        return {"api_keys_revoked": 0, "api_keys": 0}
+    scope, params = keys
+    stamp = (
+        "revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP), last_used_at = NULL" if ops.dialect in {"oracle", "db2"}
+        else "revoked = TRUE, last_used = NULL"
+    )
+    counts = {
+        "api_keys_revoked": await ops.execute(f"UPDATE api_keys SET {stamp} WHERE {scope}", *params),
+        "api_keys": await ops.execute(f"DELETE FROM api_keys WHERE {scope}", *params),
+    }
     if namespace is None:
-        counts["users"] = await ops.execute(
-            "DELETE FROM users WHERE id = ?",
-            user_id,
-        )
+        for table in _ACCOUNT_IDENTITY_TABLES:
+            counts[table] = await ops.execute(f"DELETE FROM {table} WHERE user_id = ?", user_id)
+        counts["users"] = await ops.execute("DELETE FROM users WHERE id = ?", user_id)
     return counts
 
 
 async def _scope_live_counts_identity(ops: _Ops, user_id: str, namespace: str | None) -> dict[str, int]:
-    """Count identity-table rows that would still leak subject data if
-    we marked the request ``hard_deleted`` now. Must return zero on every
-    entry before the request can advance to ``hard_deleted``.
-    """
-    counts: dict[str, int] = {}
-    for table in _IDENTITY_TABLES:
-        # Must target exactly what ``_hard_delete_identity_rows`` deletes, or a
-        # wrong column makes the verifier raise instead of clearing the entry.
-        column, namespaced = _identity_scope(ops.dialect, table)
-        sql = f"SELECT COUNT(*) FROM {table} WHERE {column} = ?"
-        params: tuple[Any, ...] = (user_id,)
-        if namespaced and namespace is not None:
-            sql += " AND namespace = ?"
-            params = params + (namespace,)
-        counts[table] = int(await ops.scalar(sql, *params) or 0)
-    # The user row only counts when the request is an all-namespace one.
+    """Count remaining credentials and account data in the hard-delete scope."""
+    counts = {"api_keys": 0}
+    keys = await _api_key_scope(ops, user_id, namespace)
+    if keys is not None:
+        scope, params = keys
+        counts["api_keys"] = int(await ops.scalar(f"SELECT COUNT(*) FROM api_keys WHERE {scope}", *params) or 0)
     if namespace is None:
+        for table in _ACCOUNT_IDENTITY_TABLES:
+            counts[table] = int(await ops.scalar(f"SELECT COUNT(*) FROM {table} WHERE user_id = ?", user_id) or 0)
         counts["users"] = int(await ops.scalar("SELECT COUNT(*) FROM users WHERE id = ?", user_id) or 0)
     return counts
+
+
+_COLUMN_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def audit_embedding_select(ops: "_Ops") -> str:
+    """The select item that reads a memory's vector for an audit snapshot.
+
+    ``memories.embedding`` reads as it is stored on most engines. The MySQL
+    driver cannot decode a VECTOR column and its text form drops digits, so the
+    stored bytes are read in base64. MariaDB keeps the vector in the
+    ``memory_embeddings`` join table, one row per memory. The embedding
+    normalizer accepts both. The item names the ``memories`` table unqualified.
+    """
+    if ops.dialect != "mysql":
+        return "embedding"
+    from mnemos.audit.route_helper import _is_mariadb
+
+    if _is_mariadb(ops.tx):
+        return (
+            "(SELECT TO_BASE64(me.embedding) FROM memory_embeddings me WHERE me.memory_id = memories.id) AS embedding"
+        )
+    return "TO_BASE64(embedding) AS embedding"
+
+
+async def select_memory_row(ops: "_Ops", tail: str, *params: Any) -> dict[str, Any] | None:
+    """One ``memories`` row with every column, the vector in a readable form.
+
+    ``tail`` is the statement text after ``FROM memories``; callers pass a
+    constant clause and bind every value. On MySQL the column list comes from
+    the catalog so the VECTOR column can be read as base64. On MariaDB the
+    vector is added from its join table. Other engines read the row as it is.
+    """
+    if ops.dialect != "mysql":
+        return await ops.fetchone("SELECT * FROM memories " + tail, *params)
+    from mnemos.audit.route_helper import _is_mariadb
+
+    if _is_mariadb(ops.tx):
+        row = await ops.fetchone("SELECT * FROM memories " + tail, *params)
+        if row is not None:
+            row["embedding"] = await ops.scalar(
+                "SELECT TO_BASE64(embedding) FROM memory_embeddings WHERE memory_id = ? FOR UPDATE", row["id"]
+            )
+        return row
+    columns = await ops.fetchall(
+        "SELECT COLUMN_NAME AS column_name, DATA_TYPE AS data_type FROM information_schema.columns "
+        "WHERE table_schema = DATABASE() AND table_name = 'memories' ORDER BY ordinal_position"
+    )
+    items: list[str] = []
+    for column in columns:
+        name = str(column["column_name"])
+        if not _COLUMN_NAME.fullmatch(name):
+            raise RuntimeError("unexpected column name in the memories table")
+        if str(column["data_type"]).lower() == "vector":
+            items.append(f"TO_BASE64(`{name}`) AS `{name}`")
+        else:
+            items.append(f"`{name}`")
+    if not items:
+        return None
+    return await ops.fetchone("SELECT " + ", ".join(items) + " FROM memories " + tail, *params)
 
 
 def _scope(column: str) -> str:
@@ -319,6 +359,26 @@ def _replica_fence(alias: str = "") -> str:
 
     fence = local_sweep_predicate(alias)
     return f" AND {fence}" if fence else ""
+
+
+def _table_fence(table: str) -> str:
+    """The replica exclusion for one deletion-scope table.
+
+    ``memories`` carries the marker itself; a version row follows its memory.
+    The audit, the sweeps, the restore and the verification counts all use
+    this, so they agree on the rows a request covers. That holds for a request
+    whose target is the owner of the replicas (the federation identity) too:
+    it covers that owner's local rows and leaves every replica, with its
+    versions, branches and archive entry, to the source peer.
+    """
+    if table == "memories":
+        return _replica_fence()
+    if table == "memory_versions" and _replica_fence():
+        return (
+            " AND NOT EXISTS (SELECT 1 FROM memories rm WHERE rm.id = memory_versions.memory_id "
+            "AND rm.federation_source IS NOT NULL)"
+        )
+    return ""
 
 
 async def lock_deletion_scope(ops: _Ops, owner_id: str, *, for_sweep: bool = False) -> bool:
@@ -429,7 +489,7 @@ async def _scope_counts(ops: _Ops, user_id: str, namespace: str | None) -> dict[
     for table, owner_col in _OWNER_TABLES:
         counts[table] = int(
             await ops.scalar(
-                f"SELECT COUNT(*) FROM {table} WHERE {_scope(owner_col)} AND deleted_at IS NULL",
+                f"SELECT COUNT(*) FROM {table} WHERE {_scope(owner_col)} AND deleted_at IS NULL{_table_fence(table)}",
                 user_id,
                 namespace,
                 namespace,
@@ -440,7 +500,7 @@ async def _scope_counts(ops: _Ops, user_id: str, namespace: str | None) -> dict[
         counts[table] = int(
             await ops.scalar(
                 f"SELECT COUNT(*) FROM {table} WHERE {fk} IN "
-                f"(SELECT {parent_id} FROM {parent} WHERE {_scope(owner_col)}) "
+                f"(SELECT {parent_id} FROM {parent} WHERE {_scope(owner_col)}{_table_fence(parent)}) "
                 "AND deleted_at IS NULL",
                 user_id,
                 namespace,
@@ -454,12 +514,17 @@ async def _scope_counts(ops: _Ops, user_id: str, namespace: str | None) -> dict[
 async def _soft_delete(
     ops: _Ops, user_id: str, namespace: str | None, at: datetime, *, records: Any = None
 ) -> dict[str, int]:
+    from mnemos.persistence.identity_lock import lock_memory_identities
+
+    await lock_memory_identities(ops.tx, None, dialect=ops.dialect)
     counts: dict[str, int] = {}
     await _audit_scope(ops, user_id, namespace, "deleted_at IS NULL", "delete")
     if records is not None:
+        current = " LOCK IN SHARE MODE" if ops.dialect == "mysql" else ""
         sources = await ops.fetchall(
             f"SELECT id FROM memories WHERE {_scope('owner_id')} AND deleted_at IS NULL{_replica_fence()} "
-            "AND EXISTS (SELECT 1 FROM pinakes_record_sources p WHERE p.source_memory_id = memories.id)",
+            f"AND EXISTS (SELECT 1 FROM pinakes_record_sources p WHERE p.source_memory_id = memories.id{current})"
+            f"{current}",
             user_id,
             namespace,
             namespace,
@@ -471,9 +536,9 @@ async def _soft_delete(
                 reason="soft-delete",
             )
     for table, owner_col in _OWNER_TABLES:
-        # F-3: a replica's lifecycle belongs to its source, not to a local sweep.
-        fence = _replica_fence() if table == "memories" else ""
-        counts[table] = await ops.execute(
+        fence = _table_fence(table)
+        tracked = await _soft_delete_for_federation(ops, table, user_id, namespace, at, include_replicas=not fence)
+        counts[table] = tracked if tracked is not None else await ops.execute(
             f"UPDATE {table} SET deleted_at = ? WHERE {_scope(owner_col)} AND deleted_at IS NULL{fence}",
             at,
             user_id,
@@ -483,7 +548,7 @@ async def _soft_delete(
     for table, fk, parent, parent_id, owner_col in _RELATED_TABLES:
         counts[table] = await ops.execute(
             f"UPDATE {table} SET deleted_at = ? WHERE {fk} IN "
-            f"(SELECT {parent_id} FROM {parent} WHERE {_scope(owner_col)}) AND deleted_at IS NULL",
+            f"(SELECT {parent_id} FROM {parent} WHERE {_scope(owner_col)}{_table_fence(parent)}) AND deleted_at IS NULL",
             at,
             user_id,
             namespace,
@@ -492,7 +557,13 @@ async def _soft_delete(
     return counts
 
 
-async def _audit_scope(ops, user_id, namespace, predicate, op, *extra):
+def row_lock(ops: _Ops) -> str:
+    """Hold selected rows until the transaction ends."""
+    return {"sqlite": "", "db2": " WITH RS USE AND KEEP UPDATE LOCKS"}.get(ops.dialect, " FOR UPDATE")
+
+
+async def _audit_scope(ops, user_id, namespace, predicate, op, *extra, include_replicas=False):
+    """Audit the memories a sweep is about to change, and only those."""
     from mnemos.core.config import audit_chain_enabled_flag as audit_chain_enabled
 
     if not audit_chain_enabled():
@@ -501,11 +572,12 @@ async def _audit_scope(ops, user_id, namespace, predicate, op, *extra):
 
     # Lock rows before signing, so an intervening writer cannot change the
     # payload between its audit snapshot and the destructive mutation.
-    suffix = "" if ops.dialect == "sqlite" else " FOR UPDATE"
+    suffix = row_lock(ops)
+    embedding = audit_embedding_select(ops)
     rows = await ops.fetchall(
-        f"SELECT id, content, category, subcategory, metadata, embedding, "
+        f"SELECT id, content, category, subcategory, metadata, {embedding}, "
         f"owner_id, namespace, permission_mode FROM memories WHERE {_scope('owner_id')} "
-        f"AND {predicate}" + suffix,
+        f"AND {predicate}{'' if include_replicas else _replica_fence()}" + suffix,
         user_id,
         namespace,
         namespace,
@@ -527,13 +599,36 @@ async def restore_soft_deleted_target(
     user_id: str,
     namespace: str | None,
     soft_deleted_at: Any,
+    memories: Any = None,
 ) -> dict[str, int]:
     """Restore only rows changed by the matching soft-delete sweep."""
+    from mnemos.persistence.identity_lock import lock_memory_identities
+
     ops = _Ops(tx, transaction_dialect(tx))
+    # An import can restore a deletion record for an id while it is absent.
+    # Serialize the return of the whole sweep before selecting its rows.
+    await lock_memory_identities(tx, None, dialect=ops.dialect)
     counts: dict[str, int] = {}
-    await _audit_scope(ops, user_id, namespace, "deleted_at = ?", "update", soft_deleted_at)
+    scope = _scope("owner_id") + " AND deleted_at = ?" + _table_fence("memories")
+    params = (user_id, namespace, namespace, soft_deleted_at)
+    returning = await ops.fetchall("SELECT id, archived_at FROM memories WHERE " + scope + row_lock(ops), *params)
+    await nats_events.track_federation_memory_changes(tx, (row["id"] for row in returning))
+    forget = getattr(memories, "forget_foreign_vectors", None)
+    if forget is not None:
+        await forget(tx, [str(row["id"]) for row in returning if row["archived_at"] is None])
+    counts["memories"] = 0
+    for start in range(0, len(returning), 200):
+        ids = [row["id"] for row in returning[start : start + 200]]
+        selected = " AND id IN (" + ", ".join("?" for _ in ids) + ")"
+        await _audit_scope(ops, user_id, namespace, "deleted_at = ?" + selected, "update", soft_deleted_at, *ids)
+        changed = await ops.execute("UPDATE memories SET deleted_at = NULL WHERE " + scope + selected, *params, *ids)
+        if changed != len(ids):
+            raise RuntimeError("memory restore scope changed")
+        counts["memories"] += changed
     for table, owner_col in _OWNER_TABLES:
-        fence = _replica_fence() if table == "memories" else ""
+        if table == "memories":
+            continue
+        fence = _table_fence(table)
         counts[table] = await ops.execute(
             f"UPDATE {table} SET deleted_at = NULL WHERE {_scope(owner_col)} AND deleted_at = ?{fence}",
             user_id,
@@ -544,7 +639,7 @@ async def restore_soft_deleted_target(
     for table, fk, parent, parent_id, owner_col in _RELATED_TABLES:
         counts[table] = await ops.execute(
             f"UPDATE {table} SET deleted_at = NULL WHERE {fk} IN "
-            f"(SELECT {parent_id} FROM {parent} WHERE {_scope(owner_col)}) AND deleted_at = ?",
+            f"(SELECT {parent_id} FROM {parent} WHERE {_scope(owner_col)}{_table_fence(parent)}) AND deleted_at = ?",
             user_id,
             namespace,
             namespace,
@@ -557,13 +652,24 @@ async def _hard_delete_scope(ops: _Ops, request: dict[str, Any], *, records: Any
     user_id = request["target_user_id"]
     namespace = request.get("target_namespace")
     counts: dict[str, int] = {}
+    from mnemos.persistence.identity_lock import lock_memory_identities
+
+    if ops.dialect == "db2":
+        from mnemos.persistence.db2 import require_deletion_log_times
+
+        await require_deletion_log_times(ops.tx)
+    await lock_memory_identities(ops.tx, None, dialect=ops.dialect)
     await _audit_scope(ops, user_id, namespace, "deleted_at IS NOT NULL", "delete")
+    from mnemos.persistence.memory_references import release_references_to_swept
+
+    # Before history is switched off below: memories that stay keep theirs.
+    await release_references_to_swept(ops, user_id, namespace)
     if ops.dialect == "postgres":
         # Match the native Postgres hard-delete path: prevent the version
         # snapshot trigger from preserving rows being irreversibly erased.
         await ops.execute("SET LOCAL mnemos.suppress_version_snapshot = '1'")
     memories = await ops.fetchall(
-        f"SELECT id, content, owner_id, namespace FROM memories WHERE {_scope('owner_id')} "
+        f"SELECT id, content, owner_id, namespace, metadata FROM memories WHERE {_scope('owner_id')} "
         f"AND deleted_at IS NOT NULL{_replica_fence()}",
         user_id,
         namespace,
@@ -576,13 +682,17 @@ async def _hard_delete_scope(ops: _Ops, request: dict[str, Any], *, records: Any
                 source_memory_ids=[str(row["id"]) for row in memories[start : start + 200]],
                 reason="hard-delete",
             )
+    from mnemos.persistence.memory_references import VAULT_DELETION_SOURCE, vault_designated_ids
+
+    designated = await vault_designated_ids(ops, memories)
     for memory in memories:
-        content_hash = hashlib.sha256(str(memory.get("content") or "").encode()).hexdigest()
         source = request.get("source") or ["deletion_request_worker", str(request["id"])]
+        if str(memory["id"]) in designated:
+            source = [*source, VAULT_DELETION_SOURCE]
         source_value = list(source) if ops.dialect == "postgres" else json.dumps(source)
         values = (
             memory["id"],
-            content_hash,
+            CONTENT_NOT_RECORDED,
             memory.get("owner_id"),
             memory.get("namespace"),
             request.get("requested_by") or "deletion_request_worker",
@@ -596,9 +706,10 @@ async def _hard_delete_scope(ops: _Ops, request: dict[str, Any], *, records: Any
         )
         if ops.dialect in {"oracle", "db2"}:
             await ops.execute(
-                f"INSERT INTO deletion_log ({columns}, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                f"INSERT INTO deletion_log ({columns}, status, executed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 *values,
                 "completed",
+                datetime.now(timezone.utc),
             )
         else:
             await ops.execute(
@@ -609,27 +720,33 @@ async def _hard_delete_scope(ops: _Ops, request: dict[str, Any], *, records: Any
     for table, fk, parent, parent_id, owner_col in _RELATED_TABLES:
         counts[table] = await ops.execute(
             f"DELETE FROM {table} WHERE {fk} IN "
-            f"(SELECT {parent_id} FROM {parent} WHERE {_scope(owner_col)}) AND deleted_at IS NOT NULL",
+            f"(SELECT {parent_id} FROM {parent} WHERE {_scope(owner_col)}{_table_fence(parent)}) AND deleted_at IS NOT NULL",
             user_id,
             namespace,
             namespace,
         )
     counts["memory_archive"] = await ops.execute(
         "DELETE FROM memory_archive WHERE id IN "
-        f"(SELECT id FROM memories WHERE {_scope('owner_id')} AND deleted_at IS NOT NULL)",
+        f"(SELECT id FROM memories WHERE {_scope('owner_id')} AND deleted_at IS NOT NULL{_replica_fence()})",
         user_id,
         namespace,
         namespace,
     )
+    if ops.dialect == "sqlite" and memories:
+        from mnemos.persistence.sqlite import _drop_native_vectors, _native_index_complete
+
+        was_complete = await _native_index_complete(ops.conn)
     for table, owner_col in _OWNER_TABLES:
         # F-3: never hard-delete a replica; it would have to be re-seeded.
-        fence = _replica_fence() if table == "memories" else ""
+        fence = _table_fence(table)
         counts[table] = await ops.execute(
             f"DELETE FROM {table} WHERE {_scope(owner_col)} AND deleted_at IS NOT NULL{fence}",
             user_id,
             namespace,
             namespace,
         )
+    if ops.dialect == "sqlite" and memories:
+        await _drop_native_vectors(ops.conn, [row["id"] for row in memories], was_complete=was_complete)
     # Subject-owned identity / credential rows. These don't carry
     # ``deleted_at`` so they're handled separately. They run last so any
     # in-flight auth check that already loaded an api_keys row sees
@@ -841,8 +958,10 @@ async def sweep_for_archival(
 
         archived = 0
         for item in rows:
-            row = await ops.fetchone(
-                "SELECT * FROM memories WHERE id = ? AND deleted_at IS NULL AND archived_at IS NULL",
+            row = await select_memory_row(
+                ops,
+                "WHERE id = ? AND deleted_at IS NULL AND archived_at IS NULL"
+                + (" FOR UPDATE" if dialect == "mysql" else ""),
                 item["id"],
             )
             if row is None:
@@ -878,11 +997,11 @@ async def sweep_for_archival(
                     DEFAULT_ARCHIVED_BY,
                     compressed,
                     "zstd",
-                    original_size,
-                    len(compressed),
+                    original_size, len(compressed),
                     ARCHIVE_SCHEMA_VERSION,
                 )
             now = datetime.now(timezone.utc)
+            await nats_events.track_federation_memory_changes(tx, [row["id"]])
             changed = await ops.execute(
                 "UPDATE memories SET content = ?, verbatim_content = NULL, archived_at = ?, updated = ? "
                 "WHERE id = ? AND archived_at IS NULL AND deleted_at IS NULL",
@@ -955,3 +1074,19 @@ async def active_deletion_for_scope(
             target_namespace,
             target_namespace,
         )
+
+
+async def _soft_delete_for_federation(
+    ops: _Ops, table: str, user_id: str, namespace: str | None, at: datetime, *, include_replicas: bool,
+) -> int | None:
+    """For direct federation, update the exact rows whose prior scope was recorded."""
+    if table != "memories" or ops.dialect != "postgres" or not nats_events.federation_nats_enabled():
+        return None
+    affected = await ops.fetchall(
+        "SELECT id FROM memories WHERE owner_id = ? AND (? IS NULL OR namespace = ?) "
+        "AND deleted_at IS NULL AND (? OR federation_source IS NULL) ORDER BY id FOR UPDATE",
+        user_id, namespace, namespace, include_replicas,
+    )
+    ids = [row["id"] for row in affected]
+    await nats_events.track_federation_memory_changes(ops.tx, ids)
+    return await ops.execute("UPDATE memories SET deleted_at = ? WHERE id = ANY(?::text[])", at, ids)

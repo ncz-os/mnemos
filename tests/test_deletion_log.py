@@ -47,6 +47,13 @@ class _DeletionLogConn:
         }
         self.deletion_log: list[dict] = []
 
+    async def fetchrow(self, sql: str, *args):
+        return {"namespace": "tenant-a"}  # the account row read before erasing keys
+
+    async def fetch(self, sql: str, *args):
+        # No memory here points at another.
+        return []
+
     async def execute(self, sql: str, *args):
         compact = " ".join(sql.split())
         if compact.startswith("SET LOCAL"):
@@ -66,9 +73,7 @@ class _DeletionLogConn:
                 self.deletion_log.append(
                     {
                         "memory_id": row["id"],
-                        "content_hash": hashlib.sha256(
-                            row["content"].encode("utf-8")
-                        ).hexdigest(),
+                        "content_hash": hashlib.sha256(row["content"].encode("utf-8")).hexdigest(),
                         "owner_id": row["owner_id"],
                         "namespace": row["namespace"],
                         "requested_by": requested_by,
@@ -170,9 +175,7 @@ async def test_admin_deletion_log_endpoint_is_root_only(monkeypatch):
         """Transaction double that resolves the postgres dialect for the
         adapter, matching the asyncpg-shaped ``conn`` this test drives."""
 
-    backend.transactional = MagicMock(
-        return_value=_AsyncContext(PostgresTx(conn=conn))
-    )
+    backend.transactional = MagicMock(return_value=_AsyncContext(PostgresTx(conn=conn)))
 
     params = {
         "from": "2026-05-01T00:00:00Z",
@@ -201,6 +204,38 @@ async def test_admin_deletion_log_endpoint_is_root_only(monkeypatch):
     assert body["page"] == 1
     assert body["page_size"] == 50
     assert body["items"][0]["memory_id"] == "mem-delete-me"
+
+
+@pytest.mark.asyncio
+async def test_admin_deletion_log_requires_verified_db2_timestamps_before_count(monkeypatch):
+    from fastapi import HTTPException
+
+    from mnemos.api.routes import admin
+    from mnemos.persistence import admin_lifecycle, db2
+
+    conn = object()
+    tx = SimpleNamespace(conn=conn)
+    backend = SimpleNamespace(
+        admin_lifecycle=admin_lifecycle.AdminLifecycleRepository(),
+        transactional=lambda: _AsyncContext(tx),
+    )
+    ops = SimpleNamespace(dialect="db2", scalar=AsyncMock(), fetchall=AsyncMock())
+    columns = AsyncMock(return_value=("requested_at",))
+    monkeypatch.setattr(admin, "backend_or_503", lambda: backend)
+    monkeypatch.setattr(admin_lifecycle, "_ops", lambda _tx: ops)
+    monkeypatch.setattr(db2, "_conn_from_tx", lambda current: current.conn)
+    monkeypatch.setattr(db2, "_deletion_log_day_only_columns", columns)
+
+    with pytest.raises(HTTPException, match="0095_deletion_log_timestamps") as raised:
+        await admin.list_deletion_log(
+            datetime(2026, 5, 1, 11, 30, tzinfo=timezone.utc),
+            datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc),
+            page=1, page_size=10,
+        )
+    assert raised.value.status_code == 503
+    columns.assert_awaited_once_with(conn)
+    ops.scalar.assert_not_awaited()
+    ops.fetchall.assert_not_awaited()
 
 
 @pytest.mark.asyncio

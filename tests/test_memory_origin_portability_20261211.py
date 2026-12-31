@@ -355,6 +355,7 @@ async def _open_backend(
     """Open the live backend at its catalog-provisioned embedding width."""
     import mnemos.core.config as config
     import mnemos.core.lifecycle as lifecycle
+    from tests.persistence._embedding_dim import no_embedder
     from tests.persistence.test_memory_origin_contract import _probe_provisioned_dim
 
     dim = await _probe_provisioned_dim(name, dsn)
@@ -366,7 +367,8 @@ async def _open_backend(
     config._settings = None
     config._settings_embedding_dim_env = None
     try:
-        _, backend = await lifecycle.build_configured_persistence_backend(config.get_settings())
+        with no_embedder():
+            _, backend = await lifecycle.build_configured_persistence_backend(config.get_settings())
     except BaseException:
         config._settings = None
         config._settings_embedding_dim_env = None

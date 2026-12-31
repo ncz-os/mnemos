@@ -27,8 +27,7 @@ the audit entries written by the archive/restore path, the soft-delete /
 hard-delete scope work, and the deletion-request status transitions
 commit or roll back together.
 
-``mnemos.domain.admin_lifecycle_repo`` remains a compatibility forwarder
-so existing imports and monkeypatch targets keep working.
+``mnemos.domain.admin_lifecycle_repo`` forwards existing imports.
 """
 
 from __future__ import annotations
@@ -41,6 +40,8 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from mnemos.core.secret_detection import with_vault_designation
+from mnemos.persistence.nats_events import track_federation_memory_changes
 from mnemos.persistence.archive_format import (
     ARCHIVE_CONTENT_PREFIX,
     ARCHIVE_SCHEMA_VERSION,
@@ -51,7 +52,7 @@ from mnemos.persistence.archive_format import (
 )
 from mnemos.persistence.base import AdminLifecycleRepository as _AdminLifecycleABC
 from mnemos.persistence.base import Transaction
-from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
+from mnemos.persistence.worker_lifecycle import _Ops, select_memory_row, transaction_dialect
 
 # ── Shared dialect fragments ─────────────────────────────────────────────────
 
@@ -209,6 +210,16 @@ class AdminLifecycleRepository(_AdminLifecycleABC):
     fencing contract each method preserves.
     """
 
+    def __init__(self, memories: Any = None) -> None:
+        self._memories = memories
+
+    async def _forget_foreign_vectors(
+        self, tx: Transaction, memory_ids: list[str], *, restored: Mapping[str, Mapping[str, Any]] | None = None
+    ) -> None:
+        forget = getattr(self._memories, "forget_foreign_vectors", None)
+        if forget is not None:
+            await forget(tx, memory_ids, restored=restored)
+
     @classmethod
     def overlap_classes(cls) -> tuple[type[BaseException], ...]:
         return (DeletionRequestOverlapError, DeletionRequestActiveDuplicateError)
@@ -265,10 +276,7 @@ class AdminLifecycleRepository(_AdminLifecycleABC):
         # Lock the row before reading the payload so a concurrent content
         # update cannot commit between this read and the archive write.
         archive_lock = " FOR UPDATE" if ops.dialect in _ROW_LOCK_DIALECTS else ""
-        row = await ops.fetchone(
-            f"SELECT * FROM memories WHERE id = ? AND deleted_at IS NULL{archive_lock}",
-            memory_id,
-        )
+        row = await select_memory_row(ops, f"WHERE id = ? AND deleted_at IS NULL{archive_lock}", memory_id)
         if row is None:
             raise ValueError(f"memory {memory_id!r} not found")
         if _row_get(row, "archived_at") is not None:
@@ -301,11 +309,11 @@ class AdminLifecycleRepository(_AdminLifecycleABC):
                 archived_by,
                 compressed,
                 "zstd",
-                original_size,
-                len(compressed),
+                original_size, len(compressed),
                 ARCHIVE_SCHEMA_VERSION,
             )
         now = datetime.now(timezone.utc)
+        await track_federation_memory_changes(tx, [memory_id])
         changed = await ops.execute(
             "UPDATE memories SET content = ?, verbatim_content = NULL, archived_at = ?, updated = ? "
             "WHERE id = ? AND archived_at IS NULL AND deleted_at IS NULL",
@@ -321,8 +329,10 @@ class AdminLifecycleRepository(_AdminLifecycleABC):
         await write_transaction_audit(tx, op="archive", memory_id_str=memory_id, snapshot=row, writer_id=archived_by)
 
     async def fetch_memory_archive_state(self, tx: Transaction, memory_id: str) -> Any | None:
-        return await _ops(tx).fetchone(
-            "SELECT id, owner_id, namespace, archived_at FROM memories WHERE id = ? AND deleted_at IS NULL",
+        ops = _ops(tx)
+        return await ops.fetchone(
+            "SELECT id, owner_id, namespace, archived_at FROM memories WHERE id = ? AND deleted_at IS NULL"
+            + (" FOR UPDATE" if ops.dialect == "mysql" else ""),
             memory_id,
         )
 
@@ -347,32 +357,34 @@ class AdminLifecycleRepository(_AdminLifecycleABC):
         expected_namespace: str | None = None,
     ) -> None:
         ops = _ops(tx)
-        # Lock the live ``memories`` row for the duration of the restore so a
-        # concurrent archive/delete cannot change the row between this read
-        # and the guarded UPDATE below. SQLite serialises writers for the
-        # transaction itself so it needs no clause; Postgres and the MySQL
-        # family take a row lock on the ``m`` alias only (locking ``a`` as
-        # well would deadlock against a concurrent archive insert).
+        # Hold both rows through the update and deletion. On MySQL a locking
+        # read also selects the current payload under REPEATABLE READ.
+        archive_stamp = ""
         if ops.dialect == "postgres":
-            restore_lock = " FOR UPDATE OF m"
+            restore_lock = " FOR UPDATE OF m, a"
         elif ops.dialect == "mysql":
-            # MariaDB has no ``FOR UPDATE OF``; lock the live row on its own
-            # first, then read the join without a locking clause so the
-            # archive row stays unlocked.
+            from mnemos.persistence.embedding_models import use_current_locking_reads
+
+            await use_current_locking_reads(tx, ops)
+            # Match the memory-first lock order used by both archive writers.
             locked = await ops.fetchone(
                 "SELECT id FROM memories WHERE id = ? AND deleted_at IS NULL FOR UPDATE",
                 memory_id,
             )
             if locked is None:
                 raise ValueError(f"memory {memory_id!r} is not archived")
-            restore_lock = ""
-        elif ops.dialect in _FETCH_FIRST_DIALECTS:
             restore_lock = " FOR UPDATE"
+            archive_stamp = ", a.archived_at AS archive_stamp"
+        elif ops.dialect == "oracle":
+            restore_lock = " FOR UPDATE OF m.id, a.id"
+        elif ops.dialect == "db2":
+            # Db2 takes no FOR UPDATE on a join; its isolation clause holds the rows.
+            restore_lock = " WITH RS USE AND KEEP UPDATE LOCKS"
         else:
             restore_lock = ""
         row = await ops.fetchone(
-            "SELECT m.id, m.archived_at, m.owner_id, m.namespace, "
-            "a.compressed_content, a.compression_algo "
+            "SELECT m.id, m.archived_at, m.owner_id, m.namespace, m.metadata, "
+            f"a.compressed_content, a.compression_algo{archive_stamp} "
             "FROM memories m JOIN memory_archive a ON a.id = m.id "
             "WHERE m.id = ? AND m.deleted_at IS NULL"
             f"{restore_lock}",
@@ -380,35 +392,56 @@ class AdminLifecycleRepository(_AdminLifecycleABC):
         )
         if row is None or _row_get(row, "archived_at") is None:
             raise ValueError(f"memory {memory_id!r} is not archived")
+        if (
+            (expected_owner_id is not None and row["owner_id"] != expected_owner_id)
+            or (expected_namespace is not None and row["namespace"] != expected_namespace)
+        ):
+            raise ValueError("memory ownership or namespace changed before restore")
         if _row_get(row, "compression_algo") != "zstd":
             raise ValueError("unsupported memory archive compression_algo")
         memory = _decompress_payload(_row_get(row, "compressed_content"))["memory"]
-        # Parameter order matches the rendered statement: the four SET
-        # values first (content, verbatim, metadata, updated), then
-        # memory_id, then any bound owner/namespace filter -- i.e. exactly
-        # the predicate order built below.
+        metadata = with_vault_designation(memory.get("metadata") or {}, _row_get(row, "namespace"), row, memory)
+        await self._forget_foreign_vectors(
+            tx, [memory_id], restored={memory_id: {"content": memory["content"], "metadata": metadata}}
+        )
         predicates = ["id = ?", "archived_at IS NOT NULL", "deleted_at IS NULL"]
         params: list[Any] = [
             memory["content"],
             memory.get("verbatim_content"),
-            json.dumps(memory.get("metadata") or {}, sort_keys=True, separators=(",", ":")),
+            json.dumps(metadata, sort_keys=True, separators=(",", ":")),
             datetime.now(timezone.utc),
             memory_id,
         ]
+        revision = ""
+        if ops.dialect != "postgres":
+            from mnemos.core.embedding_identity import content_revision
+            revision = "content_hash = ?, "
+            params.insert(3, content_revision(memory["content"]))
         if expected_owner_id is not None:
             predicates.append("owner_id = ?")
             params.append(expected_owner_id)
         if expected_namespace is not None:
             predicates.append("namespace = ?")
             params.append(expected_namespace)
+        archive_where = "id = ?"
+        archive_params = [memory_id]
+        if ops.dialect == "mysql":
+            predicates.append("archived_at = ?")
+            params.append(row["archived_at"])
+            archive_where += " AND archived_at = ?"
+            archive_params.append(row["archive_stamp"])
+        if ops.dialect == "postgres":
+            await ops.execute("SELECT set_config('mnemos.current_user_id', ?, TRUE)", restored_by)
+        await track_federation_memory_changes(tx, [memory_id])
         changed = await ops.execute(
             "UPDATE memories SET content = ?, verbatim_content = ?, metadata = ?, "
-            f"archived_at = NULL, updated = ? WHERE {' AND '.join(predicates)}",
+            f"{revision}archived_at = NULL, updated = ? WHERE {' AND '.join(predicates)}",
             *params,
         )
         if changed != 1:
             raise RuntimeError(f"memory {memory_id!r} was not restored")
-        await ops.execute("DELETE FROM memory_archive WHERE id = ?", memory_id)
+        if await ops.execute("DELETE FROM memory_archive WHERE " + archive_where, *archive_params) != 1:
+            raise RuntimeError(f"archive for memory {memory_id!r} changed during restore")
         from mnemos.core.config import audit_chain_enabled_flag as audit_chain_enabled
 
         if audit_chain_enabled():
@@ -490,6 +523,10 @@ class AdminLifecycleRepository(_AdminLifecycleABC):
         page_size: int,
     ) -> tuple[list[Any], int]:
         ops = _ops(tx)
+        if ops.dialect == "db2":
+            from mnemos.persistence.db2 import require_deletion_log_times
+
+            await require_deletion_log_times(tx)
         # Every clause below is a fixed fragment; all values travel in
         # ``args`` (or the trailing limit/offset) as bound parameters.
         clauses = ["requested_at >= ?", "requested_at <= ?"]
@@ -646,8 +683,7 @@ class AdminLifecycleRepository(_AdminLifecycleABC):
     async def cancel_deletion_request(self, tx: Transaction, request_id: str) -> Any | None:
         ops = _ops(tx)
         changed = await ops.execute(
-            "UPDATE deletion_requests SET status = 'cancelled' WHERE id = ? "
-            "AND status IN ('requested', 'confirmed')",
+            "UPDATE deletion_requests SET status = 'cancelled' WHERE id = ? AND status IN ('requested', 'confirmed')",
             request_id,
         )
         if not changed:
@@ -690,6 +726,7 @@ class AdminLifecycleRepository(_AdminLifecycleABC):
             return None
         await restore_portable(
             tx,
+            memories=self._memories,
             user_id=_row_get(existing, "target_user_id"),
             namespace=_row_get(existing, "target_namespace"),
             soft_deleted_at=_row_get(existing, "soft_deleted_at"),

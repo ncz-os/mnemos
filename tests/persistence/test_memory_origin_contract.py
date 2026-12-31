@@ -11,10 +11,8 @@ migration. This contract proves the claim on every shipped engine:
 2. an ``update_memory`` that replaces the metadata carries the reserved key
    through the same UPDATE on every engine;
 3. the version-snapshot path copies the metadata (origin included) into
-   ``memory_versions`` on the engines that snapshot on insert (sqlite and
-   postgres carry the trigger / analog; oracle and db2 document that they
-   have none, and mysql/mariadb snapshot through their own paths — the
-   assertion runs wherever the engine records a create snapshot);
+   ``memory_versions`` on every engine (postgres by trigger, the others from
+   ``insert_memory`` itself);
 4. the shared validator is the only writer of the shape: a
    differently-shaped block is refused before any engine sees it;
 5. one stored origin round-trips UNCHANGED through the four legs every
@@ -259,6 +257,7 @@ async def _open_backend(name: str, dsn: str, monkeypatch: pytest.MonkeyPatch) ->
     """
     import mnemos.core.config as config
     import mnemos.core.lifecycle as lifecycle
+    from tests.persistence._embedding_dim import no_embedder
 
     dim = await _probe_provisioned_dim(name, dsn)
     # Build through the canonical factory so schema ensure and pool setup match
@@ -273,7 +272,8 @@ async def _open_backend(name: str, dsn: str, monkeypatch: pytest.MonkeyPatch) ->
     config._settings = None
     config._settings_embedding_dim_env = None
     try:
-        _, backend = await lifecycle.build_configured_persistence_backend(config.get_settings())
+        with no_embedder():
+            _, backend = await lifecycle.build_configured_persistence_backend(config.get_settings())
     except BaseException:
         config._settings = None
         config._settings_embedding_dim_env = None
@@ -527,12 +527,9 @@ async def test_create_snapshot_keeps_the_origin_metadata(live_backend: Any) -> N
     """The engine's own snapshot path records the create with the live
     metadata — origin included — in ``memory_versions``.
 
-    SQLite writes the snapshot from ``insert_memory`` itself and Postgres
-    from its ``trg_memory_version_insert`` trigger; the MySQL family and
-    Oracle/Db2 have their own snapshot paths (Oracle and Db2 document that
-    they carry no version-snapshot trigger). The assertion runs wherever
-    the engine records a create snapshot for the row; engines that do not
-    snapshot on insert are skipped with a reason that names the engine.
+    Postgres writes the snapshot from its ``trg_memory_version_insert``
+    trigger; SQLite, MySQL, MariaDB, Oracle and Db2 write it from
+    ``insert_memory`` itself. Every engine records a create snapshot.
     """
     backend = live_backend
     memory_id = _contract_id("mem-versioned")
@@ -551,12 +548,7 @@ async def test_create_snapshot_keeps_the_origin_metadata(live_backend: Any) -> N
                 effective_ns=NS,
                 hard_limit=10,
             )
-        if not export:
-            pytest.skip(
-                f"{type(backend).__name__} records no create snapshot for a plain insert; "
-                "the origin round-trip through the metadata channel is covered by the "
-                "round-trip and update cases on this engine"
-            )
+        assert export, f"{type(backend).__name__} recorded no create snapshot for a plain insert"
         snap_meta = _stored_metadata(export[0])
         assert snap_meta["origin"] == VALID_ORIGIN
     finally:

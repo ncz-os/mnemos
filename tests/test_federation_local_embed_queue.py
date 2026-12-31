@@ -34,15 +34,51 @@ the cross-backend SQL is pinned statically.
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
+
+from mnemos.core.embedding_identity import VectorIdentity, tag_vector
 import pytest_asyncio
 
 from mnemos.domain import federation as fed
 from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
 
 PEER = "pythia"
+
+
+@pytest.mark.asyncio
+async def test_the_worker_caps_retry_delays_and_resets_on_progress(monkeypatch):
+    from mnemos.core import lifecycle
+    from mnemos.domain.federation import local_embed
+
+    delays = []
+    failures = 1100
+    interval = 60.0
+
+    async def embed_once(_backend, *, embed, cursor):
+        attempt = len(delays)
+        assert cursor.after_id == (str(attempt - 1) if attempt else None)
+        cursor.after_id = str(attempt)
+        if attempt < failures:
+            return {"embedded": 0, "failed": 1, "remaining": 2}
+        return {"embedded": 1, "failed": 1, "remaining": 1}
+
+    async def sleep(delay):
+        delays.append(delay)
+        if len(delays) > failures:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(lifecycle, "_worker_status", {})
+    monkeypatch.setattr(local_embed, "embed_pending_once", embed_once)
+    monkeypatch.setattr(local_embed.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await local_embed.federation_local_embed_loop(object(), interval=interval)
+
+    assert delays[:2] == [interval * 2, interval * 4]
+    assert max(delays) == delays[-2] == local_embed.MAX_BACKOFF_SECS
+    assert delays[-1] == interval
 
 
 # ── Fixtures ─────────────────────────────────────────────────────────────────
@@ -254,7 +290,7 @@ async def test_the_local_embed_worker_embeds_the_queued_row(backend, monkeypatch
 
     async def fake_embed(text: str) -> list[float]:
         seen.append(text)
-        return [0.1, 0.2, 0.3]
+        return tag_vector([0.1, 0.2, 0.3], VectorIdentity("test-model"))
 
     result = await embed_pending_once(backend, embed=fake_embed)
 
@@ -279,7 +315,7 @@ async def test_the_local_embed_worker_is_idempotent(backend, monkeypatch):
 
     async def fake_embed(text: str) -> list[float]:
         calls.append(text)
-        return [0.1, 0.2, 0.3]
+        return tag_vector([0.1, 0.2, 0.3], VectorIdentity("test-model"))
 
     first = await embed_pending_once(backend, embed=fake_embed)
     second = await embed_pending_once(backend, embed=fake_embed)
@@ -323,12 +359,53 @@ async def test_the_pass_is_bounded(backend, monkeypatch):
     from mnemos.domain.federation.local_embed import embed_pending_once
 
     async def fake_embed(text: str) -> list[float]:
-        return [0.1, 0.2, 0.3]
+        return tag_vector([0.1, 0.2, 0.3], VectorIdentity("test-model"))
 
     result = await embed_pending_once(backend, embed=fake_embed, max_rows=2)
 
     assert result["embedded"] == 2
     assert result["remaining"] == 3
+
+
+@pytest.mark.asyncio
+async def test_the_next_pass_resumes_after_a_full_page_of_failed_rows(backend, monkeypatch):
+    from mnemos.domain.federation.local_embed import PendingEmbeddingCursor, embed_pending_once
+
+    peer = await _make_peer(backend)
+    _install_pull(
+        monkeypatch,
+        [
+            {
+                "memories": [_wire_row(f"m{i}", sequence=i) for i in range(1, 4)],
+                "next_cursor": fed._encode_feed_cursor(
+                    fed._parse_cursor_timestamp("2020-01-02T00:00:00Z"), "journal:3"
+                ),
+                "has_more": False,
+            }
+        ],
+    )
+    await fed.sync_peer(backend, peer["id"])
+
+    attempts = 0
+
+    async def embed(text):
+        nonlocal attempts
+        attempts += 1
+        return [] if attempts <= 2 else tag_vector([0.1, 0.2, 0.3], VectorIdentity("test-model"))
+
+    cursor = PendingEmbeddingCursor()
+    assert await embed_pending_once(backend, embed=embed, max_rows=2, cursor=cursor) == {
+        "embedded": 0,
+        "failed": 2,
+        "remaining": 3,
+    }
+    assert await embed_pending_once(backend, embed=embed, max_rows=2, cursor=cursor) == {
+        "embedded": 1,
+        "failed": 0,
+        "remaining": 2,
+    }
+    assert cursor.after_id is None
+    assert (await embed_pending_once(backend, embed=embed, max_rows=2, cursor=cursor))["remaining"] == 0
 
 
 @pytest.mark.asyncio
@@ -353,7 +430,7 @@ async def test_a_failing_row_does_not_block_the_queue(backend, monkeypatch):
     async def flaky(text: str) -> list[float]:
         if "broken" in text:
             raise RuntimeError("embedder exploded")
-        return [0.1, 0.2, 0.3]
+        return tag_vector([0.1, 0.2, 0.3], VectorIdentity("test-model"))
 
     result = await embed_pending_once(backend, embed=flaky)
 
@@ -373,7 +450,7 @@ async def test_a_secret_is_redacted_before_the_text_reaches_the_embedder(backend
 
     async def fake_embed(text: str) -> list[float]:
         seen.append(text)
-        return [0.1, 0.2, 0.3]
+        return tag_vector([0.1, 0.2, 0.3], VectorIdentity("test-model"))
 
     await embed_pending_once(backend, embed=fake_embed)
 

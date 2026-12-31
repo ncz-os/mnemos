@@ -2,9 +2,32 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
+import pytest
+
 from scripts import check_migration_parity
+
+
+@pytest.mark.parametrize("mode", ["staged", "diff"])
+def test_git_failure_is_distinct_from_an_empty_diff(monkeypatch, mode):
+    def failed_diff(cmd, **kwargs):
+        raise subprocess.CalledProcessError(128, cmd)
+
+    monkeypatch.setattr(sys, "argv", ["check_migration_parity.py", "--mode", mode])
+    monkeypatch.setattr(subprocess, "check_output", failed_diff)
+    with pytest.raises(SystemExit, match="git diff"):
+        check_migration_parity.main()
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: "")
+    assert check_migration_parity.main() == 0
+
+
+def test_full_check_requires_a_migration_inventory(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["check_migration_parity.py", "--mode", "full"])
+    monkeypatch.setattr(check_migration_parity, "BACKENDS", {"pg": tmp_path})
+    assert check_migration_parity.main() == 1
 
 
 def test_full_migration_inventory_has_only_documented_gaps() -> None:

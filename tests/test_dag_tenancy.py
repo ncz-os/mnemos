@@ -1,6 +1,6 @@
 """DAG handler tenancy contract tests (v3.1.2 Tier 3 follow-up).
 
-_assert_memory_writable is the single chokepoint every DAG endpoint
+The PostgreSQL DAG write preflight is the ownership gate each branch mutation
 calls before touching a memory's commit history. These tests pin the
 two-dimensional tenancy gate (owner_id AND namespace) that was
 extended here to match kg.py / memories.py.
@@ -13,7 +13,7 @@ import asyncio
 import pytest
 
 from mnemos.api.dependencies import UserContext
-from mnemos.api.routes.dag import _assert_memory_writable
+from mnemos.persistence.postgres_dag import _assert_memory_writable
 
 
 def _user(uid: str = "alice", ns: str = "default") -> UserContext:

@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS federation_peer_cursors (peer_id TEXT PRIMARY KEY,cur
 CREATE INDEX IF NOT EXISTS idx_fed_changes_memory_seq ON federation_changes(memory_id,seq);
 
 INSERT INTO federation_change_clock(id,value) VALUES(1,0) ON CONFLICT(id) DO NOTHING;
+BEGIN;
 CREATE OR REPLACE FUNCTION fed_journal_insert_fn() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF (NEW.federation_source IS NULL AND (NEW.namespace IS NULL OR NEW.namespace<>'vault')) THEN
@@ -36,7 +37,6 @@ END;
 $$;
 DROP TRIGGER IF EXISTS fed_journal_delete ON memories;
 CREATE TRIGGER fed_journal_delete AFTER DELETE ON memories FOR EACH ROW EXECUTE FUNCTION fed_journal_delete_fn();
-BEGIN;
-INSERT INTO federation_changes(memory_id,changed_at,old_namespace,old_category,old_public,old_exportable,new_namespace,new_category,new_public,new_exportable) SELECT m.id,clock_timestamp(),NULL,NULL,0,0,m.namespace,m.category,CASE WHEN MOD(m.permission_mode,10)>=4 THEN 1 ELSE 0 END,CASE WHEN m.federation_source IS NULL AND (m.namespace IS NULL OR m.namespace<>'vault') AND m.deleted_at IS NULL AND m.archived_at IS NULL AND m.consolidated_into IS NULL THEN 1 ELSE 0 END FROM memories m WHERE (m.federation_source IS NULL AND (m.namespace IS NULL OR m.namespace<>'vault')) AND NOT EXISTS(SELECT 1 FROM federation_changes e WHERE e.memory_id=m.id);
+INSERT INTO federation_changes(memory_id,changed_at,old_namespace,old_category,old_public,old_exportable,new_namespace,new_category,new_public,new_exportable) SELECT m.id,clock_timestamp(),NULL,NULL,0,0,m.namespace,m.category,CASE WHEN MOD(m.permission_mode,10)>=4 THEN 1 ELSE 0 END,CASE WHEN m.federation_source IS NULL AND (m.namespace IS NULL OR m.namespace<>'vault') AND m.deleted_at IS NULL AND m.archived_at IS NULL AND m.consolidated_into IS NULL THEN 1 ELSE 0 END FROM memories m WHERE (m.federation_source IS NULL AND (m.namespace IS NULL OR m.namespace<>'vault')) AND (COALESCE(m.metadata::jsonb -> 'secret_vaulted', 'null'::jsonb) IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb, '[]'::jsonb, '{}'::jsonb)) AND NOT EXISTS(SELECT 1 FROM federation_changes e WHERE e.memory_id=m.id);
 COMMIT;
 CREATE INDEX IF NOT EXISTS idx_fed_changes_pending ON federation_changes(seq,event_id);

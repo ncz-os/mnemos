@@ -1,4 +1,4 @@
-"""NATS v0.3 consumer for federation memory upserts (items 7 and 9).
+"""NATS consumer for direct federation memory events.
 
 Item 7 type-only migration: the ``pool: asyncpg.Pool`` parameter on
 ``run_configured_consumers`` / ``consumer_loop`` / ``_consume_subscription``
@@ -28,7 +28,9 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Awaitable, Callable, Iterable, Mapping
+from urllib.parse import unquote
 
 import asyncpg
 
@@ -37,14 +39,25 @@ from mnemos.core.extras import is_extra_installed
 from mnemos.core.persisted_text_classification import strip_caller_secret_metadata
 from mnemos.domain.federation import _store_memories
 from mnemos.nats.backoff import ReconnectBackoff
-from mnemos.nats.client import get_node_name
-from mnemos.persistence.nats_events import FEDERATION_MEMORY_SUBJECT_PREFIX
+from mnemos.nats.client import FEDERATION_STREAM, get_node_name, subject_filters_overlap
+from mnemos.persistence.nats_events import (
+    FEDERATION_MEMORY_SUBJECT_PREFIX,
+    FEDERATION_SCOPE_CHANGE_EVENT,
+    FEDERATION_STATE_SUBJECT_PREFIX,
+    FEDERATION_UPSERT_EVENT,
+    FEDERATION_WITHDRAW_EVENT,
+    bounded_federation_event_id,
+    federation_memory_subject,
+    federation_scope_digest,
+    safe_subject_segment,
+)
 
 logger = logging.getLogger("mnemos.workers.federation_memory_nats_consumer")
 
 SUBJECT = f"{FEDERATION_MEMORY_SUBJECT_PREFIX}.>"
-STREAM = "MNEMOS_FEDERATION"
+STREAM = FEDERATION_STREAM
 DURABLE = "mnemos_federation_memory_upsert"
+STATE_DURABLE = "mnemos_federation_memory_state"
 QUEUE_ENV = "MNEMOS_NATS_FEDERATION_QUEUE_GROUP"
 
 
@@ -59,7 +72,7 @@ class FederationMemoryPeer:
 
 
 class PoisonMessageError(ValueError):
-    """Message cannot be decoded into the federation memory upsert shape."""
+    """Message cannot be decoded as a supported federation memory event."""
 
 
 def _enabled() -> bool:
@@ -78,7 +91,7 @@ def configured_peers(settings: Settings | None = None) -> list[FederationMemoryP
             logger.warning("federation memory nats peer %d missing %s", index, ", ".join(missing))
             continue
         subjects = tuple(
-            subject for subject in raw.subjects if subject.startswith(FEDERATION_MEMORY_SUBJECT_PREFIX)
+            subject for subject in raw.subjects if subject.startswith(f"{FEDERATION_MEMORY_SUBJECT_PREFIX}.")
         ) or (SUBJECT,)
         peers.append(
             FederationMemoryPeer(
@@ -163,10 +176,11 @@ async def consumer_loop(
                 peer.name,
                 ",".join(peer.subjects),
             )
-            subscriptions = [await _subscribe(js, peer, subject, queue_group=queue_group) for subject in peer.subjects]
+            for subject in peer.subjects:
+                subscriptions.append(await _subscribe(js, peer, subject, queue_group=queue_group))
+            await _subscribe_state(js, peer, subscriptions, queue_group=queue_group)
             backoff.reset()
             async with _SubscriptionGroup(pool, peer, subscriptions) as group:
-                subscriptions = []
                 async for _ in group:
                     pass
         except asyncio.CancelledError:
@@ -193,16 +207,31 @@ async def handle_message(
     record_dispatch: Callable[[asyncpg.Pool, str, str], Awaitable[bool]] | None = None,
     store_memory: Callable[[asyncpg.Pool, FederationMemoryPeer, dict[str, Any]], Awaitable[None]] | None = None,
 ) -> None:
-    """Apply one direct federation memory upsert event."""
+    """Apply one direct federation memory event."""
     subject = str(getattr(msg, "subject", ""))
     payload = _decode_payload(getattr(msg, "data", b""))
+    event_type = payload.get("event_type", FEDERATION_UPSERT_EVENT)
+    if event_type not in (FEDERATION_UPSERT_EVENT, FEDERATION_WITHDRAW_EVENT, FEDERATION_SCOPE_CHANGE_EVENT):
+        raise PoisonMessageError("unknown federation memory event_type")
     if payload.get("source_node") == get_node_name():
         logger.debug("federation memory nats skipped self-loop subject=%s", subject)
         return
-    memory = _memory_from_event(payload, peer)
-    if not _passes_filters(peer, memory):
-        logger.debug("federation memory nats filtered peer=%s memory_id=%s", peer.name, memory["id"])
-        return
+    if event_type == FEDERATION_UPSERT_EVENT:
+        if not subject.startswith(f"{FEDERATION_MEMORY_SUBJECT_PREFIX}."):
+            raise PoisonMessageError("federation upsert on an unexpected subject")
+        memory = _memory_from_event(payload, peer)
+        if not _passes_filters(peer, memory):
+            logger.debug("federation memory nats filtered peer=%s memory_id=%s", peer.name, memory["id"])
+            return
+    else:
+        namespace = payload.get("namespace")
+        if not isinstance(namespace, str) or not namespace or subject != (
+            f"{FEDERATION_STATE_SUBJECT_PREFIX}.{safe_subject_segment(namespace)}"
+        ):
+            raise PoisonMessageError("federation state event on an unexpected subject")
+        memory = _withdrawal_from_event(payload, peer)
+        if event_type == FEDERATION_SCOPE_CHANGE_EVENT and not _scope_change_withdraws(peer, payload, namespace):
+            return
 
     event_id = _event_id(payload, subject, memory["id"])
     if record_dispatch is not None:
@@ -261,7 +290,7 @@ async def _store_memory_upsert(
             if not inserted:
                 logger.debug("federation memory nats duplicate event_id=%s subject=%s", event_id, subject)
                 return
-        await _store_memories(backend.federation, tx, peer.name, [memory])
+        await _store_memories(backend.federation, tx, peer.name, [memory], backend=backend, copy_vectors=False)
 
 
 class _SubscriptionGroup:
@@ -396,7 +425,33 @@ async def _subscribe(
     return await js.subscribe(subject, **kwargs)
 
 
+async def _subscribe_state(
+    js: Any, peer: FederationMemoryPeer, subscriptions: list[Any], *, queue_group: str,
+) -> None:
+    # Some brokers accept a consumer filter outside the stream's subjects.
+    # Look at the stream when allowed, then handle subscription errors too.
+    try:
+        subjects = (await js.stream_info(STREAM)).config.subjects or []
+    except Exception:
+        subjects = None
+    for memory_subject in peer.subjects:
+        suffix = memory_subject.removeprefix(f"{FEDERATION_MEMORY_SUBJECT_PREFIX}.")
+        subject = f"{FEDERATION_STATE_SUBJECT_PREFIX}.{suffix}"
+        try:
+            if subjects is not None and not any(subject_filters_overlap(subject, stored) for stored in subjects):
+                raise RuntimeError(f"{STREAM} does not store this subject")
+            subscriptions.append(await _subscribe(js, peer, subject, queue_group=queue_group))
+        except Exception as exc:
+            logger.warning(
+                "federation memory nats peer=%s cannot subscribe to %s: %s. Upsert subscriptions remain active.",
+                peer.name, subject, exc,
+            )
+
+
 def _durable_name(peer_name: str, subject: str) -> str:
+    if subject.startswith(f"{FEDERATION_STATE_SUBJECT_PREFIX}."):
+        digest = hashlib.sha256(f"{peer_name}|{subject}".encode("utf-8")).hexdigest()[:12]
+        return f"{STATE_DURABLE}_{digest}"
     safe = re.sub(r"[^A-Za-z0-9_-]+", "_", f"{peer_name}_{subject}").strip("_")
     return f"{DURABLE}_{safe}"[:128]
 
@@ -404,7 +459,8 @@ def _durable_name(peer_name: str, subject: str) -> str:
 def _queue_durable_name(queue_group: str, peer_name: str, subject: str) -> str:
     readable = re.sub(r"[^A-Za-z0-9_-]+", "_", f"{queue_group}_{peer_name}_{subject}").strip("_")[:52]
     digest = hashlib.sha256(f"{queue_group}|{peer_name}|{subject}".encode("utf-8")).hexdigest()[:12]
-    return f"{DURABLE}_q_{readable}_{digest}"[:128]
+    prefix = STATE_DURABLE if subject.startswith(f"{FEDERATION_STATE_SUBJECT_PREFIX}.") else DURABLE
+    return f"{prefix}_q_{readable}_{digest}"[:128]
 
 
 async def _drain_partial(nc: Any, subscriptions: list[Any]) -> None:
@@ -458,7 +514,7 @@ def _memory_from_event(payload: Mapping[str, Any], peer: FederationMemoryPeer) -
         "category": payload.get("category") or "federation",
         "subcategory": payload.get("subcategory"),
         "namespace": payload.get("namespace") or "default",
-        "quality_rating": payload.get("quality_rating") or 75,
+        "quality_rating": 75 if payload.get("quality_rating") is None else payload["quality_rating"],
         "metadata": strip_caller_secret_metadata(metadata),
         "source_model": payload.get("source_model"),
         "source_provider": payload.get("source_provider"),
@@ -468,6 +524,62 @@ def _memory_from_event(payload: Mapping[str, Any], peer: FederationMemoryPeer) -
         "updated": payload.get("updated") or payload.get("created"),
         "_peer_name": peer.name,
     }
+
+
+def _withdrawal_from_event(payload: Mapping[str, Any], peer: FederationMemoryPeer) -> dict[str, Any]:
+    memory_id = payload.get("memory_id") or payload.get("id")
+    if not isinstance(memory_id, str) or not memory_id:
+        raise PoisonMessageError("federation memory nats event missing memory_id")
+    updated = payload.get("updated")
+    try:
+        if not isinstance(updated, str) or datetime.fromisoformat(updated.replace("Z", "+00:00")).tzinfo is None:
+            raise ValueError
+    except ValueError as exc:
+        raise PoisonMessageError("federation state event requires an updated timestamp") from exc
+    return {
+        "id": memory_id,
+        "type": "withdrawal",
+        "withdrawn_at": updated,
+        "updated": updated,
+        "_peer_name": peer.name,
+    }
+
+
+def _scope_change_withdraws(peer: FederationMemoryPeer, payload: Mapping[str, Any], namespace: str) -> bool:
+    def digest_field(field: str) -> str:
+        value = payload.get(field)
+        if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+            raise PoisonMessageError(f"federation scope change requires {field}")
+        return value
+
+    new_namespace = digest_field("new_namespace_sha256")
+    new_category = digest_field("new_category_sha256")
+    prefix = f"{FEDERATION_MEMORY_SUBJECT_PREFIX}."
+    wildcard = SUBJECT in peer.subjects or f"{prefix}*" in peer.subjects
+    if not (wildcard or federation_memory_subject(namespace) in peer.subjects):
+        return False
+    if peer.namespace_filter and namespace not in peer.namespace_filter:
+        return False
+
+    # Reverse the established single-token encoding for exact subscriptions.
+    # Verify its canonical spelling before comparing it to the wire digest.
+    subject_matches = wildcard
+    if not subject_matches:
+        for subject in peer.subjects:
+            if not subject.startswith(prefix):
+                continue
+            token = subject.removeprefix(prefix)
+            candidate = unquote(token.replace("_", "."))
+            if safe_subject_segment(candidate) == token and federation_scope_digest(candidate) == new_namespace:
+                subject_matches = True
+                break
+    namespace_matches = not peer.namespace_filter or any(
+        federation_scope_digest(value) == new_namespace for value in peer.namespace_filter
+    )
+    category_matches = not peer.category_filter or any(
+        federation_scope_digest(value) == new_category for value in peer.category_filter
+    )
+    return not (subject_matches and namespace_matches and category_matches)
 
 
 def _passes_filters(peer: FederationMemoryPeer, memory: Mapping[str, Any]) -> bool:
@@ -481,9 +593,9 @@ def _passes_filters(peer: FederationMemoryPeer, memory: Mapping[str, Any]) -> bo
 def _event_id(payload: Mapping[str, Any], subject: str, memory_id: str) -> str:
     raw = payload.get("event_id")
     if isinstance(raw, str) and raw:
-        return raw
+        return bounded_federation_event_id(raw)
     updated = payload.get("updated") or payload.get("created") or "unknown"
-    return f"{subject}:{memory_id}:{updated}"
+    return bounded_federation_event_id(f"{subject}:{memory_id}:{updated}")
 
 
 async def _ack(msg: Any) -> None:

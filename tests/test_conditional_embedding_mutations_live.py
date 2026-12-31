@@ -66,10 +66,10 @@ def _vec(dim: int, seed: int) -> list[float]:
 async def backend_case(request, tmp_path, monkeypatch):
     """Yield (engine, backend, embedding_dim) for one backend arm."""
     engine = request.param
-    monkeypatch.setenv("MNEMOS_EMBEDDING_DIM", "8")
     dim = 8
 
     if engine == "sqlite":
+        monkeypatch.setenv("MNEMOS_EMBEDDING_DIM", str(dim))
         from mnemos.persistence.sqlite import SqliteBackend
 
         be = SqliteBackend(
@@ -94,13 +94,17 @@ async def backend_case(request, tmp_path, monkeypatch):
             pytest.skip("db2: ibm_db driver unavailable on this host/arch")
 
     # Build through the canonical factory so schema ensure + pool setup match
-    # production. Reset the memoised settings so the patched DSN is honoured.
-    import mnemos.core.config as config
-    import mnemos.core.lifecycle as lifecycle
+    # production. The database is shared with the other live suites, so the
+    # width is the one its vector column already has, or the configured
+    # default when this suite is the first to create it. No width is set in
+    # the environment before the build: an engine retypes an empty column to
+    # the configured width, which would change the shared database.
+    from tests.persistence._embedding_dim import build_live_backend, provisioned_embedding_width
 
-    monkeypatch.setattr(config, "_settings", None, raising=False)
-    monkeypatch.setenv("MNEMOS_DATABASE_DSN", dsn)
-    _, be = await lifecycle.build_configured_persistence_backend(config.get_settings())
+    monkeypatch.delenv("MNEMOS_EMBEDDING_DIM", raising=False)
+    be = await build_live_backend(engine, dsn)
+    dim = await provisioned_embedding_width(be) or dim
+    monkeypatch.setenv("MNEMOS_EMBEDDING_DIM", str(dim))
     try:
         yield (engine, be, dim)
     finally:
@@ -129,6 +133,13 @@ async def _insert(be, mid: str, content: str, dim: int) -> None:
             created=None,
             updated=None,
         )
+
+
+async def _remove_test_memory(be, mid: str) -> None:
+    # A soft-deleted vector still participates in the next startup check.
+    async with be.transactional() as tx:
+        await be.memories.clear_memory_embedding(tx, mid)
+        await be.memories.delete_memory(tx, mid, visibility=_ROOT, request_kind="admin_purge")
 
 
 async def _fetch_stored_hash(be, mid: str, engine: str) -> str | None:
@@ -219,8 +230,7 @@ async def test_conditional_set_clear_fence_contract(backend_case):
             applied = await be.memories.set_memory_embedding_if_revision(tx, mid, _vec(dim, 3), expected_revision=rev)
         assert applied is True, f"[{engine}] re-apply on the live revision must succeed"
     finally:
-        async with be.transactional() as tx:
-            await be.memories.delete_memory(tx, mid, visibility=_ROOT, request_kind="admin_purge")
+        await _remove_test_memory(be, mid)
 
 
 @pytest.mark.asyncio
@@ -273,8 +283,7 @@ async def test_content_change_fences_older_revision(backend_case):
             older_clear = await be.memories.clear_memory_embedding_if_revision(tx, mid, expected_revision=rev_alpha)
         assert older_clear is False, f"[{engine}] older failure must not clear the newer revision's vector"
     finally:
-        async with be.transactional() as tx:
-            await be.memories.delete_memory(tx, mid, visibility=_ROOT, request_kind="admin_purge")
+        await _remove_test_memory(be, mid)
 
 
 @pytest.mark.asyncio
@@ -323,8 +332,7 @@ async def test_delete_recreate_fences_old_revision(backend_case):
                 )
             assert fresh is True, f"[{engine}] recreated row must accept its own revision's vector"
     finally:
-        async with be.transactional() as tx:
-            await be.memories.delete_memory(tx, mid, visibility=_ROOT, request_kind="admin_purge")
+        await _remove_test_memory(be, mid)
 
 
 @pytest.mark.asyncio
@@ -402,8 +410,7 @@ async def test_fenced_set_mirror_and_side_tables_roll_back_together(backend_case
             cur = await tx.conn.execute("SELECT memory_id FROM memory_embeddings WHERE memory_id = ?", (mid,))
             assert await cur.fetchone() is not None, "commit must persist the join row"
     finally:
-        async with be.transactional() as tx:
-            await be.memories.delete_memory(tx, mid, visibility=_ROOT, request_kind="admin_purge")
+        await _remove_test_memory(be, mid)
 
 
 @pytest.mark.asyncio
@@ -444,8 +451,7 @@ async def test_fenced_mutation_idempotent_on_matching_revision(backend_case):
             clear_two = await be.memories.clear_memory_embedding_if_revision(tx, mid, expected_revision=rev)
         assert clear_two is True, f"[{engine}] matching-revision clear of an already-cleared row must still report True"
     finally:
-        async with be.transactional() as tx:
-            await be.memories.delete_memory(tx, mid, visibility=_ROOT, request_kind="admin_purge")
+        await _remove_test_memory(be, mid)
 
 
 def test_postgres_content_hash_is_stored_generated_column():

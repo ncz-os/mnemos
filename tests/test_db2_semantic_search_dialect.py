@@ -508,7 +508,14 @@ def test_db2_semantic_search_runs_on_native_cursor() -> None:
     assert ":" not in sql
     assert "VECTOR(?, 3, FLOAT32)" in sql
     assert "FETCH APPROX FIRST ? ROWS ONLY" in sql
-    assert params == ("[0.1000000,0.2000000,0.3000000]", "alice", "ns1", "notes", "[0.1000000,0.2000000,0.3000000]", 5)
+    assert params == (
+        "[0.100000001,0.200000003,0.300000012]",
+        "alice",
+        "ns1",
+        "notes",
+        "[0.100000001,0.200000003,0.300000012]",
+        5,
+    )
 
 
 def test_db2_semantic_search_filters_preserved() -> None:
@@ -837,3 +844,11 @@ async def test_db2_backend_open_probe_yes_clears_warning(caplog) -> None:
     assert not any(
         "DB2_VECTOR_INDEXING" in record.getMessage() and record.levelno >= logging.WARNING for record in caplog.records
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_history_backfill(monkeypatch):
+    """These tests drive ``open()`` with fake connections; the backfill has live tests."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("mnemos.persistence.version_snapshot.backfill_initial_versions", AsyncMock())

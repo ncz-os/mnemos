@@ -262,6 +262,9 @@ def standalone(monkeypatch, tmp_path):
     monkeypatch.setenv("MNEMOS_MCP_TOKENS", "alice:edge-bearer-token")
     monkeypatch.setenv("MNEMOS_DATABASE_DSN", f"sqlite:///{db_path}")
     monkeypatch.setenv("MNEMOS_EMBEDDING_DIM", "8")  # the seeding backend's width
+    # A model of unknown width; the default one cannot produce 8 dimensions.
+    monkeypatch.setenv("MNEMOS_EMBED_BACKEND", "http")
+    monkeypatch.setenv("MNEMOS_EMBED_HTTP_MODEL", "agent-edge-test")
     monkeypatch.delenv("MNEMOS_MCP_TOKEN", raising=False)
     monkeypatch.delenv("MNEMOS_OAUTH_ISSUER", raising=False)
     monkeypatch.delenv("MNEMOS_AGENT_AUTH_FAILURE_LIMIT", raising=False)
@@ -272,7 +275,7 @@ def standalone(monkeypatch, tmp_path):
     mcp_http = importlib.import_module("mnemos.mcp.http")
 
     async def seed(key):
-        backend = SqliteBackend(db_path, provisioned_settings())
+        backend = SqliteBackend(db_path, provisioned_settings(8))
         await backend.open()
         try:
             with sqlite3.connect(db_path) as conn:

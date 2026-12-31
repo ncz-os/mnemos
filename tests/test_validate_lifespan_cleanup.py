@@ -10,6 +10,7 @@ import pytest
 async def test_release_lifespan_resources(monkeypatch, failure):
     from mnemos.core import lifecycle as lc
     from mnemos.core.config import get_settings
+    from mnemos.persistence.stored_width import StoredVectors
 
     monkeypatch.setenv("_MNEMOS_BIND_VALIDATED_HOST", "127.0.0.1")
     backend = SimpleNamespace(
@@ -26,6 +27,8 @@ async def test_release_lifespan_resources(monkeypatch, failure):
     monkeypatch.setattr(lc, "_auth_configurer", None)
     monkeypatch.setattr(lc, "_load_config", lambda: {"worker": {"enabled": False}})
     monkeypatch.setattr(lc, "_select_persistence_backend", lambda settings: "sqlite")
+    # The look at the stored vectors before the start opens a backend of its own.
+    monkeypatch.setattr(lc, "_stored_vectors", AsyncMock(return_value=StoredVectors()))
     monkeypatch.setattr(lc, "_build_sqlite_backend", AsyncMock(return_value=backend))
     monkeypatch.setattr(lc, "_log_and_validate_backend_capabilities", lambda *a: None)
     monkeypatch.setattr(lc, "_log_federation_startup_guidance", AsyncMock())

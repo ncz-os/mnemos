@@ -47,11 +47,21 @@ from mnemos.persistence.visibility import VisibilityFilter
 
 
 if TYPE_CHECKING:
+    from mnemos.core.embedding_identity import VectorIdentity
     from mnemos.persistence.schedule_store import ScheduleAuditRow, ScheduleClaim, ScheduleHistoryRow
 
 
 class DuplicateMemoryError(ValueError):
     """Raised when an explicit memory id already exists."""
+
+
+class MemoryReferencedError(ValueError):
+    """Raised when live memories are consolidated into the one to be deleted."""
+
+    def __init__(self, memory_id: str, referrers: list[str]) -> None:
+        super().__init__(f"{len(referrers)} memories are consolidated into {memory_id}")
+        self.memory_id = memory_id
+        self.referrers = referrers
 
 
 class SessionNotFound(LookupError):
@@ -83,6 +93,10 @@ class ModelRegistryUnavailable(Exception):
     unchanged; the canonical definition lives here so the persistence layer
     does not import from the db layer.
     """
+
+
+class DeletionLogTimesUnavailable(RuntimeError):
+    """The deletion log timestamp columns could not be verified."""
 
 
 class DeletionFenceUnavailable(HTTPException):
@@ -130,6 +144,30 @@ class _PinakesUnset:
 
 
 PINAKES_UNSET = _PinakesUnset()
+
+
+class AmbiguousVersionNumber(HTTPException):
+    """Multiple eligible rows match a number where one snapshot is required."""
+
+    def __init__(self, memory_id: str, branch: str, version_num: Any) -> None:
+        super().__init__(
+            status_code=409,
+            detail=(
+                f"memory {memory_id} branch '{branch}' holds version {version_num} more than once; "
+                "renumber the duplicate rows (see docs/version_number_reconciliation.md)"
+            ),
+        )
+
+
+def require_one_per_number(rows: list, memory_id: str, branch: str) -> list:
+    """``rows`` when each version number in them names one snapshot."""
+    seen: set = set()
+    for row in rows:
+        number = row.get("version_num")
+        if number in seen:
+            raise AmbiguousVersionNumber(memory_id, branch, number)
+        seen.add(number)
+    return rows
 
 
 class StaleContentHash(ValueError):
@@ -1508,6 +1546,9 @@ class NestableTransaction(Transaction, Protocol):
 class MemoryRepository(ABC):
     """Memory row, memory export, and memory DAG read operations."""
 
+    supports_null_category: bool = False
+    supports_empty_category: bool = True
+
     # Declarative description of the raw vector-score column that this
     # backend's semantic_search() emits, so the route can convert it to a
     # normalized cosine similarity (0..1) without backend-specific code or
@@ -1538,7 +1579,9 @@ class MemoryRepository(ABC):
         commit_a: str,
         commit_b: str,
         user: UserContext,
-    ) -> tuple[Row | None, Row | None]: ...
+    ) -> tuple[Row | None, Row | None]:
+        """Return both snapshots with content, verbatim_content and metadata."""
+        ...
 
     @abstractmethod
     async def fetch_checkout_commit(
@@ -1547,7 +1590,9 @@ class MemoryRepository(ABC):
         memory_id: str,
         commit_hash: str,
         user: UserContext,
-    ) -> Row | None: ...
+    ) -> Row | None:
+        """Return a commit with content, verbatim_content and metadata."""
+        ...
 
     @abstractmethod
     async def fetch_memory_versions(
@@ -1558,6 +1603,8 @@ class MemoryRepository(ABC):
         user: UserContext,
     ) -> list[Row]:
         """Return version snapshots for ``memory_id`` on ``branch`` (oldest first).
+
+        Include content, verbatim_content and metadata for preview masking.
 
         Same visibility contract as the other history reads: non-root
         callers must pass ``assert_memory_readable`` first (the MCP tools
@@ -1625,6 +1672,7 @@ class MemoryRepository(ABC):
         effective_owner: str | None,
         effective_ns: str | None,
         include_secrets: bool = False,
+        category: str | None = None,
     ) -> set[str]:
         """Return the subset of ``memory_ids`` the export scope may reference.
 
@@ -1634,14 +1682,108 @@ class MemoryRepository(ABC):
         that is merely on a different page must not be dropped — so visibility
         is resolved against the whole snapshot rather than against the page.
 
-        The predicate is deliberately a strict SUPERSET of
-        :meth:`fetch_memory_export`'s: ``deleted_at IS NULL`` + owner +
-        namespace + vault exclusion, but NO ``category`` filter. Any row on the
+        Without a category this also allows provenance references to other
+        categories. With a category it uses the same selection predicate as
+        :meth:`fetch_memory_export`. Any row on the
         current page is therefore visible by construction, which is what makes
         it safe to seed the in-scope set from the page and query only the
         remainder.
 
         Returns a set of ids, not rows: callers only ever test membership.
+        """
+        ...
+
+    @abstractmethod
+    async def restore_deletion_record(
+        self,
+        tx: Transaction,
+        *,
+        memory_id: str,
+        owner_id: str | None,
+        namespace: str | None,
+        requested_by: str | None,
+        requested_at: Any,
+        executed_at: Any,
+        request_kind: str,
+        reason: str | None,
+        source: Sequence[str] | None,
+    ) -> str:
+        """Put one deletion record back during a trusted restore.
+
+        Returns ``"inserted"``, ``"exists"`` (the log already records the
+        memory) or ``"live"`` (a memory still holds the id, including during
+        the deletion grace period, so nothing is written).
+        """
+        ...
+
+    async def restore_memory_group(self, tx: Transaction, memory_id: str, group_id: str | None) -> None:
+        """Set a memory's group to exactly ``group_id`` during a trusted restore.
+
+        Changes nothing else on the row: no timestamp, no version snapshot.
+        """
+        from mnemos.persistence.portability_rows import restore_memory_group
+
+        await restore_memory_group(tx, memory_id, group_id)
+
+    async def fetch_current_dependent_rows(
+        self,
+        tx: Transaction,
+        *,
+        surface: str,
+        row_ids: Sequence[str],
+        effective_owner: str | None,
+        effective_ns: str | None,
+        include_secrets: bool = False,
+    ) -> dict[str, str | None]:
+        """Return which previously exported dependent rows can still be served.
+
+        ``surface`` names the export surface: ``kg_triples`` and
+        ``memory_versions`` take row ids, ``compression_manifest`` takes
+        memory ids. A row is returned when it still exists, is not deleted and
+        is inside the given owner, namespace and secret scope. The result maps
+        its lower-case id to the memory it belongs to now, ``None`` for none.
+        """
+        from mnemos.persistence.portability_rows import fetch_current_dependent_rows
+
+        return await fetch_current_dependent_rows(
+            tx,
+            surface=surface,
+            row_ids=row_ids,
+            effective_owner=effective_owner,
+            effective_ns=effective_ns,
+            include_secrets=include_secrets,
+        )
+
+    async def lock_memory_identities(self, tx: Transaction, memory_ids: Sequence[str] | None) -> None:
+        """Serialize ``tx`` against other work on the same memory ids.
+
+        Held until ``tx`` ends. Imports, deletions and deletion-record
+        restores take it for every id they act on, so none of them reads
+        state another is midway through changing. ``None`` covers every id.
+        """
+        from mnemos.persistence.identity_lock import lock_memory_identities
+
+        await lock_memory_identities(tx, memory_ids)
+
+    @abstractmethod
+    async def fetch_deletion_log_ids(
+        self, tx: Transaction, *, owner_id: str | None, current: bool = False
+    ) -> list[str]:
+        """Internal deletion identities, including historical entries with no owner."""
+        ...
+
+    @abstractmethod
+    async def fetch_deleted_memory_ids(
+        self,
+        tx: Transaction,
+        memory_ids: Sequence[str],
+        *,
+        current: bool = False,
+    ) -> list[str]:
+        """Return which of ``memory_ids`` the deletion log records.
+
+        ``current=True`` reads committed state as of the statement, not the
+        transaction's earlier view.
         """
         ...
 
@@ -1709,7 +1851,7 @@ class MemoryRepository(ABC):
         *,
         memory_id: str,
         content: str,
-        category: str,
+        category: str | None,
         subcategory: str | None,
         metadata_json: str,
         quality_rating: int,
@@ -1760,7 +1902,200 @@ class MemoryRepository(ABC):
         ...
 
     @abstractmethod
-    async def fetch_memory_by_id(self, tx: Transaction, memory_id: str) -> Row | None: ...
+    async def record_embedding_model(
+        self,
+        tx: Transaction,
+        memory_id: str,
+        record: Mapping[str, Any] | None,
+    ) -> bool:
+        """Record which model produced the vector just written for ``memory_id``.
+
+        ``record`` is the mapping built by
+        :func:`mnemos.core.embedding_identity.identity_record` (``model``,
+        optional ``model_version``, ``normalized``, ``check``), or ``None``
+        when the producer of the vector is not known. Any earlier record
+        of the memory is removed either way, so a record never outlives
+        the vector it was written for. Call it in the transaction that
+        writes the vector. Returns whether a record was stored; nothing is
+        stored for an absent memory.
+        """
+        ...
+
+    @abstractmethod
+    async def fetch_embedding_models(
+        self,
+        tx: Transaction,
+        memory_ids: Sequence[str],
+    ) -> dict[str, dict[str, Any]]:
+        """Return the recorded embedding-model rows keyed by memory id.
+
+        Memories without a record are absent from the result. A reader
+        must still confirm a record against the stored vector with
+        :func:`mnemos.core.embedding_identity.verified_identity`.
+        """
+        ...
+
+    @abstractmethod
+    async def complete_embedding_records(self, tx: Transaction, limit: int = 500) -> int:
+        """Fill the vector space and dimension of records written before they were stored.
+
+        Returns how many records this call completed; repeat until 0. The
+        values follow from the recorded model and fingerprint alone.
+        """
+        ...
+
+    @abstractmethod
+    async def embedding_space_summary(self, tx: Transaction) -> dict[str, Any]:
+        """Count live vectors by the model space they are recorded in.
+
+        ``spaces`` lists ``vector_space``, ``dimension``, ``attribution``
+        and ``rows``; ``without_model`` counts vectors with no record;
+        ``pending`` counts live memories with no vector.
+        """
+        ...
+
+    @abstractmethod
+    async def list_vectors_without_model(
+        self, tx: Transaction, *, after_id: str | None = None, limit: int = 500, in_use: bool = False
+    ) -> list[str]:
+        """Return ids, in order, of memories whose vector has no model record.
+
+        Deleted and archived memories are included unless ``in_use`` is set.
+        """
+        ...
+
+    @abstractmethod
+    async def list_vectors_outside_space(
+        self, tx: Transaction, space: str, *, after_id: str | None = None, limit: int = 500
+    ) -> list[str]:
+        """Return ids, in order, of live memories whose vector is recorded in another space."""
+        ...
+
+    @abstractmethod
+    async def declare_embedding_models(self, tx: Transaction, memory_ids: Sequence[str], model: str) -> dict[str, int]:
+        """Record ``model`` as the operator's statement for vectors that have no record.
+
+        The rows are locked and read again first. A row that gained a
+        record is left alone; a vector whose width the named model cannot
+        produce is refused. Returns ``{"declared": n, "refused": n}``.
+        """
+        ...
+
+    @abstractmethod
+    async def claimed_embedding_space(self, tx: Transaction) -> str | None:
+        """The vector space this store is claimed by, or ``None`` for an unclaimed store.
+
+        The claim is set by the first vector that names its model and stays
+        when no memory in use holds a vector.
+        """
+        ...
+
+    @abstractmethod
+    async def adopt_embedding_claim(self, tx: Transaction) -> str | None:
+        """Claim an unclaimed store for the one space its recorded vectors in use have; return the claim.
+
+        For a store written before the claim was kept. A store without such
+        vectors, or with vectors of several spaces, stays unclaimed.
+        """
+        ...
+
+    @abstractmethod
+    async def claim_embedding_space(self, tx: Transaction, space: str) -> str | None:
+        """Make ``space`` the one this store's vectors belong to; return the space it replaces.
+
+        For moving a store to another model. Writers of a vector wait for
+        ``tx`` to end and are then held to ``space``.
+        """
+        ...
+
+    @abstractmethod
+    async def forget_foreign_vectors(
+        self, tx: Transaction, memory_ids: Sequence[str], *, restored: Mapping[str, Mapping[str, Any]] | None = None
+    ) -> list[str]:
+        """Clear the vectors of memories about to come back into use from another space.
+
+        Pass the restored content and metadata by id when replacing archive
+        markers. Returns the ids whose vector and model record were cleared.
+        """
+
+    @abstractmethod
+    async def plan_vector_release(
+        self, tx: Transaction, memory_ids: Sequence[str], space: str, *, replace_unverified: bool = False
+    ) -> dict[str, list[str]]:
+        """What a release of ``memory_ids`` to ``space`` concerns; nothing is written.
+
+        Returns ``{"release": [...], "without_text": [...], "stale": [...]}``:
+        the vectors to clear and compute again, those that could not be
+        computed again because the memory has no text, and those left alone
+        because their record describes an earlier vector.
+        """
+        ...
+
+    @abstractmethod
+    async def release_vectors_outside_space(
+        self,
+        tx: Transaction,
+        memory_ids: Sequence[str],
+        space: str,
+        *,
+        replace_unverified: bool = False,
+        discard_unreproducible: bool = False,
+    ) -> list[str]:
+        """Clear the vectors of ``memory_ids`` recorded outside ``space``, for the backfill.
+
+        The rows are locked and read again first, so a vector replaced in
+        the meantime stays. A vector of a memory without text stays unless
+        ``discard_unreproducible``. The memories stay. Returns the ids whose
+        vector was cleared.
+        """
+        ...
+
+    @abstractmethod
+    async def count_pending_embeddings(self, tx: Transaction) -> int:
+        """Count live, unarchived memories that have content and no vector."""
+        ...
+
+    @abstractmethod
+    async def has_pending_embeddings(self, tx: Transaction) -> bool:
+        """Whether any live, unarchived memory with nonblank text needs a vector."""
+        ...
+
+    @abstractmethod
+    async def list_pending_embeddings(
+        self, tx: Transaction, *, after_id: str | None = None, limit: int = 100, skip_blank: bool = False
+    ) -> list[dict[str, Any]]:
+        """Return ``id``, ``content``, ``metadata`` and ``content_hash`` of rows without a vector.
+
+        In ``id`` order, for keyset paging. ``metadata`` holds the stored
+        secret classification the caller redacts with; ``content_hash`` is
+        the revision :meth:`fill_pending_embedding` compares.
+        ``skip_blank`` limits the page to rows with nonblank text.
+        """
+        ...
+
+    @abstractmethod
+    async def fill_pending_embedding(
+        self,
+        tx: Transaction,
+        memory_id: str,
+        embedding: Any,
+        *,
+        revision: str,
+        identity: VectorIdentity | None = None,
+        attribution: str = "recorded",
+    ) -> bool:
+        """Store a vector computed for a pending row, and the model that produced it.
+
+        Applies only while the row is live, still has no vector and still
+        holds the content of ``revision``; returns whether it did.
+        ``identity`` defaults to the one the vector carries.
+        """
+        ...
+
+    @abstractmethod
+    async def fetch_memory_by_id(self, tx: Transaction, memory_id: str) -> Row | None:
+        """Return the undeleted memory, including its id, ownership scope and archived_at."""
+        ...
 
     @abstractmethod
     async def set_suppress_version_snapshot(self, tx: Transaction) -> None: ...
@@ -1879,6 +2214,20 @@ class MemoryRepository(ABC):
         rows cannot reveal a cycle. `for_update` holds the row until the
         caller's write transaction ends.
         """
+        ...
+
+    @abstractmethod
+    async def restore_memory_lineage(
+        self,
+        tx: Transaction,
+        memory_id: str,
+        *,
+        provenance: str | None,
+        morpheus_run_id: str | None,
+        source_memory_ids: Sequence[str] | None,
+        federation_source: str | None,
+    ) -> None:
+        """Restore derivation lineage when importing an exported memory."""
         ...
 
     @abstractmethod
@@ -2125,7 +2474,8 @@ class MemoryRepository(ABC):
     ) -> Row | None:
         """Delete a memory if it exists and the filter admits.
 
-        Returns the deleted row metadata if a row was deleted. Non-owner
+        Returns the deleted row including metadata, verbatim_content and compressed_content
+        for webhook redaction if a row was deleted. Non-owner
         callers see ``None`` even for memories they could otherwise read.
         """
         ...
@@ -2227,6 +2577,13 @@ class MemoryRepository(ABC):
         """
         ...
 
+    @abstractmethod
+    async def embedding_present_at_revision(
+        self, tx: Transaction, memory_id: str, *, expected_revision: str
+    ) -> bool | None:
+        """Read vector presence and content revision together. Return None for a different or absent row."""
+        ...
+
     async def fetch_memory_content_revision(self, tx: Transaction, memory_id: str) -> str | None:
         """Return the committed content revision of a live row, or ``None``.
 
@@ -2311,9 +2668,74 @@ class MemoryRepository(ABC):
         ...
 
 
+MCP_AUDIT_OUTCOMES = frozenset({"called", "success", "failure", "error", "denied", "root_bypass"})
+
+
+class MCPAuditRepository(ABC):
+    """Persistence for redacted MCP tool-call records."""
+
+    @abstractmethod
+    async def write(
+        self,
+        *,
+        caller_user_id: str,
+        role: str,
+        tool: str,
+        parameter_shape: dict[str, Any],
+        outcome: str,
+        error_class: str | None = None,
+    ) -> None: ...
+
+
 class KGRepository(ABC):
     """Knowledge graph triple persistence."""
 
+    async def create_scoped_triple(
+        self, tx: Transaction, triple_id: str, user: UserContext, *, fields: Mapping[str, Any]
+    ) -> Row | None:
+        """Create a new live triple and return its stored fields."""
+        from mnemos.persistence.kg_routes import kg_timestamp
+
+        fields = dict(fields)
+        for key in ("valid_from", "valid_until"):
+            fields[key] = kg_timestamp(fields.get(key), tx)
+        inserted = await self.insert_kg_triple(
+            tx, triple_id=triple_id, owner_id=user.user_id, namespace=user.namespace, created=None, **fields
+        )
+        if inserted == "INSERT 0 0":
+            return None
+        return await self.get_scoped_triple(tx, triple_id, user)
+
+    async def list_scoped_triples(
+        self, tx: Transaction, user: UserContext, *,
+        filters: Mapping[str, str | None], limit: int, offset: int = 0, timeline: bool = False,
+    ) -> tuple[list[Row], int]:
+        """Read a live triple page or a subject's chronological timeline."""
+        from mnemos.persistence.kg_routes import list_scoped_triples
+
+        return await list_scoped_triples(tx, user, filters=filters, limit=limit, offset=offset, timeline=timeline)
+
+    async def get_scoped_triple(
+        self, tx: Transaction, triple_id: str, user: UserContext, *, for_update: bool = False,
+    ) -> Row | None:
+        """Read one live triple, optionally locking it for a write."""
+        from mnemos.persistence.kg_routes import get_scoped_triple
+
+        return await get_scoped_triple(tx, triple_id, user, for_update=for_update)
+
+    async def update_scoped_triple(
+        self, tx: Transaction, triple_id: str, user: UserContext, *, fields: Mapping[str, Any]
+    ) -> Row | None:
+        """Patch an authorized live triple and return the resulting row."""
+        from mnemos.persistence.kg_routes import update_scoped_triple
+
+        return await update_scoped_triple(tx, triple_id, user, fields)
+
+    async def delete_scoped_triple(self, tx: Transaction, triple_id: str, user: UserContext) -> bool:
+        """Remove an authorized live triple."""
+        from mnemos.persistence.kg_routes import delete_scoped_triple
+
+        return await delete_scoped_triple(tx, triple_id, user)
     @abstractmethod
     async def fetch_kg_triples_for_export(
         self,
@@ -2400,6 +2822,35 @@ class KGRepository(ABC):
 class VersionRepository(ABC):
     """Memory version persistence and topology lookups."""
 
+    # A restore preserves a missing hash on engines with a nullable column.
+    requires_commit_hash = False
+    requires_category = False
+
+    async def revert_memory(
+        self, tx: Transaction, memory_id: str, version_num: int, branch: str, user: UserContext, *,
+        memories: MemoryRepository, branches: BranchRepository,
+    ) -> Row:
+        """Restore a version with the live row, branch head, and audit in one write transaction."""
+        from mnemos.persistence.revert import revert_memory
+
+        return await revert_memory(self, tx, memories, branches, memory_id, version_num, branch, user)
+
+    async def fetch_dag_log(
+        self, tx: Transaction, memory_id: str, branch: str, limit: int, user: UserContext
+    ) -> list[Row]:
+        """Walk the stored head and return readable commits in ancestry order."""
+        from mnemos.persistence.dag_reads import fetch_dag_log
+
+        return await fetch_dag_log(tx, memory_id, branch, limit, user)
+
+    async def fetch_dag_commit(
+        self, tx: Transaction, memory_id: str, commit_hash: str, user: UserContext
+    ) -> Row | None:
+        """Read a commit and any visible parent within the same memory."""
+        from mnemos.persistence.dag_reads import fetch_dag_commit
+
+        return await fetch_dag_commit(tx, memory_id, commit_hash, user)
+
     @abstractmethod
     async def fetch_memory_versions_for_export(
         self,
@@ -2422,6 +2873,14 @@ class VersionRepository(ABC):
 
     @abstractmethod
     async def fetch_memory_versions_by_ids(self, tx: Transaction, version_ids: Sequence[str]) -> list[Row]: ...
+
+    async def fetch_version_parent_states(
+        self, tx: Transaction, version_ids: Sequence[str]
+    ) -> dict[str, str | None]:
+        """Map live versions to their memory, deleted versions to None and omit absent ids."""
+        from mnemos.persistence.portability_rows import fetch_version_parent_states
+
+        return await fetch_version_parent_states(tx, version_ids)
 
     @abstractmethod
     async def insert_memory_version(
@@ -2450,10 +2909,34 @@ class VersionRepository(ABC):
         parent_version_id: str | None,
         branch: str | None,
         merge_parents: Any,
+        group_id: str | None = None,
     ) -> str: ...
 
     @abstractmethod
     async def fetch_memory_version_by_id(self, tx: Transaction, version_id: str) -> Row | None: ...
+
+    async def next_memory_version_number(self, tx: Transaction, memory_id: str, branch: str) -> int:
+        """The next free version number of ``branch``; deleted versions keep theirs."""
+        from mnemos.persistence.portability_rows import next_memory_version_number
+
+        return await next_memory_version_number(tx, memory_id, branch)
+
+    async def restore_memory_version_group(self, tx: Transaction, *, version_id: str, group_id: str | None) -> None:
+        """Set one version row's group to exactly ``group_id``.
+
+        ``insert_memory_version`` fills a missing group from the live memory.
+        A trusted restore of a snapshot that had no group calls this with
+        ``None`` so the stored row matches the source.
+        """
+        from mnemos.persistence.portability_rows import restore_memory_version_group
+
+        await restore_memory_version_group(tx, version_id=version_id, group_id=group_id)
+
+    async def fetch_memory_version_groups(self, tx: Transaction, version_ids: Sequence[str]) -> dict[str, str | None]:
+        """Return the stored group of each given version row, keyed by lower-case id."""
+        from mnemos.persistence.portability_rows import fetch_memory_version_groups
+
+        return await fetch_memory_version_groups(tx, version_ids)
 
     @abstractmethod
     async def list_memory_versions(
@@ -2464,6 +2947,8 @@ class VersionRepository(ABC):
         visibility: VisibilityFilter,
     ) -> list[Row]:
         """Return version-history summaries for ``memory_id``/``branch``, oldest first.
+
+        Include content, verbatim_content and metadata for preview masking.
 
         ``visibility`` carries the caller's tenancy envelope
         (``ROOT_BYPASS`` for root, otherwise ``READABLE`` pinned to the
@@ -2486,6 +2971,9 @@ class VersionRepository(ABC):
     ) -> Row | None:
         """Return the full version row for ``version_num`` or ``None``.
 
+        Include the stored ``commit_hash`` for the history read journal. A
+        legacy snapshot may have no hash.
+
         Same per-snapshot visibility contract as
         :meth:`list_memory_versions`.
         """
@@ -2500,7 +2988,7 @@ class VersionRepository(ABC):
         branch: str,
         visibility: VisibilityFilter,
     ) -> list[Row]:
-        """Return ``(version_num, content)`` rows for ``version_nums``.
+        """Return version numbers, content, verbatim_content and metadata.
 
         Powers ``GET .../diff``. Same per-snapshot visibility contract
         as :meth:`list_memory_versions`: snapshots the caller could not
@@ -2512,6 +3000,29 @@ class VersionRepository(ABC):
 
 class BranchRepository(ABC):
     """Memory branch persistence."""
+
+    async def list_dag_branches(self, tx: Transaction, memory_id: str, user: UserContext) -> list[Row]:
+        """List live branches with visible, undeleted heads of the same memory."""
+        from mnemos.persistence.dag_reads import list_dag_branches
+
+        return await list_dag_branches(tx, memory_id, user)
+
+    async def create_rest_branch(
+        self, tx: Transaction, memory_id: str, name: str, from_commit: str | None, user: UserContext,
+    ) -> Row:
+        """Create a branch under the live memory lock and reject duplicate names."""
+        from mnemos.persistence.dag_writes import create_rest_branch
+
+        return await create_rest_branch(tx, memory_id, name, from_commit, user)
+
+    async def merge_memory_branch(
+        self, backend: PersistenceBackend, tx: Transaction, memory_id: str,
+        source_branch: str, target_branch: str, strategy: str, user: UserContext,
+    ) -> Row:
+        """Merge visible branches in one transaction and return any webhook deliveries."""
+        from mnemos.persistence.dag_writes import merge_memory_branch
+
+        return await merge_memory_branch(backend, tx, memory_id, source_branch, target_branch, strategy, user)
 
     @abstractmethod
     async def create_memory_branch(
@@ -2534,6 +3045,30 @@ class BranchRepository(ABC):
         *,
         authorized_version_uuids: Sequence[str] | None = None,
     ) -> list[Row]: ...
+
+    @abstractmethod
+    async def omitted_main_heads(self, tx: Transaction, exported: Mapping[str, str]) -> set[str]:
+        """Memory ids whose main head differs from the last exported main version."""
+        ...
+
+    @abstractmethod
+    async def fetch_memory_branches_for_export(self, tx: Transaction, memory_ids: Sequence[str]) -> list[Row]:
+        """Every named branch row for ``memory_ids``."""
+        ...
+
+    @abstractmethod
+    async def restore_memory_branch(
+        self,
+        tx: Transaction,
+        *,
+        memory_id: str,
+        name: str,
+        head_version_id: str | None,
+        created_by: str | None,
+        created_at: Any,
+    ) -> None:
+        """Create or overwrite one branch exactly as exported."""
+        ...
 
     @abstractmethod
     async def upsert_memory_branch_head(
@@ -4038,28 +4573,10 @@ class FederationRepository(ABC):
         local_id: str,
         peer_name: str,
     ) -> int:
-        """Detach same-peer replica rows that point at ``local_id``.
+        """Detach same-peer pointers with the same history and audit as a withdrawal."""
+        from mnemos.persistence.memory_references import release_peer_references
 
-        ``memories.consolidated_into`` references ``memories(id)``, so a row
-        that is still referenced blocks the DELETE of its target with a
-        FOREIGN KEY error. The repair deletes damaged replicas, and a
-        damaged replica can be the target of another replica's
-        consolidation pointer -- deleting the target first then fails, and
-        the per-row failure leaves the target behind for good.
-
-        The detach is scoped to replicas of the SAME peer
-        (``federation_source = peer_name``): only rows the next sync
-        re-pulls through the normal write path may be touched. A LOCAL row
-        (``federation_source IS NULL``) or another peer's replica that
-        points at the target keeps its pointer; if that pointer still
-        blocks the DELETE, the row fails the repair loudly (collected in
-        ``failed``) instead of being silently detached table-wide. This
-        mirrors the scoped shape of ``prepare_versioned_update``
-        (``WHERE id = ? AND federation_source = ?``).
-
-        Returns the number of rows detached.
-        """
-        return 0
+        return await release_peer_references(tx, local_id, peer_name)
 
     @abstractmethod
     async def fetch_memory_page(
@@ -4233,6 +4750,9 @@ class FederationRepository(ABC):
     ) -> list[Row]:
         """Return federation feed rows.
 
+        A selected journal variant is in ``compressed_content``. The serializer
+        masks the original fields before projecting it into the wire body.
+
         When ``include_embedding=True``, rows additionally include the
         ``embedding`` column (raw vector bytes/list) and ``embedding_model``
         literal column.  Used by the v6.1 F-1 ``copy_embeddings`` flow so
@@ -4255,10 +4775,8 @@ class FederationRepository(ABC):
     async def compact_journal(self, tx: Transaction, *, older_than_days: int = 30, batch: int | None = None) -> int:
         """F-4: drop superseded federation journal events; return the count.
 
-        The journal accumulates one event per mutation, while the feed
-        collapses each memory's events to its newest published one, so every
-        other event is dead weight every consumer cursor has already passed.
-        Compaction removes those, keeping the event the feed resolves to.
+        Keep the newest published event for each memory and each transition
+        out of publication so its previous audience remains available.
 
         One call removes **at most ``batch``** events inside ``tx`` (the
         backend's default cap when ``None``), so the caller bounds the work
@@ -4538,7 +5056,8 @@ class FederationRepository(ABC):
         Returns the rows the local embedder still owes a vector for, in
         ``id`` order, keyset-paginated by ``after_id`` so a pass can walk the
         whole queue without holding it in memory. Each row carries ``id``,
-        ``content`` and ``metadata`` (the secret-redaction source).
+        ``content``, ``metadata`` (the secret-redaction source) and
+        ``content_hash`` (the revision the finished vector is checked against).
 
         Every backend implements this: the "has no vector" test is
         per-dialect (an inline ``memories.embedding`` column on
@@ -4573,7 +5092,7 @@ class FederationRepository(ABC):
     @abstractmethod
     @abstractmethod
     async def fetch_federated_memory_marker(self, tx: Transaction, local_id: str) -> Row | None:
-        """The replica's current sync state: ``(federation_remote_updated, deleted_at)``.
+        """Lock the row and return federation_remote_updated, deleted_at, id and federation_source.
 
         MUST NOT filter on ``deleted_at``. This is the receiver's existence
         probe: ``mnemos.domain.federation._store_memories`` uses it to choose
@@ -4616,6 +5135,8 @@ class FederationRepository(ABC):
         stays a pure no-op (no second count, no ``updated`` bump that would
         echo back to the peer, and no write at all).
 
+        A soft-deleted row with a deletion log entry stays deleted.
+
         The default implementation is a no-op returning ``False``; backends
         that can express it override it. A backend that does not override it
         keeps the fence semantics it had before F-3.
@@ -4649,6 +5170,7 @@ class FederationRepository(ABC):
         tx: Transaction,
         *,
         local_id: str,
+        peer_name: str,
         content: str,
         category: str,
         subcategory: str | None,
@@ -4672,8 +5194,62 @@ class FederationRepository(ABC):
         peer_name: str,
     ) -> bool: ...
 
-    @abstractmethod
-    async def delete_federated_memory(self, tx: Transaction, peer_name: str, memory_id: str) -> int: ...
+    async def delete_federated_memory(self, tx: Transaction, peer_name: str, memory_id: str) -> int:
+        """Withdraw a peer's replica, its archive and its references atomically."""
+        from mnemos.persistence.memory_references import remove_replica
+
+        deleted, _ = await remove_replica(self, tx, peer_name, memory_id, repair=False)
+        return deleted
+
+    async def locked_replica_revision(
+        self, tx: Transaction, peer_name: str, memory_id: str,
+    ) -> tuple[Any, ...] | None:
+        """Identify an exact local replica for comparison across a source lookup."""
+        from mnemos.persistence import federation_journal as journal
+
+        local_id = f"fed:{peer_name}:{memory_id}"
+        await journal.lock_receive_page(tx, [local_id])
+        marker = await self.fetch_federated_memory_marker(tx, local_id)
+        if marker is None or marker["id"] != local_id or marker["federation_source"] != peer_name:
+            return None
+        return (
+            marker["federation_remote_updated"], marker["deleted_at"],
+            await journal.receive_revision(tx, peer_name, memory_id),
+        )
+
+    async def confirm_replica_withdrawal(self, tx: Transaction, peer_name: str, memory_id: str) -> int:
+        """Record a confirmed source withdrawal at the known revision and remove the exact replica."""
+        from mnemos.persistence import federation_journal as journal
+
+        if not peer_name or not memory_id:
+            raise ValueError("a peer name and remote memory ID are required")
+        local_id = f"fed:{peer_name}:{memory_id}"
+        await journal.lock_receive_page(tx, [local_id])
+        marker = await self.fetch_federated_memory_marker(tx, local_id)
+        if marker is not None and (marker["id"] != local_id or marker["federation_source"] != peer_name):
+            raise ValueError(f"replica ownership conflict for {local_id}")
+        await journal.record_confirmed_withdrawal(
+            tx, peer_name, memory_id, remote_updated=marker["federation_remote_updated"] if marker else None
+        )
+        return await self.delete_federated_memory(tx, peer_name, memory_id)
+
+    async def reconcile_legacy_receive_group(
+        self, tx: Transaction, peer_name: str, original_id: str, checkpoint_id: str, *, remote_ids: Sequence[str] = (),
+    ) -> bool:
+        """Resolve a legacy comparison group using an operator-verified source inventory."""
+        from mnemos.persistence.federation_journal import reconcile_verified_receive_group
+
+        return await reconcile_verified_receive_group(tx, peer_name, original_id, checkpoint_id, remote_ids)
+
+    async def remove_replica_for_repair(self, tx: Transaction, peer_name: str, memory_id: str) -> tuple[int, int]:
+        """Remove a damaged replica, detaching only references from that peer."""
+        from mnemos.persistence.memory_references import remove_replica
+
+        return await remove_replica(self, tx, peer_name, memory_id, repair=True)
+
+    async def _delete_replica_row(self, tx: Transaction, peer_name: str, memory_id: str) -> int:
+        """Delete the locked replica after dependent rows have been handled."""
+        raise NotImplementedError
 
     # ── F-15 parity / reconcile (read-only, keyset-paged) ────────────────
 
@@ -6061,7 +6637,9 @@ class MorpheusRepository(ABC):
 
     CONSOLIDATE preserves the rollback audit contract above exactly: before
     changing ``permission_mode`` it writes the original value under
-    ``pre_consolidate_permission_mode`` only when that key is absent.  Native
+    ``pre_consolidate_permission_mode``.  A row is claimed only while it is not
+    consolidated, so the recorded value is always the mode it has then; an
+    earlier value under the key is replaced.  Native
     JSON dialects are backend-owned (Postgres JSONB, SQLite JSON1,
     MySQL/MariaDB JSON functions); Oracle and Db2 may use the established
     read-modify-write fallback while holding the supplied transaction.
@@ -7075,6 +7653,10 @@ class CompiledRecordMutationEvent:
     budget_remaining_batches: int = 0
     source_hashes: Sequence[tuple[str, str | None]] = ()
     merged_from: Sequence[str] = ()
+    #: Lifecycle state the record was written in (``None`` for a delete).
+    state: str | None = None
+    #: Digest over every provenance row; see ``provenance_digest``.
+    provenance_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -7236,14 +7818,15 @@ class CompiledRecordRepository(ABC):
 
     @abstractmethod
     async def records_for_source(
-        self, tx: Transaction, *, source_memory_id: str, namespace: str | None = None
+        self, tx: Transaction, *, source_memory_id: str, namespace: str | None = None, current: bool = False
     ) -> list[Row]:
         """Reverse index: the records whose sources include ``source_memory_id``.
 
         Each returned row names ``(namespace, slug)`` plus the source's
         recorded version and content hash, so a caller deciding what to
         recompile or mark stale does not have to re-read each record. When
-        ``namespace`` is given the search stays inside it.
+        ``namespace`` is given the search stays inside it. ``current=True``
+        reads the reverse index after acquiring a source identity lock.
         """
         ...
 

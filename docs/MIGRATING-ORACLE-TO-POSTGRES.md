@@ -14,7 +14,7 @@ before the real cutover; a full copy takes about three minutes (~50 k rows/s).
 |---|---|
 | `scripts/oracle_to_postgres_copy.py` | table-by-table copy with type conversion and row-count parity |
 | `scripts/postgres_reassign_ownership.sql` | hand every schema object to the application role |
-| `scripts/backfill_embeddings_http.py` | regenerate embeddings from an OpenAI-compatible `/v1/embeddings` endpoint (now also for `postgresql://` DSNs) |
+| `scripts/backfill_embeddings_http.py` | embed the memories without a vector through an OpenAI-compatible `/v1/embeddings` endpoint, on any backend |
 
 ## 1. Build the target schema
 
@@ -123,7 +123,8 @@ MNEMOS_EMBED_HTTP_URL='http://embed-host:port/v1/embeddings' MNEMOS_EMBED_HTTP_M
 python3 scripts/backfill_embeddings_http.py
 ```
 
-Only rows with a NULL embedding are touched, so it resumes after an interruption. About 50-65 rows/s on one GPU.
+Only live rows without an embedding are touched, so it resumes after an interruption. It does not change the schema
+(run `mnemos db ensure-schema` first) and exits 1 when a row could not be embedded. About 50-65 rows/s on one GPU.
 Semantic search falls back to full-text search for rows that have no embedding yet. Use the same endpoint (model
 build and quantisation) for query embeddings as for the backfill.
 

@@ -1,6 +1,6 @@
 # NATS / JetStream Operations
 
-Operational reference for the NATS substrate that backs MNEMOS federation
+Operational reference for the NATS substrate that backs NCZ MNEMOS federation
 push consumers and webhook delivery triggers. GRAEAE consultation fan-out is a
 separate path behind the `MNEMOS_GRAEAE_NATS_FANOUT` flag, and ships with the
 `mnemos-graeae` distribution. For the design rationale, see
@@ -21,7 +21,7 @@ with a matching config is a no-op. Every stream uses the same shape:
 | `MNEMOS_WEBHOOK`        | `mnemos.webhook.>`         | `mnemos.webhook.delivery.queued.<ns>`, `mnemos.webhook.subscription.created.<ns>`                  | webhook routes / dispatcher       | `mnemos/webhooks/nats_trigger.py`                   |
 | `MNEMOS_PANTHEON`       | `mnemos.pantheon.>`        | `mnemos.pantheon.routing`                                                                         | `mnemos-pantheon` add-on          | `mnemos.workers.pantheon_routing_audit_consumer` (ships in the `pantheon` extra) |
 | `MNEMOS_WEBHOOKS_OUTBOX`| `mnemos.webhooks.outbox.>` | `mnemos.webhooks.outbox.<tenant>.<event_type>`                                                    | `mnemos/persistence/nats_events.py` | `mnemos/workers/webhooks_dispatch_nats_consumer.py` |
-| `MNEMOS_FEDERATION`     | `mnemos.federation.>`      | `mnemos.federation.memory.<ns>`                                                                   | `mnemos/persistence/nats_events.py` | `mnemos/workers/federation_memory_nats_consumer.py` |
+| `MNEMOS_FEDERATION`     | `mnemos.federation.>`      | `mnemos.federation.memory.<ns>`, `mnemos.federation.state.<ns>`                            | `mnemos/persistence/nats_events.py` | `mnemos/workers/federation_memory_nats_consumer.py` |
 
 > **Operational trap — `mnemos.webhook.` (singular) and
 > `mnemos.webhooks.` (plural) are two different subject families on two
@@ -68,6 +68,30 @@ offline) should use the HTTP federation pull path — it's the
 canonical backfill route. The NATS consumer is an additive
 fast-path; the HTTP poll is the durable fallback.
 
+### Upgrading direct federation
+
+1. Pause source writes and drain the existing direct subscriptions. Follow
+   [Upgrading existing replicas](FEDERATION_JOURNAL.md#upgrading-existing-replicas)
+   to reconcile earlier copies before resuming client access.
+2. Check that `MNEMOS_FEDERATION` stores `mnemos.federation.state.>` or the
+   state subjects for the stream's configured namespaces.
+   The standard `mnemos.federation.>` filter already covers it. For streams
+   restricted to the memory upsert subjects, publisher startup adds matching
+   state filters in place when it has stream update permission. You can also
+   add them through your broker administration tools. Update
+   publisher ACLs and receiver JetStream consumer creation permissions for the
+   corresponding state subjects.
+3. Upgrade receivers first and confirm the state durables are active. Each
+   configured memory subscription gets a state subscription with the same
+   wildcard or encoded namespace suffix. Existing upsert durables and queues
+   keep their names. The new durables begin with `mnemos_federation_memory_state`
+   and start with new deliveries on first creation.
+4. Upgrade publishers and resume source writes. Receivers accept 8.0.6
+   upserts during the rollout. Publishers and receivers log state subject
+   failures and continue with the upsert flow. After correcting stream or
+   ACL settings, restart affected receivers to create the state subscriptions
+   and reconcile copies for the affected peer before resuming client access.
+
 ## Payload sensitivity
 
 What lands on each subject:
@@ -81,6 +105,7 @@ What lands on each subject:
 | `mnemos.webhook.*`           | Delivery `id`, `subscription_id`, `event_type`, target URL, payload hash. NOT the payload body.                | medium      |
 | `mnemos.webhooks.outbox.*`   | Outbox insert nudge: `event_id`, `delivery_id`, `subscription_id`, `event_type`, target URL, payload hash, namespace, tenant. NOT the payload body. | medium |
 | `mnemos.federation.memory.*` | **Full memory upsert, body included** — `content`, `verbatim_content`, `metadata`, category, namespace, `permission_mode`, provenance, `schema_version`. | high |
+| `mnemos.federation.state.*` | Scope notice or withdrawal with memory ID, old namespace, source node, and update timestamp. A scope notice includes SHA-256 digests of the destination namespace and category. | medium |
 | `mnemos.pantheon.routing`    | Routing decision: alias/model requested, resolved target, outcome, latency, token counts, request/tenant id. No prompt or completion text. | medium |
 | MCP SSE summaries (`/sse`)   | Filtered subset by default: `subject`, `memory_id`, `namespace`, `category`, `source_node`. Full content only when `MNEMOS_MCP_NATS_RAW=true`. | medium |
 
@@ -188,7 +213,7 @@ authorization {
     # {
     #   user: "peer-alpha"
     #   permissions: {
-    #     publish:   { allow: ["mnemos.federation.memory.alpha"] }
+    #     publish:   { allow: ["mnemos.federation.memory.alpha", "mnemos.federation.state.alpha"] }
     #     subscribe: { deny: [">"] }
     #   }
     # }
@@ -240,7 +265,8 @@ For multi-tenant deployments, the recommended hardening:
                               "mnemos.memory.updated.alice",
                               "mnemos.memory.deleted.alice",
                               "mnemos.webhooks.outbox.alice.>",
-                              "mnemos.federation.memory.alice"] }
+                              "mnemos.federation.memory.alice",
+                              "mnemos.federation.state.alice"] }
          subscribe: { allow: ["mnemos.>.alice", "_INBOX.>"] }
        }
      }
@@ -465,6 +491,7 @@ Check in this order:
 5. If the peer uses the direct-upsert contract, check the other
    stream too: `nats consumer ls MNEMOS_FEDERATION`, durable
    `mnemos_federation_memory_upsert_<peer>_<sanitized_subject>`.
+   Check the matching `mnemos_federation_memory_state` durable for withdrawals.
    The two paths fail independently — memory nudges can be flowing
    while `mnemos.federation.memory.>` is not, and vice versa.
 6. As a fallback, restart the local mnemos process — the HTTP

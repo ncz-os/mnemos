@@ -20,11 +20,12 @@ the exported files, and the capability gate — on each engine arm.
 
 from __future__ import annotations
 
+import uuid
 import os
 import uuid as _uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
@@ -32,6 +33,7 @@ import pytest
 import pytest_asyncio
 
 from mnemos.core.auth_context import UserContext
+from tests.persistence._embedding_dim import live_settings
 from mnemos.domain.pinakes.agent_pack import (
     AGENT_PACK_FORMAT,
     PackResult,
@@ -109,6 +111,7 @@ class ExportHandle:
     repo: CompiledRecordRepository
     transaction: Any
     namespace: str
+    source_ids: list[str] = field(default_factory=list)
 
     async def export(self, user: UserContext | None = None, **kwargs: Any) -> tuple[PackResult, dict[str, Any]]:
         """One export against this handle's namespace (framing off by default)."""
@@ -138,7 +141,7 @@ async def _open_backend(name: str, tmp_path: Any = None) -> Any:
         from mnemos.persistence.postgres import PostgresBackend
 
         pool = await asyncpg.create_pool(os.environ[DSN_ENVS["postgres"][0]], min_size=1, max_size=2)
-        backend = PostgresBackend(pool, settings)
+        backend = PostgresBackend(pool, await live_settings("postgres", pool, default=1024))
         await backend.open()
         backend._records_pool = pool  # type: ignore[attr-defined]
         return backend
@@ -146,7 +149,7 @@ async def _open_backend(name: str, tmp_path: Any = None) -> Any:
         from mnemos.persistence.mysql import MysqlBackend, create_mysql_pool
 
         pool = await create_mysql_pool(os.environ[DSN_ENVS["mysql"][0]], min_size=1, max_size=2)
-        backend = MysqlBackend(pool, settings)
+        backend = MysqlBackend(pool, await live_settings("mysql", pool, default=1024))
         await backend.open()
         backend._records_pool = pool  # type: ignore[attr-defined]
         return backend
@@ -154,7 +157,7 @@ async def _open_backend(name: str, tmp_path: Any = None) -> Any:
         from mnemos.persistence.mariadb import MariadbBackend, create_mariadb_pool
 
         pool = await create_mariadb_pool(os.environ[DSN_ENVS["mariadb"][0]], min_size=1, max_size=2)
-        backend = MariadbBackend(pool, settings)
+        backend = MariadbBackend(pool, await live_settings("mariadb", pool, default=1024))
         await backend.open()
         backend._records_pool = pool  # type: ignore[attr-defined]
         return backend
@@ -162,7 +165,7 @@ async def _open_backend(name: str, tmp_path: Any = None) -> Any:
         from mnemos.persistence.oracle import OracleBackend, create_oracle_pool
 
         pool = await create_oracle_pool(os.environ[DSN_ENVS["oracle"][0]])
-        backend = OracleBackend(pool, settings)
+        backend = OracleBackend(pool, await live_settings("oracle", pool, default=1024))
         await backend.open()
         backend._records_pool = pool  # type: ignore[attr-defined]
         return backend
@@ -170,7 +173,7 @@ async def _open_backend(name: str, tmp_path: Any = None) -> Any:
         from mnemos.persistence.db2 import Db2Backend, create_db2_pool
 
         pool = await create_db2_pool(os.environ[DSN_ENVS["db2"][0]], min_size=1, max_size=2)
-        backend = Db2Backend(pool, SimpleNamespace(database=SimpleNamespace(embedding_dim=1024, db2_dialect="compat")))
+        backend = Db2Backend(pool, await live_settings("db2", pool, default=1024, db2_dialect="compat"))
         await backend.open()
         backend._records_pool = pool  # type: ignore[attr-defined]
         return backend
@@ -382,19 +385,32 @@ async def _seed(
 
 async def _live_handle(name: str, tmp_path: Any = None) -> AsyncIterator[ExportHandle]:
     """Open a live engine, reset the layer, and reset again on the way out."""
+    from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
+
     namespace = _namespace(name)
     backend = await _open_backend(name, tmp_path)
+    handle = ExportHandle(
+        backend=backend,
+        repo=backend.pinakes_records,
+        transaction=backend.transactional,
+        namespace=namespace,
+    )
     try:
         await _reset_namespace(backend)
-        yield ExportHandle(
-            backend=backend,
-            repo=backend.pinakes_records,
-            transaction=backend.transactional,
-            namespace=namespace,
-        )
+        yield handle
     finally:
         try:
             await _reset_namespace(backend)
+            if handle.source_ids:
+                # Vault sources live outside the test namespace. Remove only
+                # those IDs and keep teardown from creating a final version.
+                async with backend.transactional() as tx:
+                    ops = _Ops(tx, transaction_dialect(tx))
+                    await backend.memories.set_suppress_version_snapshot(tx)
+                    await backend.memory_branches.delete_memory_branches_for_memories(tx, handle.source_ids)
+                    for memory_id in handle.source_ids:
+                        await ops.execute("DELETE FROM memory_versions WHERE memory_id = ?", memory_id)
+                        await ops.execute("DELETE FROM memories WHERE id = ?", memory_id)
         finally:
             await _close_backend(backend)
 
@@ -585,6 +601,46 @@ async def test_vaulted_source_skips_the_record(exports: ExportHandle) -> None:
         ("sealed", exports.namespace, _slug("vaulted-source")),
     )
     pack, _ = await exports.export(tier=2)
+    assert [entry.slug for entry in pack.manifest.entries] == [_slug("good")]
+    assert dict(pack.skipped).get("source_vaulted", 0) >= 1
+
+
+@pytest.mark.asyncio
+@_conforming()
+@pytest.mark.parametrize("tier", [0, 1, 2])
+async def test_a_source_vaulted_after_compiling_skips_the_record(exports: ExportHandle, tier: int) -> None:
+    memory_id = f"mem_{uuid.uuid4().hex[:12]}"
+    async with exports.backend.transactional() as tx:
+        await exports.backend.memories.insert_memory(
+            tx,
+            memory_id=memory_id,
+            content="kept apart",
+            category="facts",
+            subcategory=None,
+            metadata_json="{}",
+            quality_rating=75,
+            owner_id="u1",
+            namespace="vault",
+            permission_mode=600,
+            source_model=None,
+            source_provider=None,
+            source_session=None,
+            source_agent=None,
+            verbatim_content=None,
+            created=None,
+            updated=None,
+        )
+    exports.source_ids.append(memory_id)
+    await _seed(exports, _slug("good"))
+    source = {
+        "source_memory_id": memory_id,
+        "source_version": 1,
+        "content_hash": "2818de4d7cb115b35de5a368c8ae8ea5c51ba927aea0895a8bd2573a5a12e3",
+        "permission": {"scope": "private", "principals": ["u1"]},
+        "vault_state": "open",
+    }
+    await _seed(exports, _slug("moved-to-vault"), sources=[source])
+    pack, _ = await exports.export(tier=tier)
     assert [entry.slug for entry in pack.manifest.entries] == [_slug("good")]
     assert dict(pack.skipped).get("source_vaulted", 0) >= 1
 

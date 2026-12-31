@@ -202,7 +202,10 @@ async def test_oracle_session_history_contract_live(monkeypatch: pytest.MonkeyPa
     # even when get_settings() was already cached before this test set the DSN
     # (MNEMOS_DATABASE_DSN alone can fall back to the profile default).
     monkeypatch.setenv("ORACLE_DSN", dsn)
-    _, backend = await lifecycle.build_configured_persistence_backend(get_settings())
+    from tests.persistence._embedding_dim import no_embedder
+
+    with no_embedder():
+        _, backend = await lifecycle.build_configured_persistence_backend(get_settings())
     owner = "session-test-" + uuid.uuid4().hex
     session_id = None
     try:

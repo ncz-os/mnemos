@@ -1,6 +1,6 @@
-"""CHARON portability — MIF (Modeled Information Format) 1.0 native adapter.
+"""CHARON portability — MIF (Modeled Information Format) v1.5.0 native adapter.
 
-MNEMOS adopts MIF 1.0 (https://mif-spec.dev) as its native, full-Level-3
+MNEMOS adopts MIF v1.5.0 (https://mif-spec.dev) as its native, full-Level-3
 portability format, retiring the older MPF envelope. This package maps a MNEMOS
 memory row to/from a MIF concept (canonical Markdown + lossless JSON-LD
 projection) and validates against the published MIF JSON Schemas.

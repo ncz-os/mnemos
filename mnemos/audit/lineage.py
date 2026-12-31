@@ -60,6 +60,7 @@ from .route_helper import (
     ACCESS_FIELDS,
     fetch_audit_snapshot,
     memory_id_to_audit_bytes,
+    fetch_vector_text,
     normalize_embedding,
     verified_audit_entry_from_row,
 )
@@ -571,6 +572,8 @@ async def _read_row(tx: Any, memory_id: str) -> dict[str, Any] | None:
         except ValueError:
             metadata = None
     values["metadata"] = metadata
+    if values.get("embedding") is not None:
+        values["embedding_text"] = await fetch_vector_text(tx, memory_id)
     return values
 
 
@@ -585,7 +588,8 @@ def _row_matches_payload(
     """Whether the stored row hashes to ``expected`` under the head's payload version.
 
     Writers sign either with or without the vector (a row is often signed
-    before its embedding is computed), so both are tried. The memory row
+    before its embedding is computed), so both are tried, as is the shorter
+    text form of the vector that earlier versions signed. The memory row
     carries no actor: a version 3 head's hash is rebuilt with the actor the
     head entry itself signed (``actor``), never with a guess.
     """
@@ -596,12 +600,13 @@ def _row_matches_payload(
     if payload_version != PAYLOAD_VERSION_CONTENT:
         access = {name: values.get(name) for name in ACCESS_FIELDS}
     embeddings: list[bytes | None] = [None]
-    try:
-        stored = normalize_embedding(values.get("embedding"))
-    except (ValueError, TypeError):
-        stored = None
-    if stored is not None:
-        embeddings.append(stored)
+    for name in ("embedding", "embedding_text"):
+        try:
+            stored = normalize_embedding(values.get(name))
+        except (ValueError, TypeError):
+            stored = None
+        if stored is not None and stored not in embeddings:
+            embeddings.append(stored)
     if payload_version == PAYLOAD_VERSION_ACTOR:
         access["actor"] = actor
     for embedding in embeddings:

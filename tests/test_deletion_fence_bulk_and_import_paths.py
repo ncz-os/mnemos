@@ -66,8 +66,24 @@ def _active_deletion_row() -> dict:
 
 @pytest.fixture
 def backend(monkeypatch: pytest.MonkeyPatch):
-    """Install the handler-level fake backend (no RLS, no cache)."""
-    return install_fake_backend(monkeypatch)
+    """Install the handler-level fake backend (no RLS, no cache).
+
+    The import path checks the fence again inside its write transaction, which
+    needs the repository wired. The double answers through the same probe the
+    tests patch, resolved at call time.
+    """
+    fake = install_fake_backend(monkeypatch)
+
+    class _Fence:
+        async def active_for_scope(self, tx, *, target_user_id, target_namespace):
+            from mnemos.persistence import worker_lifecycle
+
+            return await worker_lifecycle.active_deletion_for_scope(
+                fake, target_user_id=target_user_id, target_namespace=target_namespace
+            )
+
+    fake.deletion_fence = _Fence()
+    return fake
 
 
 @pytest.fixture
@@ -175,23 +191,16 @@ async def test_bulk_create_probes_once_per_distinct_scope(
         )
 
     assert resp.status_code == 201, resp.text
-    # Three items, one scope: one probe, not three.
-    assert probe.await_count == 1
+    # Three items, one scope: one probe before the work and one with the write.
+    assert probe.await_count == 2
 
 
 # ── POST /ingest/session ────────────────────────────────────────────────
 
 
-async def _ingest(client, auth_headers):
-    from mnemos.api.routes import ingest
-
-    conn = SimpleNamespace(
-        execute=AsyncMock(return_value="INSERT 0 1"),
-        transaction=lambda: _noop_ctx(),
-    )
-    pool = SimpleNamespace(acquire=lambda: _noop_ctx(conn))
-    with patch.object(ingest._lc, "get_pool_manager", AsyncMock(return_value=pool)):
-        return await client.post(
+async def test_ingest_session_refused_during_active_deletion(client, auth_headers: dict[str, str], backend, api_user):
+    with _fence_patch():
+        resp = await client.post(
             "/ingest/session",
             json={
                 "session_id": "s-1",
@@ -200,32 +209,9 @@ async def _ingest(client, auth_headers):
             },
             headers=auth_headers,
         )
-
-
-class _noop_ctx:
-    def __init__(self, value=None):
-        self._value = value
-
-    async def __aenter__(self):
-        return self._value
-
-    async def __aexit__(self, *exc):
-        return False
-
-    def transaction(self):
-        return self
-
-
-async def test_ingest_session_refused_during_active_deletion(client, auth_headers: dict[str, str], api_user):
-    from mnemos.api.routes import ingest
-
-    insert = AsyncMock(return_value=[])
-    with _fence_patch(), patch.object(ingest, "_insert_memory_with_created_webhook", insert):
-        resp = await _ingest(client, auth_headers)
-
     assert resp.status_code == 409, resp.text
     assert "active deletion request" in resp.json()["detail"]
-    insert.assert_not_awaited()
+    assert not [call for call in backend.memories.calls if call[0] == "insert_memory"]
 
 
 # ── POST /v1/import (MPF) ──────────────────────────────────────────────────
@@ -302,13 +288,16 @@ async def test_charon_bundle_import_refused_during_active_deletion(tmp_path, bac
     from mnemos.portability import charon
 
     def _concepts(_src):
-        return [
+        rows = [
             {"id": "mem_ghost", "content": "ghost", "category": "facts", "owner_id": "alice", "namespace": "alice-ns"}
         ]
+        loaded = charon._LoadedConcepts()
+        loaded.extend((row, mif.concept_urn(row["id"]), "", []) for row in rows)
+        return loaded
 
-    with _fence_patch(), patch.object(charon, "import_bundle", _concepts):
+    with _fence_patch(), patch.object(charon, "_load_bundle", _concepts):
         with pytest.raises(Exception) as excinfo:
-            await import_bundle_to_backend(backend, tmp_path)
+            await import_bundle_to_backend(backend, tmp_path, preserve_owner=True)
 
     # The refusal must be the fence's 409, not a swallowed per-record skip.
     assert getattr(excinfo.value, "status_code", None) == 409, repr(excinfo.value)
@@ -361,6 +350,7 @@ async def test_document_import_refuses_before_first_chunk(monkeypatch):
     from mnemos.api.routes import document_import
 
     backend = install_fake_backend(monkeypatch)
+    del backend.deletion_fence  # so that the probe _fence_patch replaces is used
     monkeypatch.setattr(document_import, "backend_or_503", lambda: backend)
     monkeypatch.setattr(document_import, "DOCLING_AVAILABLE", True)
 
@@ -463,9 +453,11 @@ async def test_charon_import_probe_does_not_run_inside_the_import_transaction(tm
                 "namespace": "alice-ns",
             }
         ]
-        with patch.object(charon, "import_bundle", lambda _src: concepts):
+        loaded = charon._LoadedConcepts()
+        loaded.extend((row, "urn:x:1", "", []) for row in concepts)
+        with patch.object(charon, "_load_bundle", return_value=loaded):
             await asyncio.wait_for(
-                charon.import_bundle_to_backend(backend, tmp_path / "bundle.mif"),
+                charon.import_bundle_to_backend(backend, tmp_path / "bundle.mif", preserve_owner=True),
                 timeout=20,
             )
         async with backend.transactional() as tx:

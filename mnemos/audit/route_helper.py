@@ -18,6 +18,7 @@ Public surface::
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import logging
 import json
@@ -38,6 +39,7 @@ from .crypto import (
 )
 from .writer import build_entry, latest_hash
 from mnemos.persistence.base import AuditPersistence
+from mnemos.persistence.savepoint_state import is_transaction_fatal_error
 
 logger = logging.getLogger(__name__)
 
@@ -74,12 +76,18 @@ _UNSET: Any = _Unset()
 
 
 def normalize_embedding(value: Any) -> bytes | None:
-    """Canonical little-endian float32 encoding across driver representations."""
+    """Canonical little-endian float32 encoding across driver representations.
+
+    Text is a JSON list of numbers or, from MySQL and MariaDB, the stored
+    bytes in base64.
+    """
     if value is None:
         return None
     if isinstance(value, (bytes, bytearray, memoryview)):
         return bytes(value)
     if isinstance(value, str):
+        if not value.lstrip().startswith("["):
+            return base64.b64decode(value)
         value = json.loads(value)
     numbers = [float(v) for v in value]
     if not all(math.isfinite(v) for v in numbers):
@@ -97,13 +105,21 @@ async def fetch_audit_snapshot(tx, memory_id_str, *, lock: bool = True):
     from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
 
     ops = _Ops(tx, transaction_dialect(tx))
+    if ops.dialect == "mysql" and not _is_mariadb(tx):
+        # The driver decodes a VECTOR column as text, and VECTOR_TO_STRING
+        # drops digits; read the stored bytes, which are the signed form.
+        return await ops.fetchone(
+            "SELECT content, category, subcategory, metadata, "
+            "TO_BASE64(embedding) AS embedding, "
+            "owner_id, namespace, permission_mode FROM memories WHERE id = ?" + (" FOR UPDATE" if lock else ""),
+            memory_id_str,
+        )
     if ops.dialect == "mysql" and _is_mariadb(tx):
         # MariaDB keeps the vector in the ``memory_embeddings`` join table,
-        # not on ``memories``; read it there, as text the embedding
-        # normalizer already accepts.
+        # not on ``memories``; read the stored bytes there.
         return await ops.fetchone(
             "SELECT m.content, m.category, m.subcategory, m.metadata, "
-            "VEC_ToText(me.embedding) AS embedding, "
+            "TO_BASE64(me.embedding) AS embedding, "
             "m.owner_id, m.namespace, m.permission_mode "
             "FROM memories m LEFT JOIN memory_embeddings me ON me.memory_id = m.id "
             "WHERE m.id = ?" + (" FOR UPDATE" if lock else ""),
@@ -117,10 +133,42 @@ async def fetch_audit_snapshot(tx, memory_id_str, *, lock: bool = True):
     )
 
 
+async def fetch_vector_text(tx: Any, memory_id: str) -> str | None:
+    """The stored vector as MySQL or MariaDB prints it; None on other engines.
+
+    Earlier versions signed this form, which has fewer digits than the vector.
+    """
+    from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
+
+    ops = _Ops(tx, transaction_dialect(tx))
+    if ops.dialect != "mysql":
+        return None
+    if _is_mariadb(tx):
+        return await ops.scalar("SELECT VEC_ToText(embedding) FROM memory_embeddings WHERE memory_id = ?", memory_id)
+    return await ops.scalar("SELECT VECTOR_TO_STRING(embedding) FROM memories WHERE id = ?", memory_id)
+
+
 def _is_mariadb(tx: Any) -> bool:
     """Whether a MySQL-family transaction is talking to a MariaDB server."""
     version = getattr(getattr(tx, "conn", None), "server_version", "") or ""
     return "mariadb" in str(version).lower()
+
+
+async def write_row_audit(backend: AuditPersistence, tx, *, op, memory_id_str, writer_id, actor: str | None = None):
+    """Sign the row as ``tx`` now holds it, when the audit chain is on."""
+    from mnemos.core.config import audit_chain_enabled_flag as audit_chain_enabled
+
+    if not audit_chain_enabled():
+        return
+    await write_configured_audit_entry(
+        backend,
+        tx,
+        op=op,
+        memory_id_str=memory_id_str,
+        snapshot=await fetch_audit_snapshot(tx, memory_id_str),
+        writer_id=writer_id,
+        actor=actor,
+    )
 
 
 async def write_transaction_audit(tx, *, op, memory_id_str, snapshot, writer_id, actor: str | None = None):
@@ -149,6 +197,11 @@ async def write_transaction_audit(tx, *, op, memory_id_str, snapshot, writer_id,
         from mnemos.persistence.db2 import Db2AuditChainRepository
 
         repo = Db2AuditChainRepository()
+    elif dialect == "mysql":
+        # MySQL and MariaDB share one audit chain repository.
+        from mnemos.persistence.mysql import MysqlAuditChainRepository
+
+        repo = MysqlAuditChainRepository()
     else:
         repo = None
     await write_configured_audit_entry(
@@ -184,40 +237,23 @@ async def write_configured_audit_entry(
         secret = (getattr(get_settings().server, "session_secret", "") or "").encode("utf-8")
         if not secret:
             raise AuditChainContinuityError("audit signing requires a session secret")
-        if snapshot is None:
-            raise AuditChainContinuityError("audit mutation snapshot is missing")
-        values = dict(snapshot)
-        from mnemos.persistence.worker_lifecycle import _await
-
-        for name in ("content", "metadata", "embedding"):
-            value = values.get(name)
-            if hasattr(value, "read"):
-                values[name] = await _await(value.read())
-        metadata = values.get("metadata")
-        if isinstance(metadata, str):
-            metadata = json.loads(metadata)
-        # A snapshot that carries the access columns (a locked pre-image of
-        # a destructive mutation, or a row the caller already read) is the
-        # authority for them; anything it omits is read from the live row
-        # inside ``write_audit_entry``.
-        access = {name: values[name] for name in ACCESS_FIELDS if name in values}
-        await write_audit_entry(
+        await write_snapshot_audit_entry(
             backend,
             tx,
             op=op,
             memory_id_str=memory_id_str,
-            content=values.get("content") or "",
-            category=values.get("category") or "",
-            subcategory=values.get("subcategory"),
-            metadata=metadata,
-            embedding=values.get("embedding"),
+            snapshot=snapshot,
             writer_id=writer_id,
             session_secret=secret,
             required=required,
             actor=actor,
-            **access,
         )
     except Exception as exc:
+        if is_transaction_fatal_error(exc):
+            # The server has ended the transaction, and the memory write with
+            # it. Reporting success would lose the write, so this propagates
+            # in best-effort mode too, unwrapped for the caller's retry logic.
+            raise
         if isinstance(exc, AuditActorUnattestableError):
             # An agent request must never be recorded without its actor, so
             # this refuses the write in best-effort (`on`) mode too. It is
@@ -228,6 +264,54 @@ async def write_configured_audit_entry(
                 raise
             raise AuditChainContinuityError("required mutation audit failed") from exc
         logger.exception("[AUDIT] best-effort mutation audit failed op=%s", op)
+
+
+async def write_snapshot_audit_entry(
+    backend: AuditPersistence,
+    tx: Any,
+    *,
+    op: AuditOp,
+    memory_id_str: str,
+    snapshot: Any,
+    writer_id: str,
+    session_secret: bytes,
+    required: bool = False,
+    enforce_continuity: bool = False,
+    actor: str | None = None,
+) -> None:
+    """Write an entry from stored values using the caller's audit repository."""
+    from mnemos.persistence.worker_lifecycle import _await
+
+    if snapshot is None:
+        raise AuditChainContinuityError("audit mutation snapshot is missing")
+    values = dict(snapshot)
+    for name in ("content", "metadata", "embedding"):
+        value = values.get(name)
+        if hasattr(value, "read"):
+            values[name] = await _await(value.read())
+    metadata = values.get("metadata")
+    if isinstance(metadata, str):
+        metadata = json.loads(metadata)
+    # The snapshot supplies the access fields it carries. The writer reads
+    # any missing fields from the memory in the same transaction.
+    access = {name: values[name] for name in ACCESS_FIELDS if name in values}
+    await write_audit_entry(
+        backend,
+        tx,
+        op=op,
+        memory_id_str=memory_id_str,
+        content=values.get("content") or "",
+        category=values.get("category") or "",
+        subcategory=values.get("subcategory"),
+        metadata=metadata,
+        embedding=values.get("embedding"),
+        writer_id=writer_id,
+        session_secret=session_secret,
+        required=required,
+        enforce_continuity=enforce_continuity,
+        actor=actor,
+        **access,
+    )
 
 
 def memory_id_to_audit_bytes(memory_id_str: str) -> bytes:
@@ -303,8 +387,7 @@ async def write_audit_entry(
         if required:
             raise AuditChainContinuityError(
                 f"required audit write for op={op} memory={memory_id_str!r} "
-                "but backend has no audit_chain repo (MySQL/MariaDB "
-                "deployment, or audit_chain not migrated yet)"
+                "but backend has no audit_chain repository"
             )
         return  # backend hasn't shipped audit_chain; silently no-op
 
@@ -409,6 +492,11 @@ async def write_audit_entry(
             entry.entry_id.hex()[:16],
         )
     except Exception as exc:  # noqa: BLE001 - audit must not block writes unless requested
+        if is_transaction_fatal_error(exc):
+            # The transaction is gone, and its savepoints with it: a rollback
+            # or release here would only hide the error that says so.
+            savepoint_ops = None
+            raise
         if savepoint_ops is not None:
             await savepoint_ops.execute(
                 "ROLLBACK TO SAVEPOINT mnemos_audit_append"

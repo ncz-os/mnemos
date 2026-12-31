@@ -106,7 +106,7 @@ async def test_mariadb_snapshot_reads_the_embedding_join_table(monkeypatch) -> N
     row = await route_helper.fetch_audit_snapshot(tx, "mem_maria", lock=False)
     assert row == {"content": "c"}
     sql, params = seen[0]
-    assert "VEC_ToText(me.embedding) AS embedding" in sql
+    assert "TO_BASE64(me.embedding) AS embedding" in sql
     assert "LEFT JOIN memory_embeddings me ON me.memory_id = m.id" in sql
     assert "FOR UPDATE" not in sql
     assert params == ("mem_maria",)

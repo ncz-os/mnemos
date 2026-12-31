@@ -388,7 +388,7 @@ def _hard_deletion_request_worker(_pool: Any):
     )
 
 
-def _persephone_archival_worker(pool: Any):
+def _persephone_archival_worker(_pool: Any):
     from mnemos.core.config import get_settings
 
     if not service_enabled(get_settings(), "persephone_archival_worker"):
@@ -409,7 +409,7 @@ def _persephone_archival_worker(pool: Any):
 
     lifecycle._worker_status["persephone_archival_worker"] = "starting"
     return persephone_archival_worker_loop(
-        pool,
+        lifecycle.get_persistence_backend(),
         on_started=lambda: lifecycle._worker_status.__setitem__("persephone_archival_worker", "starting"),
         on_success=success,
         on_error=error,

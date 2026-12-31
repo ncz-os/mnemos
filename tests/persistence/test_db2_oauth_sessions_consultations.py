@@ -274,7 +274,10 @@ async def test_db2_session_history_contract_live(dialect: str, monkeypatch: pyte
     # DB2_DSN is read live at backend-selection time (see the Oracle note).
     monkeypatch.setenv("DB2_DSN", dsn)
     monkeypatch.setenv("MNEMOS_DB2_DIALECT", dialect)
-    _, backend = await lifecycle.build_configured_persistence_backend(get_settings())
+    from tests.persistence._embedding_dim import no_embedder
+
+    with no_embedder():
+        _, backend = await lifecycle.build_configured_persistence_backend(get_settings())
     owner = "session-test-" + uuid.uuid4().hex
     # The fixture deletes exactly the rows this contract owns (its own
     # owner scope) before and after every run (punch-list item V8-E15), so a

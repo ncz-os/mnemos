@@ -331,24 +331,21 @@ def test_memory_import_empty_valid_json_is_success(tmp_path):
 
 
 def test_mif_preserve_metadata_keeps_recovered_fields(monkeypatch, tmp_path):
-    portability_module = ModuleType("mnemos.portability")
-    charon_module = ModuleType("mnemos.portability.charon")
-    charon_module.import_bundle = lambda source: [
-        {
-            "id": "mem-original",
-            "content": "portable",
-            "category": "decisions",
-            "namespace": "tenant-a",
-            "owner_id": "alice",
-            "created": "2026-01-01T00:00:00+00:00",
-            "updated": "2026-01-02T00:00:00+00:00",
-            "permission_mode": 640,
-            "source_provider": "mif-source",
-        }
-    ]
-    portability_module.charon = charon_module
-    monkeypatch.setitem(sys.modules, "mnemos.portability", portability_module)
-    monkeypatch.setitem(sys.modules, "mnemos.portability.charon", charon_module)
+    from mnemos.portability import charon
+
+    source = tmp_path / "bundle"
+    memory = {
+        "id": "mem-original",
+        "content": "portable",
+        "category": "decisions",
+        "namespace": "tenant-a",
+        "owner_id": "alice",
+        "created": "2026-01-01T00:00:00+00:00",
+        "updated": "2026-01-02T00:00:00+00:00",
+        "permission_mode": 640,
+        "source_provider": "mif-source",
+    }
+    charon.export_bundle([memory], source, mode="full")
 
     captured = {}
     monkeypatch.setattr(
@@ -356,8 +353,6 @@ def test_mif_preserve_metadata_keeps_recovered_fields(monkeypatch, tmp_path):
         "_post",
         lambda self, rows: (captured.setdefault("rows", rows), (len(rows), 0))[1],
     )
-    source = tmp_path / "bundle"
-    source.mkdir()
     MifImporter(source=str(source), preserve_metadata=True).run()
 
     row = captured["rows"][0]

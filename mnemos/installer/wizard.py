@@ -36,7 +36,8 @@ class Config:
     service_flags: dict[str, bool] = field(default_factory=dict)
     create_service: bool = True
     create_new_db: bool = True  # True = create DB, False = use existing
-    embedding_dim: int = 768  # vec0/embedding dimension; honors MNEMOS_EMBEDDING_DIM
+    embedding_dim: int = 1024  # width of the default model; see _apply_embedding_dim_from_env
+    embedding_dim_stated: bool = False  # False: a store that holds memories keeps its own width
     audit_chain: str = ""  # "on" only for a fresh install that wires the env file
     audit_root_privkey: str = field(default="", repr=False)
     session_secret: str = field(default="", repr=False)  # set with the audit chain only

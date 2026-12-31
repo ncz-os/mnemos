@@ -25,6 +25,30 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+from mnemos.core.secret_detection import classify, is_vault_designated, redact
+
+
+def _shareable_sections(sections: list[dict]) -> list[dict]:
+    """Mask document spans before splitting paragraphs and copying overlap."""
+    text = "\n".join(section["text"] for section in sections)
+    spans = iter(sorted(classify(text).spans))
+    current = next(spans, None)
+    result = []
+    offset = 0
+    for section in sections:
+        body = section["text"]
+        end = offset + len(body)
+        local = []
+        while current is not None and current[0] < end:
+            start, stop = current
+            local.append((start - offset, stop - offset))
+            if stop > end:
+                break
+            current = next(spans, None)
+        result.append({**section, "text": redact(body, local)})
+        offset = end + 1
+    return result
+
 
 class DoclingImporter:
     """Import documents via IBM Docling into MNEMOS as chunked memories."""
@@ -43,6 +67,7 @@ class DoclingImporter:
         owner_id: str = None,
         namespace: str = None,
         emit_mif: str = None,
+        mif_include_secrets: bool = False,
     ):
         """
         Args:
@@ -64,10 +89,13 @@ class DoclingImporter:
         self.owner_id = owner_id
         self.namespace = namespace
         # When set, ingested chunks are NOT POSTed to the API; they are collected
-        # and written as a MIF 1.0 bundle (directory of conformant concept files)
+        # and written as a MIF 1.5 bundle (directory of conformant concept files)
         # under this path. Lets Docling document ingest produce portable MIF
         # directly, alongside the existing MNEMOS-API ingest path.
         self.emit_mif = emit_mif
+        # The bundle is written with export redaction applied unless the
+        # operator asks for an unredacted copy.
+        self.mif_include_secrets = mif_include_secrets
         self.collected: list[dict] = []
         self.post_successes = 0
         self.post_failures = 0
@@ -107,12 +135,15 @@ class DoclingImporter:
             sections = self._extract_text(path)
         except ImportError as exc:
             print(f"  ERROR  {path.name}: {exc}")
+            self.extraction_failures += 1
             raise
         except Exception as exc:
             print(f"  ERROR  {path.name}: {exc}")
             self.extraction_failures += 1
             return []
 
+        if self.emit_mif is not None and not self.mif_include_secrets:
+            sections = _shareable_sections(sections)
         memories = []
         for section in sections:
             chunks = self._chunk(
@@ -131,6 +162,10 @@ class DoclingImporter:
 
         # Re-number total_chunks across all sections for this file
         total = len(memories)
+        if not total:
+            print(f"  ERROR  {path.name} produced no chunks", file=sys.stderr)
+            self.extraction_failures += 1
+            return []
         for idx, mem in enumerate(memories):
             mem["metadata"]["chunk_index"] = idx
             mem["metadata"]["total_chunks"] = total
@@ -160,7 +195,7 @@ class DoclingImporter:
         return memories
 
     def write_mif_bundle(self) -> dict:
-        """Write all collected chunks as a MIF 1.0 bundle.
+        """Write all collected chunks as a MIF 1.5 bundle.
 
         Delegates to the canonical MIF mapper/serializer in mnemos-core
         (``mnemos.portability.charon.export_bundle``), which converts each chunk
@@ -175,6 +210,8 @@ class DoclingImporter:
                 "no chunks collected to emit as a MIF bundle "
                 "(no supported documents ingested, or all extractions failed)"
             )
+        if self.extraction_failures:
+            raise RuntimeError(f"Cannot write a complete MIF bundle. {self.extraction_failures} file(s) failed.")
         # Each id hashes to the concept's UUID and thus its bundle path; duplicate
         # ids (a file re-imported on the same importer, or a symlink + its target)
         # would collapse/overwrite concepts. Fail loudly with the offenders.
@@ -186,7 +223,34 @@ class DoclingImporter:
                 f"symlink+target?): {', '.join(dups[:10])}" + (" …" if len(dups) > 10 else "")
             )
         export_bundle = self._require_charon()
-        return export_bundle(self.collected, self.emit_mif, validate=True)
+        # Unredacted text is only written by the complete ("full") form, and
+        # vault text only when the operator asked for text as extracted.
+        self._require_vault_consent()
+        manifest = export_bundle(
+            self.collected,
+            self.emit_mif,
+            validate=True,
+            mode="full" if self.mif_include_secrets else "shareable",
+            redact_vault=not self.mif_include_secrets,
+        )
+        written = manifest.get("count")
+        if written != len(self.collected):
+            raise RuntimeError(
+                f"the MIF bundle holds {written} of {len(self.collected)} chunk(s); "
+                "the others were left out, so the export is incomplete"
+            )
+        return manifest
+
+    def _require_vault_consent(self) -> None:
+        """A vault document is exported as text or not at all.
+
+        The redacted form of a document is a bundle of placeholders, which
+        would look like a finished export.
+        """
+        if not self.mif_include_secrets and is_vault_designated({"namespace": self.namespace}):
+            raise RuntimeError(
+                "documents for the vault namespace are written as MIF only with --emit-mif-include-secrets"
+            )
 
     @staticmethod
     def _require_charon():
@@ -237,19 +301,23 @@ class DoclingImporter:
         print(f"Found {len(candidates)} supported file(s) under {path}")
         for i, fpath in enumerate(candidates, start=1):
             print(f"Importing [{i}/{len(candidates)}] {fpath.name}")
+            before = self.extraction_failures
+            posted, failed = self.post_successes, self.post_failures
             try:
                 memories = self.import_file(fpath)
-                if memories:
-                    if not self.dry_run:
-                        # _post_batch already ran inside import_file; just tally
-                        stats["files_ok"] += 1
-                    else:
-                        stats["files_ok"] += 1
-                        stats["memories_imported"] += len(memories)
-                else:
-                    stats["files_err"] += 1
-            except Exception:
+            except Exception as exc:
+                print(f"  ERROR  {fpath.name}: {exc}", file=sys.stderr)
+                memories = []
+            if not memories and self.extraction_failures == before:
+                self.extraction_failures += 1
+            if not memories or self.post_failures > failed:
                 stats["files_err"] += 1
+            else:
+                stats["files_ok"] += 1
+            stats["memories_imported"] += (
+                len(memories) if self.dry_run or self.emit_mif is not None else self.post_successes - posted
+            )
+            stats["memories_failed"] += self.post_failures - failed
 
         print(f"\nImport complete: {stats}")
         return stats
@@ -540,9 +608,14 @@ Examples:
         "--emit-mif",
         metavar="DIR",
         default=None,
-        help="Write ingested chunks as a MIF 1.0 bundle under DIR "
+        help="Write ingested chunks as a MIF 1.5 bundle under DIR "
         "(directory of schema-validated concept files + manifest) "
         "instead of POSTing them to the MNEMOS API.",
+    )
+    parser.add_argument(
+        "--emit-mif-include-secrets",
+        action="store_true",
+        help="With --emit-mif, write chunk text as extracted instead of applying export redaction.",
     )
     return parser
 
@@ -558,6 +631,8 @@ def main(argv=None):
         # Fail fast if the MIF portability module is missing, before spending
         # time extracting/chunking documents.
         DoclingImporter._require_charon()
+        if is_vault_designated({"namespace": args.namespace}) and not args.emit_mif_include_secrets:
+            parser.error("--namespace vault with --emit-mif needs --emit-mif-include-secrets")
 
     tags = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else []
 
@@ -572,6 +647,7 @@ def main(argv=None):
         owner_id=args.owner_id,
         namespace=args.namespace,
         emit_mif=args.emit_mif,
+        mif_include_secrets=args.emit_mif_include_secrets,
     )
 
     if args.file:
@@ -592,7 +668,11 @@ def main(argv=None):
         print(f"\nFinal stats: {stats}")
 
     if args.emit_mif is not None and not args.dry_run:
-        manifest = importer.write_mif_bundle()
+        try:
+            manifest = importer.write_mif_bundle()
+        except (RuntimeError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
         print(
             f"\nMIF bundle: {args.emit_mif}  concepts={manifest['count']}  "
             f"mif_version={manifest['mif_version']}  schema={manifest['schema']}"

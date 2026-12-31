@@ -106,11 +106,12 @@ async def _seed(backend, *, content: str, namespace: str = "m6-ns") -> str:
 async def _undelete_raw(arm: str, backend, memory_id: str) -> None:
     """No repo-level undelete exists; clear the tombstone with one UPDATE."""
     async with backend.transactional() as tx:
-        conn = backend.memories._conn(tx)
         if arm == "sqlite":
+            conn = backend.memories._conn(tx)
             await conn.execute("UPDATE memories SET deleted_at = NULL WHERE id = ?", (memory_id,))
         else:
-            await conn.execute("UPDATE memories SET deleted_at = NULL WHERE id = $1", memory_id)
+            # The PostgreSQL transaction carries its connection itself.
+            await tx.conn.execute("UPDATE memories SET deleted_at = NULL WHERE id = $1", memory_id)
 
 
 @pytest.mark.asyncio

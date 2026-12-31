@@ -11,10 +11,15 @@ Allowed exceptions to the ban are:
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import logging
 import os
+import re
 import socket
+import sys
 import tomllib
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -120,34 +125,81 @@ def _default_embedding_dim() -> int:
 
     Reading the env here makes the resolution order explicit and
     independent of how the section was constructed:
-    ``MNEMOS_EMBEDDING_DIM`` -> ``PG_EMBEDDING_DIM`` -> the configured
-    model's width -> the fleet standard.
+    ``MNEMOS_EMBEDDING_DIM`` -> ``PG_EMBEDDING_DIM`` -> the width of the
+    model that produces the vectors (:func:`embed_producer_model_env`) ->
+    the width of the HTTP model -> the fleet standard.
 
-    The model table lives in ``mnemos.runtime.embedding_contract``,
-    which imports this module for the environment — so the lookup is
-    deferred into the function to keep the dependency arrow one-way
-    (``core`` must not import ``runtime`` at module scope).
+    The HTTP model's name says nothing about a deployment that embeds with
+    a local model, so it only decides when no local producer is found.
     """
-    for alias in ("MNEMOS_EMBEDDING_DIM", "PG_EMBEDDING_DIM"):
+    # An unparseable value is an operator error the F-6 startup contract
+    # reports with an actionable message; here it falls through to the
+    # model's width rather than raising at import.
+    stated = _stated_embedding_dim()
+    if stated is not None:
+        return stated
+
+    from mnemos.core.embedding_identity import known_width
+    from mnemos.core.embedding_presets import preset_named
+
+    if preset := preset_named(embed_model_choice_env()):
+        return preset.width
+    pin, producer = embed_space_model_env(), embed_producer_model_env()
+    if pin or producer:
+        return known_width(pin) or known_width(producer) or FLEET_EMBEDDING_DIM
+    # No backend can run here, so nothing else names a model.
+    return known_width(embed_http_model_env()) or FLEET_EMBEDDING_DIM
+
+
+def _stated_embedding_dim() -> int | None:
+    """The width the configuration states, else the width of the store in use."""
+    for alias in _EMBEDDING_DIM_ENV:
         raw = runtime_env_value_stripped(alias)
         if raw:
             try:
                 return int(raw)
             except ValueError:
-                # An unparseable value is an operator error the F-6 startup
-                # contract reports with an actionable message; here it falls
-                # through to the model's width rather than raising at import.
-                break
+                return _store_embedding_dim
+    stated = _toml_section(_loaded_toml, "database").get("embedding_dim")
+    if isinstance(stated, int) and not isinstance(stated, bool) and stated > 0:
+        return stated
+    return _store_embedding_dim
 
-    from mnemos.runtime.embedding_contract import known_model_width
 
-    try:
-        width = known_model_width()
-    except Exception:  # pragma: no cover - defensive; the table is static
-        width = None
-    if width:
-        return int(width)
-    return FLEET_EMBEDDING_DIM
+_EMBEDDING_DIM_ENV = ("MNEMOS_EMBEDDING_DIM", "PG_EMBEDDING_DIM")
+
+#: The width and the vector space of the vectors the opened store already
+#: holds (``lifecycle.settle_embedding_store``). They keep an existing store on
+#: its width and model when the defaults change.
+_store_embedding_dim: int | None = None
+_store_embedding_space: str | None = None
+
+#: The vector width of the database this process opened, new stores included.
+_database_width: int | None = None
+
+
+def note_database_width(width: int | None) -> None:
+    """Remember the width of the opened database; every vector written to it has it."""
+    global _database_width
+    _database_width = int(width) if width else None
+
+
+def database_width() -> int | None:
+    """The width of the opened database, or ``None`` when none has been opened."""
+    return _database_width
+
+
+def set_store_embedding_dim(width: int | None, space: str | None = None) -> None:
+    """Follow a store's own vector width and space; the settings are rebuilt on their next use."""
+    global _store_embedding_dim, _store_embedding_space, _database_width
+    _store_embedding_dim = width
+    _store_embedding_space = space
+    _database_width = None
+
+
+def store_embedding_space() -> str | None:
+    """The space the opened store's vectors are recorded in, or ``None`` when it has none yet."""
+    return _store_embedding_space
 
 
 class _DatabaseSettings(BaseSettings):
@@ -230,19 +282,11 @@ class _DatabaseSettings(BaseSettings):
         correct no matter WHEN the section was built (import time, a
         cached singleton, or a fresh construction).
         """
-        for alias in ("MNEMOS_EMBEDDING_DIM", "PG_EMBEDDING_DIM"):
-            raw = runtime_env_value_stripped(alias)
-            if not raw:
-                continue
-            try:
-                return int(raw)
-            except ValueError:
-                # An unparseable value is an operator error the F-6 startup
-                # contract reports with an actionable message. Here it is
-                # ignored rather than raised, so a typo cannot make the
-                # whole settings object unbuildable.
-                break
-        return value
+        # An unparseable value is an operator error the F-6 startup contract
+        # reports with an actionable message. Here it is ignored rather than
+        # raised, so a typo cannot make the whole settings object unbuildable.
+        stated = _stated_embedding_dim()
+        return value if stated is None else stated
 
     @property
     def oracle_dsn(self) -> str:
@@ -443,8 +487,37 @@ class _ProviderSettings(BaseSettings):
     inference_embed_model: str = Field("", validation_alias="INFERENCE_EMBED_MODEL")
     inference_embed_timeout: float = Field(10.0, validation_alias="INFERENCE_EMBED_TIMEOUT")
     embed_model_path: str = Field(
-        "/opt/mnemos/models/nomic-embed-text-v1.5.Q8_0.gguf",
+        "",
         validation_alias="MNEMOS_EMBED_MODEL_PATH",
+        description="A model file to use in place of the downloaded one. Unset: chosen by MNEMOS_EMBED_MODEL.",
+    )
+    embed_model: str = Field(
+        "",
+        validation_alias="MNEMOS_EMBED_MODEL",
+        description=(
+            "The embedding model: bge-m3, nomic-embed-text-v1.5, or endpoint for one served over HTTP. "
+            "Unset: bge-m3 for a new store; an existing store keeps its own. See EMBEDDING_MODEL.md."
+        ),
+    )
+    embed_model_dir: str = Field(
+        "",
+        validation_alias="MNEMOS_EMBED_MODEL_DIR",
+        description="Where downloaded model files are kept. Unset: ~/.mnemos/models; the images use /data/models.",
+    )
+    embed_model_autofetch: bool = Field(
+        True,
+        validation_alias="MNEMOS_EMBED_MODEL_AUTOFETCH",
+        description="Download a missing model file when the server starts.",
+    )
+    embed_model_url: str = Field(
+        "",
+        validation_alias="MNEMOS_EMBED_MODEL_URL",
+        description="Another source for the model file, such as a mirror. The checksum is still verified.",
+    )
+    embed_model_sha256: str = Field(
+        "",
+        validation_alias="MNEMOS_EMBED_MODEL_SHA256",
+        description="SHA-256 of the file at MNEMOS_EMBED_MODEL_URL when it is not one of the pinned files.",
     )
     embed_n_ctx: int = Field(8192, validation_alias="MNEMOS_EMBED_N_CTX")
     # 0 = auto (resolve to the CPU count). Kept in step with
@@ -1873,11 +1946,23 @@ _settings_embedding_dim_env: str | None = None
 
 def _embedding_dim_env_fingerprint() -> str:
     """The embedding-width environment the settings would be built from."""
-    for alias in ("MNEMOS_EMBEDDING_DIM", "PG_EMBEDDING_DIM"):
+    for alias in _EMBEDDING_DIM_ENV:
         raw = runtime_env_value_stripped(alias)
         if raw:
             return f"{alias}={raw}"
-    return ""
+    model = "|".join(runtime_env_value_stripped(name) for name in _EMBED_MODEL_ENV)
+    store = "" if _store_embedding_dim is None else f"store={_store_embedding_dim}"
+    return f"{store}|{model}"
+
+
+#: The settings that select the embedding model, and with it the default width.
+_EMBED_MODEL_ENV = (
+    "MNEMOS_EMBED_MODEL",
+    "MNEMOS_EMBED_MODEL_PATH",
+    "MNEMOS_EMBED_BACKEND",
+    "MNEMOS_EMBED_HTTP_MODEL",
+    "MNEMOS_EMBED_SPACE_MODEL",
+)
 
 
 #: The retrieval-weight environment the settings were built from.
@@ -2019,6 +2104,14 @@ def _build_settings() -> Settings:
     for env_filled_field in _ENV_BACKED_DB_FIELDS:
         if env_filled_field in db_section and db_section[env_filled_field] == "":
             db_section.pop(env_filled_field)
+    if any(runtime_env_value_stripped(alias) for alias in _EMBEDDING_DIM_ENV):
+        db_section.pop("embedding_dim", None)
+    # The environment wins over the file; a value passed in would win over both.
+    providers_section = {
+        key: value
+        for key, value in _toml_section(toml_config, "providers").items()
+        if f"MNEMOS_{key.upper()}" not in os.environ or key not in _EMBED_TOML_FIELDS
+    }
     groups = {
         "layers": _LayerSettings(**_toml_section(toml_config, "layers")),
         "database": _DatabaseSettings(**db_section),
@@ -2026,7 +2119,7 @@ def _build_settings() -> Settings:
         "server": server,
         "services": _ProfileServiceSettings(**_toml_section(toml_config, "services")),
         "webhook": _WebhookSettings(**_toml_section(toml_config, "webhook")),
-        "providers": _ProviderSettings(**_toml_section(toml_config, "providers")),
+        "providers": _ProviderSettings(**providers_section),
         "mcp": _MCPSettings(**_toml_section(toml_config, "mcp")),
         "rate_limit": _RateLimitSettings(**_toml_section(toml_config, "rate_limit")),
         "resilience": _ResilienceSettings(**_toml_section(toml_config, "resilience")),
@@ -2446,6 +2539,11 @@ def export_page_max_bytes_env() -> int:
     )
 
 
+def import_limit_env(name: str, default: int) -> int:
+    """One ``MNEMOS_IMPORT_MAX_*`` bound; a value below 1 is raised to 1."""
+    return max(1, runtime_env_int(name, default))
+
+
 def set_runtime_env_value(name: str, value: str) -> None:
     """Set a process environment value on behalf of a runtime accessor.
 
@@ -2516,12 +2614,138 @@ def vector_dim_max_env() -> int:
 
 
 def embed_http_model_override() -> str:
-    """Return the explicit MNEMOS_EMBED_HTTP_MODEL env override, if set."""
-    return runtime_env_value_stripped("MNEMOS_EMBED_HTTP_MODEL")
+    """The stated MNEMOS_EMBED_HTTP_MODEL, or empty when it is not set or no endpoint is in use."""
+    return runtime_env_value_stripped("MNEMOS_EMBED_HTTP_MODEL") if embed_uses_http() else ""
+
+
+def embed_model_stated() -> bool:
+    """Whether the operator named the embedding model, rather than a default standing in."""
+    if embed_uses_http():
+        return bool(embed_http_model_override())
+    return bool(embed_model_choice_env()) or _stated_model_path() is not None
+
+
+#: The ``[providers]`` keys of the embedding model, each read with
+#: :func:`_embed_setting`.
+_EMBED_TOML_FIELDS = frozenset(
+    {
+        "embed_model",
+        "embed_model_path",
+        "embed_model_dir",
+        "embed_model_autofetch",
+        "embed_model_url",
+        "embed_model_sha256",
+        "embed_n_ctx",
+        "embed_threads",
+        "embed_gpu_layers",
+    }
+)
+
+
+def _embed_setting(field: str) -> str:
+    """An embedding setting: the environment variable, else the ``[providers]`` key of the config file.
+
+    Blank counts as not set in both places.
+    """
+    stated = runtime_env_value_stripped(f"MNEMOS_{field.upper()}")
+    if stated:
+        return stated
+    value = _toml_section(_loaded_toml, "providers").get(field)
+    return "" if value is None else str(value).strip()
+
+
+def embed_model_choice_env() -> str:
+    """The embedding model the operator chose: a preset's name, ``endpoint``, or empty."""
+    return _embed_setting("embed_model").lower()
+
+
+def embed_model_choice_error(*, defer_implicit: bool = False, store_width: int | None = None) -> str | None:
+    """Why the embedding settings contradict each other, or ``None``.
+
+    Compares the chosen model, the model of the backend in use, the width
+    and the stated vector space. Startup defers checks for an implicit
+    local producer until it has read the store.
+    """
+    from mnemos.core.embedding_identity import (
+        can_have_width,
+        known_width,
+        same_space,
+        vector_space,
+    )
+    from mnemos.core.embedding_presets import CHOICES, ENDPOINT_CHOICE, preset_named
+
+    choice = embed_model_choice_env()
+    width = store_width if store_width is not None else explicit_embedding_dim()
+    preset = None
+    if embed_uses_http() and vector_space(embed_http_model_env()) is None:
+        return "MNEMOS_EMBED_HTTP_MODEL must name the model served by the embedding endpoint"
+    if choice == ENDPOINT_CHOICE:
+        backend = embed_backend_env().strip().lower()
+        if backend != "http":
+            return f"MNEMOS_EMBED_MODEL=endpoint contradicts MNEMOS_EMBED_BACKEND={backend}; unset one of them"
+        if not runtime_env_value_stripped("MNEMOS_EMBED_HTTP_URL"):
+            return "MNEMOS_EMBED_MODEL=endpoint needs MNEMOS_EMBED_HTTP_URL (and MNEMOS_EMBED_HTTP_MODEL)"
+        if known_width(embed_http_model_env()) is None and width is None:
+            return (
+                f"the width of model {embed_http_model_env()!r} is not known; "
+                "set MNEMOS_EMBEDDING_DIM to the number of dimensions it returns"
+            )
+    elif choice:
+        preset = preset_named(choice)
+        if preset is None:
+            return f"unknown MNEMOS_EMBED_MODEL {choice!r}; choose one of: {', '.join(CHOICES)}"
+        if not embed_uses_http() and _stated_model_path() == "":
+            return f"MNEMOS_EMBED_MODEL={preset.name} needs a local model file; unset the empty MNEMOS_EMBED_MODEL_PATH"
+    implicit = embed_local_model_is_implicit()
+    if implicit and defer_implicit:
+        producer = None
+    elif implicit and store_width is not None:
+        producer = _as_local_path(embed_model_path_env(store_width=store_width))
+    else:
+        producer = embed_producer_model_env()
+    if preset is not None:
+        if producer is not None and not same_space(producer, preset.name):
+            return (
+                f"MNEMOS_EMBED_MODEL={preset.name} contradicts the configured backend, "
+                f"which uses {vector_space(producer)}; unset one of them"
+            )
+        if width is not None and width != preset.width:
+            return (
+                f"MNEMOS_EMBED_MODEL={preset.name} produces {preset.width} dimensions but the configured width "
+                f"is {width}. Remove the width for a new store. An existing store keeps its model; "
+                "docs/EMBEDDING_MODEL.md explains how to move it"
+            )
+    if producer is not None and width is not None and not embed_model_is_default():
+        # Only a server can return a shortened vector of a known model.
+        fits = can_have_width(producer, width) if embed_uses_http() else known_width(producer) in (None, width)
+        if not fits:
+            return (
+                f"the embedding backend uses {vector_space(producer)}, which produces {known_width(producer)} "
+                f"dimensions, but the configured width is {width}. Name the model that is really in use "
+                "(MNEMOS_EMBED_HTTP_MODEL for an endpoint), or correct MNEMOS_EMBEDDING_DIM"
+            )
+    pin = embed_space_model_env()
+    if pin:
+        if producer is not None and not embed_producer_can_serve(producer, pin, exact=False):
+            return (
+                f"MNEMOS_EMBED_SPACE_MODEL names {vector_space(pin)} but the embedding backend uses "
+                f"{vector_space(producer)}; its vectors would never be used"
+            )
+        if width is not None and not can_have_width(pin, width):
+            return (
+                f"MNEMOS_EMBED_SPACE_MODEL names {vector_space(pin)}, which produces {known_width(pin)} dimensions, "
+                f"but the configured width is {width}"
+            )
+    return None
 
 
 def embed_backend_env() -> str:
-    return runtime_env_value("MNEMOS_EMBED_BACKEND", "auto")
+    """The configured backend; without one, the backend of the chosen model."""
+    backend = runtime_env_value("MNEMOS_EMBED_BACKEND", "auto")
+    choice = embed_model_choice_env()
+    if not choice or backend.strip().lower() not in {"", "auto"}:
+        return backend
+    return "http" if choice == "endpoint" else "llamacpp"
 
 
 def embed_ov_model_id_env() -> str:
@@ -2532,12 +2756,259 @@ def embed_ov_device_env() -> str:
     return runtime_env_value("MNEMOS_EMBED_OV_DEVICE", "AUTO")
 
 
-def embed_model_path_env() -> str:
-    return runtime_env_value("MNEMOS_EMBED_MODEL_PATH", "/opt/mnemos/models/nomic-embed-text-v1.5.Q8_0.gguf")
+#: Where earlier container images carried their model file.
+_IMAGE_MODEL_DIR = "/opt/mnemos/models"
+
+
+def embed_model_dir_env() -> str:
+    """The directory downloaded model files are kept in."""
+    return _embed_setting("embed_model_dir") or str(Path.home() / ".mnemos" / "models")
+
+
+def embed_model_autofetch_env() -> bool:
+    """Whether the server downloads a missing model file when it starts."""
+    stated = _embed_setting("embed_model_autofetch").lower()
+    return stated in _TRUTHY_STRINGS if stated else True
+
+
+def embed_model_url_env() -> str:
+    """Another source for the model file, such as a mirror; empty uses the pinned one."""
+    return _embed_setting("embed_model_url")
+
+
+def embed_model_sha256_env() -> str:
+    """The SHA-256 of the file at ``MNEMOS_EMBED_MODEL_URL`` when it is not a pinned one."""
+    return _embed_setting("embed_model_sha256").lower()
+
+
+def _stated_model_path() -> str | None:
+    """The configured model file; blank in the environment turns the in-process model off."""
+    stated = os.environ.get("MNEMOS_EMBED_MODEL_PATH")
+    if stated is not None and not stated.strip():
+        return ""
+    return stated if stated is not None else _embed_setting("embed_model_path") or None
+
+
+def embed_model_path_env(*, store_width: int | None = None) -> str:
+    """The model file the in-process backend loads, whether it is there yet or not.
+
+    ``MNEMOS_EMBED_MODEL_PATH`` when set (an empty value turns the in-process
+    model off). Otherwise the file of the chosen model; without a choice, the
+    model for the width this store has, and the default model for a new store.
+    """
+    from mnemos.core.embedding_identity import vector_space
+    from mnemos.core.embedding_presets import DEFAULT_PRESET, preset_for_file, preset_named, preset_of_width
+
+    stated = _stated_model_path()
+    if stated is not None:
+        moved = preset_for_file(stated) if str(Path(stated).parent) == _IMAGE_MODEL_DIR else None
+        if moved is None or Path(stated).exists():
+            return stated
+        preset = moved
+    else:
+        preset = (
+            preset_named(embed_model_choice_env())
+            or (preset_named(_store_embedding_space) if store_width is None else None)
+            or preset_of_width(store_width if store_width is not None else _stated_embedding_dim())
+            or preset_named(vector_space(embed_space_model_env()))
+            or DEFAULT_PRESET
+        )
+    downloaded = Path(embed_model_dir_env()) / preset.filename
+    in_image = Path(_IMAGE_MODEL_DIR) / preset.filename
+    return str(in_image if in_image.exists() and not downloaded.exists() else downloaded)
+
+
+def embed_uses_http() -> bool:
+    """Whether vectors come from the HTTP endpoint."""
+    # A process that has not finished loading the module is not a replica yet.
+    # Importing it here would be circular: it reads its settings from this module.
+    is_replica = getattr(sys.modules.get("mnemos.core.replica_mode"), "is_replica", None)
+    return bool(is_replica and is_replica()) or embed_backend_selected()[0] == "http"
+
+
+def embed_model_is_default() -> bool:
+    """Whether no setting names the model, so only the store or the default decides."""
+    return not embed_space_model_env() and embed_local_model_is_implicit()
+
+
+def embed_local_model_is_implicit() -> bool:
+    """Whether llama.cpp selects a preset from the store or the defaults."""
+    return (
+        not embed_model_choice_env()
+        and _stated_model_path() is None
+        and not embed_uses_http()
+        and embed_backend_selected()[0] == "llamacpp"
+    )
+
+
+def embed_producer_stated() -> bool:
+    """Whether a setting names the model of the backend in use.
+
+    A setting counts only for the backend it configures: the GGUF path names
+    the in-process llama.cpp model and says nothing about another backend.
+    """
+    if embed_model_choice_env() or embed_space_model_env():
+        return True
+    if embed_uses_http():
+        return bool(embed_http_model_override())
+    backend = embed_backend_selected()[0]
+    if backend == "llamacpp":
+        return _stated_model_path() is not None
+    variable = {"openvino": "MNEMOS_EMBED_OV_MODEL_ID", "cix-npu": "MNEMOS_EMBED_CIX_MODEL_PATH"}.get(backend)
+    return variable is not None and bool(runtime_env_value_stripped(variable))
+
+
+def embed_historical_producer_known(width: int | None) -> bool:
+    """Whether the model of vectors stored without a record is established here.
+
+    Earlier versions kept no record. A setting that names the model or the
+    backend establishes it, since each backend keeps its default model. With
+    no setting, only the in-process GGUF default (768 dimensions) does: an
+    accelerator found by detection may not be what wrote the store.
+    """
+    from mnemos.core.embedding_presets import NOMIC
+
+    if embed_producer_stated():
+        return True
+    if embed_uses_http():
+        return True
+    requested = embed_backend_env().strip().lower()
+    if requested in {"openvino", "cix-npu"}:
+        return True
+    return embed_backend_selected()[0] == "llamacpp" and width in (None, NOMIC.width)
+
+
+def embed_producer_fits(width: int) -> bool:
+    """Whether the model of the backend in use can produce vectors of ``width``.
+
+    Only a server can return a shortened vector of a known model.
+    """
+    from mnemos.core.embedding_identity import can_have_width, known_width
+
+    producer = embed_producer_model_env()
+    if producer is None:
+        return True
+    if embed_uses_http():
+        return can_have_width(producer, width)
+    return known_width(producer) in (None, width)
+
+
+def embed_gguf_configured() -> bool:
+    """Whether the primary producer is configured to load a GGUF file."""
+    return not embed_uses_http() and embed_backend_selected()[0] == "llamacpp" and bool(embed_model_path_env())
+
+
+def embed_producer_can_serve(producer: str | None, space: str | None, *, exact: bool = True) -> bool:
+    """Compare a space with the details the selected producer can supply."""
+    from mnemos.core.embedding_identity import local_producer_can_serve, producer_can_serve
+
+    if embed_uses_http():
+        return producer_can_serve(producer, space, exact=exact)
+    return local_producer_can_serve(producer, space, gguf=embed_gguf_configured(), exact=exact)
+
+
+#: The claim of the opened store, read by the embedder; set while a server runs.
+_store_claim_reader: Callable[[], Awaitable[tuple[str, ...]]] | None = None
+
+
+def set_store_claim_reader(reader: Callable[[], Awaitable[tuple[str, ...]]] | None) -> None:
+    global _store_claim_reader
+    _store_claim_reader = reader
+
+
+def store_claim_reader() -> Callable[[], Awaitable[tuple[str, ...]]] | None:
+    return _store_claim_reader
+
+
+def embed_local_model_selected() -> bool:
+    """Whether the in-process GGUF backend is the one that produces vectors here."""
+    return not embed_uses_http() and embed_backend_selected()[0] == "llamacpp" and _llamacpp_usable()
+
+
+def _llamacpp_usable() -> bool:
+    """Whether the GGUF runtime is there; an explicitly chosen one is taken at its word."""
+    return embed_backend_env().strip().lower() not in {"", "auto"} or _importable("llama_cpp")
+
+
+def embed_model_downloadable(path: str) -> bool:
+    """Whether the server will download the missing model file ``path``."""
+    from mnemos.core.embedding_presets import preset_for_file
+
+    if not path or not embed_model_autofetch_env() or not embed_local_model_selected():
+        return False
+    preset = preset_for_file(path)
+    width = _stated_embedding_dim()
+    if preset is None:
+        return bool(embed_model_url_env() and embed_model_sha256_env())
+    return width is None or width == preset.width
+
+
+_EMBED_BACKENDS = ("http", "openvino", "cix-npu", "llamacpp")
+
+
+def embed_backend_selected(requested: str | None = None) -> tuple[str, str]:
+    """The embedding backend this node uses, and why.
+
+    The one decision: startup, the download, the federation fingerprint and
+    the embedder itself all use it. ``auto`` takes the first that can run
+    here: the CIX NPU, OpenVINO with a device, llama.cpp. It never selects
+    ``http``, so the HTTP settings of a node on ``auto`` are not in use.
+    """
+    requested = (requested if requested is not None else embed_backend_env()).strip().lower()
+    if requested in _EMBED_BACKENDS:
+        return requested, f"explicit MNEMOS_EMBED_BACKEND={requested}"
+    if requested not in {"", "auto"}:
+        return "llamacpp", f"MNEMOS_EMBED_BACKEND={requested} is not known"
+    if _cix_model_usable():
+        return "cix-npu", "/dev/aipu + libnoe + .cix model present"
+    if _importable("openvino", "optimum.intel", "transformers") and _openvino_device_present():
+        return "openvino", f"openvino devices available: {list(_openvino_devices())}"
+    return "llamacpp", "openvino + cix-npu unavailable; using llama-cpp-python"
+
+
+def resolve_openvino_device(wanted: str, available: Sequence[str]) -> str | None:
+    """The device the OpenVINO model is loaded on, or ``None`` when ``wanted`` cannot be used.
+
+    ``AUTO`` takes the first of GPU, NPU and CPU. A bare name also means the
+    first numbered device of that kind (``GPU`` for ``GPU.0``). Composite
+    devices (``HETERO``, ``MULTI``, ``AUTO:...``) are not supported.
+    """
+    wanted = wanted.strip().upper() or "AUTO"
+    for name in ("GPU", "NPU", "CPU") if wanted == "AUTO" else (wanted,):
+        for device in available:
+            if device.upper() == name or ("." not in name and device.upper().startswith(f"{name}.")):
+                return device
+    return None
+
+
+def _openvino_device_present() -> bool:
+    """Whether the configured OpenVINO device is one this host can load on."""
+    return resolve_openvino_device(embed_ov_device_env(), _openvino_devices()) is not None
+
+
+@functools.lru_cache(maxsize=1)
+def _openvino_devices() -> tuple[str, ...]:
+    try:
+        import openvino
+        from optimum.intel import OVModelForFeatureExtraction  # noqa: F401
+        from transformers import AutoTokenizer  # noqa: F401
+
+        return tuple(openvino.Core().available_devices)
+    except Exception as exc:  # noqa: BLE001 - an unusable runtime is no device
+        logger.debug("[EMBED] openvino unavailable (%s)", type(exc).__name__)
+        return ()
+
+
+def _cix_model_usable() -> bool:
+    return (
+        Path("/dev/aipu").exists()
+        and Path(embed_cix_model_path_env()).exists()
+        and _importable("libnoe", "transformers")
+    )
 
 
 def embed_n_ctx_env() -> int:
-    return int(runtime_env_value("MNEMOS_EMBED_N_CTX", "8192"))
+    return int(_embed_setting("embed_n_ctx") or 8192)
 
 
 def embed_threads_env() -> int:
@@ -2553,7 +3024,7 @@ def embed_threads_env() -> int:
     A negative value is not a thread count; it falls back to auto with
     a warning rather than being handed to llama-cpp.
     """
-    raw = runtime_env_value_stripped("MNEMOS_EMBED_THREADS")
+    raw = _embed_setting("embed_threads")
     if not raw:
         return max(1, os.cpu_count() or 4)
     try:
@@ -2578,7 +3049,7 @@ def embed_threads_env() -> int:
 
 
 def embed_gpu_layers_env() -> int:
-    return int(runtime_env_value("MNEMOS_EMBED_GPU_LAYERS", "0"))
+    return int(_embed_setting("embed_gpu_layers") or 0)
 
 
 def embed_cix_model_path_env() -> str:
@@ -2612,7 +3083,9 @@ def embed_http_url_env() -> str:
 def embed_http_url_fallback_env() -> str:
     # No default: the previous default pointed at a host that no longer
     # exists, so the default is now empty. Set MNEMOS_EMBED_HTTP_URL_FALLBACK
-    # to a trusted llama.cpp endpoint you configure.
+    # to a trusted llama.cpp endpoint you configure, or to a comma-separated
+    # list tried in order. An entry may end in ";max_chars=N": it is skipped
+    # for longer text.
     return runtime_env_value("MNEMOS_EMBED_HTTP_URL_FALLBACK", "")
 
 
@@ -2643,6 +3116,145 @@ def embed_http_concurrency_env() -> int:
     except (TypeError, ValueError):
         n = 10
     return max(1, n)
+
+
+def embed_http_connect_timeout_env() -> float:
+    """Seconds allowed to open a connection when fallback endpoints are configured.
+
+    Separate from ``MNEMOS_EMBED_HTTP_TIMEOUT``, which bounds the answer: a
+    host that does not accept a connection is left quickly for the next
+    entry, a slow batch is not.
+    """
+    raw = runtime_env_value("MNEMOS_EMBED_HTTP_CONNECT_TIMEOUT", "2.0")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 2.0
+    return value if 0 < value < float("inf") else 2.0
+
+
+def embed_http_fallback_batch_env() -> int:
+    """Texts per request to a fallback endpoint (1 to 8, default 8)."""
+    raw = runtime_env_value("MNEMOS_EMBED_HTTP_FALLBACK_BATCH", "8")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 8
+    return max(1, min(value, 8))
+
+
+def embed_space_model_env() -> str:
+    """The model whose vector space this store holds; empty means the primary backend's."""
+    return runtime_env_value_stripped("MNEMOS_EMBED_SPACE_MODEL")
+
+
+def _importable(*modules: str) -> bool:
+    """Whether every top-level module is installed, without importing any."""
+    from importlib.util import find_spec
+
+    try:
+        return all(find_spec(module) is not None for module in modules)
+    except (ImportError, ValueError):
+        return False
+
+
+def embed_producer_model_env() -> str | None:
+    """The model this node's embedding backend produces vectors with.
+
+    The model of :func:`embed_backend_selected`, without loading it: a
+    published name, or the path of a local file. ``None`` when no backend can
+    run here or its runtime failed to load, so no model is in use.
+    """
+    backend, _ = embed_backend_selected()
+    if embed_uses_http():
+        # A read replica uses the endpoint its operator names, and no other default.
+        named = any(map(runtime_env_value_stripped, ("MNEMOS_EMBED_HTTP_URL", "MNEMOS_EMBED_HTTP_MODEL")))
+        return embed_http_model_env() if backend == "http" or named else None
+    if backend == "openvino":
+        model = embed_ov_model_id_env()
+        return _as_local_path(model) if os.path.isdir(model) else model
+    if backend == "cix-npu":
+        return _as_local_path(embed_cix_model_path_env())
+    path = embed_model_path_env()
+    return _as_local_path(path) if path and _llamacpp_usable() else None
+
+
+def known_producer_width() -> int | None:
+    """The one width the model in use can produce, or ``None`` when it is not known or not fixed."""
+    from mnemos.core.embedding_identity import can_have_width, known_width
+
+    producer = embed_producer_model_env()
+    width = known_width(producer)
+    if width is None or (embed_uses_http() and can_have_width(producer, width - 1)):
+        return None
+    return width
+
+
+def _as_local_path(path: str) -> str:
+    """``path``, written so that it cannot be read as ``publisher/model``."""
+    from mnemos.core.embedding_identity import is_local_path
+
+    return path if is_local_path(path) else f"./{path}"
+
+
+def embed_model_reference() -> str | None:
+    """The model whose vectors this node stores: a published name or a local path.
+
+    Stated by ``MNEMOS_EMBED_SPACE_MODEL``, else the model in use. A node
+    with no embedder that can run is known by its store's model, and when the
+    store is new by the model it is configured for. ``None`` when nothing
+    establishes one.
+    """
+    from mnemos.core.embedding_presets import preset_for_file
+
+    known = embed_space_model_env() or embed_producer_model_env() or store_embedding_space()
+    if not known and embed_backend_selected()[0] == "llamacpp":
+        path = embed_model_path_env()
+        known = _as_local_path(path) if path else None
+    if not known:
+        return None
+    # A file this server chose itself is reported by the name of its model.
+    preset = preset_for_file(known) if _stated_model_path() is None and not embed_uses_http() else None
+    return preset.name if preset is not None else known.strip()
+
+
+def embed_model_name() -> str | None:
+    """:func:`embed_model_reference` for reports: never a host path."""
+    from mnemos.core.embedding_identity import is_local_path
+
+    model = embed_model_reference()
+    if model and is_local_path(model):
+        return os.path.basename(model.replace("\\", "/").rstrip("/")) or None
+    return model
+
+
+def store_key() -> str:
+    """A short stable key of the configured store, without its credentials."""
+    database = get_settings().database
+    dsns = (getattr(database, "dsn", ""), getattr(database, "url", ""), oracle_dsn_env(), db2_dsn_env())
+    parts = [re.sub(r"(?i)\b(password|pwd)\s*=\s*[^;&\s]*", "", str(dsn or "").rpartition("@")[2]) for dsn in dsns]
+    parts.append(str(Path(str(getattr(database, "sqlite_path", ""))).expanduser()))
+    parts += [str(getattr(database, name, "")) for name in ("backend", "host", "port", "database")]
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:12]
+
+
+def explicit_embedding_dim() -> int | None:
+    """The width the operator stated, in the environment or the config file, else the opened store's."""
+    stated = _stated_embedding_dim()
+    if stated is not None:
+        return stated
+    database = get_settings().database
+    return database.embedding_dim if "embedding_dim" in database.model_fields_set else None
+
+
+def embed_unattributed_rows_env() -> str:
+    """Whether vectors with no recorded model take part in semantic search.
+
+    ``include`` (default) searches them as before; ``exclude`` leaves them to
+    lexical search until they are attributed or embedded again.
+    """
+    raw = runtime_env_value_stripped("MNEMOS_EMBED_UNATTRIBUTED_ROWS").lower()
+    return "exclude" if raw == "exclude" else "include"
 
 
 def embed_max_chars_env() -> int:

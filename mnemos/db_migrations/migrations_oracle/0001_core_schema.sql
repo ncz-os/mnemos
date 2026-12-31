@@ -43,8 +43,10 @@ DECLARE
         END IF;
     END;
 BEGIN
-    add_col('created',         'created TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL');
-    add_col('updated',         'updated TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL');
+    -- created/updated are added nullable and without a default, so existing
+    -- rows stay NULL until the next block has filled them.
+    add_col('created',         'created TIMESTAMP WITH TIME ZONE');
+    add_col('updated',         'updated TIMESTAMP WITH TIME ZONE');
     add_col('permission_mode', 'permission_mode NUMBER(4) DEFAULT 600 NOT NULL');
     add_col('source_model',    'source_model VARCHAR2(200)');
     add_col('source_provider', 'source_provider VARCHAR2(100)');
@@ -56,25 +58,36 @@ BEGIN
 END;
 /
 
--- Backfill legacy created_at/updated_at into the new TSTZ columns.
--- Safe to re-run: rows with already-populated created/updated keep
--- their values via COALESCE; ORA-00904 is suppressed when the legacy
--- columns are absent on fresh installs.
+-- One-time fill of created/updated from the legacy created_at/updated_at
+-- columns. A column is filled only while it is still nullable, and becomes
+-- NOT NULL once filled, so later starts leave stored values alone and an
+-- interrupted first start is finished by the next one.
 DECLARE
-    v_has_created_at NUMBER;
-    v_has_updated_at NUMBER;
+    PROCEDURE fill_col(p_col VARCHAR2, p_legacy VARCHAR2) IS
+        v_pending NUMBER;
+        v_legacy NUMBER;
+        v_source VARCHAR2(200) := 'SYSTIMESTAMP';
+    BEGIN
+        SELECT COUNT(*) INTO v_pending FROM user_tab_columns
+         WHERE table_name = 'MEMORIES' AND column_name = p_col AND nullable = 'Y';
+        IF v_pending = 0 THEN
+            RETURN;
+        END IF;
+        SELECT COUNT(*) INTO v_legacy FROM user_tab_columns
+         WHERE table_name = 'MEMORIES' AND column_name = p_legacy;
+        IF v_legacy > 0 THEN
+            v_source := 'COALESCE(CAST(' || p_legacy
+                || ' AS TIMESTAMP WITH TIME ZONE), SYSTIMESTAMP)';
+        END IF;
+        EXECUTE IMMEDIATE
+            'ALTER TABLE memories MODIFY (' || p_col || ' DEFAULT SYSTIMESTAMP)';
+        EXECUTE IMMEDIATE 'UPDATE memories SET ' || p_col || ' = ' || v_source
+            || ' WHERE ' || p_col || ' IS NULL';
+        EXECUTE IMMEDIATE 'ALTER TABLE memories MODIFY (' || p_col || ' NOT NULL)';
+    END;
 BEGIN
-    SELECT COUNT(*) INTO v_has_created_at FROM user_tab_columns
-     WHERE table_name = 'MEMORIES' AND column_name = 'CREATED_AT';
-    SELECT COUNT(*) INTO v_has_updated_at FROM user_tab_columns
-     WHERE table_name = 'MEMORIES' AND column_name = 'UPDATED_AT';
-    IF v_has_created_at > 0 AND v_has_updated_at > 0 THEN
-        EXECUTE IMMEDIATE '
-            UPDATE memories
-               SET created = COALESCE(CAST(created_at AS TIMESTAMP WITH TIME ZONE), created),
-                   updated = COALESCE(CAST(updated_at AS TIMESTAMP WITH TIME ZONE), updated)
-             WHERE created_at IS NOT NULL OR updated_at IS NOT NULL';
-    END IF;
+    fill_col('CREATED', 'CREATED_AT');
+    fill_col('UPDATED', 'UPDATED_AT');
 END;
 /
 

@@ -91,7 +91,7 @@ async def test_memory_create_commits_memory_and_webhook_delivery(monkeypatch):
     dispatch_calls = backend.webhooks.calls
     assert len(dispatch_calls) == 1
     assert dispatch_calls[0][1]["event_type"] == "memory.created"
-    assert backend.commits == 1
+    assert backend.commits == 2  # the deletion check, then the write
     assert backend.rollbacks == 0
     # Delivery scheduling fires AFTER the commit, so the captured ids
     # equal what dispatch_event returned.
@@ -123,14 +123,15 @@ async def test_webhook_delivery_failure_rolls_back_memory_insert(monkeypatch):
     assert exc.value.status_code == 500
     # insert_memory still ran (it's in the same tx that rolled back) —
     # what matters is the txn rolled back rather than committed.
-    assert backend.commits == 0
+    assert backend.commits == 1  # the deletion check only
     assert backend.rollbacks == 1
     # Nothing scheduled when the txn rolled back.
     assert scheduled == []
 
 
 def test_dag_uses_backend_outbox_dispatch():
-    dag_source = inspect.getsource(dag.merge_branch)
+    from mnemos.persistence import dag_writes
 
-    assert "backend.webhooks.dispatch_event" in dag_source
+    assert "backend.webhooks.dispatch_event" in inspect.getsource(dag_writes.record_main_merge)
+    assert "mnemos.webhooks.dispatcher" not in inspect.getsource(dag_writes)
     assert "mnemos.webhooks.dispatcher" not in inspect.getsource(dag)

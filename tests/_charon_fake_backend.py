@@ -230,6 +230,19 @@ class _ConnMemories:
     def __init__(self, conn):
         self._c = conn
 
+    async def fetch_current_dependent_rows(
+        self, tx, *, surface, row_ids, effective_owner, effective_ns, include_secrets=False
+    ):
+        assert surface == "memory_versions", "other surfaces are not modeled here"
+        found = {}
+        for row_id in row_ids:
+            row = await self._c.fetchrow(
+                "SELECT memory_id FROM memory_versions WHERE id = $1::uuid AND deleted_at IS NULL", row_id
+            )
+            if row is not None:
+                found[row_id] = row["memory_id"]
+        return found
+
     async def fetch_memory_export(
         self,
         tx,
@@ -272,7 +285,7 @@ class _ConnMemories:
         return await self._c.fetch(sql, *params)
 
     async def fetch_visible_export_memory_ids(
-        self, tx, *, memory_ids, effective_owner, effective_ns, include_secrets=False
+        self, tx, *, memory_ids, effective_owner, effective_ns, include_secrets=False, category=None
     ):
         if not memory_ids:
             return set()
@@ -282,11 +295,22 @@ class _ConnMemories:
             if value:
                 params.append(value)
                 conditions.append(f"{column} = ${len(params)}")
+        if category:
+            params.append(category)
+            conditions.append(f"category = ${len(params)}")
         if not include_secrets:
             params.append("vault")
             conditions.append(f"(namespace IS NULL OR namespace <> ${len(params)})")
         rows = await self._c.fetch("SELECT id FROM memories WHERE " + " AND ".join(conditions), *params)
         return {r["id"] for r in rows}
+
+    async def fetch_deletion_log_ids(self, tx, *, owner_id, current=False):
+        query = "SELECT memory_id FROM deletion_log"
+        if owner_id is None:
+            rows = await self._c.fetch(query)
+        else:
+            rows = await self._c.fetch(query + " WHERE owner_id = $1 OR owner_id IS NULL", owner_id)
+        return [str(row["memory_id"]) for row in rows if row.get("memory_id")]
 
     async def fetch_deletion_log_for_export(
         self,
@@ -359,9 +383,9 @@ class _ConnMemories:
     async def fetch_memory_by_id(self, tx, memory_id):
         return await self._c.fetchrow(
             "SELECT content, category, subcategory, metadata, quality_rating, "
-            "verbatim_content, owner_id, namespace, permission_mode, "
+            "verbatim_content, owner_id, namespace, permission_mode, group_id, "
             "source_model, source_provider, source_session, source_agent, "
-            "created, updated FROM memories WHERE id = $1 AND deleted_at IS NULL",
+            "created, updated, id, archived_at FROM memories WHERE id = $1 AND deleted_at IS NULL",
             memory_id,
         )
 
@@ -460,6 +484,14 @@ class _ConnVersions:
     async def insert_memory_version(self, tx, **kw):
         return await self._c.execute("INSERT INTO memory_versions ...", *_ordered(kw, _INSERT_VERSION_ORDER))
 
+    # This double does not model group ownership of version rows (its export
+    # query does not read it), so there is nothing to restore or compare.
+    async def restore_memory_version_group(self, tx, *, version_id, group_id):
+        return None
+
+    async def fetch_memory_version_groups(self, tx, version_ids):
+        return {}
+
     async def fetch_memory_version_by_id(self, tx, version_id):
         return await self._c.fetchrow(
             "SELECT memory_id, owner_id, namespace, version_num, content, "
@@ -475,6 +507,17 @@ class _ConnVersions:
 class _ConnBranches:
     def __init__(self, conn):
         self._c = conn
+
+    async def omitted_main_heads(self, tx, exported):
+        rows = await self._c.fetch(
+            "SELECT memory_id, head_version_id FROM memory_branches WHERE name = 'main' AND memory_id = ANY($1::text[])",
+            list(exported),
+        )
+        return {
+            row["memory_id"] for row in rows
+            if row.get("memory_id") in exported and "head_version_id" in row
+            and str(row["head_version_id"]) != exported[row["memory_id"]]
+        }
 
     async def fetch_memory_branch_heads(self, tx, memory_ids, *, authorized_version_uuids=None):
         # Multi-line on purpose. The legacy query was formatted this way, so
@@ -494,6 +537,12 @@ class _ConnBranches:
             list(memory_ids),
             list(authorized_version_uuids) if authorized_version_uuids is not None else None,
         )
+
+    async def lock_memory_branch_head(self, tx, *, memory_id, name):
+        row = await self._c.fetchrow(
+            "SELECT head_version_id FROM memory_branches WHERE memory_id = $1 AND name = $2 FOR UPDATE", memory_id, name
+        )
+        return row["head_version_id"] if row is not None and "head_version_id" in row else None
 
     async def upsert_memory_branch_head(self, tx, *, memory_id, branch, head_version_id):
         await self._c.execute("INSERT INTO memory_branches ...", memory_id, branch, head_version_id)

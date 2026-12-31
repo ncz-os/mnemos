@@ -177,7 +177,7 @@ def test_stored_spans_win_over_a_clean_marker(classify_calls):
     content = "the magic word is flibbertigibbet and it is harmless"
     masked = sd.redact_field_with_stored(content, meta, "content")
     assert "flibbertigibbet" not in masked
-    assert classify_calls == []
+    assert classify_calls == [content]
 
 
 @pytest.mark.parametrize(
@@ -490,3 +490,41 @@ def test_latency_microbenchmark_marker_skips_the_classifier():
         assert after_ms < classify_ms, report[-1]
 
     print("\n".join(report))  # visible with -s / on failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_shape", ["readable", "oversized", "deep"])
+async def test_single_and_batch_reads_share_metadata_limits_and_spans(metadata_shape, monkeypatch):
+    from mnemos.core import stored_metadata
+
+    prior = "winter-memo"
+    text = f"{prior} and {SECRET_TEXT}"
+    metadata = {"secret_redact_fields": {"compressed_content": [[0, len(prior)]]}}
+    if metadata_shape == "oversized":
+        metadata["padding"] = "x" * stored_metadata._MAX_META_JSON_PARSE_BYTES
+    elif metadata_shape == "deep":
+        nested = "leaf"
+        for _ in range(102):
+            nested = [nested]
+        metadata["nested"] = nested
+    serialized = json.dumps(metadata)
+    real_parse = stored_metadata.load_stored_json
+    calls = []
+
+    def parse(value):
+        calls.append(value)
+        return real_parse(value)
+
+    monkeypatch.setattr(stored_metadata, "load_stored_json", parse)
+    row = _row(text, compressed_content=text, verbatim_content=text, metadata=serialized)
+    single = row_to_memory(row, redact_secrets=True)
+    (batch,) = await rows_to_memories([row], redact_secrets=True, thread_threshold_bytes=0)
+    assert single.model_dump() == batch.model_dump()
+    assert prior not in single.content and SECRET not in single.content
+    assert single.verbatim_content == single.content
+    assert single.compressed_content is None
+    assert calls == ([] if metadata_shape == "oversized" else [serialized, serialized])
+    if metadata_shape == "readable":
+        assert single.content.count("[REDACTED]") == 2
+    else:
+        assert single.metadata is None and single.content == "[REDACTED]"

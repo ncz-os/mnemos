@@ -50,7 +50,11 @@ def test_manifest_concepts(tmp_path, manifest):
 async def test_interrupted_export(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await charon.export_bundle_from_backend(
-            _StreamBackend(1), tmp_path, on_progress=Mock(side_effect=asyncio.CancelledError)
+            _StreamBackend(1),
+            tmp_path,
+            on_progress=Mock(side_effect=asyncio.CancelledError),
+            mode="full",
+            include_history=True,
         )
     assert list(tmp_path.rglob("*.md"))
     with pytest.raises(ValueError, match="incomplete"):
@@ -72,7 +76,7 @@ async def test_spool_cleanup(tmp_path, monkeypatch, stage):
     else:
         monkeypatch.setattr(charon, "_count_index_lines", Mock(side_effect=OSError("count")))
     with pytest.raises(OSError, match=stage):
-        await charon.export_bundle_from_backend(_StreamBackend(1), tmp_path)
+        await charon.export_bundle_from_backend(_StreamBackend(1), tmp_path, mode="full", include_history=True)
     assert not list(tmp_path.glob("*.tmp"))
 
 
@@ -87,11 +91,17 @@ async def test_sidecar_close(tmp_path, monkeypatch):
 
     monkeypatch.setattr(charon, "_private_export_open", open_file)
     with pytest.raises(OSError, match="close"):
-        await charon.export_bundle_from_backend(_StreamBackend(1), tmp_path)
+        await charon.export_bundle_from_backend(_StreamBackend(1), tmp_path, mode="full", include_history=True)
     assert not (tmp_path / charon.MANIFEST_NAME).exists()
+    with pytest.raises(ValueError, match="interrupted"):
+        await charon.export_bundle_from_backend(_StreamBackend(1), tmp_path, mode="full", include_history=True)
     with pytest.raises(ValueError, match="progress"):
         await charon.export_bundle_from_backend(
-            _StreamBackend(1), tmp_path, on_progress=Mock(side_effect=ValueError("progress"))
+            _StreamBackend(1),
+            tmp_path / "second",
+            on_progress=Mock(side_effect=ValueError("progress")),
+            mode="full",
+            include_history=True,
         )
 
 
@@ -109,9 +119,9 @@ async def test_decimal_fields(tmp_path):
             )
         ]
     )
-    await charon.export_bundle_from_backend(source, tmp_path)
+    await charon.export_bundle_from_backend(source, tmp_path, mode="full", include_history=True)
     target = _CaptureBackend()
-    await charon.import_bundle_to_backend(target, tmp_path)
+    await charon.import_bundle_to_backend(target, tmp_path, preserve_owner=True)
     row = target.memories.inserted[0]
     assert row["quality_rating"] == 50 and type(row["quality_rating"]) is int
     assert row["permission_mode"] == 600 and type(row["permission_mode"]) is int
@@ -119,9 +129,9 @@ async def test_decimal_fields(tmp_path):
 
 @pytest.mark.asyncio
 async def test_concept_type(tmp_path):
-    charon.export_bundle([dict(id="m", content="text", category="facts", mif_type="procedural")], tmp_path)
+    charon.export_bundle([dict(id="m", content="text", category="facts", mif_type="procedural")], tmp_path, mode="full")
     target = _CaptureBackend()
-    await charon.import_bundle_to_backend(target, tmp_path)
+    await charon.import_bundle_to_backend(target, tmp_path, preserve_owner=True)
     row = target.memories.inserted[0]
     assert mif.resolve_mif_type(dict(category=row["category"], metadata=row["metadata_json"])) == "procedural"
 
@@ -134,7 +144,7 @@ async def test_audit_metadata(tmp_path, monkeypatch, native):
     from mnemos.core import config
     from mnemos.workers import audit_sealer
 
-    charon.export_bundle([dict(id="m", content="text")], tmp_path)
+    charon.export_bundle([dict(id="m", content="text")], tmp_path, mode="full")
     _write_bundle_sidecar(tmp_path, "memories", charon.MEMORIES_SIDECAR, [dict(id="m", **native)])
     target = _CaptureBackend()
     target.audit_chain = object()
@@ -142,7 +152,7 @@ async def test_audit_metadata(tmp_path, monkeypatch, native):
     monkeypatch.setattr(charon, "_write_charon_import_audit_entry", audit)
     monkeypatch.setattr(config, "get_settings", Mock(return_value=SimpleNamespace(server=Mock())))
     monkeypatch.setattr(audit_sealer, "audit_chain_enabled", lambda: True)
-    await charon.import_bundle_to_backend(target, tmp_path)
+    await charon.import_bundle_to_backend(target, tmp_path, preserve_owner=True)
     assert audit.await_args.kwargs["metadata"] == json.loads(target.memories.inserted[0]["metadata_json"]) == {"k": 1}
 
 
@@ -152,7 +162,9 @@ async def test_audit_metadata(tmp_path, monkeypatch, native):
 )
 async def test_restore_mode(tmp_path, opt_in, included, redacted):
     ns = mif.VAULT_NAMESPACE
-    manifest = charon.export_bundle([dict(id="m", content="text", namespace=ns)], tmp_path, redact_vault=False)
+    manifest = charon.export_bundle(
+        [dict(id="m", content="text", namespace=ns)], tmp_path, redact_vault=False, mode="full"
+    )
     manifest.update(vault_included=included, vault_redacted=redacted)
     (tmp_path / charon.MANIFEST_NAME).write_text(json.dumps(manifest))
     _write_bundle_sidecar(
@@ -168,11 +180,17 @@ async def test_restore_mode(tmp_path, opt_in, included, redacted):
     )
     _write_bundle_sidecar(tmp_path, "compression", charon.COMPRESSION_SIDECAR, [row])
     target = _CaptureBackend()
-    report = await charon.import_bundle_to_backend(target, tmp_path, redact_vault=not opt_in)
+    # Vault consent is part of a trusted restore; on its own it restores nothing.
+    alone = await charon.import_bundle_to_backend(_CaptureBackend(), tmp_path, redact_vault=not opt_in)
+    assert alone["memories_inserted"] == 0
+    report = await charon.import_bundle_to_backend(target, tmp_path, redact_vault=not opt_in, preserve_owner=True)
     restore = opt_in and included and not redacted
-    memory = target.memories.inserted[0]
-    assert (json.loads(memory["metadata_json"]).get("k") == 1) == restore
-    assert (memory["verbatim_content"] == "original") == restore
+    # Without restore consent the vault memory is not imported at all.
+    assert len(target.memories.inserted) == int(restore)
+    if restore:
+        memory = target.memories.inserted[0]
+        assert json.loads(memory["metadata_json"]).get("k") == 1
+        assert memory["verbatim_content"] == "original"
     for key in ("memory_versions_inserted", "kg_triples_inserted", "compressed_variants_inserted"):
         assert report[key] == int(restore)
 
@@ -182,7 +200,7 @@ async def test_restore_mode(tmp_path, opt_in, included, redacted):
 async def test_sidecar_counts(tmp_path, affected):
     from mnemos.persistence import sqlite
 
-    charon.export_bundle([dict(id="m", content="text")], tmp_path)
+    charon.export_bundle([dict(id="m", content="text")], tmp_path, mode="full")
     row = dict(id="v", memory_id="m", subject="s", predicate="p", object="o")
     target = _CaptureBackend()
     conn = Mock()
@@ -205,7 +223,7 @@ async def test_sidecar_counts(tmp_path, affected):
         _write_bundle_sidecar(tmp_path, name, filename, [row])
         repo._conn = lambda tx: conn
         setattr(repo, method.__name__, method.__get__(repo))
-    report = await charon.import_bundle_to_backend(target, tmp_path)
+    report = await charon.import_bundle_to_backend(target, tmp_path, preserve_owner=True)
     assert conn.execute.call_count == 3
     for call in conn.execute.call_args_list:
         sql, params = call.args

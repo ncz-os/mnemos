@@ -39,6 +39,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import pytest_asyncio
 
 from mnemos.audit import (
     AuditEntry,
@@ -644,14 +645,17 @@ live = pytest.mark.skipif(
 )
 
 
-@pytest.fixture
+#: Above any number of unsealed entries a shared test database holds.
+_CLAIM_LIMIT = 100_000
+
+
+@pytest_asyncio.fixture
 async def live_backend():
     pytest.importorskip("aiomysql")
-    from mnemos.persistence.mysql import MysqlBackend, create_mysql_pool
+    from tests.persistence._embedding_dim import build_live_backend
 
-    pool = await create_mysql_pool(LIVE_DSN)
-    backend = MysqlBackend(pool, SimpleNamespace())
-    await backend.open()
+    engine = "mariadb" if LIVE_DSN.startswith("mariadb://") else "mysql"
+    backend = await build_live_backend(engine, LIVE_DSN)
     try:
         yield backend
     finally:
@@ -672,7 +676,7 @@ async def test_live_concurrent_sealers_do_not_claim_the_same_entries(live_backen
 
     async def claim() -> list[bytes]:
         async with live_backend.transactional() as tx:
-            rows = await live_backend.audit_chain.claim_unsealed_window(tx, max_window_seconds=60, limit=10)
+            rows = await live_backend.audit_chain.claim_unsealed_window(tx, max_window_seconds=60, limit=_CLAIM_LIMIT)
             await tx.rollback()  # release the locks; we only want the claim set
             return [r["entry_id"] for r in rows]
 
@@ -680,17 +684,20 @@ async def test_live_concurrent_sealers_do_not_claim_the_same_entries(live_backen
     # claim inside an open transaction must skip the locked ones. Serialise by
     # holding the first transaction open while the second claims.
     async with live_backend.transactional() as holder:
-        first = await live_backend.audit_chain.claim_unsealed_window(holder, max_window_seconds=60, limit=10)
+        first = await live_backend.audit_chain.claim_unsealed_window(holder, max_window_seconds=60, limit=_CLAIM_LIMIT)
         second = await claim()
+    # The database is shared with other suites and earlier runs, so the claims
+    # may also hold unsealed entries this test did not write. No entry is
+    # claimed twice, and every entry written here is claimed by one of the two.
     assert {r["entry_id"] for r in first}.isdisjoint(second)
-    assert {r["entry_id"] for r in first} | set(second) == set(ids)
+    assert set(ids) <= {r["entry_id"] for r in first} | set(second)
 
 
 @live
 @pytest.mark.asyncio
 async def test_live_required_append_failure_rolls_back(live_backend) -> None:
     """An append outage inside a live transaction leaves no chain row."""
-    from mnemos.audit.route_helper import write_audit_entry
+    from mnemos.audit.route_helper import AuditChainContinuityError, write_audit_entry
 
     memory_id = f"mem_live_audit_{uuid.uuid4().hex[:12]}"
     key = route_helper_memory_bytes(memory_id)
@@ -705,7 +712,9 @@ async def test_live_required_append_failure_rolls_back(live_backend) -> None:
     original = live_backend._audit_chain_repo
     live_backend._audit_chain_repo = _Boom()
     try:
-        with pytest.raises(RuntimeError):
+        # A required append reports the outage as a continuity error that
+        # carries the original failure as its cause.
+        with pytest.raises(AuditChainContinuityError) as raised:
             async with live_backend.transactional() as tx:
                 await write_audit_entry(
                     live_backend,
@@ -723,6 +732,7 @@ async def test_live_required_append_failure_rolls_back(live_backend) -> None:
                 )
     finally:
         live_backend._audit_chain_repo = original
+    assert isinstance(raised.value.__cause__, RuntimeError)
 
     async with live_backend.transactional() as tx:
         assert await live_backend.audit_chain.get_latest_audit_entry(tx, key) is None

@@ -3,6 +3,7 @@ import plistlib
 import subprocess
 import sys
 import tomllib
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,25 +19,192 @@ from mnemos.persistence import schema
 ROOT = Path(__file__).resolve().parents[1] / "mnemos/db_migrations"
 
 
+def test_snapshot_replay_keeps_the_current_definition(monkeypatch):
+    sent = []
+    monkeypatch.setattr(db, "_run", lambda cmd, **kw: (0, sent.append(kw["input"]), ""))
+    definitions = []
+    for path in schema.postgres_migration_paths():
+        if "CREATE OR REPLACE FUNCTION mnemos_version_snapshot()" not in path.read_text():
+            continue
+        sql = schema.render_migration_sql(path, backend="postgres", embedding_dim=768)
+        db._psql_superuser_file(str(path), "test")
+        assert sent[-1] == sql
+        [definition] = [
+            s
+            for s in schema.split_postgres_statements(sql)
+            if "CREATE OR REPLACE FUNCTION mnemos_version_snapshot()" in s
+        ]
+        definitions.append(definition)
+    assert len(definitions) == 6
+    assert all("IF to_regclass('memory_version_groups_cleared') IS NULL" in s for s in definitions[:-1])
+    assert "trg_memory_version_delete" in definitions[0]
+    assert "$snapshot_replay$" not in definitions[-1]
+    assert "deleted_at IS NULL" in definitions[-1]
+
+
+def test_journal_replay_keeps_current_triggers_in_the_installer_and_runtime(monkeypatch):
+    sent = []
+    monkeypatch.setattr(db, "_run", lambda cmd, **kw: (0, sent.append(kw["input"]), ""))
+    files = {
+        "0062_federation_journal.sql", "0064_federation_journal_dialects.sql",
+        "0068_federation_journal_narrow_trigger.sql", "0072_federation_journal_metadata_only.sql",
+        "0105_federation_publication_scope.sql",
+    }
+    for path in schema.postgres_migration_paths():
+        if path.name not in files:
+            continue
+        sql = schema.render_migration_sql(path, backend="postgres", embedding_dim=768)
+        db._psql_superuser_file(str(path), "test")
+        assert sent[-1] == sql
+        statements = schema.split_postgres_statements(sql)
+        if path.name.startswith("0105"):
+            assert statements[0].strip() == "BEGIN"
+            assert "LOCK TABLE memories" in statements[2]
+            assert sum("CREATE TRIGGER" in s for s in statements) == 3
+            assert statements[-1].strip() == "COMMIT"
+        else:
+            definitions = [s for s in statements if "CREATE OR REPLACE" in s or "DROP TRIGGER" in s]
+            assert definitions and all("$journal_replay$" in s and "secret_vaulted" in s for s in definitions)
+            assert all("CREATE TRIGGER" in s for s in definitions if "DROP TRIGGER" in s)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ["oracle", "db2"])
+@pytest.mark.parametrize("current", [False, True])
+async def test_journal_replay_preserves_installed_vault_scope(monkeypatch, engine, current):
+    migration_paths = getattr(schema, f"{engine}_migration_paths")
+    paths = [path for path in migration_paths() if path.name[:4] in {"0062", "0064", "0068", "0072", "0105"}]
+    monkeypatch.setattr(schema, f"{engine}_migration_paths", lambda: paths)
+
+    async def check_embedding_dim(conn, dim):
+        assert dim == 768
+
+    monkeypatch.setattr(schema, f"check_{engine}_embedding_dim", check_embedding_dim)
+    sent = []
+    probes = []
+
+    def execute(statement):
+        if statement.lstrip().startswith("SELECT 1 FROM "):
+            probes.append(statement)
+        else:
+            sent.append(statement)
+
+    cursor = SimpleNamespace(
+        execute=execute, fetchone=lambda: (1,) if current else None, close=lambda: None,
+    )
+
+    @asynccontextmanager
+    async def acquire():
+        yield SimpleNamespace(cursor=lambda: cursor)
+
+    ensure = getattr(schema, f"ensure_{engine}_schema")
+    await ensure(SimpleNamespace(acquire=acquire), SimpleNamespace(database=SimpleNamespace(embedding_dim=768)))
+    catalog = "all_source" if engine == "oracle" else "SYSCAT.TRIGGERS"
+    scope = "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" if engine == "oracle" else "TRIGSCHEMA = CURRENT SCHEMA"
+    assert len(probes) == 4
+    assert all(catalog in q and scope in q and "FED_JOURNAL_INSERT" in q and "$.secret_vaulted" in q for q in probes)
+
+    split = getattr(schema, f"split_{engine}_statements")
+    earlier = [s for path in paths[:-1] for s in split(path.read_text(encoding="utf-8"))]
+    latest = split(paths[-1].read_text(encoding="utf-8"))
+    trigger = "CREATE OR REPLACE TRIGGER fed_journal_"
+    assert sum(trigger in s for s in earlier) == 6
+    assert sum(trigger in s and "$.secret_vaulted" in s for s in latest) == 3
+    expected = [s for s in earlier if trigger not in s] if current else earlier
+    assert sent == expected + latest
+
+
+def test_operations_uses_the_complete_postgres_upgrade_and_matching_recovery_set():
+    text = (ROOT.parents[1] / "docs/OPERATIONS.md").read_text()
+    assert "migrations_v3_5_trigger_same_memory_parent.sql" not in text
+    assert "python -m mnemos.installer --upgrade" in text
+    assert "pg_get_functiondef('mnemos_version_snapshot()'::regprocedure)" in text
+    assert "0102_version_snapshot_live_parent.sql" in text
+    upgrade = text.split("**Phase 2: Upgrade pg-host**", 1)[1].split("**Phase 4:", 1)[0]
+    assert upgrade.index("set -e") < upgrade.index("mnemos.installer --upgrade") < upgrade.index("systemctl restart")
+    assert "curl -fsS" in upgrade and "/v1/memories?limit=" in upgrade
+    assert "/memories/search" not in upgrade
+    assert "set -eo pipefail" in text.split("### 5.3", 1)[1].split("### 5.4", 1)[0]
+    rollback = text.split("**Rollback after a schema change**", 1)[1].split("## 5.", 1)[0]
+    for term in ("pre-upgrade database", "configuration and keys", "previous build", "standby", "writes after"):
+        assert term in rollback
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ["oracle", "db2"])
+async def test_single_file_replay_keeps_installed_journal_scope(monkeypatch, engine):
+    from importlib import import_module
+    from unittest.mock import AsyncMock
+
+    script = import_module(f"scripts.{engine}_apply_migration")
+    backend = import_module(f"mnemos.persistence.{engine}")
+    execute = AsyncMock()
+    cursor = SimpleNamespace(
+        execute=execute, fetchone=AsyncMock(return_value=(1,)),
+        close=AsyncMock() if engine == "db2" else lambda: None,
+    )
+
+    @asynccontextmanager
+    async def acquire():
+        yield SimpleNamespace(cursor=lambda: cursor, commit=AsyncMock())
+
+    pool = SimpleNamespace(acquire=acquire, close=AsyncMock())
+    monkeypatch.setattr(backend, f"create_{engine}_pool", AsyncMock(return_value=pool))
+    directory = ROOT / f"migrations_{engine}"
+    for name in sorted(schema._EARLIER_JOURNAL_MIGRATIONS):
+        await script._apply("unused", directory / name)
+    sent = [call.args[0] for call in execute.await_args_list]
+    assert any("INSERT INTO federation_changes" in sql for sql in sent)
+    assert not any("CREATE OR REPLACE TRIGGER fed_journal_" in sql for sql in sent)
+
+
+def test_version_group_trigger_replacement_commits_together():
+    sql = (ROOT / "migrations/0048_memory_versions_visibility.sql").read_text()
+    statements = schema.split_postgres_statements(sql)
+    begin, drop, create, commit = [s.strip() for s in statements[-4:]]
+    assert begin == "BEGIN" and commit == "COMMIT"
+    assert drop.startswith("DROP TRIGGER IF EXISTS trg_memory_version_group_snapshot")
+    assert create.startswith("CREATE TRIGGER trg_memory_version_group_snapshot")
+
+
 def test_entity_constraint():
     sql = (ROOT / "migrations_v3_ownership.sql").read_text()
     guard = sql.split("ADD CONSTRAINT entities_owner_type_name_key")[0].rsplit("IF NOT EXISTS", 1)[1]
     assert "ARRAY[_owner_attnum, _namespace_attnum, _entity_type_attnum, _name_attnum]" in guard
 
 
-@pytest.mark.parametrize("engine,suffix", [("postgres", ""), ("oracle", "_oracle"), ("db2", "_db2")])
-def test_snapshot_backfill(engine, suffix):
+@pytest.mark.parametrize(
+    "engine,suffix", [("postgres", ""), ("oracle", "_oracle"), ("db2", "_db2"), ("sqlite", "_sqlite")]
+)
+def test_snapshot_group_column_leaves_existing_versions_alone(engine, suffix):
     sql = (ROOT / ("migrations" + suffix) / "0048_memory_versions_visibility.sql").read_text()
-    statements = getattr(schema, f"split_{engine}_statements")(sql)
-    [backfill] = [s for s in statements if "UPDATE memory_versions" in s]
-    assert (
-        backfill.index("IF ")
-        < backfill.index("ALTER TABLE memory_versions")
-        < backfill.index("UPDATE memory_versions")
-        < backfill.index("END IF")
+    head, trigger = sql.split("CREATE INDEX", 1)
+    assert "ALTER TABLE memory_versions ADD" in head
+    # The group an older version was taken under is unknown, so none is written.
+    assert "UPDATE memory_versions" not in head
+    assert "TRIGGER" in trigger and "INSERT ON memory_versions" in trigger
+    if engine != "sqlite":
+        statements = getattr(schema, f"split_{engine}_statements")(sql)
+        [change] = [s for s in statements if "ALTER TABLE memory_versions" in s]
+        assert change.index("IF ") < change.index("ALTER TABLE memory_versions") < change.index("END IF")
+        assert any("CREATE INDEX" in s for s in statements)
+        assert any("TRIGGER trg_" in s and "BEFORE INSERT" in s for s in statements)
+
+
+def test_sqlite_upgrade_keeps_older_versions_without_a_group(tmp_path):
+    import sqlite3
+
+    sql = (ROOT / "migrations_sqlite/0048_memory_versions_visibility.sql").read_text()
+    conn = sqlite3.connect(tmp_path / "old.db")
+    conn.executescript(
+        "CREATE TABLE memories (id TEXT PRIMARY KEY, group_id TEXT);"
+        "CREATE TABLE memory_versions (id TEXT PRIMARY KEY, memory_id TEXT);"
+        "INSERT INTO memories VALUES ('m', 'team-a'); INSERT INTO memory_versions VALUES ('old', 'm');"
     )
-    assert any("CREATE INDEX" in s for s in statements)
-    assert any("TRIGGER trg_" in s and "BEFORE INSERT" in s for s in statements)
+    conn.executescript(sql)
+    conn.execute("INSERT INTO memory_versions (id, memory_id) VALUES ('new', 'm')")
+    assert dict(conn.execute("SELECT id, group_id FROM memory_versions")) == {"old": None, "new": "team-a"}
+    conn.close()
 
 
 @pytest.mark.parametrize("key", ["MNEMOS_SQLITE_PATH", "SQLITE_DB_PATH", "PG_SQLITE_PATH"])
@@ -54,6 +222,9 @@ def test_runtime_order(monkeypatch):
     applied = []
     monkeypatch.setattr(db, "_psql_superuser_file", lambda path, name: (0, applied.append(Path(path)), ""))
     monkeypatch.setattr(db, "_alter_postgres_embedding_dim", lambda *args: True)
+    monkeypatch.setattr(db, "_align_postgres_ownership", lambda *args: True)
+    monkeypatch.setattr(db, "_record_postgres_objects", lambda config, migration_files: True)
+    monkeypatch.setattr(db, "_psql_superuser", lambda *args, **kw: (0, '{"empty":true}', ""))
     cfg = Config(profile="server")
     assert db.run_migrations(cfg)
     assert applied == schema.postgres_migration_paths()
@@ -77,6 +248,43 @@ def test_runtime_order(monkeypatch):
         ):
             if migration in names:
                 assert names.index(dependency) < names.index(migration)
+
+
+@pytest.mark.parametrize("outcome", ["width", "model", "discovery"])
+def test_postgres_checks_existing_vectors_before_any_migration(monkeypatch, outcome, capsys):
+    cfg = Config(profile="server", db_name="selected", embedding_dim=1024, embedding_dim_stated=True)
+    monkeypatch.setenv("MNEMOS_EMBED_MODEL", "bge-m3")
+    calls = []
+
+    def read(sql, dbname, **_kwargs):
+        calls.append((dbname, "READ ONLY" in sql))
+        if outcome == "discovery":
+            return 1, "", "catalog unavailable"
+        width = 768 if outcome == "width" else 1024
+        return 0, f'{{"type":"vector({width})","rows":true,"vectors":true}}\n{{"claim":"other@1"}}', ""
+
+    monkeypatch.setattr(db, "_psql_superuser", read)
+    monkeypatch.setattr(db, "_psql_superuser_file", lambda *args: pytest.fail("unexpected migration"))
+    assert not db.run_migrations(cfg)
+    assert calls == [("selected", True)]
+    reason = {"width": "768", "model": "other@1", "discovery": "catalog unavailable"}
+    assert reason[outcome] in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("vector", ["[1,2,3]", "unreadable"])
+def test_sqlite_checks_existing_vectors_before_open(tmp_path, monkeypatch, vector):
+    import sqlite3
+
+    from mnemos.persistence.sqlite import SqliteBackend
+
+    path = tmp_path / "existing.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE memories (id TEXT PRIMARY KEY, embedding TEXT)")
+        conn.execute("INSERT INTO memories VALUES ('m', ?)", (vector,))
+    before = path.read_bytes()
+    monkeypatch.setattr(SqliteBackend, "open", lambda self: pytest.fail("unexpected migration"))
+    assert not db.setup_sqlite_database(Config(sqlite_path=str(path), embedding_dim=768, embedding_dim_stated=True))
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize("missing", ["0091_source_intake.sql", "0080_pinakes_source_metadata.sql"])

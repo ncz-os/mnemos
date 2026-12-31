@@ -82,10 +82,10 @@ def main() -> int:
         print(f"[migrate] installer not found at {installer}", file=sys.stderr)
         return 1
 
-    if installer == (REPO / "mnemos" / "installer" / "db.py").resolve():
-        sys.path.insert(0, str(REPO))
-        from mnemos.db_migrations import postgres_bootstrap_paths
+    sys.path.insert(0, str(REPO))
+    from mnemos.db_migrations import postgres_bootstrap_paths, postgres_replay_sql
 
+    if installer == (REPO / "mnemos" / "installer" / "db.py").resolve():
         paths = postgres_bootstrap_paths()
     else:
         basenames = _extract_migration_list(installer, "run_migrations")
@@ -121,7 +121,9 @@ def main() -> int:
         rel = p.relative_to(REPO)
         print(f"[migrate] applying {rel}")
         proc = subprocess.run(
-            ["psql", args.dsn, "-v", "ON_ERROR_STOP=1", "-f", str(p)],
+            ["psql", args.dsn, "-v", "ON_ERROR_STOP=1", "-f", "-"],
+            input=postgres_replay_sql(p, p.read_text(encoding="utf-8")),
+            text=True,
             env=psql_env,
         )
         if proc.returncode != 0:

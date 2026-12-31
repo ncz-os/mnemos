@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -18,6 +19,9 @@ from pydantic import BaseModel, Field
 from mnemos.api.dependencies import UserContext, get_current_user, require_root, require_root_or_monitor
 from mnemos.api.errors import database_disconnected_detail, is_db_disconnect as _is_db_disconnect
 from mnemos.api.persistence_helpers import require_federation_backend
+from mnemos.core.secret_detection import is_vault_designated
+from mnemos.core.embedding_identity import full_model_name, verified_identity
+from mnemos.core import lifecycle as _lc
 from mnemos.core.ids import parse_uuid_or_404
 from mnemos.domain import federation as _fed
 from mnemos.domain import replication_digest as _fed_digest
@@ -25,6 +29,7 @@ from mnemos.domain.federation import native_bridge as _native_federation
 from mnemos.domain.models import (
     FederationConsolidationEvent,
     FederationFeedResponse,
+    FederationMemoryItem,
     FederationPeer,
     FederationAntiEntropyResponse,
     FederationPeerCreateRequest,
@@ -35,7 +40,6 @@ from mnemos.domain.models import (
     FederationSyncLogResponse,
     FederationSyncTriggerResponse,
     FederationWithdrawalEvent,
-    MemoryItem,
 )
 
 logger = logging.getLogger(__name__)
@@ -217,7 +221,7 @@ def _memory_item_from_row(
     row,
     include_compressed: bool = False,
     include_embedding: bool = False,
-) -> MemoryItem:
+) -> FederationMemoryItem:
     """Build a MemoryItem from a feed row.
 
     ``include_compressed`` populates ``compressed_content`` from the
@@ -232,6 +236,7 @@ def _memory_item_from_row(
     off preserves v6.0 wire format. Empty/missing fields when the row
     has no embedding (NULL column or no join match).
     """
+    row = _native_federation._redacted_row(row)
     compressed = None
     if include_compressed:
         try:
@@ -301,27 +306,19 @@ def _memory_item_from_row(
     # and the consuming peer already frames at its own read path. The feed is
     # replication DATA — LLM-bound framing belongs at the consumer's read
     # boundary, not on the wire.
-    from mnemos.core.secret_detection import redact_content
-
-    fed_content = redact_content(row["content"])
-    fed_compressed = redact_content(compressed) if compressed else compressed
-    fed_verbatim = redact_content(row["verbatim_content"]) if row["verbatim_content"] else row["verbatim_content"]
-    return MemoryItem(
+    return FederationMemoryItem(
         id=row["id"],
         federation_sequence=row.get("federation_sequence"),
-        content=fed_content,
+        federation_event_sequence=row.get("federation_event_sequence"),
+        content=row["content"],
         category=row["category"],
         subcategory=row["subcategory"],
         created=_iso_value(row["created"]) or "",
         updated=_iso_value(row["updated"]),
-        metadata=(
-            json.loads(row["metadata"])
-            if isinstance(row["metadata"], str)
-            else (dict(row["metadata"]) if row["metadata"] else None)
-        ),
+        metadata=row["metadata"],
         quality_rating=row["quality_rating"],
-        compressed_content=fed_compressed,
-        verbatim_content=fed_verbatim,
+        compressed_content=compressed,
+        verbatim_content=row["verbatim_content"],
         owner_id=row["owner_id"],
         namespace=row["namespace"],
         permission_mode=row["permission_mode"],
@@ -333,8 +330,29 @@ def _memory_item_from_row(
         archived=archived_at is not None,
         embedding=embedding_b64,
         embedding_model=embedding_model,
+        embedding_model_source="configured" if embedding_b64 and embedding_model else None,
         embedding_dim=embedding_dim,
     )
+
+
+def _state_recorded_model(item: Any, records: dict[str, dict]) -> None:
+    """Name the model recorded with an outbound vector instead of the configured one.
+
+    The feed query fills ``embedding_model`` with this node's current
+    embedder, which may not be the one that produced an older vector.
+    """
+    encoded = getattr(item, "embedding", None)
+    record = records.get(str(item.id)) if encoded else None
+    if record is None:
+        return
+    import array
+    import base64
+
+    stored = verified_identity(record, array.array("f", base64.b64decode(encoded)).tolist())
+    if stored is not None:
+        # The version belongs to the name: ``name@version`` is another space than ``name``.
+        item.embedding_model = full_model_name(stored["model"], stored.get("model_version"))
+        item.embedding_model_source = "recorded"
 
 
 def _feed_item_from_row(
@@ -342,7 +360,7 @@ def _feed_item_from_row(
     *,
     include_compressed: bool = False,
     include_embedding: bool = False,
-) -> MemoryItem | FederationConsolidationEvent | FederationWithdrawalEvent:
+) -> FederationMemoryItem | FederationConsolidationEvent | FederationWithdrawalEvent:
     try:
         item_type = row["type"]
     except (KeyError, IndexError):
@@ -354,6 +372,7 @@ def _feed_item_from_row(
             consolidated_into=row["consolidated_into"],
             consolidated_at=_iso_value(consolidated_at) or "",
             federation_sequence=row.get("federation_sequence"),
+            federation_event_sequence=row.get("federation_event_sequence"),
         )
     if item_type == "withdrawal":
         # F07: explicit withdrawal/tombstone signal for a row that has
@@ -370,6 +389,19 @@ def _feed_item_from_row(
             withdrawn_at=_iso_value(withdrawn_at_raw) or "",
             reason="ineligible",
             federation_sequence=row.get("federation_sequence"),
+            federation_event_sequence=row.get("federation_event_sequence"),
+        )
+    if is_vault_designated(row):
+        # Marked as vault data in its metadata, whatever its namespace says:
+        # the content stays here and a peer that holds the row drops it.
+        namespace_val = row.get("namespace") if hasattr(row, "get") else row["namespace"]
+        return FederationWithdrawalEvent(
+            id=row["id"],
+            namespace=namespace_val or None,
+            withdrawn_at=_iso_value(row["updated"]) or "",
+            reason="ineligible",
+            federation_sequence=row.get("federation_sequence"),
+            federation_event_sequence=row.get("federation_event_sequence"),
         )
     return _memory_item_from_row(
         row,
@@ -413,11 +445,11 @@ async def federation_schema(
     `schema_signature` to catch branch-skew within a major.minor.
     """
     from mnemos._version import __version__ as _v
-    from mnemos.domain.federation import _local_embedding_fingerprint, _local_migrations_fingerprint
+    from mnemos.domain.federation import _local_migrations_fingerprint, _store_fingerprint
 
     parts = _v.split(".")
     major_minor = f"{parts[0]}.{parts[1]}" if len(parts) >= 2 else _v
-    fingerprint = _local_embedding_fingerprint()
+    fingerprint = await _store_fingerprint(_lc._persistence_backend)
     return {
         "mnemos_version": _v,
         "schema_signature": major_minor,
@@ -894,9 +926,9 @@ async def federation_fingerprint(
     """A replica announces its embedder before pulling vectors from us.
 
     412 means "your space and mine disagree; I will keep refusing until one
-    of us is re-embedded" — the replica treats that as a durable sync abort
-    instead of silently importing vectors it cannot compare. 200 means the
-    caller may pull with copy_embeddings.
+    of us is re-embedded" — the replica then synchronizes content without
+    vectors (earlier releases stop the sync). 200 means the caller may pull
+    with copy_embeddings; it still checks the model of every vector.
     """
     try:
         incoming = await request.json()
@@ -904,8 +936,8 @@ async def federation_fingerprint(
         raise HTTPException(status_code=400, detail="fingerprint body must be JSON")
     if not isinstance(incoming, dict):
         raise HTTPException(status_code=400, detail="fingerprint body must be a JSON object")
-    local = _fed._local_embedding_fingerprint()
-    reason = _fed.fingerprint_mismatch_reason(local, incoming)
+    local = await _fed._store_fingerprint(_lc._persistence_backend)
+    reason = _fed.fingerprint_refusal(local, incoming)
     if reason:
         logger.warning("federation: fingerprint handshake rejected: %s", reason)
         raise HTTPException(status_code=412, detail=reason)
@@ -913,6 +945,31 @@ async def federation_fingerprint(
 
 
 # ── Protocol: serving peers pulling from us ──────────────────────────────────
+
+
+@asynccontextmanager
+async def _optional_feed_audit(backend, tx):
+    """Keep optional head lookups separate from the feed's journal writes."""
+    from mnemos.persistence.savepoint_state import is_transaction_fatal_error
+    from mnemos.workers.audit_sealer import audit_chain_enabled
+
+    enabled = audit_chain_enabled() and getattr(backend, "audit_chain", None) is not None
+    failure = None
+    try:
+        async with tx.savepoint() if enabled else nullcontext():
+            try:
+                yield enabled
+            except Exception as exc:
+                failure = exc
+                raise
+    except Exception as exc:
+        # Only a failed lookup with a successful rollback is optional. A
+        # cursor must describe journal positions committed by this request.
+        if failure is not None and (is_transaction_fatal_error(failure) or _is_db_disconnect(failure)):
+            raise failure
+        if exc is not failure:
+            raise
+        logger.exception("[federation/feed] audit chain-head lookup failed")
 
 
 @router.get("/feed", response_model=FederationFeedResponse)
@@ -968,6 +1025,7 @@ async def federation_feed(
     categories = [s.strip() for s in category.split(",") if s.strip()] if category else []
 
     audit_heads: dict[str, tuple[str, str]] = {}
+    recorded_models: dict[str, dict] = {}
     try:
         async with backend.transactional() as tx:
             rows = await backend.federation.feed_query(
@@ -980,18 +1038,19 @@ async def federation_feed(
                 prefer_compressed=prefer_compressed,
                 include_embedding=copy_embeddings,
             )
+            if copy_embeddings and hasattr(getattr(backend, "memories", None), "fetch_embedding_models"):
+                recorded_models = await backend.memories.fetch_embedding_models(tx, [str(r["id"]) for r in rows])
             # v6.2 M-2.2.1 chain-head piggyback. Gated by
             # MNEMOS_AUDIT_CHAIN=on + backend.audit_chain present.
             # Batch fetch via `get_latest_audit_entries_batch` -- one
             # SQL round-trip for all rows in the feed (PG: DISTINCT ON;
             # SQLite/Oracle: ROW_NUMBER() OVER PARTITION).
-            try:
-                from mnemos.workers.audit_sealer import audit_chain_enabled as _ace
+            async with _optional_feed_audit(backend, tx) as enabled:
                 from mnemos.audit import entry_hash as _eh, memory_id_to_audit_bytes
                 from mnemos.audit.crypto import AuditEntry as _AE
                 from mnemos.audit.route_helper import verified_audit_entry_from_row as _verified_entry
 
-                if _ace() and getattr(backend, "audit_chain", None) is not None:
+                if enabled:
                     # Build memory_id list (skip consolidation + withdrawal
                     # rows; only live MemoryItem payloads carry audit-chain
                     # provenance to piggyback).
@@ -1039,9 +1098,6 @@ async def federation_feed(
                                 prev_row["entry_id"].hex(),
                                 _eh(ent, prev_row["signature"]).hex(),
                             )
-            except Exception:
-                # Audit lookup is best-effort; never fail the feed.
-                logger.exception("[federation/feed] audit chain-head lookup failed; continuing without piggyback")
     except NotImplementedError as e:
         raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:
@@ -1090,6 +1146,8 @@ async def federation_feed(
     memories = [
         _feed_item_from_row(r, include_compressed=prefer_compressed, include_embedding=copy_embeddings) for r in rows
     ]
+    for item in memories:
+        _state_recorded_model(item, recorded_models)
     # v6.2 M-2.2.1: attach chain heads to the outbound items. Only
     # MemoryItem variants (skip FederationConsolidationEvent rows).
     if audit_heads:
@@ -1109,7 +1167,9 @@ async def federation_feed(
     )
 
 
-@router.get("/memory/{memory_id}", response_model=MemoryItem | FederationWithdrawalEvent | FederationConsolidationEvent)
+@router.get(
+    "/memory/{memory_id}", response_model=FederationMemoryItem | FederationWithdrawalEvent | FederationConsolidationEvent,
+)
 async def federation_memory(
     memory_id: str,
     _: UserContext = Depends(_require_federation_role),

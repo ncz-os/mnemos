@@ -65,6 +65,7 @@ import pytest_asyncio
 from tests.persistence._test_purge import purge_pinakes_namespace
 
 from mnemos.core.auth_context import UserContext
+from tests.persistence._embedding_dim import live_settings
 from mnemos.core.tokens import estimate_tokens
 from mnemos.domain.pinakes.tiered_read import (
     MAX_RECORDS_PER_READ,
@@ -167,7 +168,7 @@ async def _open_backend(name: str, tmp_path: Any = None) -> Any:
         from mnemos.persistence.postgres import PostgresBackend
 
         pool = await asyncpg.create_pool(os.environ[DSN_ENVS["postgres"][0]], min_size=1, max_size=2)
-        backend = PostgresBackend(pool, settings)
+        backend = PostgresBackend(pool, await live_settings("postgres", pool, default=1024))
         await backend.open()
         backend._records_pool = pool  # type: ignore[attr-defined]
         return backend
@@ -175,7 +176,7 @@ async def _open_backend(name: str, tmp_path: Any = None) -> Any:
         from mnemos.persistence.mysql import MysqlBackend, create_mysql_pool
 
         pool = await create_mysql_pool(os.environ[DSN_ENVS["mysql"][0]], min_size=1, max_size=2)
-        backend = MysqlBackend(pool, settings)
+        backend = MysqlBackend(pool, await live_settings("mysql", pool, default=1024))
         await backend.open()
         backend._records_pool = pool  # type: ignore[attr-defined]
         return backend
@@ -183,7 +184,7 @@ async def _open_backend(name: str, tmp_path: Any = None) -> Any:
         from mnemos.persistence.mariadb import MariadbBackend, create_mariadb_pool
 
         pool = await create_mariadb_pool(os.environ[DSN_ENVS["mariadb"][0]], min_size=1, max_size=2)
-        backend = MariadbBackend(pool, settings)
+        backend = MariadbBackend(pool, await live_settings("mariadb", pool, default=1024))
         await backend.open()
         backend._records_pool = pool  # type: ignore[attr-defined]
         return backend
@@ -191,7 +192,7 @@ async def _open_backend(name: str, tmp_path: Any = None) -> Any:
         from mnemos.persistence.oracle import OracleBackend, create_oracle_pool
 
         pool = await create_oracle_pool(os.environ[DSN_ENVS["oracle"][0]])
-        backend = OracleBackend(pool, settings)
+        backend = OracleBackend(pool, await live_settings("oracle", pool, default=1024))
         await backend.open()
         backend._records_pool = pool  # type: ignore[attr-defined]
         return backend
@@ -199,7 +200,7 @@ async def _open_backend(name: str, tmp_path: Any = None) -> Any:
         from mnemos.persistence.db2 import Db2Backend, create_db2_pool
 
         pool = await create_db2_pool(os.environ[DSN_ENVS["db2"][0]], min_size=1, max_size=2)
-        backend = Db2Backend(pool, SimpleNamespace(database=SimpleNamespace(embedding_dim=1024, db2_dialect="compat")))
+        backend = Db2Backend(pool, await live_settings("db2", pool, default=1024, db2_dialect="compat"))
         await backend.open()
         backend._records_pool = pool  # type: ignore[attr-defined]
         return backend

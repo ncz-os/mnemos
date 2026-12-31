@@ -1848,6 +1848,48 @@ async def _read_tier2_rows(
     return PackRecordInput(row, claims, sources)
 
 
+async def _gate_current_sources(
+    backend: Any,
+    records_repo: Any,
+    tx: Any,
+    inputs: list[PackRecordInput],
+    *,
+    namespace: str,
+    state: str | None,
+    user: UserContext | None,
+    tier: int,
+) -> list[PackRecordInput]:
+    """Withhold, at every tier, a record one of whose sources is vault data.
+
+    A source counts by the state recorded on the record and by the memory as
+    stored now. The withheld record is handed on with a sealed source, so that
+    assembly counts it as ``source_vaulted``.
+    """
+    from mnemos.domain.portability.archives import any_protected_now
+
+    checked: list[PackRecordInput] = []
+    for item in inputs:
+        try:
+            sources = item.sources
+            if sources is None and tier < 2 and user is not None and not _gate_parent(item.row, namespace, state, user):
+                sources = await records_repo.list_record_sources(tx, namespace=namespace, slug=_slug_of(item.row))
+        except _RecordUnreadable:
+            checked.append(item)
+            continue
+        if sources is None:
+            checked.append(item)
+            continue
+        ids = [source.get("source_memory_id") for source in sources if isinstance(source, Mapping)]
+        for claim in item.claims or ():
+            named = claim.get("source_memory_ids") if isinstance(claim, Mapping) else None
+            if isinstance(named, (list, tuple)):
+                ids += named
+        if _gate_sources(sources) == REASON_SOURCE_VAULTED or await any_protected_now(backend, tx, ids):
+            item = PackRecordInput(item.row, item.claims, [{"source_memory_id": "", "vault_state": "sealed"}])
+        checked.append(item)
+    return checked
+
+
 def _apply_export_framing(
     result: PackResult,
     *,
@@ -1934,7 +1976,8 @@ async def export_agent_pack(
     part of the delivered bytes: the manifest entry hashes and the pack digest
     are computed over the framed text, so :func:`verify_pack` passes on a
     framed export. Tier 0 and tier 1
-    exports issue no claim or source reads at all.
+    exports issue no claim reads; every tier reads the sources, and withholds a
+    record whose source memory is vault data now.
 
     Returns ``(pack, envelope_accounting)`` where the accounting carries
     ``skipped`` (reason counts), ``unreadable_detail`` (exception names),
@@ -1968,6 +2011,9 @@ async def export_agent_pack(
             else:
                 item = PackRecordInput(row)
             inputs.append(item)
+        inputs = await _gate_current_sources(
+            backend, records_repo, tx, inputs, namespace=resolved_ns, state=state_filter, user=user, tier=tier
+        )
     pack_kwargs: dict[str, Any] = {
         "max_records": max_records,
         "max_entry_bytes": max_entry_bytes,

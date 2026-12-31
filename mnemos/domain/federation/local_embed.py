@@ -9,17 +9,17 @@ recall until something embeds them HERE, in this node's own vector space.
 That "something" is this module.  It is the in-app counterpart of
 ``scripts/backfill_embeddings*.py`` -- the same repair, run by the service
 instead of by hand -- and it uses the SAME machinery: the vector is written
-through the memories repository's ``upsert_memory_embedding``, so the
+through the memories repository's ``fill_pending_embedding``, so the
 per-backend shape (inline column, join table, vec0 mirror) is the backend's
-business, not this worker's.
+business, not this worker's. That method also compares the row's revision, so
+a row that was updated or embedded while its vector was being computed keeps
+what it has.
 
 The queue is the PREDICATE itself
 (``federation_source IS NOT NULL AND embedding IS NULL``), exposed through
 ``FederationRepository.list_federated_missing_embeddings`` /
-``count_federated_missing_embeddings``.  Nothing is held in memory between
-passes, so the queue is durable by construction: a restart resumes, and a row
-can never be lost between the sync that created it and the pass that embeds
-it.
+``count_federated_missing_embeddings``. The worker keeps only its position
+between passes. A restart scans the same durable queue from the beginning.
 
 Three properties the field incident demands:
 
@@ -44,10 +44,13 @@ enters the vector index.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
+
+from mnemos.core.embedding_identity import content_revision
+from mnemos.persistence.stored_width import store_spaces, unusable_vector
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +61,13 @@ DEFAULT_BATCH = 64
 DEFAULT_MAX_ROWS_PER_PASS = 2000
 
 EmbedFn = Callable[[str], Awaitable[list]]
+
+
+@dataclass
+class PendingEmbeddingCursor:
+    """Position in a bounded scan of the pending rows, reset at the end."""
+
+    after_id: str | None = None
 
 
 def _expected_dim(backend: Any) -> int | None:
@@ -82,28 +92,17 @@ async def _default_embed(text: str) -> list:
     return await embed_text(text)
 
 
-def _row_metadata(row: Any) -> Any:
-    """The row's metadata, parsed from JSON when the backend returns text."""
-    metadata = row.get("metadata") if hasattr(row, "get") else None
-    if isinstance(metadata, (str, bytes, bytearray)):
-        try:
-            return json.loads(metadata)
-        except (TypeError, ValueError):
-            return {}
-    return metadata
-
-
 async def embed_pending_once(
     backend: Any,
     *,
     embed: Optional[EmbedFn] = None,
     batch_size: int = DEFAULT_BATCH,
     max_rows: int = DEFAULT_MAX_ROWS_PER_PASS,
+    cursor: PendingEmbeddingCursor | None = None,
 ) -> dict[str, int]:
     """One pass over the queue.  Returns ``embedded``, ``failed``, ``remaining``.
 
-    The queue is walked by ``id`` (keyset), so a row that keeps failing is
-    attempted once per pass and never blocks the rows behind it.  Each
+    With a cursor, the next pass starts after the last row visited. Each
     vector is written in its own transaction: one bad write must not roll
     back the rows already embedded in this pass.
     """
@@ -111,22 +110,30 @@ async def embed_pending_once(
 
     embed = embed or _default_embed
     dim = _expected_dim(backend)
-    embedded = failed = 0
-    after: Optional[str] = None
-    while embedded + failed < max_rows:
+    embedded = failed = superseded = 0
+    cursor = cursor if cursor is not None else PendingEmbeddingCursor()
+    spaces: Optional[tuple[str, ...]] = None
+    while embedded + failed + superseded < max_rows:
+        attempted = embedded + failed + superseded
         async with backend.transactional() as tx:
             rows = await backend.federation.list_federated_missing_embeddings(
                 tx,
-                after_id=after,
-                limit=min(batch_size, max_rows - embedded - failed),
+                after_id=cursor.after_id,
+                limit=min(batch_size, max_rows - attempted),
             )
         if not rows:
+            wrap = cursor.after_id is not None and attempted == 0
+            cursor.after_id = None
+            if wrap:
+                continue
             break
+        if spaces is None:
+            spaces = await store_spaces(backend)
         for row in rows:
             memory_id = str(row["id"])
-            after = memory_id
+            cursor.after_id = memory_id
             try:
-                text = redact_field_with_stored(row.get("content"), _row_metadata(row), "content")
+                text = redact_field_with_stored(row.get("content"), row.get("metadata"), "content")
                 vec = await embed(text) if (text or "").strip() else []
                 if not vec:
                     failed += 1
@@ -135,21 +142,24 @@ async def embed_pending_once(
                         memory_id,
                     )
                     continue
-                if dim is not None and len(vec) != dim:
-                    # F-4's dimension guard: a wrong-width vector must never
-                    # reach the column. Leave the row queued and say so.
+                problem = unusable_vector(vec, dim, spaces)
+                if problem is not None:
+                    # F-4's guard: a vector of another width or model must
+                    # never reach the column. Leave the row queued and say so.
                     failed += 1
                     logger.warning(
-                        "[federation/local-embed] %s produced a %s-dim vector but the "
-                        "column expects %s-dim; refusing it, the row stays queued",
-                        memory_id,
-                        len(vec),
-                        dim,
+                        "[federation/local-embed] %s: %s; refusing the vector, the row stays queued", memory_id, problem
                     )
                     continue
                 async with backend.transactional() as tx:
-                    await backend.memories.upsert_memory_embedding(tx, memory_id, [float(v) for v in vec])
-                embedded += 1
+                    stored = await backend.memories.fill_pending_embedding(
+                        tx, memory_id, vec, revision=row["content_hash"] or content_revision(row["content"])
+                    )
+                if stored:
+                    embedded += 1
+                else:
+                    superseded += 1
+                    logger.info("[federation/local-embed] %s changed while it was embedded", memory_id)
             except Exception as exc:  # one bad row must not stop the pass
                 failed += 1
                 logger.warning(
@@ -160,6 +170,8 @@ async def embed_pending_once(
                 )
     async with backend.transactional() as tx:
         remaining = await backend.federation.count_federated_missing_embeddings(tx)
+    if not remaining:
+        cursor.after_id = None
     return {"embedded": embedded, "failed": failed, "remaining": remaining}
 
 
@@ -179,27 +191,30 @@ async def federation_local_embed_loop(
 
     status = lifecycle._worker_status
     status[WORKER_NAME] = "starting"
-    stalls = 0
+    delay = min(interval, MAX_BACKOFF_SECS)
+    stalled = False
+    cursor = PendingEmbeddingCursor()
     logger.info("federation local-embed worker started")
     while True:
+        made_progress = False
         try:
-            result = await embed_pending_once(backend, embed=embed)
-            if result["failed"] and not result["embedded"]:
-                stalls += 1
+            result = await embed_pending_once(backend, embed=embed, cursor=cursor)
+            made_progress = bool(result["embedded"] or not result["failed"])
+            if result["failed"]:
                 status[WORKER_NAME] = "degraded"
                 status[f"{WORKER_NAME}_last_error"] = (
-                    f"{result['failed']} pulled rows could not be embedded locally; "
-                    f"{result['remaining']} queued"
+                    f"{result['failed']} pulled rows could not be embedded locally; {result['remaining']} queued"
                 )
-                if stalls == 1:
+                if not made_progress and not stalled:
                     logger.warning(
                         "[federation/local-embed] no row could be embedded (%s queued); "
                         "check the local embedder and MNEMOS_EMBEDDING_DIM",
                         result["remaining"],
                     )
             else:
-                stalls = 0
                 status[WORKER_NAME] = "healthy"
+                status.pop(f"{WORKER_NAME}_last_error", None)
+            if made_progress:
                 status[f"{WORKER_NAME}_last_success"] = time.time()
             if result["embedded"]:
                 logger.info(
@@ -211,8 +226,10 @@ async def federation_local_embed_loop(
         except asyncio.CancelledError:
             raise
         except Exception:
-            stalls += 1
+            made_progress = False
             status[WORKER_NAME] = "error"
             status[f"{WORKER_NAME}_last_error"] = "local-embed pass failed"
             logger.exception("[federation/local-embed] pass failed")
-        await asyncio.sleep(min(interval * (2**stalls), MAX_BACKOFF_SECS))
+        stalled = not made_progress
+        delay = min(delay * 2 if stalled else interval, MAX_BACKOFF_SECS)
+        await asyncio.sleep(delay)

@@ -160,9 +160,60 @@ async def test_worker_batch_uses_backend_for_each_request(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_restore_target_reverses_only_the_soft_delete_batch_timestamp():
+async def test_hard_delete_locks_identities_before_audit_and_removal(monkeypatch):
+    from mnemos.persistence import memory_references
+    from mnemos.workers import audit_sealer
+
+    conn = AsyncMock()
+    del conn.conn  # a driver connection has no inner one
+    conn.execute.return_value = "DELETE 1"
+    conn.fetchrow.return_value = {"namespace": "tenant-a"}
+    events = []
+
+    async def audit(*args, **kwargs):
+        assert "pg_advisory_xact_lock" in conn.execute.await_args_list[0].args[0]
+        events.append("audit")
+
+    monkeypatch.setattr(audit_sealer, "audit_chain_enabled", lambda: True)
+    monkeypatch.setattr(worker_lifecycle, "_audit_scope", audit)
+    monkeypatch.setattr(
+        memory_references, "release_swept_references_on_postgres",
+        AsyncMock(side_effect=lambda *args: events.append("release")),
+    )
+    log = AsyncMock(side_effect=lambda *args, **kwargs: events.append("log"))
+    monkeypatch.setattr(worker, "log_target_memory_deletions", log)
+    await worker.hard_delete_target(conn, "alice", "tenant-a", invalidate_cache=False)
+    assert events == ["audit", "release", "log"]
+
+
+@pytest.mark.asyncio
+async def test_restore_audits_the_vector_state_after_cleanup(monkeypatch):
+    conn = AsyncMock()
+    conn.fetch.return_value = [{"id": "m_live"}]
+    conn.execute.return_value = "UPDATE 1"
+    stamp = datetime(2026, 5, 1, tzinfo=timezone.utc)
+    cleanup = AsyncMock(return_value=["m_live"])
+    monkeypatch.setattr(PostgresMemoryRepository, "forget_foreign_vectors", cleanup)
+
+    async def audit(ops, owner, namespace, predicate, op, timestamp, *, include_replicas):
+        cleanup.assert_awaited_once_with(ops.tx, ["m_live"])
+        assert (owner, namespace, predicate, op, timestamp) == ("alice", "tenant-a", "deleted_at = ?", "update", stamp)
+        assert include_replicas
+        assert all("SET deleted_at = NULL" not in call.args[0] for call in conn.execute.await_args_list)
+
+    capture = AsyncMock(side_effect=audit)
+    monkeypatch.setattr(worker_lifecycle, "_audit_scope", capture)
+    await worker.restore_soft_deleted_target(conn, "alice", "tenant-a", stamp, invalidate_cache=False)
+    capture.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_restore_target_reverses_only_the_soft_delete_batch_timestamp(monkeypatch):
+    prepare = AsyncMock(return_value=[])
+    monkeypatch.setattr(PostgresMemoryRepository, "forget_foreign_vectors", prepare)
     soft_deleted_at = datetime(2026, 5, 1, 23, 5, 0, tzinfo=timezone.utc)
     conn = AsyncMock()
+    conn.fetch.return_value = [{"id": "m_live"}]
     conn.execute = AsyncMock(return_value="UPDATE 1")
 
     counts = await worker.restore_soft_deleted_target(
@@ -172,10 +223,16 @@ async def test_restore_target_reverses_only_the_soft_delete_batch_timestamp():
         soft_deleted_at,
     )
 
+    assert "archived_at IS NULL" in conn.fetch.await_args.args[0]
+    assert conn.fetch.await_args.args[1:] == ("alice", "tenant-a", soft_deleted_at)
+    assert prepare.await_args.args[1] == ["m_live"]
     assert counts == {label: 1 for label in _target_labels()}
-    assert all("SET deleted_at = NULL" in call.args[0] for call in conn.execute.await_args_list)
-    assert all("$3::timestamptz" in call.args[0] for call in conn.execute.await_args_list)
-    assert all(call.args[3] == soft_deleted_at for call in conn.execute.await_args_list)
+    lock, *updates = conn.execute.await_args_list
+    assert "pg_advisory_xact_lock" in lock.args[0]
+    assert len(updates) == len(_target_labels())
+    assert all("SET deleted_at = NULL" in call.args[0] for call in updates)
+    assert all("$3::timestamptz" in call.args[0] for call in updates)
+    assert all(call.args[3] == soft_deleted_at for call in updates)
 
 
 @pytest.mark.asyncio
@@ -247,49 +304,37 @@ def test_hard_delete_sql_order_keeps_fk_children_before_parents():
         "graeae_consultations",
     ]
     assert labels[9:13] == ["kg_triples", "journal", "entities", "state"]
-    # Identity / credential tables come last: every soft-deleted row must
-    # be gone before we revoke api_keys, drop oauth rows (raw claims, IP,
-    # user agent), and (for all-namespace deletions) the user record
-    # itself. The SQL for these does NOT filter on ``deleted_at IS NOT
-    # NULL`` -- those tables don't carry that column -- but they only run
-    # after the rest of the scope is already verified clean.
-    assert labels[13:] == ["api_keys", "oauth_sessions", "oauth_identities", "user_groups", "users"]
-    assert len(labels) == 18
+    # Identity and credential rows are erased after these, by the shared helper.
+    assert len(labels) == 13
 
 
-def test_hard_delete_sql_revokes_api_keys_before_deleting_oauth_rows():
-    """GDPR finding: the worker must revoke and delete credentials, then
-    drop OAuth identities/sessions, before recording completion. An
-    all-namespace hard delete that left these rows behind would keep the
-    email, raw OAuth claims, IP addresses, and active API keys of a
-    user that the audit log claims was deleted.
-    """
-    labels = [label for label, _table, _sql in worker._HARD_DELETE_SQL]
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["tenant-a", None])
+async def test_hard_delete_erases_credentials_after_the_memory_scope(namespace):
+    conn = AsyncMock()
+    del conn.conn
+    conn.execute = AsyncMock(return_value="DELETE 1")
+    conn.fetch = AsyncMock(return_value=[])
+    conn.fetchrow = AsyncMock(return_value={"namespace": "tenant-a"})
 
-    api_keys_index = labels.index("api_keys")
-    oauth_sessions_index = labels.index("oauth_sessions")
-    oauth_identities_index = labels.index("oauth_identities")
-    user_groups_index = labels.index("user_groups")
-    users_index = labels.index("users")
-    # Identity tables must come after the rest of the deletion scope is
-    # already removed -- this protects any in-flight OAuth check from
-    # racing past the revoke: the keys are revoked first, sessions/ids
-    # are dropped next, and finally the user row.
-    assert api_keys_index > labels.index("graeae_audit_log")
-    assert api_keys_index < oauth_sessions_index < oauth_identities_index < user_groups_index < users_index
+    counts = await worker.hard_delete_target(conn, "alice", namespace, invalidate_cache=False)
 
-    # The api_keys statement must set revoked=TRUE so that any concurrent
-    # auth check that already loaded the row sees the credential disabled
-    # before the DELETE lands.
-    api_keys_sql = next(sql for label, _table, sql in worker._HARD_DELETE_SQL if label == "api_keys")
-    assert "revoked = TRUE" in api_keys_sql
-    assert "user_id = $1" in api_keys_sql
+    sql = [str(call.args[0]) for call in conn.execute.await_args_list]
 
-    # The user row is only removed on an all-namespace deletion. A scoped
-    # deletion must keep the user row so other namespaces keep working.
-    users_sql = next(sql for label, _table, sql in worker._HARD_DELETE_SQL if label == "users")
-    assert "id = $1" in users_sql
-    assert "$2::text IS NULL" in users_sql
+    def at(prefix):
+        return next(i for i, text in enumerate(sql) if text.lstrip().startswith(prefix))
+
+    memories = at("DELETE FROM memories")
+    revoke = at("UPDATE api_keys SET revoked = TRUE")
+    keys = at("DELETE FROM api_keys")
+    assert memories < revoke < keys
+    assert "api_keys" in counts
+    account = ("oauth_sessions", "oauth_identities", "user_groups", "users")
+    if namespace is None:
+        order = [at(f"DELETE FROM {table}") for table in account]
+        assert [keys, *order] == sorted([keys, *order])
+    else:
+        assert not any(text.startswith(f"DELETE FROM {table}") for text in sql for table in account)
 
 
 def test_hard_delete_live_row_count_covers_identity_tables():

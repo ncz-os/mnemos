@@ -1370,12 +1370,7 @@ def test_fake_validation_rejects_bad_inputs_without_touching_the_database() -> N
 
 
 class _FakeMysqlCursor:
-    """Minimal aiomysql-cursor stub honouring the rows the test preloads.
-
-    The recording transaction hands ``_Ops`` this cursor; ``rowcount``
-    decides the lost-race outcome exactly as a live server does, and
-    ``%s`` placeholders are asserted on every statement the adapter emits.
-    """
+    """Return the configured rows, affected count or driver error."""
 
     def __init__(self, owner: "_FakeMysqlConn"):
         self._owner = owner
@@ -1392,6 +1387,8 @@ class _FakeMysqlCursor:
         key = " ".join(sql.split())
         for prefix, outcome in self._owner._script.items():
             if key.startswith(prefix):
+                if isinstance(outcome, Exception):
+                    raise outcome
                 if isinstance(outcome, int):
                     self._rows = []
                     self.rowcount = outcome
@@ -1422,7 +1419,7 @@ class _FakeMysqlCursor:
 class _FakeMysqlConn:
     """In-memory stand-in for an aiomysql connection (``%s`` dialect)."""
 
-    def __init__(self, script: dict[str, list[dict[str, Any]] | int]):
+    def __init__(self, script: dict[str, list[dict[str, Any]] | int | Exception]):
         self._script = script
         self.executed: list[tuple[str, tuple[Any, ...]]] = []
 
@@ -1443,7 +1440,7 @@ class _FakeMysqlTx:
         return self._tx.conn
 
 
-def _fake_mysql_tx(script: dict[str, list[dict[str, Any]] | int]) -> _FakeMysqlTx:
+def _fake_mysql_tx(script: dict[str, list[dict[str, Any]] | int | Exception]) -> _FakeMysqlTx:
     return _FakeMysqlTx(_FakeMysqlConn(script))
 
 
@@ -1451,14 +1448,8 @@ def _mysql_executed(tx: _FakeMysqlTx) -> list[tuple[str, tuple[Any, ...]]]:
     return tx.conn.executed
 
 
-def test_fake_mysql_insert_first_record_uses_insert_ignore() -> None:
-    """The MySQL-family first-creation statement is ``INSERT IGNORE``.
-
-    MySQL has no ``ON CONFLICT``; the conflict-safe rendering turns the
-    duplicate-key write into a zero-row statement and the lost race is read
-    from the rowcount — never ``ON CONFLICT``, never ``RETURNING``, and
-    every bind marker is ``%s``.
-    """
+def test_fake_mysql_insert_first_record_keeps_column_validation() -> None:
+    """The MySQL family uses a plain INSERT with positional binds."""
     import asyncio
 
     from mnemos.persistence.pinakes_records import CompiledRecordAdapter
@@ -1466,7 +1457,7 @@ def test_fake_mysql_insert_first_record_uses_insert_ignore() -> None:
     tx = _fake_mysql_tx(
         {
             "SELECT revision FROM": [],
-            "INSERT IGNORE INTO pinakes_records": 1,
+            "INSERT INTO pinakes_records": 1,
             "SELECT namespace, slug, subject": [_record_row()],
         }
     )
@@ -1499,11 +1490,11 @@ def test_fake_mysql_insert_first_record_uses_insert_ignore() -> None:
         assert "ON CONFLICT" not in flat
         assert "RETURNING" not in flat.upper()
         assert "?" not in flat, f"MySQL binds are %s, saw ?: {flat}"
-    assert any(stmt.startswith("INSERT IGNORE INTO pinakes_records") for stmt, _ in _mysql_executed(tx))
+    assert any(stmt.startswith("INSERT INTO pinakes_records") for stmt, _ in _mysql_executed(tx))
 
 
-def test_fake_mysql_insert_first_record_refuses_a_lost_race() -> None:
-    """Zero rows on the ``INSERT IGNORE`` means the row exists: a lost claim."""
+@pytest.mark.parametrize("outcome", [0, Exception(1062, "Duplicate entry"), ValueError(1406, "Data too long")])
+def test_fake_mysql_insert_first_record_distinguishes_a_lost_race(outcome) -> None:
     import asyncio
 
     import pytest
@@ -1511,7 +1502,7 @@ def test_fake_mysql_insert_first_record_refuses_a_lost_race() -> None:
     from mnemos.persistence.base import StaleContentHash
     from mnemos.persistence.pinakes_records import CompiledRecordAdapter
 
-    tx = _fake_mysql_tx({"SELECT revision FROM": [], "INSERT IGNORE INTO pinakes_records": 0})
+    tx = _fake_mysql_tx({"SELECT revision FROM": [], "INSERT INTO pinakes_records": outcome})
 
     async def _run() -> None:
         await CompiledRecordAdapter().replace_record(
@@ -1532,7 +1523,7 @@ def test_fake_mysql_insert_first_record_refuses_a_lost_race() -> None:
             sources=[],
         )
 
-    with pytest.raises(StaleContentHash):
+    with pytest.raises(ValueError if isinstance(outcome, ValueError) else StaleContentHash):
         asyncio.run(_run())
 
 

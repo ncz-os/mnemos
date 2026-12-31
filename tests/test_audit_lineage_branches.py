@@ -596,12 +596,17 @@ async def test_read_row_decodes_byte_metadata_and_awaits_readable_columns(monkey
             "owner_id": "alice",
         }
 
+    async def _text(tx: Any, memory_id: str) -> str:
+        return "[0]"
+
     monkeypatch.setattr(lineage, "fetch_audit_snapshot", _snapshot)
+    monkeypatch.setattr(lineage, "fetch_vector_text", _text)
     row = await _read_row(object(), "mem_x")
     assert row is not None
     assert row["content"] == "stream content"
     assert row["metadata"] == {"a": 1}
     assert row["embedding"] == b"\x00" * 4
+    assert row["embedding_text"] == "[0]"
 
 
 @pytest.mark.asyncio

@@ -174,7 +174,10 @@ async def store_backend(request):
         dsn = os.environ.get("MNEMOS_SCHEDULE_TEST_POSTGRES_DSN")
         if not dsn:
             pytest.skip("set MNEMOS_SCHEDULE_TEST_POSTGRES_DSN to a disposable PostgreSQL database")
-        backend = PostgresBackend(await asyncpg.create_pool(dsn, min_size=1), Settings())
+        from tests.persistence._embedding_dim import live_settings
+
+        pool = await asyncpg.create_pool(dsn, min_size=1)
+        backend = PostgresBackend(pool, await live_settings("postgres", pool, default=1024))
     else:
         import aiomysql
 
@@ -197,7 +200,9 @@ async def store_backend(request):
             minsize=1,
         )
         backend_class = MysqlBackend if request.param == "mysql" else MariadbBackend
-        backend = backend_class(pool, Settings())
+        from tests.persistence._embedding_dim import live_settings
+
+        backend = backend_class(pool, await live_settings(request.param, pool, default=1024))
 
     try:
         await backend.open()

@@ -1,14 +1,24 @@
 """Pydantic models for MNEMOS API."""
 
 import asyncio
-import json
 import math
 import re
 import unicodedata
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Mapping, Optional
 
 from pydantic import BaseModel, Field, StrictInt, ValidationError, field_validator
 
+from mnemos.core.stored_metadata import read_metadata
+from mnemos.domain.memory_citations import (
+    CITATION_ROLES,
+    CITATION_TYPES,
+    CITATIONS_MAX_ITEMS,
+    CUSTOM_TERM_PATTERN,
+    CitationValidationError,
+    extract_citations,
+    reject_malformed_reserved_citations,
+    validate_citations,
+)
 from mnemos.domain.memory_origin import (
     ORIGIN_REF_MAX_LENGTH,
     ORIGIN_TITLE_MAX_LENGTH,
@@ -33,14 +43,6 @@ SUPPORTED_CONSULTATION_MODES: tuple[str, ...] = (
 # whose combined text is at least this large runs on a worker thread instead
 # of the event loop (about 0.25 s of CPU for 200 rows of 2 KB).
 DEFAULT_REDACT_THREAD_THRESHOLD_BYTES = 256 * 1024
-
-# FB118 (2026-11-02, rework of FB114 after review): bound the stored-metadata
-# JSON parse. The metadata channel is caller-controlled at write time and a
-# store column at read time; parsing it unbounded let a garbage/oversized
-# string drive the redaction batch worker. 1 MiB is far above every
-# legitimate record's metadata (tags/labels/provenance) and below anything
-# that could matter to the event loop.
-_MAX_META_JSON_PARSE_BYTES = 1024 * 1024
 
 # Memory tags are lightweight filter labels. Bound the per-request list so a
 # single search cannot expand into an unbounded backend IN/ANY predicate.
@@ -174,6 +176,59 @@ class MemoryOrigin(BaseModel):
         return validate_origin(self.model_dump(exclude_none=True)) or {}
 
 
+def _citation_terms(known: tuple[str, ...]) -> dict[str, Any]:
+    return {"anyOf": [{"enum": list(known)}, {"type": "string", "pattern": CUSTOM_TERM_PATTERN}]}
+
+
+#: OpenAPI description of the ``citations`` argument. The shared validator
+#: (:func:`mnemos.domain.memory_citations.validate_citations`) is the one
+#: place the rules are enforced; this only advertises them.
+CITATIONS_JSON_SCHEMA: dict[str, Any] = {
+    "type": "array",
+    "maxItems": CITATIONS_MAX_ITEMS,
+    "description": (
+        "Sources the content rests on, as MIF Citation objects. citationType, "
+        "citationRole, title and url are required for each entry and are never "
+        "defaulted; a malformed entry is rejected."
+    ),
+    "items": {
+        "type": "object",
+        "required": ["citationType", "citationRole", "title", "url"],
+        "additionalProperties": False,
+        "properties": {
+            "@type": {"const": "Citation"},
+            "citationType": _citation_terms(CITATION_TYPES),
+            "citationRole": _citation_terms(CITATION_ROLES),
+            "title": {"type": "string", "minLength": 1},
+            "url": {"type": "string", "format": "uri"},
+            "author": {
+                "description": "Plain text, a MIF EntityReference, or a list of EntityReference objects.",
+                "anyOf": [{"type": "string"}, {"type": "object"}, {"type": "array", "items": {"type": "object"}}],
+            },
+            "date": {"type": "string", "format": "date"},
+            "accessed": {"type": "string", "format": "date"},
+            "relevance": {"type": "number", "minimum": 0, "maximum": 1},
+            "note": {"type": "string", "maxLength": 1000},
+        },
+    },
+}
+
+
+def _validated_citations_field(value: Any) -> Any:
+    """Field validator body shared by the create and update request models."""
+    try:
+        return validate_citations(value)
+    except CitationValidationError as exc:
+        raise ValueError(f"citations{exc.field}: {exc}") from exc
+
+
+def _reject_reserved_metadata_keys(value: Any) -> Any:
+    """Refuse a generic metadata value that carries a reserved key in another shape."""
+    reject_malformed_reserved_origin(value)
+    reject_malformed_reserved_citations(value)
+    return value
+
+
 class ConsultationRequest(BaseModel):
     prompt: str
     task_type: str = "reasoning"
@@ -241,6 +296,9 @@ class HealthResponse(BaseModel):
     # The configured embedding model identity (shared HTTP embedder on a
     # replica; never a local embedder).
     embedding_model: Optional[str] = None
+    # State of the in-process model file: ready, downloading, error, missing,
+    # or disabled (missing with downloads off). Null when another backend embeds.
+    embedding_model_state: Optional[str] = None
 
 
 class MemoryItem(BaseModel):
@@ -276,6 +334,10 @@ class MemoryItem(BaseModel):
     # None when the row carries no origin. See
     # ``mnemos.domain.memory_origin``.
     origin: Optional[MemoryOrigin] = None
+    # The valid entries of the reserved metadata key ``citations`` (MIF
+    # Citation objects). None when the row carries none. See
+    # ``mnemos.domain.memory_citations``.
+    citations: Optional[List[Dict[str, Any]]] = None
     archived_at: Optional[str] = None
     archived: bool = False
     # v6.1 F-1 copy_embeddings payload — base64-encoded float32 bytes +
@@ -283,6 +345,9 @@ class MemoryItem(BaseModel):
     # that don't opt in via federation_peers.copy_embeddings=1.
     embedding: Optional[str] = None  # base64(float32 little-endian)
     embedding_model: Optional[str] = None
+    # "recorded": embedding_model is the name stored with this vector.
+    # "configured": the sender only knows its current embedder.
+    embedding_model_source: Optional[str] = None
     embedding_dim: Optional[int] = None
     # Embedding lifecycle signal (issue #38). A memory is durable and
     # retrievable by ID the instant it is written, but is only SEMANTICALLY
@@ -319,12 +384,17 @@ class MemoryItem(BaseModel):
     vaulted: bool = False
 
 
+class FederationMemoryItem(MemoryItem):
+    federation_event_sequence: Optional[int] = None
+
+
 class FederationConsolidationEvent(BaseModel):
     type: Literal["consolidation"] = "consolidation"
     id: str
     consolidated_into: str
     consolidated_at: str
     federation_sequence: Optional[int] = None
+    federation_event_sequence: Optional[int] = None
 
 
 class FederationWithdrawalEvent(BaseModel):
@@ -360,6 +430,7 @@ class FederationWithdrawalEvent(BaseModel):
     namespace: Optional[str] = None
     withdrawn_at: str
     federation_sequence: Optional[int] = None
+    federation_event_sequence: Optional[int] = None
     reason: str = "ineligible"
 
 
@@ -673,66 +744,35 @@ def redact_row_fields(
     Split out of :func:`row_to_memory` so :func:`rows_to_memories` can run it
     for a whole result set on a worker thread (M6).
     """
-    from mnemos.core.secret_detection import redact_field_with_stored
+    from mnemos.core.secret_detection import redact_field_with_stored, redact_transfer_field
+
+    fields = {"content": content, "compressed_content": compressed, "verbatim_content": verbatim}
+
+    def mask(name: str, text: str) -> str:
+        copies = [field for field, value in fields.items() if field != name and value == text]
+        return redact_field_with_stored(text, raw_meta, name, *copies)
 
     return (
-        redact_field_with_stored(content, raw_meta, "content"),
-        redact_field_with_stored(compressed, raw_meta, "compressed_content") if compressed else compressed,
-        redact_field_with_stored(verbatim, raw_meta, "verbatim_content") if verbatim else verbatim,
+        mask("content", content) if content else "",
+        redact_transfer_field({**fields, "metadata": raw_meta}, "compressed_content") if compressed else compressed,
+        mask("verbatim_content", verbatim) if verbatim else verbatim,
     )
 
 
 def _bounded_meta_json_loads(raw_meta: Any) -> dict | None:
-    """FB118: json.loads for stored/caller metadata strings, size-bounded.
-
-    Returns the parsed dict, ``None`` when the input is not a parseable JSON
-    object, and ``None`` for strings over :data:`_MAX_META_JSON_PARSE_BYTES`
-    ( refusing the parse is the bound, not an error signal).
-    """
-    if not isinstance(raw_meta, str):
-        return None
-    if len(raw_meta) > _MAX_META_JSON_PARSE_BYTES:
-        return None
-    try:
-        parsed = json.loads(raw_meta)
-    except Exception:
-        return None
-    return parsed if isinstance(parsed, dict) else None
+    """Read a bounded JSON metadata object."""
+    parsed = read_metadata(raw_meta)
+    return dict(parsed) if isinstance(parsed, Mapping) else None
 
 
 def redact_metadata_with_stored(raw_meta: Any, stored_meta: Any = None) -> Any:
-    """FB114 (audit M4): mask metadata leaves flagged at ingest classification.
+    """Mask metadata leaves selected by stored paths and current classification.
 
-    The write path classifies every string leaf of the metadata channel and
-    stores REDACT-class leaf paths under ``secret_redact_metadata``. On the
-    default (non-root) read path — ``redact_secrets=True`` — those leaves are
-    masked ``[REDACTED]`` so a credential caught at ingest cannot reach the
-    reader via the metadata channel either. Root / include_secrets reads
-    pass ``redact_secrets=False`` and keep metadata verbatim.
-
-    ``raw_meta`` may be a parsed dict (the normal case inside ``row_to_memory``)
-    or still a JSON string (the batch worker pieces); a JSON string is parsed
-    first (FB118: bounded at ``_MAX_META_JSON_PARSE_BYTES``), a failed or
-    over-bound parse is returned untouched. Paths are JSON-safe lists of
-    keys/indices; a missing path is tolerated silently (metadata may have been
-    changed by a later PATCH before this marker was recorded).
-
-    FB118 rework: string inputs to *both* arguments — the historical
-    ``(str, str)`` batch shape — now mask as documented: the parsed dict backs
-    ``raw_meta`` AND the stored-marker lookup (pre-FB118 the marker was looked
-    up on the still-string ``stored_meta``, never found there, and the
-    string-input path parsed and then masked nothing).
-
-    FB118 residual, stated plainly (structured review, verified): an
-    over-bound ``raw_meta`` string is returned UNTOUCHED — the parse is
-    refused as the resource-DoS bound, so no marker is consulted. This cannot
-    leak a secret through this function's callers: ``row_to_memory`` holds
-    ``None`` for an over-bound column, so the item carries no metadata at all
-    and content redaction recomputes. The batch arm keeps the raw string only
-    for the duration of the worker call and hands the result to
-    ``row_to_memory``, which drops it the same way.
+    Memory responses pass the bounded, parsed metadata object here. Direct
+    callers that pass unreadable JSON text receive that input unchanged.
+    Stored paths name keys and indices. Paths absent from the object are ignored.
     """
-    if isinstance(raw_meta, str):
+    if isinstance(raw_meta, (str, bytes, bytearray)):
         parsed = _bounded_meta_json_loads(raw_meta)
         if parsed is None:
             return raw_meta
@@ -740,7 +780,7 @@ def redact_metadata_with_stored(raw_meta: Any, stored_meta: Any = None) -> Any:
     if not isinstance(raw_meta, dict) or not raw_meta:
         return raw_meta
     stored = raw_meta if stored_meta is None else stored_meta
-    if isinstance(stored, str):
+    if isinstance(stored, (str, bytes, bytearray)):
         # FB118: the stored marker parses itself too (bounded); when it does
         # not resolve, fall back to raw's own marker — masking still applies.
         # Falling back narrows the marker source to the record's own copy, so
@@ -748,7 +788,14 @@ def redact_metadata_with_stored(raw_meta: Any, stored_meta: Any = None) -> Any:
         # ``stored_meta`` never yielded a marker at all.
         parsed_stored = _bounded_meta_json_loads(stored)
         stored = parsed_stored if parsed_stored is not None else raw_meta
-    paths = stored.get("secret_redact_metadata") if isinstance(stored, dict) else None
+    recorded = stored.get("secret_redact_metadata") if isinstance(stored, dict) else None
+    # Nothing records that a stored row's metadata was classified as a whole:
+    # rows of earlier versions, restored snapshots and keys added after the
+    # write carry no paths or only some of them. The values are classified on
+    # every masked read and the recorded paths are kept as well.
+    from mnemos.core.persisted_text_classification import metadata_redaction_paths
+
+    paths = [*(recorded if isinstance(recorded, (list, tuple)) else ()), *metadata_redaction_paths(raw_meta)]
     if not paths:
         return raw_meta
     import copy as _copy
@@ -763,7 +810,8 @@ def redact_metadata_with_stored(raw_meta: Any, stored_meta: Any = None) -> Any:
                 node = node[key]
             final = path[-1]
             value = node[final]
-            if isinstance(value, str):
+            # A container path marks a subtree nested too deep to classify.
+            if isinstance(value, (str, dict, list)):
                 node[final] = "[REDACTED]"
         except (KeyError, IndexError, TypeError):
             continue
@@ -805,7 +853,7 @@ async def rows_to_memories(
 
     total_bytes = 0
     for row in row_list:
-        for key in ("content", "compressed_content", "verbatim_content"):
+        for key in ("content", "compressed_content", "verbatim_content", "metadata"):
             value = row.get(key)
             if isinstance(value, str):
                 total_bytes += len(value)
@@ -826,7 +874,7 @@ async def rows_to_memories(
     pieces = [
         (
             row["content"],
-            row.get("compressed_content") if include_compressed else None,
+            row.get("compressed_content"),
             row.get("verbatim_content"),
             row.get("metadata"),
         )
@@ -868,17 +916,12 @@ def _redact_row_fields_batch(pieces):
     FB114: the 4th element carries the row's metadata and comes back with
     flagged leaf paths masked (see :func:`redact_metadata_with_stored`).
     """
-    from mnemos.core.secret_detection import redact_field_with_stored
-
-    return [
-        (
-            redact_field_with_stored(content, meta, "content"),
-            redact_field_with_stored(compressed, meta, "compressed_content") if compressed else compressed,
-            redact_field_with_stored(verbatim, meta, "verbatim_content") if verbatim else verbatim,
-            redact_metadata_with_stored(meta),
-        )
-        for content, compressed, verbatim, meta in pieces
-    ]
+    result = []
+    for content, compressed, verbatim, stored in pieces:
+        meta = read_metadata(stored)
+        fields = redact_row_fields(content, compressed, verbatim, meta)
+        result.append((*fields, redact_metadata_with_stored(dict(meta)) if isinstance(meta, Mapping) else None))
+    return result
 
 
 def supersession_banner(memory: dict[str, Any]) -> str | None:
@@ -929,18 +972,8 @@ def row_to_memory(
     framed. ``compressed`` and ``verbatim`` (returned by get_memory) are
     framed too, so no alternate text field escapes the defense.
     """
-    raw_meta = row.get("metadata")
-    if isinstance(raw_meta, str):
-        # FB118: bounded parse — an over-bound/unparsable store value is
-        # treated exactly like the historic unparsable case (raw_meta=None),
-        # so content redaction recomputes instead of trusting absent markers,
-        # and the item's metadata is dropped rather than exposing a blob whose
-        # redaction marker could not be read (a dropped metadata blob leaks
-        # nothing; masking it would require parsing the blob the bound exists
-        # to refuse).
-        raw_meta = _bounded_meta_json_loads(raw_meta)
-    elif not isinstance(raw_meta, dict):
-        raw_meta = None
+    stored_meta = read_metadata(row.get("metadata"))
+    raw_meta = dict(stored_meta) if isinstance(stored_meta, Mapping) else None
 
     # Discovery marker (2026-06-19): a row is vaulted if it lives in the
     # vault namespace (the canonical signal — secret classification moves
@@ -954,17 +987,18 @@ def row_to_memory(
     )
 
     content = row["content"]
-    compressed = row.get("compressed_content") if include_compressed else None
+    compressed = row.get("compressed_content")
     verbatim = row.get("verbatim_content")
     if redact_secrets:
-        # F2b (adversarial review 2026-06-28): prefer the spans recorded at
-        # ingest classification (authoritative) over recomputing, so a later
-        # classifier relaxation cannot re-expose a secret caught at ingest.
-        content, compressed, verbatim = redact_row_fields(content, compressed, verbatim, raw_meta)
+        content, compressed, verbatim = redact_row_fields(
+            content, compressed, verbatim, stored_meta
+        )
         # FB114 (audit M4): the metadata channel is redacted on the default
         # read path too — a leaf flagged at ingest is masked, not passed
         # through verbatim to a non-root reader.
         raw_meta = redact_metadata_with_stored(raw_meta, raw_meta)
+    if not include_compressed:
+        compressed = None
     if frame_data:
         from mnemos.core.injection_defense import defend
 
@@ -987,7 +1021,8 @@ def row_to_memory(
     return MemoryItem(
         id=row["id"],
         content=content,
-        category=row["category"],
+        # Native restores on Oracle and Db2 retain NULL. The live API uses strings.
+        category=row["category"] if row["category"] is not None else "",
         subcategory=row.get("subcategory"),
         tags=list(row.get("tags") or []),
         created=_isoformat_value(row["created"]) or "",
@@ -1009,6 +1044,7 @@ def row_to_memory(
         # stays in ``metadata`` verbatim and never becomes a malformed
         # object here (extract_origin returns None for it).
         origin=_origin_from_stored_metadata(raw_meta),
+        citations=extract_citations(raw_meta) or None,
         archived_at=_isoformat_value(row.get("archived_at")),
         archived=row.get("archived_at") is not None,
         score=normalize_similarity(row),
@@ -1210,6 +1246,10 @@ class MemoryCreateRequest(BaseModel):
     # generic ``metadata`` field may not carry ``origin`` directly — a
     # block there with a different shape is rejected at parse time.
     origin: Optional[MemoryOrigin] = None
+    # Sources the content rests on (MIF Citation objects). Optional; stored
+    # under the reserved metadata key ``citations``. Each entry must carry
+    # citationType, citationRole, title and url: nothing is defaulted.
+    citations: Optional[List[Dict[str, Any]]] = Field(default=None, json_schema_extra=CITATIONS_JSON_SCHEMA)
     verbatim_content: Optional[str] = None
     permission_mode: Optional[StrictInt] = None
     # v1 provenance + ownership (optional admin overrides; default to caller context)
@@ -1226,11 +1266,15 @@ class MemoryCreateRequest(BaseModel):
     def _validate_tags(cls, value):
         return _normalize_memory_tags(value)
 
+    @field_validator("citations")
+    @classmethod
+    def _validate_citations(cls, value):
+        return _validated_citations_field(value)
+
     @field_validator("metadata")
     @classmethod
     def _reject_reserved_origin_in_metadata(cls, value):
-        reject_malformed_reserved_origin(value)
-        return value
+        return _reject_reserved_metadata_keys(value)
 
 
 class MemorySupersessionRequest(BaseModel):
@@ -1250,6 +1294,9 @@ class MemoryUpdateRequest(BaseModel):
     # Omitted/None leaves the stored origin untouched; a malformed block
     # is rejected here rather than persisted or silently dropped.
     origin: Optional[MemoryOrigin] = None
+    # Replacement citation list (same contract as create). Omitted/None
+    # leaves the stored list untouched; [] removes it.
+    citations: Optional[List[Dict[str, Any]]] = Field(default=None, json_schema_extra=CITATIONS_JSON_SCHEMA)
     # #178: removed `quality_rating` — was declared but never
     # consumed by the update_memory route handler, so clients
     # passing it expected updates that silently never happened.
@@ -1264,11 +1311,15 @@ class MemoryUpdateRequest(BaseModel):
     def _validate_tags(cls, value):
         return _normalize_memory_tags(value)
 
+    @field_validator("citations")
+    @classmethod
+    def _validate_citations(cls, value):
+        return _validated_citations_field(value)
+
     @field_validator("metadata")
     @classmethod
     def _reject_reserved_origin_in_metadata(cls, value):
-        reject_malformed_reserved_origin(value)
-        return value
+        return _reject_reserved_metadata_keys(value)
 
 
 class BulkCreateRequest(BaseModel):
@@ -2011,7 +2062,7 @@ class FederationStatusResponse(BaseModel):
 class FederationFeedResponse(BaseModel):
     """Returned by /v1/federation/feed to remote peers pulling from us."""
 
-    memories: List[MemoryItem | FederationConsolidationEvent | FederationWithdrawalEvent]
+    memories: List[FederationMemoryItem | FederationConsolidationEvent | FederationWithdrawalEvent]
     next_cursor: Optional[str] = None
     has_more: bool = False
 

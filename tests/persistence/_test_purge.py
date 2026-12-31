@@ -31,14 +31,14 @@ async def purge_pinakes_namespace(
         await execute(backend, f"DELETE FROM {table} WHERE namespace = ?", (namespace,))
 
 
-# Child tables precede their parent. The id a caller hands in must carry one
-# of the registered run tags, so a fixed literal can never name a live row.
+# PostgreSQL records a version when the memory is deleted. Clear versions
+# after the memory so the deletion version is removed too.
 _MEMORY_ROW_TABLES = (
-    ("memory_versions", "memory_id"),
     ("memory_branches", "memory_id"),
     ("memories", "id"),
+    ("memory_versions", "memory_id"),
 )
-_MEMORY_ID = re.compile(r"\A(?:actor|apv|ln|rr|origin|sup)-[0-9a-f]{12}-[A-Za-z0-9._-]+\Z")
+_MEMORY_ID = re.compile(r"\A(?:actor|apv|ingest|ln|rr|origin|sup|vsn)-[0-9a-f]{12}-[A-Za-z0-9._-]+\Z")
 # One fixed id is also allowed: the audit-actor contract replays a golden
 # version-one entry whose memory id is a literal. Exact match only.
 _GOLDEN_MEMORY_IDS = frozenset({"mem_1790000000000_f1x7ur"})

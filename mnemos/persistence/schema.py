@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from mnemos.core.config import db2_vector_indexing_override, embedding_dim_env
-from mnemos.db_migrations import postgres_bootstrap_paths
+from mnemos.db_migrations import postgres_bootstrap_paths, postgres_replay_sql
 from mnemos.persistence import _epimone_path  # noqa: F401
 from mnemos.persistence.vector_tuning import hnsw_index_options_fragment
 from epimone.migrate import split_migration_sql  # noqa: E402
@@ -56,6 +56,13 @@ _POSTGRES_SCHEMA_LOCK_KEY: int = (
 _POSTGRES_NUMBERED_DIR = _DB_DIR / "migrations"
 _ORACLE_MIGRATIONS_DIR = _DB_DIR / "migrations_oracle"
 _DB2_MIGRATIONS_DIR = _DB_DIR / "migrations_db2"
+
+_EARLIER_JOURNAL_MIGRATIONS = {
+    "0062_federation_journal.sql",
+    "0064_federation_journal_dialects.sql",
+    "0068_federation_journal_narrow_trigger.sql",
+    "0072_federation_journal_metadata_only.sql",
+}
 
 _PG_DUPLICATE_STATES = {"42710", "42P07", "42701"}
 _PG_UNDEFINED_STATES = {"42704", "42P01"}
@@ -184,7 +191,7 @@ def embedding_dimension_mismatch(
         f"{label} is sized for {width}-dimensional embeddings but "
         f"MNEMOS_EMBEDDING_DIM={configured}; refusing to run a column whose width "
         "disagrees with the configured embedder. Re-embed (or retype) the column "
-        "before changing the embedding model or dimension."
+        "before changing the embedding model or dimension; docs/EMBEDDING_MODEL.md explains how."
     )
 
 
@@ -402,6 +409,8 @@ def db2_migration_paths() -> list[Path]:
 def render_migration_sql(path: Path, *, backend: str, embedding_dim: int) -> str:
     """Read a migration and apply backend runtime substitutions."""
     sql = path.read_text(encoding="utf-8")
+    if backend == "postgres":
+        sql = postgres_replay_sql(path, sql)
     replacements = {
         "{{embedding_dim}}": str(embedding_dim),
         "{{vector_pct_comp}}": "15",
@@ -536,7 +545,7 @@ async def _with_postgres_schema_lock(pool: Any, body):
       The polling variant keeps the waiter between attempts with no
       open vxid, so CONCURRENTLY's per-scan wait completes
       immediately.
-    * Released in the finally clause -- a failed migration attempt
+    * Released on success and on failure -- a failed migration attempt
       must not leave the lock permanently held and deadlock every
       subsequent worker startup forever.
     """
@@ -544,8 +553,17 @@ async def _with_postgres_schema_lock(pool: Any, body):
         await _pg_advisory_session_lock_polling(conn, _POSTGRES_SCHEMA_LOCK_KEY)
         try:
             await body(conn)
-        finally:
-            await _pg_advisory_session_unlock(conn, _POSTGRES_SCHEMA_LOCK_KEY)
+        except BaseException:
+            # A failed statement leaves its transaction aborted (or the
+            # connection gone), and then the unlock fails too. Report the
+            # migration error; the pool resets the connection on release,
+            # which rolls back and drops the session's advisory locks.
+            try:
+                await _pg_advisory_session_unlock(conn, _POSTGRES_SCHEMA_LOCK_KEY)
+            except Exception as unlock_error:
+                _LOG.warning("schema lock not released after a failed migration: %s", unlock_error)
+            raise
+        await _pg_advisory_session_unlock(conn, _POSTGRES_SCHEMA_LOCK_KEY)
 
 
 async def ensure_postgres_schema(pool: Any, settings: Any | None = None) -> None:
@@ -622,22 +640,60 @@ async def _apply_postgres_migrations(conn: Any, paths: list[Path], embedding_dim
                 in_transaction = False
 
 
+_JOURNAL_REPLAY_QUERIES = {
+    "oracle": """
+        SELECT 1 FROM all_source
+        WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
+          AND name = 'FED_JOURNAL_INSERT' AND type = 'TRIGGER'
+          AND INSTR(text, '$.secret_vaulted') > 0
+        FETCH FIRST 1 ROW ONLY
+    """,
+    "db2": """
+        SELECT 1 FROM SYSCAT.TRIGGERS
+        WHERE TRIGSCHEMA = CURRENT SCHEMA AND TRIGNAME = 'FED_JOURNAL_INSERT'
+          AND LOCATE('$.secret_vaulted', TEXT) > 0
+        FETCH FIRST 1 ROW ONLY
+    """,
+}
+
+
+async def _journal_replay_statements(
+    conn: Any, path: Path, backend: str, statements: list[str],
+) -> list[str]:
+    """Keep 0105's journal definitions while replaying earlier setup and backfill."""
+    if path.name not in _EARLIER_JOURNAL_MIGRATIONS:
+        return statements
+    cursor = await _maybe_await(conn.cursor)
+    try:
+        await _maybe_await(cursor.execute, _JOURNAL_REPLAY_QUERIES[backend])
+        current = await _maybe_await(cursor.fetchone)
+    finally:
+        await _maybe_await(cursor.close)
+    if current is None:
+        return statements
+    return [
+        statement for statement in statements
+        if not _statement_head(statement).upper().startswith("CREATE OR REPLACE TRIGGER FED_JOURNAL_")
+    ]
+
+
 async def ensure_oracle_schema(pool: Any, settings: Any | None = None) -> None:
     """Apply every Oracle migration through the configured Oracle pool."""
     embedding_dim = resolve_embedding_dim(settings)
     async with pool.acquire() as conn:
+        # DDL commits independently. Check existing columns before applying
+        # any migration and check the resulting schema on fresh installs too.
+        await check_oracle_embedding_dim(conn, embedding_dim)
         cursor = await _maybe_await(conn.cursor)
         try:
             for path in oracle_migration_paths():
                 sql = render_migration_sql(path, backend="oracle", embedding_dim=embedding_dim)
-                for statement in split_oracle_statements(sql):
+                statements = await _journal_replay_statements(conn, path, "oracle", split_oracle_statements(sql))
+                for statement in statements:
                     await _execute_cursor_statement(cursor, statement, path, "oracle")
             await _commit_if_available(conn)
         finally:
             await _maybe_await(cursor.close)
-        # M8: the DDL above is idempotent, so a pre-existing 768-wide column
-        # silently survives a change to MNEMOS_EMBEDDING_DIM. Read the live
-        # catalog and refuse to start on a disagreement.
         await check_oracle_embedding_dim(conn, embedding_dim)
 
 
@@ -655,13 +711,32 @@ async def ensure_db2_schema(pool: Any, settings: Any | None = None) -> None:
     immediately.
     """
     embedding_dim = resolve_embedding_dim(settings)
+    async with pool.acquire() as conn:
+        await _db2_migration_call(check_db2_embedding_dim, conn, embedding_dim)
     for path in db2_migration_paths():
         await _run_db2_migration_with_retry(pool, path, embedding_dim)
     # M8: same catalog check as Oracle (Db2 reports the width through
     # SYSCAT.COLUMNS.TYPENAME as ``VECTOR(768, FLOAT32)``).
     # Acquire a fresh connection for the final check.
     async with pool.acquire() as conn:
-        await check_db2_embedding_dim(conn, embedding_dim)
+        await _db2_migration_call(check_db2_embedding_dim, conn, embedding_dim)
+
+
+async def _db2_migration_call(operation: Any, *args: Any) -> Any:
+    """Finish the active driver operation before closing its cursor or rolling back."""
+    # Db2 runs synchronous calls on worker threads. Canceling an await
+    # leaves the thread running on the same physical connection.
+    work = asyncio.create_task(_maybe_await(operation, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        finished = asyncio.gather(work, return_exceptions=True)
+        while not finished.done():
+            try:
+                await asyncio.shield(finished)
+            except asyncio.CancelledError:
+                continue
+        raise
 
 
 async def _run_db2_migration_with_retry(
@@ -691,41 +766,28 @@ async def _run_db2_migration_with_retry(
         # After a deadlock, the connection may be unusable or require a reset.
         async with pool.acquire() as conn:
             try:
-                for statement in statements:
+                pending = await _db2_migration_call(_journal_replay_statements, conn, path, "db2", statements)
+                for statement in pending:
                     cursor = conn.cursor()
                     try:
-                        await _execute_cursor_statement(cursor, statement, path, "db2")
+                        await _db2_migration_call(_execute_cursor_statement, cursor, statement, path, "db2")
                     finally:
-                        await _maybe_await(cursor.close)
-                await _commit_if_available(conn)
+                        await _db2_migration_call(cursor.close)
+                await _db2_migration_call(_commit_if_available, conn)
                 return  # success
-            except Exception as exc:
+            except BaseException as exc:
+                await _db2_migration_call(_rollback_if_available, conn)
                 # Check if this is a deadlock/timeout error and we can retry.
                 # The check must be specific: use structured attributes first,
                 # string matching only as a last resort.
-                if attempt < max_retries and _is_db2_deadlock_or_timeout(exc):
+                if isinstance(exc, Exception) and attempt < max_retries and _is_db2_deadlock_or_timeout(exc):
                     _LOG.warning(
                         "Db2 migration %s hit deadlock/timeout (attempt %d/%d); retrying from statement 1.",
                         path.name,
                         attempt + 1,
                         max_retries + 1,
                     )
-                    # Attempt to rollback the failed transaction. This is safe even
-                    # if the server already rolled back (SQL0911N). We wrap it in
-                    # try/except to ensure a secondary error from rollback does not
-                    # mask the original deadlock or prevent the retry loop from continuing.
-                    try:
-                        await _rollback_if_available(conn)
-                    except Exception:
-                        # Rollback failed, but we still want to retry. The fresh
-                        # connection in the next attempt will have a clean state.
-                        _LOG.debug(
-                            "Rollback after deadlock failed (attempt %d); continuing with retry.",
-                            attempt + 1,
-                            exc_info=True,
-                        )
                 else:
-                    # Not a deadlock or out of retries: raise immediately
                     raise
         # Short backoff before retry (only reached if we didn't raise)
         await asyncio.sleep(0.1 * (attempt + 1))
@@ -1853,8 +1915,40 @@ async def _execute_postgres_statement(conn: Any, statement: str, path: Path, *, 
             await conn.execute("RELEASE SAVEPOINT mnemos_schema_replay")
 
 
-async def _ensure_postgres_embedding_shape(conn: Any, embedding_dim: int) -> None:
-    current_type = await conn.fetchval(
+async def _resize_empty_postgres_embedding(
+    conn: Any, embedding_dim: int, current_type: str | None, target_type: str
+) -> None:
+    """Resize the embedding column while it holds no vector. The caller holds the table lock."""
+    non_null_rows = await conn.fetchval("SELECT COUNT(*) FROM memories WHERE embedding IS NOT NULL")
+    if int(non_null_rows or 0) > 0:
+        # M8: a populated column at a disagreeing width is a structured
+        # mismatch on EVERY engine, not a plain RuntimeError here. The
+        # shared constructor carries configured_dim, column_dim, engine
+        # and code; the message never carries a DSN, password or host.
+        error = embedding_dim_mismatch_error(
+            embedding_dim,
+            current_type,
+            engine="postgres",
+        )
+        if error is not None:
+            raise error
+        # Unreachable: current_type is a vector type string (checked by
+        # the != comparison above), so embedding_dim_mismatch_error will
+        # return non-None. The fallback is removed to satisfy the
+        # requirement that ALL engines raise EmbeddingDimMismatch.
+        raise EmbeddingDimMismatch(  # pragma: no cover - defensive
+            f"memories.embedding is {current_type or 'missing'} but MNEMOS_EMBEDDING_DIM={embedding_dim}; "
+            "refusing to resize a populated embedding column. Re-embed or clear embeddings before changing dims.",
+            configured_dim=embedding_dim,
+            column_dim=0,  # Will never be used; this line is unreachable.
+            engine="postgres",
+        )
+    await conn.execute("DROP INDEX IF EXISTS idx_memories_embedding")
+    await conn.execute(f"ALTER TABLE memories ALTER COLUMN embedding TYPE {target_type} USING NULL")
+
+
+async def _postgres_embedding_type(conn: Any) -> str | None:
+    return await conn.fetchval(
         """
         SELECT format_type(atttypid, atttypmod)
         FROM pg_attribute
@@ -1863,34 +1957,19 @@ async def _ensure_postgres_embedding_shape(conn: Any, embedding_dim: int) -> Non
           AND NOT attisdropped
         """
     )
+
+
+async def _ensure_postgres_embedding_shape(conn: Any, embedding_dim: int) -> None:
     target_type = f"vector({embedding_dim})"
-    if current_type != target_type:
-        non_null_rows = await conn.fetchval("SELECT COUNT(*) FROM memories WHERE embedding IS NOT NULL")
-        if int(non_null_rows or 0) > 0:
-            # M8: a populated column at a disagreeing width is a structured
-            # mismatch on EVERY engine, not a plain RuntimeError here. The
-            # shared constructor carries configured_dim, column_dim, engine
-            # and code; the message never carries a DSN, password or host.
-            error = embedding_dim_mismatch_error(
-                embedding_dim,
-                current_type,
-                engine="postgres",
-            )
-            if error is not None:
-                raise error
-            # Unreachable: current_type is a vector type string (checked by
-            # the != comparison above), so embedding_dim_mismatch_error will
-            # return non-None. The fallback is removed to satisfy the
-            # requirement that ALL engines raise EmbeddingDimMismatch.
-            raise EmbeddingDimMismatch(  # pragma: no cover - defensive
-                f"memories.embedding is {current_type or 'missing'} but MNEMOS_EMBEDDING_DIM={embedding_dim}; "
-                "refusing to resize a populated embedding column. Re-embed or clear embeddings before changing dims.",
-                configured_dim=embedding_dim,
-                column_dim=0,  # Will never be used; this line is unreachable.
-                engine="postgres",
-            )
-        await conn.execute("DROP INDEX IF EXISTS idx_memories_embedding")
-        await conn.execute(f"ALTER TABLE memories ALTER COLUMN embedding TYPE {target_type} USING NULL")
+    if await _postgres_embedding_type(conn) != target_type:
+        # Look again and resize under one lock: another process may have
+        # resized the column or stored a vector since, and the resize
+        # discards what the column holds.
+        async with conn.transaction():
+            await conn.execute("LOCK TABLE memories IN ACCESS EXCLUSIVE MODE")
+            current_type = await _postgres_embedding_type(conn)
+            if current_type != target_type:
+                await _resize_empty_postgres_embedding(conn, embedding_dim, current_type, target_type)
 
     index_method = await conn.fetchval(
         """
@@ -2127,17 +2206,15 @@ async def _rollback_if_available(conn: Any) -> None:
     - The transaction was already rolled back server-side (SQL0911N)
     - The connection is in an error state
 
-    Exceptions are caught and suppressed so the retry loop can continue.
+    A failed rollback retires the Db2 pool connection before the next attempt.
     """
     try:
         rollback = getattr(conn, "rollback", None)
         if rollback is not None:
             await _maybe_await(rollback)
     except Exception:
-        # Rollback failed (connection unusable, already rolled back, etc.)
-        # but this is expected in some error scenarios. The server state is
-        # authoritative, so we suppress this and let the retry proceed.
-        pass
+        conn._mnemos_discard = True
+        _LOG.warning("Discarding Db2 migration connection after rollback failed", exc_info=True)
 
 
 def _default_build_parallelism() -> int:

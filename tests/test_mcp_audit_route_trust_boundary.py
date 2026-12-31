@@ -43,46 +43,16 @@ def _user_ctx(role: str = "user") -> UserContext:
 
 @pytest.fixture
 def patched_audit_route(monkeypatch):
-    """TestClient for the audit route with the writer + pool guard
-    monkey-patched out, plus a hook for setting the configured
-    `internal_audit_token` per-test."""
-
-    # Stub out the actual DB write — the trust-boundary check runs
-    # before this in dependency order, but if the request lands on
-    # the route body we don't want it talking to a real Postgres pool.
+    """Audit route with a recording repository and a configurable token."""
     captured: list[dict[str, Any]] = []
 
-    async def _fake_insert(conn, **kwargs):
+    async def _fake_insert(**kwargs):
         captured.append(kwargs)
-        return None
 
     import mnemos.api.routes.mcp_audit as audit_route
 
-    monkeypatch.setattr(audit_route, "insert_audit_record", _fake_insert)
-
-    # Fake backend for backend_or_503() — the route does:
-    #   backend = backend_or_503()
-    #   async with backend.transactional() as tx:
-    #       await insert_audit_record(tx.conn, ...)
-    class _FakeConn:
-        async def execute(self, *_a, **_kw):
-            return None
-
-    class _FakeTx:
-        conn = _FakeConn()
-
-    class _TransactionalCtx:
-        async def __aenter__(self):
-            return _FakeTx()
-
-        async def __aexit__(self, *_exc):
-            return False
-
-    class _FakeBackend:
-        def transactional(self):
-            return _TransactionalCtx()
-
-    monkeypatch.setattr(audit_route, "backend_or_503", lambda: _FakeBackend())
+    backend = SimpleNamespace(mcp_audit=SimpleNamespace(write=_fake_insert))
+    monkeypatch.setattr(audit_route, "backend_or_503", lambda: backend)
 
     app = FastAPI()
     app.include_router(router)

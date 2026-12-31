@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from pathlib import Path
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -47,6 +48,7 @@ _MEMORIES_DDL = """
 CREATE TABLE {schema}.memories (
     id TEXT PRIMARY KEY,
     content TEXT,
+    content_hash TEXT GENERATED ALWAYS AS (md5(content)) STORED,
     category TEXT,
     subcategory TEXT,
     metadata JSONB,
@@ -118,7 +120,8 @@ _JOURNAL_DDL = [
         old_namespace TEXT, old_category TEXT, old_public INTEGER NOT NULL,
         old_exportable INTEGER NOT NULL,
         new_namespace TEXT, new_category TEXT, new_public INTEGER NOT NULL,
-        new_exportable INTEGER NOT NULL
+        new_exportable INTEGER NOT NULL,
+        event_kind VARCHAR(16) DEFAULT 'content'
     )
     """,
     """
@@ -142,6 +145,12 @@ _JOURNAL_DDL = [
 ]
 
 
+_MODEL_RECORD_MIGRATIONS = tuple(
+    Path(__file__).resolve().parents[1] / "mnemos" / "db_migrations" / "migrations" / name
+    for name in ("0096_memory_embedding_models.sql", "0098_embedding_vector_space.sql")
+)
+
+
 async def _open():
     """A PostgresBackend over a throwaway schema; returns ``(backend, pool)``."""
     asyncpg = pytest.importorskip("asyncpg")
@@ -156,6 +165,11 @@ async def _open():
             await admin.execute(ddl.format(schema=schema))
         for ddl in _JOURNAL_DDL:
             await admin.execute(ddl.format(schema=schema))
+        # A returning replica is checked against the recorded vector models.
+        await admin.execute(f"SET search_path TO {schema}")
+        await admin.execute("ALTER TABLE memories ADD COLUMN embedding TEXT")  # read by their trigger
+        for migration in _MODEL_RECORD_MIGRATIONS:
+            await admin.execute(migration.read_text(encoding="utf-8"))
     finally:
         await admin.close()
     pool = await asyncpg.create_pool(dsn, min_size=1, max_size=2, server_settings={"search_path": schema})

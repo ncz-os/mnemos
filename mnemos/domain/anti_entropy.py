@@ -172,7 +172,9 @@ async def repair_namespace(
         raise AntiEntropyError(f"peer {peer_id} not found")
 
     repair_ids: List[str] = list(dict.fromkeys(str(mid) for mid in diff.get("repair_ids") or []))
+    replica_only = set()
     if diff.get("source_complete") is True:
+        replica_only = set(diff.get("replica_only_bucket_ids", [])) - set(repair_ids)
         repair_ids = list(dict.fromkeys([*repair_ids, *diff.get("replica_only_bucket_ids", [])]))
     max_ids = max(0, min(int(max_ids), MAX_REPAIR_IDS))
     truncated = len(repair_ids) > max_ids
@@ -183,6 +185,10 @@ async def repair_namespace(
     withdrawn = 0
     failed: List[str] = []
     for remote_id in repair_ids:
+        before = None
+        if remote_id in replica_only:
+            async with backend.transactional() as tx:
+                before = await repo.locked_replica_revision(tx, peer["name"], remote_id)
         try:
             memories = await pull_memory_by_id(
                 peer["base_url"],
@@ -196,17 +202,21 @@ async def repair_namespace(
             failed.append(remote_id)
             continue
         if not memories:
-            if diff.get("source_complete") is True:
-                from mnemos.domain.federation import _apply_withdrawal
-
+            # Only an absence in both the complete digest and the individual
+            # lookup confirms retirement. Recheck the local revision after HTTP.
+            if before is not None:
                 async with backend.transactional() as tx:
-                    withdrawn += await _apply_withdrawal(
-                        repo, tx, peer["name"], {"id": remote_id, "type": "withdrawal"},
-                        accepted=True,
-                    )
+                    if await repo.locked_replica_revision(tx, peer["name"], remote_id) != before:
+                        failed.append(remote_id)
+                        continue
+                    withdrawn += await repo.confirm_replica_withdrawal(tx, peer["name"], remote_id)
+            elif remote_id not in replica_only:
+                failed.append(remote_id)
             continue
         async with backend.transactional() as tx:
-            new_n, upd_n = await _store_memories(repo, tx, peer["name"], memories, backend=backend)
+            new_n, upd_n = await _store_memories(
+                repo, tx, peer["name"], memories, backend=backend, copy_vectors=False
+            )
         pulled += len(memories)
         restored += new_n + upd_n
 

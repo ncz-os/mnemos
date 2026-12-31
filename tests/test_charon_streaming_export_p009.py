@@ -142,7 +142,9 @@ def test_stream_manifest_lazy_source_bounded_memory_and_keyset(tmp_path):
     tracemalloc.start()
     try:
         manifest = asyncio.run(
-            charon.export_bundle_from_backend(backend, tmp_path / "bundle", include_sidecars=False, page_size=200)
+            charon.export_bundle_from_backend(
+                backend, tmp_path / "bundle", include_sidecars=False, page_size=200, mode="full", include_history=True
+            )
         )
         _, peak = tracemalloc.get_traced_memory()
     finally:
@@ -174,7 +176,7 @@ async def test_export_heartbeat_progresses_and_cancel_cleans_tmp(tmp_path):
 
     out = tmp_path / "bundle"
     manifest = await charon.export_bundle_from_backend(
-        backend, out, include_sidecars=False, page_size=200, on_progress=on_progress
+        backend, out, include_sidecars=False, page_size=200, on_progress=on_progress, mode="full", include_history=True
     )
     assert manifest["count"] == 1200
     assert beats and beats[-1] == 1200
@@ -196,6 +198,8 @@ async def test_export_heartbeat_progresses_and_cancel_cleans_tmp(tmp_path):
             include_sidecars=False,
             page_size=200,
             on_progress=cancelling,
+            mode="full",
+            include_history=True,
         )
     assert not (tmp_path / "cancelled" / charon.MANIFEST_NAME).exists()
     assert list((tmp_path / "cancelled").glob(".charon-*")) == []
@@ -221,6 +225,8 @@ async def test_export_heartbeat_progresses_and_cancel_cleans_tmp(tmp_path):
             include_sidecars=True,
             page_size=1200,
             on_progress=cancelling_sidecar,
+            mode="full",
+            include_history=True,
         )
     assert not kg_path.exists()
     assert list((tmp_path / "cancelled-sidecar").glob(".charon-*")) == []
@@ -249,7 +255,9 @@ async def test_stream_export_round_trips_ids_content_sidecars(sqlite_backend, tm
 
     monkeypatch.setattr(repo, "fetch_memory_export", spy)
     out_dir = tmp_path / "bundle"
-    manifest = await charon.export_bundle_from_backend(sqlite_backend, out_dir, include_sidecars=True, page_size=3)
+    manifest = await charon.export_bundle_from_backend(
+        sqlite_backend, out_dir, include_sidecars=True, page_size=3, mode="full", include_history=True
+    )
     assert manifest["count"] == 12
     assert len(seen) >= 4, "page_size=3 over 12 rows must take 4+ pages"
     for offset, cursor in seen[1:]:
@@ -259,7 +267,7 @@ async def test_stream_export_round_trips_ids_content_sidecars(sqlite_backend, tm
     dst = SqliteBackend(tmp_path / "dst.sqlite3", SimpleNamespace())
     await dst.open()
     try:
-        report = await charon.import_bundle_to_backend(dst, out_dir)
+        report = await charon.import_bundle_to_backend(dst, out_dir, preserve_owner=True)
         assert report["memories_inserted"] == 12
         async with dst.transactional() as tx:
             rows = await dst.memories.fetch_memory_export(

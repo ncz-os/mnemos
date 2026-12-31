@@ -5,9 +5,9 @@ Migration parity checker — mnemos-migration-parity-ci-gate.
 For mnemos-prod-working multi-backend persistence, schema-mutating
 migrations must land on ALL three primary backends:
 
-  db/migrations/           ← PostgreSQL (canonical source-of-truth)
-  db/migrations_oracle/    ← Oracle 23ai
-  db/migrations_db2/       ← IBM Db2 12.1 (Oracle Compat mode)
+  mnemos/db_migrations/migrations/           ← PostgreSQL
+  mnemos/db_migrations/migrations_oracle/    ← Oracle
+  mnemos/db_migrations/migrations_db2/       ← IBM Db2
 
 A SQLite parity dir exists for the edge profile but is not enforced
 by this gate (edge profile is single-tenant, lighter contract).
@@ -39,9 +39,9 @@ Rationale: the audit-persistence gap that surfaced 2026-05-23
 /v1/consultations with 503 audit-trail-required) is what this gate
 prevents. Every new mutation lands on all backends or commit/PR red.
 
-Old flat-file PG migrations (db/migrations_v*.sql at db/ root) are
+Old flat-file PG migrations (mnemos/db_migrations/migrations_v*.sql) are
 NOT covered — they predate the parity contract. New migrations go
-in db/migrations/ subdir with the basename convention
+in mnemos/db_migrations/migrations/ with the basename convention
 NNNN_topic.sql (4-digit zero-padded sequence + snake_case topic).
 """
 
@@ -66,6 +66,10 @@ BACKENDS = {
 # basename/behavior. Keep this narrow: exemptions suppress only the exact
 # backend gap named here; all other missing files still fail the gate.
 EXEMPTIONS: dict[str, dict[str, str]] = {
+    "0100_memory_versions_branch_number.sql": {
+        "pg": "PostgreSQL indexes main uniquely and checks imported numbers on other branches under the branch lock. "
+        "Earlier duplicates require reconciliation (CHANGELOG known issues).",
+    },
     "0078_model_registry_oracle_phase2.sql": {
         "pg": "Oracle-only repair: PG phase-2 constraints are in 0073/0074.",
         "db2": "Oracle-only repair: Db2 phase-2 schema is provided by 0073/0074.",
@@ -123,6 +127,17 @@ EXEMPTIONS: dict[str, dict[str, str]] = {
     "0092_retrieval_weight.sql": {
         "db2": "Retrieval-weight storage is not yet wired for Db2 (it opts out via _supports_retrieval_weight_persistence = False).",
     },
+    "0102_version_snapshot_live_parent.sql": {
+        "oracle": "PostgreSQL trigger function only: Oracle versions are written by the application.",
+        "db2": "PostgreSQL trigger function only: Db2 versions are written by the application.",
+    },
+    "0107_consolidation_target_width.sql": {
+        "pg": "Oracle and Db2 column widening: PostgreSQL ids and consolidated_into are unbounded TEXT.",
+    },
+    "0095_deletion_log_timestamps.sql": {
+        "pg": "Db2-only column widening: PostgreSQL deletion_log time columns are TIMESTAMPTZ already.",
+        "oracle": "Db2-only column widening: an Oracle DATE column already carries the time of day.",
+    },
 }
 
 
@@ -135,8 +150,7 @@ def staged_basenames() -> set[str]:
             text=True,
         )
     except subprocess.CalledProcessError as e:
-        print(f"[parity] git diff failed: {e}", file=sys.stderr)
-        return set()
+        raise SystemExit(f"[parity] git diff failed: {e}") from e
     bases: set[str] = set()
     for line in out.splitlines():
         for be_dir in BACKENDS.values():
@@ -157,8 +171,7 @@ def diff_basenames() -> set[str]:
             text=True,
         )
     except subprocess.CalledProcessError as e:
-        print(f"[parity] git diff against {base} failed: {e}", file=sys.stderr)
-        return set()
+        raise SystemExit(f"[parity] git diff against {base} failed: {e}") from e
     bases: set[str] = set()
     for line in out.splitlines():
         for be_dir in BACKENDS.values():
@@ -202,7 +215,7 @@ def main() -> int:
         "--mode",
         choices=("staged", "diff", "full"),
         default=os.environ.get("MIGRATION_PARITY_MODE", "staged"),
-        help="staged = pre-commit hook (git index); diff = CI MR/PR diff; full = inventory all 3 dirs (informational).",
+        help="staged = pre-commit hook (git index); diff = CI MR/PR diff; full = check all 3 directories.",
     )
     args = parser.parse_args()
 
@@ -221,8 +234,8 @@ def main() -> int:
     else:  # full
         bases = full_inventory()
         if not bases:
-            print("[parity] no migrations in any backend dir — OK")
-            return 0
+            print("[parity] no migrations found in the backend directories", file=sys.stderr)
+            return 1
         print(f"[parity] full inventory: {len(bases)} migration basename(s)")
 
     failures = check(bases)
@@ -232,8 +245,7 @@ def main() -> int:
         for f in failures:
             print(f"  {f}", file=sys.stderr)
         print("", file=sys.stderr)
-        print("Every migration NNNN_topic.sql under db/migrations/ MUST also exist", file=sys.stderr)
-        print("under db/migrations_oracle/ AND db/migrations_db2/.", file=sys.stderr)
+        print("Check migrations/, migrations_oracle/ and migrations_db2/ under mnemos/db_migrations/.", file=sys.stderr)
         print("Add the missing files (translated for the target backend) or", file=sys.stderr)
         print("rename the additions so all 3 carry the same basename.", file=sys.stderr)
         return 1

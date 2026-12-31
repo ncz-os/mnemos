@@ -6,21 +6,37 @@ import hashlib
 import json
 import logging
 import uuid
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
 
-from mnemos.core.persisted_text_classification import classify_persisted_text_fields
-from mnemos.core.secret_detection import redact
+from mnemos.persistence.portability_rows import required_version_commit
 from mnemos.persistence.row_types import normalize_integer_row_value
 
 from .allowlist import _is_allowed_reference
+from mnemos.domain.compression_import import compressed_content_for_import
 from .ids import _derive_caller_scoped_uuid, _row_owner_ns
 from .schemas import ImportStats
-from .timestamps import _parse_iso
-from .version_topology import _topo_sort_versions, _validate_version_parents
+from .serializers import token_count, RAW_CONFIDENCE_KEY, decode_json_container, is_confidence
+from .timestamps import _parse_iso, _same_instant
+from .serializers import finite_confidence
+from .version_topology import (
+    _map_version_ids_to_uuids,
+    detach_omitted_parents,
+    _topo_sort_versions,
+    _validate_version_parents,
+    live_version_parents,
+    may_set_branch_head,
+)
 
 logger = logging.getLogger(__name__)
+
+
+_EXISTING_RECORD_REFUSAL = (
+    "the record already existed before this import; new dependent rows for it "
+    "need a trusted restore (root with preserve_owner=true); skipped"
+)
 
 
 def _bump(counter: Dict[str, int], key: str) -> None:
@@ -38,6 +54,7 @@ async def _import_kg_triples(
     stats: ImportStats,
     allowlist: Dict[str, tuple],
     inserted_record_ids: Optional[set] = None,
+    existing_only_record_ids: Optional[set] = None,
 ) -> None:
     surface = "kg_triples"
     if not preserve_owner:
@@ -52,6 +69,21 @@ async def _import_kg_triples(
                 )
 
     for entry in sidecar:
+        if preserve_owner and isinstance(entry.get("metadata"), dict) and RAW_CONFIDENCE_KEY in entry["metadata"]:
+            # Written by this store's own export for a confidence outside the
+            # published 0 to 1 range; a restore puts the value back. Earlier
+            # exports also kept values that are not numbers: those cannot be
+            # stored, so the row gets the default confidence.
+            metadata = dict(entry["metadata"])
+            raw = metadata.pop(RAW_CONFIDENCE_KEY)
+            entry["metadata"] = metadata or None
+            if is_confidence(raw):
+                entry["confidence"] = raw
+            else:
+                stats.errors.append(
+                    f"[{surface}] {entry.get('id', '<missing id>')}: the recorded confidence is not a "
+                    "finite number; restored with the default"
+                )
         if entry.get("metadata"):
             # The kg_triples persistence layer has no metadata column
             # and the bundled schema permits metadata as a free-form
@@ -79,6 +111,10 @@ async def _import_kg_triples(
             _bump(stats.sidecars_failed, surface)
             stats.errors.append(f"[{surface}] missing required id/predicate; skipped")
             continue
+        if entry.get("confidence") is not None and not is_confidence(entry["confidence"]):
+            _bump(stats.sidecars_failed, surface)
+            stats.errors.append(f"[{surface}] {entry['id']}: confidence must be a finite number; skipped")
+            continue
         subject = entry.get("subject_literal") or entry.get("subject_id")
         obj = entry.get("object_literal") or entry.get("object_id")
         if not subject:
@@ -103,26 +139,32 @@ async def _import_kg_triples(
             _bump(stats.sidecars_failed, surface)
             stats.errors.append(f"[{surface}] {entry['id']}: {reason}")
             continue
+        compare_only = entry.get("memory_id") in (existing_only_record_ids or ())
         try:
-            async with tx.savepoint():
-                row = await backend.kg_triples.insert_kg_triple(
-                    tx,
-                    triple_id=entry["id"],
-                    subject=subject,
-                    predicate=entry["predicate"],
-                    obj=obj,
-                    subject_type=entry.get("subject_type"),
-                    object_type=entry.get("object_type"),
-                    valid_from=_parse_iso(entry.get("valid_from")),
-                    valid_until=_parse_iso(entry.get("valid_until")),
-                    memory_id=entry.get("memory_id"),
-                    confidence=entry.get("confidence"),
-                    created=_parse_iso(entry.get("created")),
-                    owner_id=row_owner,
-                    namespace=row_ns,
-                )
-            if row == "INSERT 0 0":
+            if not compare_only:
+                async with tx.savepoint():
+                    row = await backend.kg_triples.insert_kg_triple(
+                        tx,
+                        triple_id=entry["id"],
+                        subject=subject,
+                        predicate=entry["predicate"],
+                        obj=obj,
+                        subject_type=entry.get("subject_type"),
+                        object_type=entry.get("object_type"),
+                        valid_from=_parse_iso(entry.get("valid_from")),
+                        valid_until=_parse_iso(entry.get("valid_until")),
+                        memory_id=entry.get("memory_id"),
+                        confidence=entry.get("confidence"),
+                        created=_parse_iso(entry.get("created")),
+                        owner_id=row_owner,
+                        namespace=row_ns,
+                    )
+            if compare_only or row == "INSERT 0 0":
                 existing = await backend.kg_triples.fetch_kg_triple_by_id(tx, entry["id"])
+                if compare_only and existing is None:
+                    _bump(stats.sidecars_failed, surface)
+                    stats.errors.append(f"[{surface}] {entry['id']}: {_EXISTING_RECORD_REFUSAL}")
+                    continue
                 expected_valid_from = _parse_iso(entry.get("valid_from"))
                 expected_valid_until = _parse_iso(entry.get("valid_until"))
                 expected_created = _parse_iso(entry.get("created"))
@@ -144,9 +186,9 @@ async def _import_kg_triples(
                     or existing["confidence"] != (entry["confidence"] if entry.get("confidence") is not None else 1.0)
                     or existing["owner_id"] != row_owner
                     or existing["namespace"] != row_ns
-                    or (not tolerate_valid_from and existing["valid_from"] != expected_valid_from)
-                    or existing["valid_until"] != expected_valid_until
-                    or (not tolerate_created and existing["created"] != expected_created)
+                    or (not tolerate_valid_from and not _same_instant(existing["valid_from"], expected_valid_from))
+                    or not _same_instant(existing["valid_until"], expected_valid_until)
+                    or (not tolerate_created and not _same_instant(existing["created"], expected_created))
                 ):
                     _bump(stats.sidecars_failed, surface)
                     stats.errors.append(
@@ -169,23 +211,40 @@ async def _restore_memory_branches(
     memory_ids: List[str],
     *,
     authorized_version_uuids: Optional[List[str]] = None,
-) -> None:
+    new_record_ids: Optional[set] = None,
+) -> List[tuple]:
+    """Point each branch at its newest restored version.
+
+    A memory outside ``new_record_ids`` was here before the import and can have
+    newer history of its own; its branches only move forward. Returns the
+    ``(memory id, branch)`` pairs left alone because the histories diverge.
+    """
     if not memory_ids:
-        return
+        return []
     if authorized_version_uuids is not None and not authorized_version_uuids:
-        return
+        return []
+    conflicts: List[tuple] = []
     rows = await backend.memory_branches.fetch_memory_branch_heads(
         tx,
         memory_ids,
         authorized_version_uuids=authorized_version_uuids,
     )
     for r in rows:
+        if new_record_ids is not None and r["memory_id"] not in new_record_ids:
+            move, conflict = await may_set_branch_head(
+                backend, tx, memory_id=r["memory_id"], name=r["branch"], head=str(r["head_version_id"])
+            )
+            if conflict:
+                conflicts.append((r["memory_id"], r["branch"]))
+            if not move:
+                continue
         await backend.memory_branches.upsert_memory_branch_head(
             tx,
             memory_id=r["memory_id"],
             branch=r["branch"],
             head_version_id=r["head_version_id"],
         )
+    return conflicts
 
 
 async def _import_memory_versions(
@@ -199,6 +258,7 @@ async def _import_memory_versions(
     stats: ImportStats,
     allowlist: Dict[str, tuple],
     inserted_record_ids: Optional[set] = None,
+    allow_blank_content: bool = False,
 ) -> tuple:
     surface = "memory_versions"
     authorized_record_ids: set = set()
@@ -239,6 +299,9 @@ async def _import_memory_versions(
                     )
                 ).hexdigest()
 
+    elif getattr(backend.memory_versions, "requires_uuid_ids", False):
+        _map_version_ids_to_uuids(sidecar)
+
     sidecar = _topo_sort_versions(sidecar)
     in_envelope_index = {str(e["id"]): e for e in sidecar if e.get("id")}
     # Resolve every external or potentially shadowed parent in one query.
@@ -250,12 +313,37 @@ async def _import_memory_versions(
         for parent_id in ([entry.get("parent_version_id")] + list(entry.get("merge_parents") or []))
         if parent_id
     }
-    parent_rows = (
-        await backend.memory_versions.fetch_memory_versions_by_ids(tx, sorted(parent_ids)) if parent_ids else []
-    )
+    # One query covers the parents and, for a trusted restore that is run
+    # again, the versions already stored under the ids it brings.
+    entry_ids = set(in_envelope_index) if preserve_owner else set()
+    wanted_ids = sorted(parent_ids | entry_ids)
+    found_rows = await backend.memory_versions.fetch_memory_versions_by_ids(tx, wanted_ids) if wanted_ids else []
     parent_db_truth: Dict[str, tuple] = {
-        row["id"]: (row["memory_id"], row["owner_id"], row["namespace"]) for row in parent_rows
+        str(row["id"]): (row["memory_id"], row["owner_id"], row["namespace"])
+        for row in found_rows
+        if str(row["id"]) in parent_ids
     }
+    stored_entries: Dict[str, tuple] = {
+        str(row["id"]): (row["memory_id"], row["owner_id"], row["namespace"])
+        for row in found_rows
+        if str(row["id"]) in entry_ids
+    }
+    # A deleted version keeps its row, but no history continues from it.
+    deleted_parents: set = set()
+    lookup = getattr(backend.memory_versions, "fetch_version_parent_states", None)
+    if parent_ids and lookup is not None:
+        states = await lookup(tx, sorted(parent_ids))
+        deleted_parents = {key for key, memory_id in states.items() if memory_id is None}
+        for key, memory_id in states.items():
+            parent_db_truth.setdefault(key, (memory_id, None, None))
+    elif parent_db_truth and getattr(backend.memories, "fetch_current_dependent_rows", None) is not None:
+        live = await live_version_parents(backend, tx, [str(key) for key in parent_db_truth])
+        deleted_parents = {str(key) for key in parent_db_truth} - set(live)
+    detach_omitted_parents(
+        sidecar,
+        carried=in_envelope_index,
+        stored=parent_db_truth,
+    )
     for entry in sidecar:
         record_id_for_tracking = entry.get("record_id")
         # version_num / permission_mode are integer-typed on every engine.
@@ -272,7 +360,12 @@ async def _import_memory_versions(
                 failed_record_ids.add(record_id_for_tracking)
             continue
         for required in ("id", "record_id", "version_num", "content"):
-            if entry.get(required) in (None, ""):
+            value = entry.get(required)
+            if required == "content":
+                valid = isinstance(value, str) and (bool(value) or allow_blank_content)
+            else:
+                valid = value not in (None, "")
+            if not valid:
                 _bump(stats.sidecars_failed, surface)
                 stats.errors.append(f"[{surface}] missing required field {required!r}; skipped")
                 if record_id_for_tracking:
@@ -285,12 +378,24 @@ async def _import_memory_versions(
                 caller_namespace=caller_namespace,
                 preserve_owner=preserve_owner,
             )
-            allowed, reason = _is_allowed_reference(
-                entry.get("record_id"),
-                effective_owner=row_owner,
-                effective_namespace=row_ns,
-                allowlist=allowlist,
+            # A record this trusted restore just inserted gets its history as
+            # recorded: the owner or namespace may have changed between two of
+            # its versions. The caller has fenced every scope they name.
+            # So is one that is stored already, when a restore is run again:
+            # the full comparison below holds it to what the file states.
+            own_history = preserve_owner and (
+                entry["record_id"] in (inserted_record_ids or ())
+                or stored_entries.get(str(entry["id"])) == (entry["record_id"], row_owner, row_ns)
             )
+            if own_history and entry["record_id"] in allowlist:
+                allowed, reason = True, ""
+            else:
+                allowed, reason = _is_allowed_reference(
+                    entry.get("record_id"),
+                    effective_owner=row_owner,
+                    effective_namespace=row_ns,
+                    allowlist=allowlist,
+                )
             if not allowed:
                 _bump(stats.sidecars_failed, surface)
                 stats.errors.append(f"[{surface}] {entry['id']}: {reason}")
@@ -303,6 +408,21 @@ async def _import_memory_versions(
             for mp in entry.get("merge_parents") or []:
                 if mp:
                     parent_uuids.append(str(mp))
+            # A deleted version, or an entry refused above, is no parent for
+            # the ones that follow it.
+            unusable = [
+                parent
+                for parent in parent_uuids
+                if parent in deleted_parents or (parent in in_envelope_index and parent not in authorized_version_uuids)
+            ]
+            if unusable:
+                _bump(stats.sidecars_failed, surface)
+                stats.errors.append(
+                    f"[{surface}] {entry['id']}: parent_version_id/merge_parents reference foreign-tenant or "
+                    f"foreign-record version(s), or ones that were not restored: {unusable}; rejected"
+                )
+                failed_record_ids.add(entry["record_id"])
+                continue
             if parent_uuids:
                 require_in_envelope = inserted_record_ids is not None and entry["record_id"] in inserted_record_ids
                 ok, bad = await _validate_version_parents(
@@ -317,6 +437,7 @@ async def _import_memory_versions(
                     require_in_envelope=require_in_envelope,
                     freshly_inserted_uuids=freshly_inserted_version_uuids,
                     db_truth=parent_db_truth,
+                    any_scope=own_history,
                 )
                 if not ok:
                     _bump(stats.sidecars_failed, surface)
@@ -329,6 +450,10 @@ async def _import_memory_versions(
                     continue
 
             metadata = entry.get("metadata") or {}
+            expected_branch = entry.get("branch") or "main"
+            commit_hash = entry.get("commit_hash")
+            if commit_hash is None and getattr(backend.memory_versions, "requires_commit_hash", False):
+                commit_hash = required_version_commit(entry["record_id"], entry["id"])
             try:
                 async with tx.savepoint():
                     row = await backend.memory_versions.insert_memory_version(
@@ -351,21 +476,32 @@ async def _import_memory_versions(
                         snapshot_at=_parse_iso(entry.get("snapshot_at")),
                         snapshot_by=entry.get("snapshot_by"),
                         change_type=entry.get("change_type"),
-                        commit_hash=entry.get("commit_hash"),
+                        commit_hash=commit_hash,
                         parent_version_id=entry.get("parent_version_id"),
-                        branch=entry.get("branch"),
+                        branch=expected_branch,
                         merge_parents=entry.get("merge_parents"),
+                        # Historical group ownership is storage state: only a
+                        # trusted restore may carry it across.
+                        group_id=entry.get("group_id") if preserve_owner else None,
                     )
+                    if preserve_owner and row != "INSERT 0 0" and entry.get("group_id") is None:
+                        # The snapshot had no group. The store fills a missing
+                        # group from the live memory, so state it exactly.
+                        await backend.memory_versions.restore_memory_version_group(
+                            tx, version_id=entry["id"], group_id=None
+                        )
                 if row == "INSERT 0 0":
                     existing = await backend.memory_versions.fetch_memory_version_by_id(tx, entry["id"])
                     expected_parent = str(entry["parent_version_id"]) if entry.get("parent_version_id") else None
-                    expected_branch = entry.get("branch") or "main"
                     expected_merge_parents = entry.get("merge_parents") or None
                     expected_change_type = entry.get("change_type") or "create"
                     expected_permission_mode = 600 if entry.get("permission_mode") is None else entry["permission_mode"]
                     actual_merge_parents = existing["merge_parents"] if existing else None
 
                     def _norm_mp(mp):
+                        if isinstance(mp, (str, bytes)):
+                            # A backend without an array type stores the list as JSON text.
+                            mp = decode_json_container(mp)
                         if not mp:
                             return None
                         return [str(x) for x in mp]
@@ -386,13 +522,22 @@ async def _import_memory_versions(
                     actual_snapshot_at = existing["snapshot_at"] if existing else None
                     fresh_memory = inserted_record_ids is not None and entry.get("record_id") in inserted_record_ids
                     tolerate_snapshot_at = not fresh_memory and entry.get("snapshot_at") is None
-                    if existing is None or (
-                        existing["memory_id"] != entry["record_id"]
+                    group_differs = False
+                    if preserve_owner and existing is not None:
+                        stored_groups = await backend.memory_versions.fetch_memory_version_groups(tx, [entry["id"]])
+                        group_differs = stored_groups.get(str(entry["id"])) != (entry.get("group_id") or None)
+                    # A deleted version keeps its row and its id, but it is no
+                    # longer part of any history a restore could continue.
+                    live = str(entry["id"]) in await live_version_parents(backend, tx, [str(entry["id"])])
+                    if (
+                        existing is None
+                        or not live
+                        or existing["memory_id"] != entry["record_id"]
                         or existing["owner_id"] != row_owner
                         or existing["namespace"] != row_ns
                         or existing["version_num"] != entry["version_num"]
                         or existing["content"] != entry["content"]
-                        or (not entry.get("commit_hash") or existing["commit_hash"] != entry["commit_hash"])
+                        or existing["commit_hash"] != commit_hash
                         or existing["parent_version_id"] != expected_parent
                         or existing["branch"] != expected_branch
                         or _norm_mp(actual_merge_parents) != _norm_mp(expected_merge_parents)
@@ -405,9 +550,10 @@ async def _import_memory_versions(
                         or existing["source_provider"] != entry.get("source_provider")
                         or existing["source_session"] != entry.get("source_session")
                         or existing["source_agent"] != entry.get("source_agent")
-                        or (not tolerate_snapshot_at and actual_snapshot_at != expected_snapshot_at)
+                        or (not tolerate_snapshot_at and not _same_instant(actual_snapshot_at, expected_snapshot_at))
                         or existing["snapshot_by"] != entry.get("snapshot_by")
                         or existing["change_type"] != expected_change_type
+                        or group_differs
                     ):
                         _bump(stats.sidecars_failed, surface)
                         stats.errors.append(
@@ -446,6 +592,7 @@ async def _import_compression_manifest(
     stats: ImportStats,
     allowlist: Dict[str, tuple],
     inserted_record_ids: Optional[set] = None,
+    existing_only_record_ids: Optional[set] = None,
 ) -> None:
     surface = "compression_manifest"
     for entry in sidecar:
@@ -474,22 +621,19 @@ async def _import_compression_manifest(
                 _bump(stats.sidecars_failed, surface)
                 stats.errors.append(f"[{surface}] {entry.get('record_id')}: {reason}")
                 continue
+            compare_only = entry["record_id"] in (existing_only_record_ids or ())
 
-            compressed_content = entry.get("compressed_content")
-            classified = classify_persisted_text_fields(
-                compressed_content=compressed_content,
-                metadata={},
+            compressed_content = compressed_content_for_import(
+                entry.get("compressed_content"),
+                trusted_restore=preserve_owner,
                 namespace=caller_namespace,
                 classified_at="mpf_compression_manifest",
                 memory_id=entry.get("record_id"),
             )
-            if compressed_content and classified.vaulted:
-                compressed_content = "[REDACTED]"
-            elif compressed_content and classified.redact_fields.get("compressed_content"):
-                compressed_content = redact(
-                    str(compressed_content),
-                    classified.redact_fields["compressed_content"],
-                )
+
+            # Only a finite number is a score; anything else is stored as none.
+            for metric in ("compression_ratio", "quality_score", "composite_score"):
+                entry[metric] = finite_confidence(entry.get(metric))
 
             winner_id_raw = entry.get("winner_contest_id")
             winner_id: Optional[str] = None
@@ -499,16 +643,16 @@ async def _import_compression_manifest(
                 except (ValueError, AttributeError):
                     winner_id = None
             try:
-                async with tx.savepoint():
-                    # Reject unresolved winner references instead of silently
-                    # nulling them: a non-null winner_contest_id whose
-                    # candidate row is absent from this DB means the import
-                    # cannot preserve the winner/lineage invariant, and a
-                    # nulled winner would round-trip as a different lineage
-                    # on a later export. The compression_candidates sidecar
-                    # (when supplied) is imported by _import_compression_candidates
-                    # before this function runs, so an absent candidate here
-                    # is genuinely missing.
+                existing = None
+                if compare_only:
+                    existing = await backend.compression.fetch_compressed_variant_by_memory_id(tx, entry["record_id"])
+                    if existing is None:
+                        _bump(stats.sidecars_failed, surface)
+                        stats.errors.append(f"[{surface}] {entry['record_id']}: {_EXISTING_RECORD_REFUSAL}")
+                        continue
+                missing_winner = False
+                row = None
+                async with (nullcontext() if compare_only else tx.savepoint()):
                     if winner_id is not None:
                         exists = await backend.compression.compression_candidate_exists(
                             tx,
@@ -517,74 +661,38 @@ async def _import_compression_manifest(
                             owner_id=row_owner,
                         )
                         if not exists:
-                            # DEGRADE the winner pointer; do NOT drop the row.
-                            #
-                            # This guard used to fail the whole entry, telling
-                            # the operator to "ship a compression_candidates
-                            # sidecar ... or omit winner_contest_id". Neither
-                            # was reachable: MPF defines a
-                            # compression_candidates surface, but the exporter
-                            # never populates it and import_ rejects an
-                            # envelope that carries one (415). The exporter
-                            # DOES emit winner_contest_id, sourced from the
-                            # winner_candidate_id FK. So every sidecar export
-                            # this server produced was un-importable into a
-                            # fresh database by construction -- the compressed
-                            # variant was lost on every restore, which is a
-                            # silent data-loss hole in the primary backup path
-                            # rather than the lineage safeguard it looked like.
-                            #
-                            # Nulling is not an invention: the column is
-                            # `winner_candidate_id ... REFERENCES
-                            # memory_compression_candidates(id) ON DELETE SET
-                            # NULL`, so the schema itself defines NULL as the
-                            # correct state for a variant whose candidate is
-                            # gone. Given the exporter cannot carry candidates,
-                            # the only two possible outcomes are "lose the
-                            # whole variant" or "keep it with a NULL winner",
-                            # and the second preserves strictly more (the
-                            # compressed content, the scores, the engine).
-                            #
-                            # The original concern -- that a nulled winner
-                            # round-trips as a different lineage -- is real, so
-                            # the degradation is RECORDED rather than silent.
-                            #
-                            # The complete fix is a real compression_candidates
-                            # export+import surface. That expands what the
-                            # published MPF format actually emits, so it is a
-                            # format decision rather than a bug fix, and is
-                            # deliberately NOT made here.
+                            # Match the foreign key's ON DELETE SET NULL behavior.
+                            missing_winner = True
                             winner_id = None
-                            stats.errors.append(
-                                f"[{surface}] {entry['record_id']}: "
-                                f"winner_contest_id ({winner_id_raw}) references a "
-                                "compression candidate that is not present in "
-                                "this database; imported the variant with a NULL "
-                                "winner (schema FK is ON DELETE SET NULL). "
-                                "Compression lineage for this record is not "
-                                "preserved across this restore."
-                            )
-                    row = await backend.compression.insert_compressed_variant(
-                        tx,
-                        memory_id=entry["record_id"],
-                        owner_id=row_owner,
-                        winner_candidate_id=winner_id,
-                        engine_id=entry["engine_id"],
-                        engine_version=entry.get("engine_version"),
-                        compressed_content=compressed_content,
-                        compressed_tokens=entry.get("compressed_tokens"),
-                        compression_ratio=entry.get("compression_ratio"),
-                        quality_score=entry.get("quality_score"),
-                        composite_score=entry.get("composite_score"),
-                        scoring_profile=entry.get("scoring_profile"),
-                        judge_model=entry.get("judge_model"),
-                        selected_at=_parse_iso(entry.get("selected_at")),
-                    )
+                    if entry.get("compressed_tokens") is not None and token_count(entry["compressed_tokens"]) is None:
+                        _bump(stats.sidecars_failed, surface)
+                        stats.errors.append(
+                            f"[{surface}] {entry.get('record_id')}: compressed_tokens must be a bounded integer"
+                        )
+                        continue
+                    if not compare_only:
+                        row = await backend.compression.insert_compressed_variant(
+                            tx,
+                            memory_id=entry["record_id"],
+                            owner_id=row_owner,
+                            winner_candidate_id=winner_id,
+                            engine_id=entry["engine_id"],
+                            engine_version=entry.get("engine_version"),
+                            compressed_content=compressed_content,
+                            compressed_tokens=entry.get("compressed_tokens"),
+                            compression_ratio=entry.get("compression_ratio"),
+                            quality_score=entry.get("quality_score"),
+                            composite_score=entry.get("composite_score"),
+                            scoring_profile=entry.get("scoring_profile"),
+                            judge_model=entry.get("judge_model"),
+                            selected_at=_parse_iso(entry.get("selected_at")),
+                        )
                 if row == "INSERT 0 0":
                     existing = await backend.compression.fetch_compressed_variant_by_memory_id(
                         tx,
                         entry["record_id"],
                     )
+                if compare_only or row == "INSERT 0 0":
                     expected_winner = str(winner_id) if winner_id else None
                     expected_scoring = entry.get("scoring_profile") or "balanced"
                     expected_selected_at = _parse_iso(entry.get("selected_at"))
@@ -602,7 +710,10 @@ async def _import_compression_manifest(
                         or existing["composite_score"] != entry.get("composite_score")
                         or existing["scoring_profile"] != expected_scoring
                         or existing["judge_model"] != entry.get("judge_model")
-                        or (not tolerate_selected_at and existing["selected_at"] != expected_selected_at)
+                        or (
+                            not tolerate_selected_at
+                            and not _same_instant(existing["selected_at"], expected_selected_at)
+                        )
                     ):
                         _bump(stats.sidecars_failed, surface)
                         stats.errors.append(
@@ -614,6 +725,16 @@ async def _import_compression_manifest(
                     _bump(stats.sidecars_skipped, surface)
                 else:
                     _bump(stats.sidecars_imported, surface)
+                    if missing_winner:
+                        stats.errors.append(
+                            f"[{surface}] {entry['record_id']}: "
+                            f"winner_contest_id ({winner_id_raw}) references a "
+                            "compression candidate that is not present in "
+                            "this database; imported the variant with a NULL "
+                            "winner (schema FK is ON DELETE SET NULL). "
+                            "Compression lineage for this record is not "
+                            "preserved across this restore."
+                        )
             except Exception as exc:
                 _bump(stats.sidecars_failed, surface)
                 stats.errors.append(f"[{surface}] {entry.get('record_id')}: {type(exc).__name__}: {exc}")

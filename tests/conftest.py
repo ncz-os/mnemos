@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 from typing import Any
 import json
+import sys
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -19,6 +20,17 @@ from httpx import ASGITransport, AsyncClient
 from tests.oauth_backend_helpers import oauth_database  # noqa: F401
 from tests.namespace_helpers import pg_app  # noqa: F401
 from tests.test_mcp_oauth_integration import mcp_http_app  # noqa: F401
+
+
+@pytest.fixture(autouse=True)
+def _restore_database_width():
+    """A store opened by one test must not fix the vector width for later tests."""
+    from mnemos.core import config
+
+    width = config.database_width()
+    config.note_database_width(None)
+    yield
+    config.note_database_width(width)
 
 
 def _flatten_routes(routes):
@@ -104,10 +116,35 @@ def isolate_settings_singleton(monkeypatch):
     is already restored by the time the global is cleared.
     """
     from mnemos.core import config
+    from mnemos.runtime import embedder
 
     monkeypatch.setattr(config, "_settings", None)
+    # Model and width resolution can read TOML before the first settings build.
+    monkeypatch.setattr(config, "_loaded_toml", {})
+    monkeypatch.setattr(config, "_loaded_toml_path", None)
+    monkeypatch.setattr(config, "_store_embedding_dim", None)
+    monkeypatch.setattr(config, "_store_embedding_space", None)
+    monkeypatch.setattr(config, "_store_claim_reader", None)
+    monkeypatch.setattr(embedder, "_embedder", None)
+    monkeypatch.setenv("MNEMOS_EMBED_MODEL_AUTOFETCH", "false")  # no test downloads a model
     yield
     monkeypatch.setattr(config, "_settings", None)
+
+
+@pytest.fixture(autouse=True)
+def reset_mysql_vector_distance_memo():
+    """Start every test with the MySQL vector-distance capability unrecorded.
+
+    The MySQL repository records process-wide that a server has no native
+    vector distance function and serves the Python-side ranking from then on.
+    A live MySQL test records it; a later unit test that drives the repository
+    with a fake cursor and expects the native statement then gets the
+    fallback statement instead, depending on test order.
+    """
+    module = sys.modules.get("mnemos.persistence.mysql")
+    reset = getattr(module, "_reset_vec_distance_capability_memo", None)
+    if reset is not None:
+        reset()
 
 
 @pytest.fixture(autouse=True)
@@ -755,8 +792,6 @@ def _postgres_backend_for_direct_postgres_tests(request, monkeypatch):
 def _patch_direct_dag_visibility_fakes(request, monkeypatch):
     """Teach narrow DAG test fakes the current readable-memory probe."""
     if request.node.path.name not in {
-        "test_dag_cross_memory.py",
-        "test_dag_visibility_gap.py",
         "test_branch_visibility.py",
     }:
         return

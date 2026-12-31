@@ -451,7 +451,8 @@ async def test_document_import_writes_create_audit_entry(sqlite_backend):
 
 
 @pytest.mark.asyncio
-async def test_mpf_import_writes_create_audit_entry(sqlite_backend, monkeypatch):
+@pytest.mark.parametrize("source_system", ["mnemos", "external"])
+async def test_mpf_import_writes_create_audit_entry(sqlite_backend, monkeypatch, source_system):
     import mnemos.domain.portability.import_ as import_mod
     from mnemos.audit import canonical_payload_hash, memory_id_to_audit_bytes, verify_entry
     from mnemos.domain.portability.schemas import MEMORY_PAYLOAD_VERSION, MPFEnvelope, MPFRecord
@@ -464,6 +465,7 @@ async def test_mpf_import_writes_create_audit_entry(sqlite_backend, monkeypatch)
     # SQLite backend is passed straight through -- which makes this a genuine
     # cross-backend proof of the import path rather than a test of the shim.
     envelope = MPFEnvelope(
+        source_system=source_system,
         records=[
             MPFRecord(
                 id="mem_mpf_audit",
@@ -507,10 +509,10 @@ async def test_mpf_import_writes_create_audit_entry(sqlite_backend, monkeypatch)
     assert row["op"] == "create"
     assert row["writer_id"] == "root"
     persisted_metadata = _metadata_dict(memory["metadata"])
-    assert persisted_metadata == {
-        "imported": True,
-        SECRET_CLEAN_MARKER_KEY: clean_marker_fields(["content", "verbatim_content"]),
-    }
+    expected = {"imported": True}
+    if source_system == "external":
+        expected[SECRET_CLEAN_MARKER_KEY] = clean_marker_fields(["content", "verbatim_content"])
+    assert persisted_metadata == expected
     assert row["payload_hash"] == canonical_payload_hash(
         memory_id="mem_mpf_audit",
         content="mpf imported audited memory",

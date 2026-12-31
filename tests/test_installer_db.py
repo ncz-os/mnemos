@@ -126,6 +126,9 @@ def test_run_migrations_applies_only_selected_component_groups(monkeypatch):
         "_alter_postgres_embedding_dim",
         lambda config, embedding_dim: True,
     )
+    monkeypatch.setattr(db, "_align_postgres_ownership", lambda *args: True)
+    monkeypatch.setattr(db, "_record_postgres_objects", lambda config, migration_files: True)
+    monkeypatch.setattr(db, "_psql_superuser", lambda *args, **kw: (0, '{"empty":true}', ""))
 
     assert db.run_migrations(cfg) is True
 
@@ -157,6 +160,9 @@ def test_run_migrations_managed_profile_skips_unselected_component_groups(monkey
         "_alter_postgres_embedding_dim",
         lambda config, embedding_dim: True,
     )
+    monkeypatch.setattr(db, "_align_postgres_ownership", lambda *args: True)
+    monkeypatch.setattr(db, "_record_postgres_objects", lambda config, migration_files: True)
+    monkeypatch.setattr(db, "_psql_superuser", lambda *args, **kw: (0, '{"empty":true}', ""))
 
     assert db.run_migrations(cfg) is True
 
@@ -187,6 +193,9 @@ def test_run_migrations_without_selection_preserves_legacy_full_chain(monkeypatc
         "_alter_postgres_embedding_dim",
         lambda config, embedding_dim: True,
     )
+    monkeypatch.setattr(db, "_align_postgres_ownership", lambda *args: True)
+    monkeypatch.setattr(db, "_record_postgres_objects", lambda config, migration_files: True)
+    monkeypatch.setattr(db, "_psql_superuser", lambda *args, **kw: (0, '{"empty":true}', ""))
 
     assert db.run_migrations(cfg) is True
 

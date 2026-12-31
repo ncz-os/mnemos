@@ -83,7 +83,8 @@ class _FakeMemoryRepo:
 
     async def fetch_memory_by_id(self, tx: Any, memory_id: str) -> dict[str, Any] | None:
         self.calls.append(memory_id)
-        return self.rows.get(memory_id)
+        row = self.rows.get(memory_id)
+        return {"archived_at": None, **row} if row is not None else None
 
 
 class _FakeRecordRepo:
@@ -244,6 +245,16 @@ def test_duplicate_source_ids_produce_one_canonical_citation() -> None:
         normalize_content_hash("the sea is blue"),
     )
     assert len(completed_messy.source_hashes) == len(completed_messy.source_memory_ids)
+
+
+def test_absent_citation_locations_have_one_compiled_form() -> None:
+    sources = {"m1": _snapshot("m1", "the sky is blue")}
+    plans = []
+    for span in (None, ""):
+        claim = ClaimDraft(text="sky", source_memory_ids=("m1",), quote="sky", source_span=span)
+        plans.append(compile_record(RecordDraft(subject="Sky", claims=(claim,)), sources))
+    assert plans[0].content_hash == plans[1].content_hash
+    assert plans[0].claims[0].citation.to_row()["source_span"] == ""
 
 
 def test_citations_are_completed_deterministically() -> None:

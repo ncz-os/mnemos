@@ -306,13 +306,28 @@ async def test_restore_memory_binds_values_in_statement_order():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("owner, namespace", [("owner-A ", "ns-A"), ("owner-A", "ns-A ")])
+async def test_restore_checks_exact_scope_again_on_the_locked_row(owner, namespace):
+    pytest.importorskip("zstandard")
+    from mnemos.persistence.admin_lifecycle import AdminLifecycleRepository
+
+    conn = _FakeConn(fetchrow_result=_archive_join_row())
+    with pytest.raises(ValueError, match="ownership or namespace"):
+        await AdminLifecycleRepository().restore_memory(
+            _FakePostgresTx(conn), "mem-1", "restorer",
+            expected_owner_id=owner, expected_namespace=namespace,
+        )
+    assert not conn.execute_calls
+
+
+@pytest.mark.asyncio
 async def test_restore_memory_rejects_zero_row_update():
     """UPDATE 0 must raise RuntimeError rather than silently succeed."""
     pytest.importorskip("zstandard", reason="archive compression requires zstandard")
 
     from mnemos.persistence.admin_lifecycle import AdminLifecycleRepository
 
-    conn = _FakeConn(fetchrow_result=_archive_join_row(), execute_results=["UPDATE 0"])
+    conn = _FakeConn(fetchrow_result=_archive_join_row(), execute_results=["SELECT 1", "UPDATE 0"])
     with pytest.raises(RuntimeError, match="was not restored"):
         await AdminLifecycleRepository().restore_memory(
             _FakePostgresTx(conn), "mem-1", "restorer"
@@ -375,7 +390,7 @@ async def test_restore_soft_deleted_request_claims_transition_before_scope():
 
     calls: list[str] = []
 
-    async def _fake_restore(tx_arg, *, user_id, namespace, soft_deleted_at):
+    async def _fake_restore(tx_arg, *, user_id, namespace, soft_deleted_at, memories=None):
         calls.append("restore_scope")
         return {"memories": 1}
 
@@ -489,7 +504,7 @@ async def test_restore_memory_locks_live_row_on_postgres():
     await AdminLifecycleRepository().restore_memory(_FakePostgresTx(conn), "mem-1", "restorer")
 
     select_sql, _params = conn.fetchrow_calls[0]
-    assert "FOR UPDATE OF m" in select_sql, (
+    assert "FOR UPDATE OF m, a" in select_sql, (
         f"postgres restore read must lock the live memories row; got:\n{select_sql}"
     )
 
@@ -653,3 +668,38 @@ async def test_restore_uses_no_of_clause_on_the_mysql_family(monkeypatch):
     assert len(ops.fetchone_sql) == 1, ops.fetchone_sql
     assert ops.fetchone_sql[0].endswith("FOR UPDATE") and "FROM memories" in ops.fetchone_sql[0]
     assert not any("FOR UPDATE OF" in s for s in ops.fetchone_sql), ops.fetchone_sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted", [0, 1])
+async def test_mysql_restore_reads_current_payload_and_checks_both_archive_times(monkeypatch, deleted):
+    import mnemos.persistence.admin_lifecycle as al
+    from mnemos.core import config
+
+    row = {"id": "m", "archived_at": "live time", "archive_stamp": "archive time", "compression_algo": "zstd"}
+    writes = []
+
+    class ArchiveOps(_RecordingOps):
+        async def fetchone(self, sql, *params):
+            await super().fetchone(sql, *params)
+            return {**row, "compressed_content": "current" if sql.endswith(" FOR UPDATE") else "previous"}
+
+        async def execute(self, sql, *params):
+            writes.append((sql, params))
+            return deleted if sql.startswith("DELETE") else 1
+
+    ops = ArchiveOps("mysql")
+    monkeypatch.setattr(al, "_ops", lambda tx: ops)
+    monkeypatch.setattr(al, "_decompress_payload", lambda payload: {"memory": {"content": payload}})
+    monkeypatch.setattr(config, "audit_chain_enabled_flag", lambda: False)
+    repo = al.AdminLifecycleRepository()
+    await repo.fetch_memory_archive_state(None, "m")
+    if deleted:
+        await repo.restore_memory(None, "m", "root")
+    else:
+        with pytest.raises(RuntimeError, match="changed during restore"):
+            await repo.restore_memory(None, "m", "root")
+    assert all(sql.endswith(" FOR UPDATE") for sql in ops.fetchone_sql)
+    assert "JOIN memory_archive" in ops.fetchone_sql[-1]
+    assert writes[0][1][0] == "current" and writes[0][1][-1] == "live time"
+    assert writes[1] == ("DELETE FROM memory_archive WHERE id = ? AND archived_at = ?", ("m", "archive time"))

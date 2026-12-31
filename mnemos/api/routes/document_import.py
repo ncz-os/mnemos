@@ -647,6 +647,7 @@ async def import_memories_from_document(
                         permission_mode=perm_mode,
                         chunk_key=chunk_key,
                         legacy_chunk_key=chunk_key_legacy_v70,
+                        check_deletion_scope=user.role != "root",
                     )
                     canonical_id = imported.memory_id
                     in_flight_id = canonical_id
@@ -683,7 +684,7 @@ async def import_memories_from_document(
                             )
                             chunk_delivery_ids = []
                         else:
-                            chunk_delivery_ids = await backend.webhooks.dispatch_event(
+                            intents = await backend.webhooks.dispatch_event(
                                 tx,
                                 "memory.created",
                                 {
@@ -698,6 +699,7 @@ async def import_memories_from_document(
                                 owner_id=user.user_id,
                                 namespace=stored_namespace,
                             )
+                            chunk_delivery_ids = [intent.delivery_id for intent in intents]
                     elif imported.emit_created_event:
                         chunk_delivery_ids = []
                     else:
@@ -736,7 +738,8 @@ async def import_memories_from_document(
                         f"[DOCLING] Failed to create memory for chunk {chunk['chunk_num']}: {chunk_err}",
                         exc_info=True,
                     )
-                errors.append({"chunk": chunk["chunk_num"], "error": str(chunk_err)})
+                reason = chunk_err.detail if isinstance(chunk_err, HTTPException) else chunk_err
+                errors.append({"chunk": chunk["chunk_num"], "error": str(reason)})
     except HTTPException:
         # Already shaped — don't re-wrap.
         raise
@@ -760,11 +763,10 @@ async def import_memories_from_document(
     # the deliveries whose outbox rows are already committed get scheduled
     # here.
     if memory_ids:
-        if _lc._cache:
-            try:
-                await _lc._cache.delete("stats:global")
-            except Exception:
-                pass
+        await _lc.bump_visibility_epoch(
+            "document_import",
+            drop_stats_keys=("stats:global",),
+        )
         if pending_delivery_ids:
             try:
                 from mnemos.core.lifecycle import _schedule_delivery_attempt

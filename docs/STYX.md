@@ -171,13 +171,21 @@ export only the host's own store.
 
 - **`backend`** opens the SQLite store in process and exports it through
   `mnemos.portability.charon.export_bundle_from_backend` with the vault
-  namespace included. The export refuses to continue if the manifest reports
-  `vault_included: false`.
+  namespace and archived memories included. The export refuses to continue if
+  the manifest reports `vault_included: false`, a redacted vault, a missing
+  sidecar, a `truncated` one, or archived memories without their text.
 - **`http`** streams this host's own export route. The endpoint must be
   loopback (`127.0.0.1`, `::1`, or `localhost`); a non-loopback endpoint is
   rejected unless `backup --allow-remote-http` is passed. The client requests
-  the streaming export, validates every page against the completion marker,
+  the streaming export, including graph rows that belong to no memory,
+  validates every page against the completion marker, refuses an archived
+  memory that arrives without its text,
   and writes a restorable MPF envelope before encryption.
+  For a full backup, use the export URL without owner, namespace, category
+  or deletion-log filters. STYX preserves these filters when present and
+  reports a warning in the receipt. If a filter is present or any memory
+  page lacks confirmation that secrets were included, STYX keeps older
+  artifacts on that run.
 
 The endpoint is required to be loopback by default so that a mistyped
 address cannot turn a per-host backup into a pull of another instance. Set
@@ -332,11 +340,35 @@ What the archive contains depends on the source mode that produced it.
   ```python
   from mnemos.portability import charon
 
-  await charon.import_bundle_to_backend(backend, "./restored", preserve_ids=True)
+  report = await charon.import_bundle_to_backend(
+      backend,
+      "./restored",
+      preserve_ids=True,
+      preserve_owner=True,
+      redact_vault=False,
+  )
   ```
 
+  `preserve_owner=True` keeps the recorded owners, groups and modes; without it
+  every row is written for the caller.
+  `redact_vault=False` is the consent to restore the vault namespace. It is
+  honored only together with `preserve_owner=True` and a manifest that records
+  `vault_included: true` and `vault_redacted: false`. Without it vault
+  memories are left out and the report counts them in
+  `vault_memories_skipped`; check that the key is absent after a full restore.
   `preserve_ids=True` keeps the original ids. A re-import of the same bundle
   skips rows that already exist instead of failing.
+
+  A full bundle carries the deletion records in its scope, and a trusted
+  restore writes them to the target's deletion log. Memories deleted
+  before the backup are not in the bundle. Deletion requests still in progress
+  are not carried.
+
+  A backup warns, and prunes no older artifact, while archived memories have
+  their text but no archive entry: such a memory cannot be unarchived after a
+  restore. Unarchive cannot be repaired by the restore itself; either restore
+  the missing `memory_archive` rows from an earlier store, or clear
+  `archived_at` on those rows to keep them as live memories.
 
 - **`http` mode** produces `export.mpf.json`, an MPF envelope. Import it with
   the standard portability tool:
@@ -355,7 +387,19 @@ What the archive contains depends on the source mode that produced it.
   (`--endpoint 'https://...'`).
 
   `--preserve-metadata` keeps ids, owners, namespaces, and timestamps, and
-  needs a root token.
+  needs a root token. A file over the request limit (4 MiB, below the server's
+  5 MiB `MAX_BODY_BYTES`) is sent in several requests. Independent deletions
+  go first. Consolidated memories travel with their targets, and each memory
+  travels with its history, graph, compression rows and related deletions.
+  Each request is its own transaction. A group over the limit stops
+  the restore before anything is sent. Raise `MAX_BODY_BYTES` on the server and
+  `MNEMOS_IMPORT_REQUEST_BYTES` for the command. A trusted restore also puts
+  back tags, consolidation, derivation and replica state. Vectors and recall
+  counters are not carried: vectors are computed again and counters start over.
+  In the deletion log, each entry is added to the target's deletion log unless it is
+  already there or a memory still holds that id, including during the
+  deletion grace period. The restore reports conflicts and leaves the memory in place.
+  The command can be run again; rows that already match are skipped.
 
 Do a restore drill against a non-production target before you need one in
 earnest. `docs/RESTORE-DRILL.md` is the runbook for importing an export into

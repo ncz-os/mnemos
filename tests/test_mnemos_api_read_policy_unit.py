@@ -74,7 +74,8 @@ def test_member_visibility_requires_namespace(member, factory):
 
 def test_mutation_visibility_is_owner_only_for_member(member):
     assert VisibilityFilter.for_mutation(member, namespace="home") == VisibilityFilter(
-        scope=VisibilityScope.OWN_ONLY, user_id="alice", group_ids=(), namespace="home"
+        scope=VisibilityScope.OWN_ONLY, user_id="alice", group_ids=(), namespace="home",
+        exclude_namespaces=(VAULT_NAMESPACE,),
     )
 
 

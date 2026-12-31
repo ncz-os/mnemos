@@ -141,6 +141,41 @@ def test_log_filter_attaches_request_id_to_records():
         _request_id_ctx.reset(token)
 
 
+@pytest.fixture(autouse=True)
+def _restore_root_logging():
+    """Put the root logger back the way each test found it.
+
+    The install helpers replace the formatter of every root handler, and the
+    capture handlers of the test runner are among them for the whole session.
+    Left in place, the structured formatter renders a copy of each record, so
+    later tests that read ``record.message`` from captured logs find none.
+    """
+    import logging as _logging
+
+    import mnemos.core.observability as obs
+
+    root = _logging.getLogger()
+    level = root.level
+    filters = list(root.filters)
+    handlers = [(handler, handler.formatter, list(handler.filters)) for handler in root.handlers]
+    installed = obs._STRUCTLOG_INSTALLED
+    try:
+        yield
+    finally:
+        root.setLevel(level)
+        root.filters[:] = filters
+        for handler, formatter, handler_filters in handlers:
+            handler.setFormatter(formatter)
+            handler.filters[:] = handler_filters
+        obs._STRUCTLOG_INSTALLED = installed
+        try:
+            import structlog
+        except ImportError:
+            pass
+        else:
+            structlog.reset_defaults()
+
+
 def test_install_log_correlation_is_idempotent():
     """Calling install_log_correlation twice (e.g. on dev-server
     reloads) must not double-install the filter — the resulting log
@@ -590,11 +625,20 @@ def _tracing_app():
     return app, _SHARED_EXPORTER
 
 
+def _engine_spans(exporter):
+    """The spans the engine's own middleware emitted.
+
+    Newer FastAPI releases emit spans of their own when OpenTelemetry is
+    installed; those land in the same exporter and are not under test here.
+    """
+    return [span for span in exporter.get_finished_spans() if span.instrumentation_scope.name == "mnemos.api"]
+
+
 def test_tracing_creates_span_per_request():
     app, exporter = _tracing_app()
     client = TestClient(app)
     client.get("/widgets/abc")
-    spans = exporter.get_finished_spans()
+    spans = _engine_spans(exporter)
     assert len(spans) == 1
     span = spans[0]
     assert span.name == "GET /widgets/{widget_id}"
@@ -604,7 +648,7 @@ def test_tracing_span_attributes_include_method_route_status():
     app, exporter = _tracing_app()
     client = TestClient(app)
     client.get("/widgets/xyz")
-    span = exporter.get_finished_spans()[0]
+    span = _engine_spans(exporter)[0]
     attrs = dict(span.attributes or {})
     assert attrs["http.method"] == "GET"
     assert attrs["http.route"] == "/widgets/{widget_id}"
@@ -622,7 +666,7 @@ def test_tracing_span_carries_request_id():
         "/widgets/alpha",
         headers={REQUEST_ID_HEADER: "test-rid-000"},
     )
-    span_attrs = dict(exporter.get_finished_spans()[0].attributes or {})
+    span_attrs = dict(_engine_spans(exporter)[0].attributes or {})
     assert span_attrs["mnemos.request_id"] == "test-rid-000"
     assert resp.headers[REQUEST_ID_HEADER] == "test-rid-000"
 
@@ -633,7 +677,7 @@ def test_tracing_records_5xx_status():
     app, exporter = _tracing_app()
     client = TestClient(app)
     client.get("/boom")
-    span_attrs = dict(exporter.get_finished_spans()[0].attributes or {})
+    span_attrs = dict(_engine_spans(exporter)[0].attributes or {})
     assert span_attrs["http.status_code"] == 500
 
 

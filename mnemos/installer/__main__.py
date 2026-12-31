@@ -35,8 +35,7 @@ def _canonical_profile(raw_profile: str | None) -> str:
     if profile not in _VALID_PROFILES:
         valid = ", ".join(sorted(_VALID_PROFILES))
         raise argparse.ArgumentTypeError(
-            f"unsupported profile {raw_profile!r}; expected one of: {valid}. "
-            "Legacy profile 'personal' maps to 'edge'."
+            f"unsupported profile {raw_profile!r}; expected one of: {valid}. Legacy profile 'personal' maps to 'edge'."
         )
     return profile
 
@@ -294,7 +293,7 @@ def _resolve_runtime_config_path(repo_path: str | None = None) -> str | None:
 def _resolve_runtime_backend(cfg, repo_path: str | None = None) -> str:
     """Resolve which DB backend the *runtime* will use.
 
-    Returns 'postgres' or 'sqlite'. This is the canonical signal for
+    Returns 'postgres', 'sqlite', 'oracle' or 'db2'. This is the canonical signal for
     --upgrade dispatch; profile is a deployment-shape signal that can
     diverge (operator-set MNEMOS_PROFILE=edge with [database].backend=
     postgres in config.toml). Mirrors the runtime resolution order in
@@ -480,6 +479,12 @@ def _resolve_runtime_backend(cfg, repo_path: str | None = None) -> str:
     if dsn_env:
         return "postgres"
 
+    # ORACLE_DSN / DB2_DSN select their backend at runtime when no backend
+    # and no DSN is configured, ahead of any PostgreSQL connection field.
+    for alias, backend in (("ORACLE_DSN", "oracle"), ("DB2_DSN", "db2")):
+        if os.environ.get(alias, "").strip():
+            return backend
+
     # 4. Connection-field signals — non-empty TOML wins over env
     #    (matches runtime init-kwargs > env order). Only host/port/
     #    database/user count as postgres-distinguishing
@@ -608,7 +613,7 @@ def _patch_config_toml_embedding_dim(config_path: str, new_dim: int) -> bool:
         parsed = tomllib.loads(text)
     except Exception as exc:
         print(
-            f"[installer] ERROR config.toml is not parseable TOML: {exc}. " f"Refusing to patch a malformed file.",
+            f"[installer] ERROR config.toml is not parseable TOML: {exc}. Refusing to patch a malformed file.",
             file=sys.stderr,
         )
         return False
@@ -758,7 +763,7 @@ def _patch_config_toml_embedding_dim(config_path: str, new_dim: int) -> bool:
         pass
     if rc != 0:
         print(
-            f"[installer] ERROR install of config.toml failed: " f"{err.strip() or '(no detail)'}",
+            f"[installer] ERROR install of config.toml failed: {err.strip() or '(no detail)'}",
             file=sys.stderr,
         )
         return False
@@ -797,7 +802,7 @@ def _patch_config_toml_internal_audit_token(config_path: str) -> bool:
             text = fh.read()
     except Exception as exc:
         print(
-            f"[installer] WARNING could not read {config_path} for audit " f"token patch: {exc}",
+            f"[installer] WARNING could not read {config_path} for audit token patch: {exc}",
             file=sys.stderr,
         )
         return False
@@ -901,7 +906,7 @@ def _patch_config_toml_internal_audit_token(config_path: str) -> bool:
         fd, tmp_path = tempfile.mkstemp(suffix=".toml.tmp")
     except Exception as exc:
         print(
-            f"[installer] WARNING could not create temp file for audit-token " f"patch: {exc}",
+            f"[installer] WARNING could not create temp file for audit-token patch: {exc}",
             file=sys.stderr,
         )
         return False
@@ -952,12 +957,67 @@ def _patch_config_toml_internal_audit_token(config_path: str) -> bool:
         pass
     if rc != 0:
         print(
-            f"[installer] WARNING install of audit-token-patched config.toml "
-            f"failed: {err.strip() or '(no detail)'}",
+            f"[installer] WARNING install of audit-token-patched config.toml failed: {err.strip() or '(no detail)'}",
             file=sys.stderr,
         )
         return False
     return True
+
+
+def _model_cache_warning(unit_path: str = "/etc/systemd/system/mnemos.service") -> str | None:
+    """Check the model directory against the writable paths of an existing strict unit."""
+    import shlex
+    from pathlib import Path
+
+    try:
+        files = [Path(unit_path), *sorted(Path(f"{unit_path}.d").glob("*.conf"))]
+        directives = {key: [] for key in ("Environment", "EnvironmentFile", "ReadWritePaths", "StateDirectory")}
+        strict = False
+        for path in files:
+            service = False
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("["):
+                    service = line == "[Service]"
+                key, sep, value = line.partition("=")
+                if not service or not sep:
+                    continue
+                key, value = key.strip(), value.strip()
+                if key == "ProtectSystem":
+                    strict = value == "strict"
+                elif key in directives:
+                    if not value:
+                        directives[key].clear()
+                    else:
+                        directives[key].extend(shlex.split(value))
+    except OSError:
+        return None
+    except ValueError:
+        strict = True  # The cache location could not be established.
+    if not strict:
+        return None
+    settings = directives["Environment"]
+    for filename in directives["EnvironmentFile"]:
+        env_file = Path(filename.lstrip("-"))
+        if not env_file.is_absolute():
+            continue
+        try:
+            lines = env_file.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        settings.extend(line.strip() for line in lines if line.strip().startswith(("MNEMOS_EMBED_MODEL_DIR=", "HOME=")))
+    env = {key: value.strip("\"'") for item in settings for key, _, value in [item.partition("=")]}
+    cache = env.get("MNEMOS_EMBED_MODEL_DIR") or os.path.join(env.get("HOME", ""), ".mnemos", "models")
+    target = Path(os.path.normpath(cache))
+    writable = [Path(p.lstrip("-+")) for p in directives["ReadWritePaths"]]
+    writable.extend(Path("/var/lib") / name.split(":")[0] for name in directives["StateDirectory"])
+    if target.is_absolute() and any(target.is_relative_to(root) for root in writable):
+        return None
+    return (
+        f"[installer] WARNING: Check the embedding model directory for {unit_path}. "
+        "For a writable local cache, use `systemctl edit mnemos` and add the following lines.\n"
+        "  [Service]\n  StateDirectory=mnemos\n  Environment=MNEMOS_EMBED_MODEL_DIR=/var/lib/mnemos/models"
+    )
 
 
 def _patch_service_env_embedding_dim(env_path: str, new_dim: int, *, expected_base: str = "/etc/mnemos") -> bool:
@@ -998,7 +1058,7 @@ def _patch_service_env_embedding_dim(env_path: str, new_dim: int, *, expected_ba
         rc, out, _err = _run(["sudo", "cat", env_path])
         if rc != 0:
             print(
-                f"[installer] ERROR could not read {env_path}: permission " f"denied and sudo cat failed too.",
+                f"[installer] ERROR could not read {env_path}: permission denied and sudo cat failed too.",
                 file=sys.stderr,
             )
             return False
@@ -1138,8 +1198,8 @@ def _apply_embedding_dim_from_env(cfg) -> None:
     keeps the cix Sky1 NPU substrate's MNEMOS_EMBEDDING_DIM=512 path
     working without burying the question in the wizard flow.
 
-    No-op if the env var isn't set or is invalid; cfg.embedding_dim
-    keeps its default (768 from the Config dataclass) on failure.
+    Without the env var the width is the chosen model's, or the default
+    model's. Only a stated width or model may differ from an existing store.
     """
     # Round-39 MEDIUM: Pydantic AliasChoices semantics — first present
     # alias wins (regardless of value, including empty string). Truthy
@@ -1155,15 +1215,35 @@ def _apply_embedding_dim_from_env(cfg) -> None:
             chosen_alias = alias
             break
     if raw is None:
-        return  # neither alias set — keep default
+        # An endpoint can serve a shorter width. Only a local preset
+        # fixes the width independently of the config file or store.
+        choice = os.environ.get("MNEMOS_EMBED_MODEL", "").strip().lower()
+        chosen = choice not in {"", "endpoint"}
+        if cfg.embedding_dim_stated and not chosen:
+            return  # the config file states it
+        from mnemos.core.config import _default_embedding_dim, embed_model_choice_error
+
+        problem = embed_model_choice_error(defer_implicit=True)
+        if problem is not None:
+            raise ValueError(problem)
+        width = _default_embedding_dim()
+        if chosen and cfg.embedding_dim_stated and cfg.embedding_dim != width:
+            raise ValueError(
+                f"MNEMOS_EMBED_MODEL produces {width} dimensions but config.toml states {cfg.embedding_dim}; "
+                "an existing store keeps its model (docs/EMBEDDING_MODEL.md)"
+            )
+        cfg.embedding_dim = width
+        cfg.embedding_dim_stated = chosen
+        return
     try:
         cfg.embedding_dim = int(raw)
+        cfg.embedding_dim_stated = True
     except (TypeError, ValueError) as exc:
         raise ValueError(
             f"Invalid embedding dimension {raw!r} via {chosen_alias}: "
             f"{exc}. Set MNEMOS_EMBEDDING_DIM/PG_EMBEDDING_DIM to a "
             f"positive integer matching your embedding model "
-            f"(default 768). Refusing to dispatch migrations under a "
+            f"(default 1024). Refusing to dispatch migrations under a "
             f"value runtime would reject."
         )
 
@@ -1277,7 +1357,7 @@ def _config_from_env_runtime_parity() -> "Config":
             cfg.db_port = int(raw_port)
         except (TypeError, ValueError) as exc:
             raise ValueError(
-                f"Invalid Postgres port {raw_port!r}: {exc}. Set " f"PG_PORT to a valid integer or unset to default."
+                f"Invalid Postgres port {raw_port!r}: {exc}. Set PG_PORT to a valid integer or unset to default."
             )
     else:
         cfg.db_port = 5432
@@ -1675,7 +1755,7 @@ def _render_minimal_config(cfg, profile_defaults: dict) -> str:
         f"profile = {_toml_value(cfg.profile)}",
         "",
         "[database]",
-        f'backend = {_toml_value(profile_defaults["backend"])}',
+        f"backend = {_toml_value(profile_defaults['backend'])}",
     ]
     if sqlite:
         lines.append(f"sqlite_path = {_toml_value(cfg.sqlite_path)}")
@@ -1697,13 +1777,13 @@ def _render_minimal_config(cfg, profile_defaults: dict) -> str:
             f"port = {cfg.listen_port}",
             "",
             "[rate_limit]",
-            f'storage_uri = {_toml_value(profile_defaults["rate_limit_storage"])}',
+            f"storage_uri = {_toml_value(profile_defaults['rate_limit_storage'])}",
             "",
             "[graeae]",
-            f'mode_default = {_toml_value(profile_defaults["graeae_mode_default"])}',
+            f"mode_default = {_toml_value(profile_defaults['graeae_mode_default'])}",
             "",
             "[logging]",
-            f'level = {_toml_value(profile_defaults["log_level"])}',
+            f"level = {_toml_value(profile_defaults['log_level'])}",
             "",
             "[compression]",
             f"workers = {profile_defaults['compression_workers']}",
@@ -1802,6 +1882,17 @@ def _install_is_fresh(cfg, repo_path: str) -> bool:
     return is_fresh_install(markers, database_exists=probe)
 
 
+def _embedding_width_error(cfg) -> str | None:
+    """Validate the final installer choice before creating or migrating a database."""
+    from mnemos.core.config import embed_model_choice_error
+
+    from .db import embedding_width_error
+
+    if not cfg.embedding_dim_stated:
+        return embed_model_choice_error(defer_implicit=True)
+    return embedding_width_error(cfg.embedding_dim, defer_implicit=True)
+
+
 def main() -> int:
     args = _parse_args()
     if args.profile:
@@ -1859,7 +1950,7 @@ def main() -> int:
         cfg = _load_existing_config(repo_path)
         if cfg is None:
             print(
-                "ERROR: --upgrade requires existing config. " "Set MNEMOS_DB_* env vars or ensure config.toml exists.",
+                "ERROR: --upgrade requires existing config. Set MNEMOS_DB_* env vars or ensure config.toml exists.",
                 file=sys.stderr,
             )
             return 1
@@ -1900,6 +1991,16 @@ def main() -> int:
         # setup_sqlite_database while the running service kept using
         # postgres + skipped migrations.
         runtime_backend = _resolve_runtime_backend(cfg, repo_path)
+        if runtime_backend not in ("postgres", "sqlite"):
+            print(
+                f"ERROR: this server uses the {runtime_backend} backend, which --upgrade does not migrate. "
+                "Run `mnemos db ensure-schema` with the server's environment instead.",
+                file=sys.stderr,
+            )
+            return 1
+        if problem := _embedding_width_error(cfg):
+            print(f"ERROR: {problem}", file=sys.stderr)
+            return 1
         print(f"Running database migrations (backend={runtime_backend})...")
         if runtime_backend == "sqlite":
             # SQLite migrations are applied lazily inside SqliteBackend.open(),
@@ -1985,8 +2086,8 @@ def main() -> int:
             # scope so the operator's restart picks up the same dim.
             #
             # Round-27 MEDIUM: an absent MNEMOS_EMBEDDING_DIM is
-            # acceptable when cfg.embedding_dim equals the runtime
-            # default (768). Previously we required env presence even
+            # acceptable when nothing else states a width either.
+            # Previously we required env presence even
             # for the default, so a successful migration on a no-config
             # default-dim install would exit 1 just because the
             # operator hadn't redundantly set MNEMOS_EMBEDDING_DIM=768.
@@ -1998,10 +2099,11 @@ def main() -> int:
             except (TypeError, ValueError):
                 env_dim = None
 
-            # Default dim (768) is fine without an explicit env var —
-            # runtime falls back to the same default.
-            DEFAULT_EMBEDDING_DIM = 768
-            implicit_default_ok = env_dim is None and cfg.embedding_dim == DEFAULT_EMBEDDING_DIM
+            # Without a stated width the server follows the store, or the default
+            # model for a new one; a stated model sets the width again at startup.
+            implicit_default_ok = env_dim is None and (
+                not cfg.embedding_dim_stated or bool(os.environ.get("MNEMOS_EMBED_MODEL"))
+            )
             if env_dim is not None and env_dim != cfg.embedding_dim:
                 print(
                     f"[installer] ERROR no config.toml at {config_toml_path} and "
@@ -2031,13 +2133,12 @@ def main() -> int:
             if implicit_default_ok:
                 print(
                     f"[installer] No config.toml; relying on default "
-                    f"embedding_dim={DEFAULT_EMBEDDING_DIM} for runtime "
+                    f"embedding_dim={cfg.embedding_dim} for runtime "
                     f"(no env override needed)."
                 )
             else:
                 print(
-                    f"[installer] No config.toml; relying on env "
-                    f"MNEMOS_EMBEDDING_DIM={cfg.embedding_dim} for runtime."
+                    f"[installer] No config.toml; relying on env MNEMOS_EMBEDDING_DIM={cfg.embedding_dim} for runtime."
                 )
         # Only patch the systemd EnvironmentFile if it actually exists.
         # Config-based --upgrade can't tell the difference between a
@@ -2052,7 +2153,7 @@ def main() -> int:
             "yes",
         }
         if skip_env:
-            print("[installer] Skipping systemd env file patch " "(MNEMOS_NO_SERVICE_ENV set).")
+            print("[installer] Skipping systemd env file patch (MNEMOS_NO_SERVICE_ENV set).")
         elif not os.path.exists(env_path):
             print(
                 f"[installer] No systemd env file at {env_path}; skipping "
@@ -2078,6 +2179,9 @@ def main() -> int:
                 )
                 return 1
             print(f"[installer] Patched MNEMOS_EMBEDDING_DIM in {env_path}.")
+            warning = _model_cache_warning()
+            if warning:
+                print(warning, file=sys.stderr)
 
         print("Migrations complete.")
         return 0
@@ -2145,6 +2249,9 @@ def main() -> int:
 
     if cfg is None:
         print("ERROR: No configuration obtained.", file=sys.stderr)
+        return 1
+    if problem := _embedding_width_error(cfg):
+        print(f"ERROR: {problem}", file=sys.stderr)
         return 1
 
     # Decide new-vs-existing now, before any file is written.
@@ -2276,7 +2383,9 @@ def main() -> int:
                     print("[service] ERROR: service enable failed.", file=sys.stderr)
                     return 1
                 if audit_planned:
-                    print("[installer] Audit chain is on for this new install (signing key stored in the service env file).")
+                    print(
+                        "[installer] Audit chain is on for this new install (signing key stored in the service env file)."
+                    )
                 if not start_service(service_name):
                     print("[service] ERROR: service start failed.", file=sys.stderr)
                     return 1
@@ -2635,29 +2744,21 @@ def _load_existing_config(repo_path: str):
     # to PG_PASSWORD by the installer's env writer), so accepting both
     # here is parity-preserving.
     cfg.db_password = _config_or_env(db.get("password"), ("MNEMOS_DB_PASSWORD", "PG_PASSWORD"), "")
-    # embedding_dim must round-trip through --upgrade. Without this, an
-    # existing 512-D install would lose its dim on `--upgrade`, default
-    # back to 768, skip _alter_postgres_embedding_dim entirely, and
-    # leave config.toml + DB schema mismatched.
-    #
-    # Round-40 MEDIUM: distinguish absent (default to 768) from present-
-    # but-malformed (fail closed). Runtime _DatabaseSettings declares
-    # embedding_dim:int and would reject "not-a-number" or "" — the
-    # installer must match instead of silently rewriting to 768.
+    # An upgrade preserves an existing width. An absent value leaves the
+    # choice to the store or model, and an invalid value stops the upgrade.
     if "embedding_dim" in db:
         raw_dim = db["embedding_dim"]
         try:
             cfg.embedding_dim = int(raw_dim)
+            cfg.embedding_dim_stated = True
         except (TypeError, ValueError) as exc:
             raise ValueError(
                 f"Invalid [database].embedding_dim = {raw_dim!r} in "
                 f"config.toml: {exc}. Must be a positive integer "
-                f"matching your embedding model (default 768). "
+                f"matching your embedding model (default 1024). "
                 f"Refusing to dispatch migrations under a value "
                 f"runtime would reject."
             )
-    else:
-        cfg.embedding_dim = 768
     # Env overlay for embedding_dim — operators sometimes drive a model
     # swap via env on `--upgrade`. Apply on top of the config.toml value.
     _apply_embedding_dim_from_env(cfg)

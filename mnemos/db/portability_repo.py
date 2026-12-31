@@ -12,6 +12,7 @@ from typing import Any, Optional, Sequence
 
 from mnemos.core.persisted_text_classification import classify_persisted_text_fields
 from mnemos.core.secret_detection import VAULT_NAMESPACE
+from mnemos.persistence.portability_rows import required_version_commit
 
 _SIDECAR_TABLES = frozenset({"kg_triples", "memory_versions", "memory_compressed_variants"})
 _SIDECAR_ORDERINGS = frozenset({None, "memory_id ASC, branch ASC, version_num ASC"})
@@ -184,9 +185,7 @@ async def fetch_deletion_log_for_export(
 ):
     """Fetch deletion_log rows for an MPF v0.2 export.
 
-    Unlike the other sidecars, deletion_log is NOT bound to live memory
-    rows — its entire purpose is tracking deleted/tombstoned ones. Scope
-    by owner/namespace only.
+    Deletion records are scoped independently of live memories.
 
     Pagination shapes:
     - `from_executed_at` / `to_executed_at`: inclusive time-window. Good
@@ -200,13 +199,15 @@ async def fetch_deletion_log_for_export(
 
     Order: executed_at ASC, id ASC — stable composite cursor.
     """
+    from mnemos.persistence.memory_references import POSTGRES_PUBLIC_DELETION_FILTER, VAULT_DELETION_SOURCE
+
     conditions: list[str] = []
     params: list[Any] = []
-    idx = 1
     if not include_secrets:
-        conditions.append(f"(namespace IS NULL OR namespace <> ${idx})")
-        params.append(VAULT_NAMESPACE)
-        idx += 1
+        conditions.append(POSTGRES_PUBLIC_DELETION_FILTER)
+        params.extend((VAULT_NAMESPACE, VAULT_DELETION_SOURCE))
+    idx = len(params) + 1
+
     if effective_owner:
         conditions.append(f"owner_id = ${idx}")
         params.append(effective_owner)
@@ -407,7 +408,7 @@ async def insert_memory(
 
 async def fetch_memory_by_id(conn, memory_id: str):
     return await conn.fetchrow(
-        "SELECT content, category, subcategory, "
+        "SELECT id, content, category, subcategory, verbatim_content, group_id, archived_at, "
         "metadata, quality_rating, owner_id, "
         "namespace, permission_mode, "
         "source_model, source_provider, "
@@ -446,7 +447,7 @@ async def fetch_memory_head_checks(conn, memory_ids: Sequence[str]):
           ON b.memory_id = m.id AND b.name = 'main'
          AND b.deleted_at IS NULL
         LEFT JOIN memory_versions mv
-          ON mv.id = b.head_version_id
+          ON mv.id = b.head_version_id AND mv.memory_id = m.id
          AND mv.deleted_at IS NULL
         WHERE m.id = ANY($1::text[])
           AND m.deleted_at IS NULL
@@ -523,31 +524,26 @@ async def fetch_memory_branch_heads(
     *,
     authorized_version_uuids: Optional[Sequence[str]] = None,
 ):
+    from mnemos.persistence.branch_log import checked_branch_heads
+
+    params = [list(memory_ids)]
+    scope = ""
     if authorized_version_uuids is not None:
-        return await conn.fetch(
-            """
-            SELECT DISTINCT ON (memory_id, branch)
-                memory_id, branch, id::text AS head_version_id
-            FROM memory_versions
-            WHERE memory_id = ANY($1::text[])
-              AND id = ANY($2::uuid[])
-              AND deleted_at IS NULL
-            ORDER BY memory_id, branch, version_num DESC
-            """,
-            list(memory_ids),
-            list(authorized_version_uuids),
-        )
-    return await conn.fetch(
-        """
+        scope = "AND id = ANY($2::uuid[])"
+        params.append(list(authorized_version_uuids))
+    rows = await conn.fetch(
+        f"""
         SELECT DISTINCT ON (memory_id, branch)
-            memory_id, branch, id::text AS head_version_id
+            memory_id, branch, id::text AS head_version_id, version_num,
+            COUNT(*) OVER (PARTITION BY memory_id, branch, version_num) AS holders
         FROM memory_versions
-        WHERE memory_id = ANY($1::text[])
-          AND deleted_at IS NULL
+        WHERE memory_id = ANY($1::text[]) {scope}
+          AND deleted_at IS NULL AND version_num IS NOT NULL
         ORDER BY memory_id, branch, version_num DESC
         """,
-        list(memory_ids),
+        *params,
     )
+    return checked_branch_heads(rows)
 
 
 async def upsert_memory_branch_head(
@@ -605,6 +601,8 @@ async def insert_memory_version(
     branch: Optional[str],
     merge_parents,
 ) -> str:
+    if commit_hash is None:
+        commit_hash = required_version_commit(memory_id, version_id)
     return await conn.execute(
         """
         INSERT INTO memory_versions (
@@ -645,7 +643,7 @@ async def insert_memory_version(
         change_type,
         commit_hash,
         parent_version_id,
-        branch,
+        branch or "main",
         merge_parents,
     )
 

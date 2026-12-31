@@ -389,11 +389,12 @@ async def export_snapshot_page(
 ):
     """Serve one page of a v0.3 export snapshot as an independent request.
 
-    Membership is frozen at snapshot-open time, so pages are consistent
-    with each other no matter what is committed between requests. Page 0
-    also carries the frozen sidecars; later pages carry records only.
-    Unknown ids 404; expired snapshots 410 with a re-open hint; a cursor
-    minted for a different snapshot or scope 400.
+    Each page rechecks eligibility within the original membership. Page 0
+    carries the revalidated sidecars. Later pages carry current records only.
+    Reopen on HTTP 409 if a later record has advanced beyond its original
+    complete main history or the frozen sidecars use an earlier redaction
+    policy. Unknown IDs return 404, expired snapshots
+    return 410 and cursors for a different snapshot or scope return 400.
 
     ``limit``/``offset`` describe this request's page window, not the
     snapshot's membership: the page-0 cursor binds the opening offset and
@@ -445,7 +446,7 @@ async def open_export_snapshot_route(
 
     Opens ONE ``repeatable_read`` readonly transaction, walks the export
     keyset to freeze membership (ordered memory ids + deletion-log ids) and
-    the per-page sidecars, stores the document, and returns the snapshot id
+    the sidecars for page zero, stores the document, and returns the snapshot id
     plus the page-0 cursor. Later pages are served from the stored
     membership as independent requests. ``offset`` is bound into the
     page-0 cursor so the first page read resumes from the right row even
@@ -519,6 +520,7 @@ async def close_export_snapshot_route(
 async def import_memories(
     envelope: Annotated[MPFEnvelope, Body()],
     preserve_owner: Annotated[bool, Query()] = False,
+    import_unattached_kg: Annotated[bool | None, Query()] = None,
     user: UserContext = Depends(get_current_user),
 ):
     # There is one path now. The previous shape had a backend branch AND a
@@ -548,4 +550,5 @@ async def import_memories(
             envelope=envelope,
             preserve_owner=preserve_owner,
             user=user,
+            import_unattached_kg=import_unattached_kg,
         )

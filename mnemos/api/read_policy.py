@@ -66,6 +66,21 @@ def _should_redact_secrets_for_row(user: UserContext, row) -> bool:
     return row_ns != VAULT_NAMESPACE
 
 
+def history_label(value, user, namespace=None):
+    """A short history field (author, creator) as ``user`` may see it.
+
+    Summaries, branch listings and single-version reads all show these fields
+    under the rule the snapshot body follows.
+    """
+    if not isinstance(value, str) or not value:
+        return value
+    if not _should_redact_secrets(user, namespace=namespace):
+        return value
+    from mnemos.core.secret_detection import redact_content
+
+    return redact_content(value)
+
+
 def _content_redacted_for_embedding(content: str, classified) -> str:
     """Return ``content`` with secret spans masked, for embedding (F2, 2026-06-28).
 
@@ -79,7 +94,6 @@ def _content_redacted_for_embedding(content: str, classified) -> str:
 
     spans = (getattr(classified, "redact_fields", None) or {}).get("content") or []
     return redact(content, list(spans) + private_key_spans(content))
-
 
 
 def _redacted_for_webhook(content: str, metadata) -> str:

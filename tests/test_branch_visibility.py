@@ -62,6 +62,18 @@ def _install(monkeypatch, conn):
     backend.transactional = _fake_backend_transactional(conn)
     monkeypatch.setattr(mcp_dag, "_get_persistence_backend", lambda: backend)
 
+    from types import SimpleNamespace
+    from mnemos.persistence.postgres import PostgresBranchRepository, PostgresTransaction
+
+    @asynccontextmanager
+    async def transactional():
+        async with conn.transaction():
+            yield PostgresTransaction(conn, None)
+
+    monkeypatch.setattr(lc, "_persistence_backend", SimpleNamespace(
+        transactional=transactional, memory_branches=PostgresBranchRepository(),
+    ))
+
 
 def _delegate_create_branch(conn, repo):
     from mnemos.db import mcp_repo
@@ -137,15 +149,10 @@ class _HiddenStartConn:
     async def fetch(self, sql: str, *args):
         self.fetch_calls.append((sql, args))
         compact = " ".join(sql.split())
-        if "FROM memory_branches mb" in compact and "LEFT JOIN memory_versions mv" in compact:
+        if "FROM memory_branches mb" in compact and "JOIN memory_versions mv" in compact:
             self.start_sql = sql
-            if "permission_mode % 10" in compact and "mv.namespace = $" in compact:
-                return [{
-                    "name": "main",
-                    "commit_hash": None,
-                    "created_at": self.now,
-                    "created_by": "alice",
-                }]
+            if "COALESCE(mv.permission_mode, 0) % 10" in compact and "mv.namespace = $" in compact:
+                return []
             return [{
                 "name": "main",
                 "commit_hash": "hidden-hash",
@@ -226,7 +233,7 @@ class _BranchCreateRaceConn:
             self.insert_sql = sql
             if self.duplicate:
                 return None
-            return {"id": "branch-id"}
+            return {"id": "branch-id", "created_at": self.now}
 
         raise AssertionError(f"unexpected fetchrow SQL: {sql}")
 
@@ -487,8 +494,25 @@ def test_mcp_branch_memory_rejects_hidden_start_commit(monkeypatch, from_commit,
 
 
 def test_list_branches_suppresses_invisible_heads(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mnemos.persistence.postgres import PostgresBranchRepository, PostgresTransaction
+
     conn = _HiddenStartConn()
-    _install(monkeypatch, conn)
+
+    @asynccontextmanager
+    async def transactional(**_kwargs):
+        yield PostgresTransaction(conn, None)
+
+    monkeypatch.setattr(
+        "mnemos.core.lifecycle._persistence_backend",
+        SimpleNamespace(
+            transactional=transactional,
+            memories=SimpleNamespace(get_memory=AsyncMock(return_value={"id": "mem-1"})),
+            memory_branches=PostgresBranchRepository(),
+        ),
+    )
 
     branches = asyncio.run(
         dag_handler.get_memory_branches("mem-1", user=_alice())
@@ -496,7 +520,7 @@ def test_list_branches_suppresses_invisible_heads(monkeypatch):
 
     assert branches == []
     assert conn.start_sql is not None
-    assert "permission_mode % 10" in conn.start_sql
+    assert "COALESCE(mv.permission_mode, 0) % 10" in conn.start_sql
     assert "mv.namespace = $" in conn.start_sql
 
 

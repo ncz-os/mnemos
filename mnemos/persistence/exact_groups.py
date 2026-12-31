@@ -1,7 +1,7 @@
 """Validate and mutate exact-content groups within one transaction."""
 
 from mnemos.core import eligibility
-from mnemos.persistence import worker_lifecycle
+from mnemos.persistence import nats_events, worker_lifecycle
 
 
 async def mutate_exact_duplicates(
@@ -43,10 +43,10 @@ async def mutate_exact_duplicates(
         if not eligible(row) or normalize(row.get("content")) != normalize(canonical.get("content")):
             continue
         fields = "deleted_at = CURRENT_TIMESTAMP, updated = CURRENT_TIMESTAMP"
-        params = []
+        params = [canonical_id] if consolidate else []
         if consolidate:
             fields += ", consolidated_into = ?, consolidated_at = CURRENT_TIMESTAMP"
-            params.append(canonical_id)
+        await nats_events.track_federation_memory_changes(tx, [mid])
         count = await ops.execute(
             "UPDATE memories SET " + fields + " WHERE id = ? AND deleted_at IS NULL AND " + fence, *params, mid
         )

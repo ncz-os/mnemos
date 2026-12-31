@@ -2,7 +2,40 @@
 
 from __future__ import annotations
 
+import json
+import uuid
+from datetime import datetime, timezone
 from typing import Any
+
+#: Stored in ``deletion_log.content_hash`` (the column is NOT NULL on every
+#: backend): no digest of erased content is kept.
+CONTENT_NOT_RECORDED = "not-recorded"
+
+#: Actor recorded for a permanent deletion issued by an internal caller that
+#: supplied no requester. Every permanent deletion leaves a record.
+DIRECT_DELETION_SYSTEM_ACTOR = "system:direct-delete"
+
+
+def naive_utc_timestamp(value: Any) -> datetime:
+    """Normalize an export window or cursor timestamp to a naive UTC datetime.
+
+    Used by backends whose ``deletion_log`` time columns hold a UTC wall
+    clock without an offset. An aware value is converted to UTC first; a
+    naive value is taken as UTC already.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        return parsed
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _aware_utc(value: Any) -> datetime:
+    """Parse a timestamp into an aware UTC datetime; naive input is UTC."""
+    return naive_utc_timestamp(value).replace(tzinfo=timezone.utc)
+
 
 VALID_REQUEST_KINDS = {"gdpr_wipe", "admin_purge", "tombstone_collected"}
 
@@ -17,15 +50,6 @@ def _source_array(source: list[str] | tuple[str, ...] | None) -> list[str] | Non
     if source is None:
         return None
     return [str(item) for item in source]
-
-
-# #192: removed `_row_get`, `_sha256_hex`, `_looks_like_sqlite_conn`
-# — all defined but never called inside this module nor imported
-# anywhere. The live deletion-log writers (log_target_memory_
-# deletions, log_morpheus_run_memory_deletions) compute content
-# hashes via PostgreSQL `digest(..., 'sha256')` directly and don't
-# need a Python-side hex helper. The sqlite-conn detector is
-# duplicated as a live function in mcp_audit_repo.py.
 
 
 # #184: removed `log_deleted_memory_row` (single-row variant) —
@@ -57,7 +81,7 @@ async def log_target_memory_deletions(
         )
         SELECT
             id,
-            encode(digest(COALESCE(content, ''), 'sha256'), 'hex'),
+            'not-recorded',
             owner_id,
             namespace,
             $3,
@@ -99,7 +123,7 @@ async def log_morpheus_run_memory_deletions(
         )
         SELECT
             id,
-            encode(digest(COALESCE(content, ''), 'sha256'), 'hex'),
+            'not-recorded',
             owner_id,
             namespace,
             $2,
@@ -159,3 +183,75 @@ async def fetch_deletion_log(
         (page - 1) * page_size,
     )
     return list(rows), total
+
+
+async def record_direct_deletion(
+    tx: Any,
+    row: Any,
+    *,
+    requested_by: str | None,
+    requested_at: Any = None,
+    request_kind: str = "admin_purge",
+    reason: str | None = None,
+    source: list[str] | tuple[str, ...] | None = None,
+    executed_at: Any = None,
+) -> None:
+    """Record one directly deleted memory, on any backend, in ``tx``.
+
+    A caller without a requester is recorded as
+    :data:`DIRECT_DELETION_SYSTEM_ACTOR`. ``executed_at`` defaults to now; a
+    restore passes the time the deletion originally took effect.
+    """
+    requested_by = requested_by or DIRECT_DELETION_SYSTEM_ACTOR
+    from mnemos.persistence.worker_lifecycle import _Ops, transaction_dialect
+
+    dialect = transaction_dialect(tx)
+    if dialect == "db2":
+        from mnemos.persistence.db2 import require_deletion_log_times
+
+        await require_deletion_log_times(tx)
+    ops = _Ops(tx, dialect)
+    values_by_column = dict(row) if hasattr(row, "keys") else {}
+    now = _aware_utc(executed_at) if executed_at is not None else datetime.now(timezone.utc)
+    requested = _aware_utc(requested_at) if requested_at is not None else now
+    if dialect == "sqlite":
+        now = now.isoformat()
+        requested = requested.isoformat()
+    elif dialect != "postgres":
+        # DATETIME / DATE / TIMESTAMP columns without an offset hold a UTC
+        # wall clock.
+        now = now.replace(tzinfo=None)
+        requested = requested.replace(tzinfo=None)
+    source_list = [str(item) for item in source or ()]
+    columns = [
+        "memory_id",
+        "content_hash",
+        "owner_id",
+        "namespace",
+        "requested_by",
+        "requested_at",
+        "executed_at",
+        "request_kind",
+        "reason",
+        "source",
+    ]
+    values: list[Any] = [
+        str(values_by_column["id"]),
+        CONTENT_NOT_RECORDED,
+        values_by_column.get("owner_id"),
+        values_by_column.get("namespace"),
+        requested_by,
+        requested,
+        now,
+        _validate_request_kind(request_kind),
+        reason,
+        source_list if dialect == "postgres" else json.dumps(source_list),
+    ]
+    if dialect in {"oracle", "db2"}:
+        columns.append("status")
+        values.append("completed")
+    else:
+        columns.insert(0, "id")
+        values.insert(0, uuid.uuid4() if dialect == "postgres" else uuid.uuid4().hex)
+    marks = ", ".join("?" for _ in values)
+    await ops.execute(f"INSERT INTO deletion_log ({', '.join(columns)}) VALUES ({marks})", *values)

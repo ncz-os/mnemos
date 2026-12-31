@@ -224,6 +224,7 @@ def _lifespan_harness(monkeypatch, tmp_path, *, replica: bool):
 
     from mnemos.core import lifecycle as lc
     from mnemos.core.config import get_settings
+    from mnemos.persistence.stored_width import StoredVectors
 
     monkeypatch.setenv("_MNEMOS_BIND_VALIDATED_HOST", "127.0.0.1")
     _set_replica(monkeypatch, replica)
@@ -237,6 +238,7 @@ def _lifespan_harness(monkeypatch, tmp_path, *, replica: bool):
     monkeypatch.setattr(lc, "_load_config", lambda: {"worker": {"enabled": True}})
     monkeypatch.setattr(lc, "_select_persistence_backend", lambda settings: "sqlite")
     monkeypatch.setattr(lc, "_build_sqlite_backend", AsyncMock(return_value=backend))
+    monkeypatch.setattr(lc, "_stored_vectors", AsyncMock(return_value=StoredVectors()))
     monkeypatch.setattr(lc, "_log_and_validate_backend_capabilities", lambda *a: None)
     monkeypatch.setattr(lc, "_log_federation_startup_guidance", AsyncMock())
     monkeypatch.setattr(
@@ -433,21 +435,21 @@ def test_primary_local_fallback_unchanged(monkeypatch, tmp_path):
     """Primary (flag False): the http -> local-GGUF fallback still works."""
     from mnemos.runtime import embedder as emb
 
-    gguf = tmp_path / "model.gguf"
+    # The local file must be the endpoint's model: another one is not used.
+    gguf = tmp_path / "bge-m3-Q8_0.gguf"
     gguf.write_bytes(b"not-a-real-model")
     _set_replica(monkeypatch, False)
 
     monkeypatch.setattr(emb._LlamaCppBackend, "_load_sync", lambda self: None)
-    monkeypatch.setattr(
-        emb._LlamaCppBackend, "_embed_sync", lambda self, text: [0.1, 0.2, 0.3]
-    )
+    vector = [0.1] * 1024
+    monkeypatch.setattr(emb._LlamaCppBackend, "_embed_sync", lambda self, text: vector)
     e = emb.InProcessEmbedder(
         backend="http",
         http_url="",
         http_url_fallback="",
         model_path=str(gguf),
     )
-    assert asyncio.run(e.embed("hello")) == [0.1, 0.2, 0.3]
+    assert asyncio.run(e.embed("hello")) == vector
 
 
 def test_replica_http_embedder_uses_shared_endpoint(monkeypatch):

@@ -329,9 +329,7 @@ def test_memory_to_record_does_not_trust_user_metadata_as_v02_provenance():
 
 
 def test_change_type_compress_is_normalized_to_update():
-    """Round-2 codex finding: MNEMOS uses change_type='compress' for
-    compression-DAG version rows, but the v0.2 spec only allows
-    create/update/delete/revert/merge/branch. Serializer normalizes."""
+    """The v0.2 version extension carries the original change type."""
     from mnemos.domain.portability.serializers import _memory_version_to_entry
 
     row = {
@@ -344,11 +342,12 @@ def test_change_type_compress_is_normalized_to_update():
         "snapshot_at": "2026-05-06T12:00:00+00:00",
         "snapshot_by": "apollo",
         "change_type": "compress",
+        "metadata": {"_mnemos_change_type": "customer label"},
     }
     entry = _memory_version_to_entry(row, mpf_version="0.2.0")
     assert entry["change_type"] == "update"
-    # Original value preserved in metadata for round-trip fidelity.
-    assert entry["metadata"]["_mnemos_change_type"] == "compress"
+    assert entry["native_change_type"] == "compress"
+    assert entry["metadata"] == {"_mnemos_change_type": "customer label"}
 
 
 def test_change_type_recognized_values_pass_through():
@@ -368,9 +367,7 @@ def test_change_type_recognized_values_pass_through():
     for valid in ("create", "update", "delete", "revert", "merge", "branch"):
         entry = _memory_version_to_entry({**base, "change_type": valid}, mpf_version="0.2.0")
         assert entry["change_type"] == valid
-        # No _mnemos_change_type metadata pollution for valid values.
-        if "metadata" in entry:
-            assert "_mnemos_change_type" not in entry.get("metadata", {})
+        assert "native_change_type" not in entry
 
 
 def _load_v0_2_schema():
@@ -492,8 +489,8 @@ def test_kg_triple_confidence_clamped_to_unit_interval():
 
 
 def test_kg_triple_confidence_unparseable_dropped():
-    """Garbage non-numeric confidence is dropped from the output, raw
-    preserved in metadata."""
+    """Garbage non-numeric confidence is dropped from the output, and the
+    text is not copied into the metadata."""
     from mnemos.domain.portability.serializers import _kg_triple_to_entry
 
     entry = _kg_triple_to_entry(
@@ -509,7 +506,7 @@ def test_kg_triple_confidence_unparseable_dropped():
         mpf_version="0.2.0",
     )
     assert "confidence" not in entry  # dropped via exclude-None
-    assert entry["metadata"]["_mnemos_raw_confidence"] == "not-a-number"
+    assert "not-a-number" not in str(entry)
 
 
 def test_compression_compressed_tokens_clamped_to_non_negative():
@@ -787,7 +784,7 @@ def test_deletion_log_serializer_emits_required_v0_2_fields():
     assert entry["deleted_at"] == "2026-05-06T12:00:01+00:00"
     assert entry["deleted_by"] == "alice"
     assert entry["reason"] == "user requested deletion"
-    assert entry["tombstone_hash"] == "sha256:abcdef"
+    assert "tombstone_hash" not in entry
     # Round-trip extras stashed in metadata.
     assert entry["metadata"]["_mnemos_request_kind"] == "gdpr_wipe"
     assert entry["metadata"]["_mnemos_source"] == ["api"]

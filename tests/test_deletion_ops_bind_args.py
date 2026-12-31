@@ -41,8 +41,6 @@ async def test_every_hard_delete_statement_runs_against_a_strict_connection():
     for _label, _table, sql in deletion_ops._HARD_DELETE_SQL:
         await conn.execute(sql, *bind_args(sql, "user", "ns"))
     assert len(conn.calls) == len(deletion_ops._HARD_DELETE_SQL)
-    # The identity statements reference only $1; passing the full list would be rejected.
-    one_placeholder = [s for _l, _t, s in deletion_ops._HARD_DELETE_SQL if "$2" not in s]
-    assert one_placeholder
+    # The strict connection rejects surplus arguments.
     with pytest.raises(RuntimeError):
-        await conn.execute(one_placeholder[0], "user", "ns")
+        await conn.execute("DELETE FROM users WHERE id = $1", "user", "ns")

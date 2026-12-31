@@ -54,6 +54,15 @@ def _argument_defaults(func: ast.FunctionDef) -> list[ast.expr | None]:
     return defaults
 
 
+def test_styx_full_restore_example_explicitly_selects_vault_restore():
+    styx = (REPO / "docs" / "STYX.md").read_text()
+    example = re.search(r"await charon\.import_bundle_to_backend\(\s*backend,.*?\n\s*\)", styx, re.DOTALL)
+    assert example
+    assert "preserve_ids=True" in example.group()
+    assert "preserve_owner=True" in example.group()
+    assert "redact_vault=False" in example.group()
+
+
 def _deprecated_limit_options(func: ast.FunctionDef) -> set[str]:
     """Return the long option strings this command function actually accepts."""
     names: set[str] = set()

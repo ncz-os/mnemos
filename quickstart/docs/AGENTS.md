@@ -1,20 +1,20 @@
-# Wiring an AI agent to mnemos (Claude Code · Cursor · Codex)
+# Wiring an AI agent to NCZ MNEMOS (Claude Code · Cursor · Codex)
 
 mnemos exposes its memory to agents over **MCP** via a small **stdio bridge** that talks to
 the mnemos REST API (the compose stack publishes it on `http://localhost:5002`). Each agent
 below spawns that bridge and gets two tools:
 
-- **`save_memory`** — persist a memory (content + category → embedded + stored in Db2)
-- **`search_memory`** — semantic recall (`semantic:true`) over the Db2 `VECTOR` index
+- **`create_memory`** — persist content and its embedding in the database
+- **`search_memories`** — retrieve memories with semantic search
 
-> The bridge is `mnemos-mcp-server` (ships with mnemos; also runnable from the container).
-> It reads `MNEMOS_API_URL` (default `http://localhost:5002`) and, if auth is enabled,
-> `MNEMOS_API_KEY`. In this quickstart `MNEMOS_AUTH_ENABLED=false`, so no token is needed —
-> **enable auth + set a token before any shared/prod use.**
+> The bridge runs with `mnemos serve mcp-stdio` on your machine or in the container.
+> It reads `MNEMOS_BASE` (default `http://localhost:5002`) and `MNEMOS_API_KEY`.
+> Export the key from the quickstart `.env` into the environment that launches
+> your client. The bridge inherits it for the examples below.
 
 Sanity-check the bridge on its own:
 ```bash
-MNEMOS_API_URL=http://localhost:5002 mnemos-mcp-server --stdio    # speaks MCP on stdio
+MNEMOS_BASE=http://localhost:5002 mnemos serve mcp-stdio
 ```
 
 ---
@@ -27,16 +27,15 @@ Add an MCP server (project-scoped `.mcp.json`, or `claude mcp add`):
 {
   "mcpServers": {
     "mnemos": {
-      "command": "mnemos-mcp-server",
-      "args": ["--stdio"],
-      "env": { "MNEMOS_API_URL": "http://localhost:5002" }
+      "command": "mnemos",
+      "args": ["serve", "mcp-stdio"],
+      "env": { "MNEMOS_BASE": "http://localhost:5002" }
     }
   }
 }
 ```
-Or: `claude mcp add mnemos -- mnemos-mcp-server --stdio` (then set `MNEMOS_API_URL`).
-Verify inside Claude Code with `/mcp` — you should see `mnemos` with `save_memory` /
-`search_memory`.
+Or run `claude mcp add mnemos -- mnemos serve mcp-stdio` with `MNEMOS_BASE` in
+your environment. Verify with `/mcp` in Claude Code and look for `mnemos`.
 
 ## Cursor
 `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project):
@@ -44,9 +43,9 @@ Verify inside Claude Code with `/mcp` — you should see `mnemos` with `save_mem
 {
   "mcpServers": {
     "mnemos": {
-      "command": "mnemos-mcp-server",
-      "args": ["--stdio"],
-      "env": { "MNEMOS_API_URL": "http://localhost:5002" }
+      "command": "mnemos",
+      "args": ["serve", "mcp-stdio"],
+      "env": { "MNEMOS_BASE": "http://localhost:5002" }
     }
   }
 }
@@ -58,19 +57,19 @@ Codex reads MCP servers from `~/.codex/config.toml` (or `codex mcp add`):
 ```toml
 # ~/.codex/config.toml
 [mcp_servers.mnemos]
-command = "mnemos-mcp-server"
-args = ["--stdio"]
-env = { MNEMOS_API_URL = "http://localhost:5002" }
+command = "mnemos"
+args = ["serve", "mcp-stdio"]
+env = { MNEMOS_BASE = "http://localhost:5002" }
 ```
-Or: `codex mcp add mnemos -- mnemos-mcp-server --stdio`. Confirm with `codex mcp list`.
+Or run `codex mcp add mnemos -- mnemos serve mcp-stdio`. Confirm with `codex mcp list`.
 
 ---
 
 ## Usage pattern (all three)
 Give the agent a standing instruction so it uses memory continuously, e.g.:
 
-> Before starting non-trivial work, `search_memory` for prior context. After solving something
-> non-obvious, `save_memory` (category `project`/`reference`/`feedback`) so the next session
+> Before starting non-trivial work, use `search_memories` for prior context. After solving something
+> non-obvious, use `create_memory` (category `project`/`reference`/`feedback`) so the next session
 > inherits it.
 
 That turns Db2 CE into durable cross-session memory for your agent — the same pattern mnemos
@@ -79,6 +78,6 @@ runs in production, now free and local.
 ## No bridge on your PATH?
 Run it straight from the mnemos container (it's in the image):
 ```bash
-docker exec -i mnemos mnemos-mcp-server --stdio     # MNEMOS_API_URL defaults to the in-container REST
+docker exec -i mnemos mnemos serve mcp-stdio
 ```
 and set the agent's `command` to a tiny wrapper that runs that `docker exec -i …` line.

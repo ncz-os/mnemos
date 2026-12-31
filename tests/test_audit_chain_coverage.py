@@ -48,6 +48,9 @@ COVERED_MUTATION_PATHS = [
     ("mnemos/portability/charon.py", "_write_charon_import_audit_entry", "create"),
     # Federation replicate
     ("mnemos/domain/federation.py", "_store_memories", "replicate"),
+    # Version revert and branch merge into main
+    ("mnemos/persistence/revert.py", "_revert_main", "update"),
+    ("mnemos/persistence/dag_writes.py", "record_main_merge", "update"),
     # PERSEPHONE archive/restore/sweeps
     ("mnemos/persistence/worker_lifecycle.py", "sweep_for_archival", "archive"),
     ("mnemos/persistence/admin_lifecycle.py", "archive_memory", "archive"),

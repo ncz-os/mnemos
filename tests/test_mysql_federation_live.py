@@ -3,9 +3,10 @@ from __future__ import annotations
 import os
 import uuid
 from datetime import datetime, timezone
-from types import SimpleNamespace
 
 import pytest
+
+from tests.persistence._embedding_dim import live_settings
 
 MYSQL_DSN = os.environ.get("MYSQL_DSN")
 
@@ -21,7 +22,7 @@ async def test_mysql_federation_live_roundtrip() -> None:
     from mnemos.persistence.mysql import MysqlBackend, create_mysql_pool
 
     pool = await create_mysql_pool(MYSQL_DSN)
-    backend = MysqlBackend(pool, SimpleNamespace())
+    backend = MysqlBackend(pool, await live_settings("mysql", pool))
     await backend.open()
 
     run_id = uuid.uuid4().hex[:12]
@@ -116,7 +117,7 @@ async def test_mysql_federation_feed_include_embedding_preserves_filter_binds() 
     from mnemos.persistence.mysql import MysqlBackend, create_mysql_pool
 
     pool = await create_mysql_pool(MYSQL_DSN)
-    backend = MysqlBackend(pool, SimpleNamespace())
+    backend = MysqlBackend(pool, await live_settings("mysql", pool))
     await backend.open()
 
     run_id = uuid.uuid4().hex[:12]
@@ -157,16 +158,21 @@ async def test_mysql_federation_feed_include_embedding_preserves_filter_binds() 
                         ),
                     )
 
-            rows = await backend.federation.feed_query(
-                tx,
-                since_updated=datetime(1970, 1, 1, tzinfo=timezone.utc),
-                since_id="",
-                namespaces=[namespace],
-                categories=["live"],
-                limit=10,
-                prefer_compressed=False,
-                include_embedding=True,
-            )
+            # One poll publishes one batch of journal events. On a shared database
+            # other suites' events may come first, so poll on while any are pending.
+            for _ in range(100):
+                rows = await backend.federation.feed_query(
+                    tx,
+                    since_updated=datetime(1970, 1, 1, tzinfo=timezone.utc),
+                    since_id="",
+                    namespaces=[namespace],
+                    categories=["live"],
+                    limit=10,
+                    prefer_compressed=False,
+                    include_embedding=True,
+                )
+                if rows or not rows.pending:
+                    break
 
             assert [row["id"] for row in rows] == [wanted_id]
             assert rows[0]["embedding_model"]

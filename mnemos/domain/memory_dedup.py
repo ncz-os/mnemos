@@ -147,6 +147,8 @@ async def _dispatch_delete_side_effects(
 ) -> tuple[list[str], list[tuple[str, dict[str, Any], str]]]:
     delivery_ids: list[str] = []
     if getattr(backend, "supports_webhooks", False):
+        content = _row_get(row, "content")
+        copies = [name for name in ("verbatim_content", "compressed_content") if _row_get(row, name) == content]
         # dispatch_event's contract (mnemos/persistence/base.py) is
         # ``list[WebhookDeliveryIntent]``; callers correlate on the
         # delivery_id, not the dataclass repr (the same extraction
@@ -164,9 +166,7 @@ async def _dispatch_delete_side_effects(
                     # ingest spans, else recompute) — raw secrets must not
                     # leave the server.
                     "content": redact_field_with_stored(
-                        _row_get(row, "content"),
-                        _row_get(row, "metadata"),
-                        "content",
+                        content, _row_get(row, "metadata"), "content", *copies,
                     ),
                     "owner_id": _row_get(row, "owner_id"),
                     "namespace": _row_get(row, "namespace"),

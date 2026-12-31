@@ -45,6 +45,22 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 def _current_version() -> str:
+    """The version operator docs must name as current.
+
+    Normally the package version. While the package is a release candidate,
+    docs keep naming the newest final release in CHANGELOG.md, so that nobody
+    is told to pin a pre-release.
+    """
+    package = _package_version()
+    if not re.search(r"(a|b|rc)\d+$", package):
+        return package
+    changelog = (REPO / "CHANGELOG.md").read_text()
+    m = re.search(r"^## \[?(\d+\.\d+\.\d+)\]?(?![\w.])", changelog, re.MULTILINE)
+    assert m, "no final release heading in CHANGELOG.md"
+    return m.group(1)
+
+
+def _package_version() -> str:
     """Read the canonical version from `mnemos/_version.py`."""
     src = (REPO / "mnemos" / "_version.py").read_text()
     m = re.search(r'__version__\s*=\s*"([^"]+)"', src)
@@ -60,9 +76,9 @@ def test_pyproject_version_matches_version_py():
     pyproject = (REPO / "pyproject.toml").read_text()
     m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.MULTILINE)
     assert m, "could not parse version from pyproject.toml"
-    assert m.group(1) == _current_version(), (
+    assert m.group(1) == _package_version(), (
         f"pyproject.toml version {m.group(1)} does not match "
-        f"mnemos/_version.py {_current_version()} — bump both."
+        f"mnemos/_version.py {_package_version()} — bump both."
     )
 
 

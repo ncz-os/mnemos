@@ -1,6 +1,6 @@
 # MNEMOS Quick Start Requirements
 
-**Applies to**: current v8.0.6 release line
+**Applies to**: current v8.1.0 release line
 **TL;DR**: Python 3.13+ for package installs, or no host Python at all if you
 run the container image. Use SQLite for `edge`/`dev`, or PostgreSQL 16 for
 `server` — plus Redis only if you run more than one worker.
@@ -11,10 +11,10 @@ run the container image. Use SQLite for `edge`/`dev`, or PostgreSQL 16 for
 ## Container (Fastest Deploy)
 
 ```bash
-docker run -p 5002:5002 -v mnemos-data:/data ghcr.io/ncz-os/mnemos-enterprise:8.0.6
+docker run -p 5002:5002 -v mnemos-data:/data ghcr.io/ncz-os/mnemos-enterprise:8.1.0
 ```
 
-SQLite-backed, zero configuration, no host Python. Pin an exact version (`:8.0.6`)
+SQLite-backed, zero configuration, no host Python. Pin an exact version (`:8.1.0`)
 to keep a fleet on identical code.
 
 **Total Time**: ~2 minutes
@@ -88,10 +88,9 @@ curl http://localhost:5002/health
 **Total Time**: ~15 minutes
 **Cost**: Free (if self-hosted)
 
-For existing Docker volumes, `docker compose up -d` also runs the
-one-shot `postgres-upgrade` service before MNEMOS starts. This applies
-the ordered migration tail because Postgres initdb scripts do not rerun on
-already-initialized volumes.
+For existing Docker volumes, `docker compose up -d` starts NCZ MNEMOS,
+which verifies embedding compatibility before applying the ordered
+migrations.
 
 ---
 

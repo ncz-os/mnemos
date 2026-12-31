@@ -28,7 +28,7 @@ def validate(directory):
                 environment = {**default_environment(), 'platform_machine': machine, 'extra': ''}
                 if requirement.marker and not requirement.marker.evaluate(environment):
                     continue
-                if requirement.url or version not in requirement.specifier:
+                if requirement.url or not requirement.specifier.contains(version, prereleases=True):
                     raise ValueError('core requirement is not satisfied')
 
 
