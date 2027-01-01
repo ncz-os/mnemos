@@ -2,7 +2,7 @@
 
 The version numbers on releases are tidy. The actual path was not. This
 document is the honest version — decisions, refactors, mistakes, and the
-reasoning that got us from the original prototype to the current v8.1.0 release line. If you
+reasoning that got us from the original prototype to the current v8.1.1 release line. If you
 are considering MNEMOS for your own stack, you should know where it came
 from; if you are contributing, you should know which doors have been closed
 and why.
@@ -491,7 +491,7 @@ different memory's version into the graph. Branch creation now locks
 the parent memory row, resolves the start commit after that lock, and
 uses `INSERT ... ON CONFLICT DO NOTHING RETURNING` for duplicate-race
 handling. Merge and feature-branch revert share the same advisory lock
-key (`_branch_advisory_lock_key` in `mnemos/api/routes/dag.py`) and the
+key (`_branch_advisory_lock_key` in `mnemos/persistence/branch_log.py`) and the
 same lock order.
 
 The database had to participate. The schema's FK can prove that

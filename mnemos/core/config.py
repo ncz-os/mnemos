@@ -721,8 +721,8 @@ class _ObservabilitySettings(BaseSettings):
     structured_logs: bool = Field(False, validation_alias="MNEMOS_STRUCTURED_LOGS")
     tracing_enabled: bool = Field(True, validation_alias="MNEMOS_TRACING_ENABLED")
     metrics_enabled: bool = Field(True, validation_alias="MNEMOS_METRICS_ENABLED")
-    # When True, /metrics requires the same Bearer token as the rest of
-    # the API. Default False matches the Prometheus convention of
+    # When True, /metrics requires a Bearer token from a root-role API
+    # key. Default False matches the Prometheus convention of
     # network-scoping the scrape endpoint via ingress / firewall rather
     # than per-request auth. Operators in environments where the
     # /metrics endpoint is reachable from less-trusted networks (shared

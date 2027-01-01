@@ -93,7 +93,7 @@ Add to your `docker-compose.override.yml` (<pg-host> prod example):
 ```yaml
 services:
   mnemos-mcp-http:
-    image: ghcr.io/ncz-os/mnemos-enterprise:8.1.0
+    image: ghcr.io/ncz-os/mnemos-enterprise:8.1.1
     depends_on:
       - mnemos
     restart: unless-stopped
@@ -231,7 +231,7 @@ ChatGPT → Settings → Developer Mode → Connectors → Add custom
 Click Save. ChatGPT will hit the URL, complete the SSE handshake, and
 list the available tools (search_memories, create_memory, get_memory,
 list_memories, kg_create_triple, kg_search, DAG tools, recommend_model, etc. —
-25 in total; fewer if optional extras like `pantheon`, `graeae`, or `kronos`
+48 canonical tools in total; fewer if optional extras like `pantheon`, `graeae`, or `kronos`
 aren't installed, since those tools are capability-filtered at startup).
 
 ### 4. Use it
@@ -360,7 +360,7 @@ identity to whoever holds the connector.
 - Check the tunnel is still alive (`ngrok` ctrl-C kills it)
 
 **ChatGPT can reach connector but tools don't appear:**
-- Look at `docker logs mnemos-v3x-mnemos-mcp-http-1` for SSE handshake
+- Look at `docker logs <mcp-http-container>` (for example `docker compose logs mnemos-mcp-http`) for SSE handshake
   errors
 - Verify the underlying MNEMOS REST API is healthy (the bridge
   delegates everything to it):

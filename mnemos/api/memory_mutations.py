@@ -35,7 +35,7 @@ from mnemos.domain.memory_citations import (
     CitationValidationError,
     citations_metadata_update,
 )
-from mnemos.domain.memory_origin import (
+from mnemos.core.memory_origin import (
     OriginValidationError,
     origin_metadata_update,
     validate_origin,

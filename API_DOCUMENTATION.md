@@ -1,7 +1,7 @@
 # MNEMOS API Documentation
 
 **Base URL**: `http://localhost:5002`
-**Version**: v8.1.0 current
+**Version**: v8.1.1 current
 **Format**: JSON
 
 ---
@@ -11,7 +11,12 @@
 > and `http://localhost:5002/redoc`. This document describes the core surface
 > and common examples; `/docs` is the source of truth.
 
-The unified `/v1/` namespace is the supported API surface.
+Most resource endpoints live under `/v1/` (including memories CRUD, search,
+bulk, supersede, narrate, ACL, PINAKES, audit, intake, documents, KG,
+sessions, webhooks, federation, portability, and optional GRAEAE/PANTHEON
+surfaces). Operational, auth, and subsystem routes also live at top-level paths
+such as `/health`, `/stats`, `/metrics`, `/journal`, `/entities`, `/state`,
+`/ingest/session`, `/auth/oauth/*`, and `/admin/*`.
 
 ---
 
@@ -29,7 +34,7 @@ The unified `/v1/` namespace is the supported API surface.
 10. [Webhooks](#webhooks)
 11. [OAuth / OIDC](#oauth--oidc)
 12. [Federation](#federation)
-13. [Portability (MIF)](#portability-mif)
+13. [Portability (MPF & MIF)](#portability-mpf--mif)
 14. [Error Handling](#error-handling)
 15. [Examples](#examples)
 
@@ -37,17 +42,26 @@ The unified `/v1/` namespace is the supported API surface.
 
 ## Authentication
 
+Server-side REST authentication is controlled by `MNEMOS_AUTH_ENABLED=true`
+(the default for `MNEMOS_PROFILE=server` and container images) and validates
+Bearer tokens against SHA-256 hashes stored in the database `api_keys` table.
+
 Two authentication surfaces coexist:
 
-- **Bearer API key** — set `MNEMOS_API_KEY` on the server and send
-  `Authorization: Bearer <key>` on every request. Suitable for service-to-service
-  and CLI access.
+- **Bearer API key** — send `Authorization: Bearer <key>` on every request.
+  On a new install with authentication on, setting `MNEMOS_API_KEY` (32+
+  characters, e.g. `openssl rand -hex 32`) registers it as the first root API
+  key while `api_keys` is empty (and does nothing once any key exists). Issue
+  additional keys with `POST /admin/users/{user_id}/apikeys`. `MNEMOS_API_KEY`
+  is also the client-side bearer token used by the CLI and MCP bridges.
 - **Browser session** (cookie-based, see [OAuth / OIDC](#oauth--oidc)) — for
   users who sign in through Google / GitHub / Azure AD / generic OIDC.
   `get_current_user` checks Bearer first, then the `mnemos_session` cookie.
 
-Personal installs may run without auth; team and production installs should
-always set `MNEMOS_API_KEY` and/or enable OAuth.
+Loopback personal installs may run without auth (`--host 127.0.0.1`); running
+with authentication off on a non-loopback bind requires
+`MNEMOS_ALLOW_UNAUTHENTICATED_NETWORK_BIND=1`. Team and production installs
+should keep authentication enabled with DB-backed API keys and/or OAuth.
 
 ---
 
@@ -61,11 +75,22 @@ Liveness + readiness check (no auth required).
 ```json
 {
   "status": "healthy",
-  "timestamp": "2026-05-02T14:30:00.000Z",
+  "timestamp": "2026-05-02T14:30:00.000000",
   "database_connected": true,
-  "version": "8.1.0",
+  "version": "8.1.1",
+  "distillation_worker": "idle",
+  "deletion_request_worker": "idle",
+  "hard_deletion_request_worker": "idle",
+  "persephone_archival_worker": "idle",
   "profile": "edge",
-  "distillation_worker": "idle"
+  "nats_publishing_enabled": false,
+  "persistence_backend": "sqlite",
+  "persistence_capabilities": ["core", "oauth", "sessions"],
+  "persistence_capability_details": ["core"],
+  "role": "primary",
+  "replay_lag_seconds": null,
+  "embedding_model": "bge-m3",
+  "embedding_model_state": "ready"
 }
 ```
 
@@ -76,8 +101,9 @@ curl -X GET http://localhost:5002/health
 
 ### GET /stats
 
-System statistics — memory counts by category and task type, compression
-stats, unreviewed compressions.
+System statistics (requires `root` or `monitor` role) — total/native/federated
+memory counts, counts by category, subcategory, and peer, compression stats,
+and unreviewed compressions.
 
 ```bash
 curl -H "Authorization: Bearer $MNEMOS_API_KEY" \
@@ -109,8 +135,7 @@ root users enqueue memories through `/admin/compression/enqueue` or
 ```json
 {
   "content": "Memory content (required)",
-  "category": "facts|identity|preferences|projects (required)",
-  "task_type": "reasoning",
+  "category": "facts",
   "metadata": { "source": "import" },
   "citations": [
     {
@@ -123,7 +148,7 @@ root users enqueue memories through `/admin/compression/enqueue` or
 }
 ```
 
-`citations` is optional. Each entry is a MIF `Citation`: `citationType`,
+`category` is optional and defaults to `"facts"`. `citations` is optional. Each entry is a MIF `Citation`: `citationType`,
 `citationRole`, `title` and `url` are required and are never filled in by the
 server (a citation without one is refused with `422`); `author`, `date`,
 `accessed`, `relevance` and `note` are optional. See
@@ -159,10 +184,10 @@ broken branch state maps to `409`.
 
 ### POST /v1/memories/search
 
-Semantic + keyword search.
+Keyword (FTS, default `semantic: false`) or vector semantic search (`"semantic": true`).
 
 ```json
-{ "query": "infrastructure", "limit": 5 }
+{ "query": "infrastructure", "limit": 5, "semantic": true }
 ```
 
 Search hits update `recall_count` and `last_recalled_at` in the background.
@@ -190,7 +215,7 @@ contest output.
 - `GET /v1/memories/{id}/commits/{commit}` — one visible commit by hash.
 - `GET /v1/memories/{id}/branches` — branch list. Non-root callers do not see branches whose head snapshot is invisible; corrupt heads are omitted and logged.
 - `POST /v1/memories/{id}/branch` — create a branch from main HEAD or a specified commit. The handler locks the parent memory row with `FOR SHARE` and uses `ON CONFLICT DO NOTHING RETURNING`; duplicate branch names return `409`.
-- `POST /v1/memories/{id}/merge` — merge source branch into target branch. Latest-wins is implemented; manual strategy returns not-implemented. Merge commits copy content/provenance from source and tenancy from target, and branch writers serialize on `_branch_advisory_lock_key` (`mnemos/api/routes/dag.py`).
+- `POST /v1/memories/{id}/merge` — merge source branch into target branch. Latest-wins is implemented; manual strategy returns not-implemented. Merge commits copy content/provenance from source and tenancy from target, and branch writers serialize on `_branch_advisory_lock_key` (`mnemos/persistence/branch_log.py`).
 
 See `ANTI_MEMORY_POISONING.md` for the rationale and drift-detection
 workflow.
@@ -279,7 +304,7 @@ path-param matching does not shadow them.
 
 - `GET /v1/providers` — unified catalog (health-tracked)
 - `GET /v1/providers/health` — per-provider availability + circuit-breaker state
-- `GET /v1/providers/recommend?task_type=...&budget=...` — task-aware routing
+- `GET /v1/providers/recommend?task_type=...&cost_budget=...&quality_floor=...` — task-aware routing (`cost_budget` and `quality_floor` are optional)
 
 On a fresh install with an empty `model_registry` table, `/recommend` falls
 back to the static GRAEAE provider config so new deployments aren't 404.
@@ -303,7 +328,7 @@ Field support is intentionally pass-or-reject:
 | `stream` | Native SSE where available | Single-shot fallback wrapped as OpenAI SSE | Single-shot fallback wrapped as OpenAI SSE | Single-shot fallback wrapped as OpenAI SSE |
 | `tools`, `tool_choice` | Passed for the OpenAI provider | Converted to Claude tool schema | 400 | 400 |
 | `response_format` | Passed through | 400 | `json_object` maps to `responseMimeType=application/json` | 400 |
-| `stop`, `n`, penalties | Passed through | `stop` maps to `stop_sequences`; unsupported penalties return 400 | Native `generationConfig` mapping | 400 when not honored |
+| `stop`, `n`, penalties | Passed through | `stop` maps to `stop_sequences`; `n` and penalties return 400 | Native `generationConfig` mapping | 400 when not honored |
 | content blocks / images | OpenAI vision-capable models | Claude vision | Gemini vision | 400 |
 
 Memory injection is enabled by default. Disable it for one request with either
@@ -320,8 +345,8 @@ Stateful multi-turn chat with memory injection at turn boundaries.
 
 - `POST /v1/sessions` — create
 - `POST /v1/sessions/{id}/messages` — post a turn
-- `GET /v1/sessions/{id}` — retrieve transcript
-- `GET /v1/sessions/{id}/history` — full history
+- `GET /v1/sessions/{id}` — retrieve session context and metadata (including injected memory IDs)
+- `GET /v1/sessions/{id}/history` — retrieve full message transcript
 - `DELETE /v1/sessions/{id}` — close
 
 ---
@@ -332,11 +357,11 @@ Dream-state generation is operator-triggered, across the REPLAY, CLUSTER,
 SYNTHESISE, CONSOLIDATE, and EXTRACT phases. Generated memories are
 tagged with `morpheus_run_id`; rollback deletes generated memories for that run.
 
-- `GET /v1/morpheus/runs` — list runs
-- `GET /v1/morpheus/runs/{run_id}` — run detail
+- `GET /v1/morpheus/runs` — list runs (root only)
+- `GET /v1/morpheus/runs/{run_id}` — run detail (root only)
 - `GET /v1/morpheus/runs/{run_id}/clusters` — cluster membership and
-  synthesized memory IDs
-- `POST /admin/morpheus/runs` — trigger a synchronous run (root only)
+  synthesized memory IDs (root only)
+- `POST /admin/morpheus/runs` — enqueue an asynchronous run, returning `202 Accepted` (root only)
 - `DELETE /admin/morpheus/runs/{run_id}` — roll back a run (root only)
 
 ---
@@ -352,8 +377,8 @@ recovery worker.
 - `DELETE /v1/webhooks/{id}` — revoke (soft-delete; delivery log retained)
 - `GET /v1/webhooks/{id}/deliveries` — per-subscription delivery log
 
-Events emitted: `memory.created`, `memory.updated`, `memory.deleted`,
-`consultation.completed`.
+Events emitted: `memory.created`, `memory.updated`, `memory.superseded`,
+`memory.deleted`, `consultation.completed`.
 
 ---
 
@@ -393,29 +418,27 @@ are read-only by convention. Loop prevention via
 - `GET /v1/federation/status` — aggregate status
 - `GET /v1/federation/feed` — outbound feed (requires `role IN ('federation','root')`)
 
-Background sync runs every 60 seconds.
+The federation worker polls for due peers every 60 seconds; each peer syncs
+according to its `sync_interval_secs` (default 300 seconds).
 
 ---
 
-## Portability (MIF)
+## Portability (MPF & MIF)
 
-MIF v1.5.0 (Modeled Information Format) is the native import/export format. A MIF
-bundle is a directory of canonical Markdown concept files laid out by base type
-(`<conceptType>/<uuid>.md`) plus a `mif-manifest.json` index naming the spec
-version, the schema `$id`, and every concept's id, type, path, and source. The
-CHARON subsystem reads and writes it.
+`GET /v1/export` and `POST /v1/import` exchange JSON **MPF envelopes**
+(`MPFEnvelope`). MIF v1.5.0 (Modeled Information Format) directory bundles
+(`<conceptType>/<uuid>.md` plus `mif-manifest.json`) are read and written by
+the CLI (`mnemos export --format mif --out DIR` and
+`mnemos import DIR --from mif`) and `mnemos.portability.charon`.
 
-- `GET /v1/export` — export a MIF bundle. `include_sidecars=true` adds KG
-  triples, memory-version DAGs, and compression manifests where available.
-  These are MNEMOS-native rows that the MIF concept schema has no home for, so
-  they travel alongside the bundle rather than inside it.
-- `POST /v1/import` — import a MIF bundle. Root plus `preserve_owner=true` is
-  for authoritative restore and migration; non-root imports are scoped to the
-  caller's owner+namespace.
+- `GET /v1/export` — export a JSON MPF envelope. `include_sidecars=true` adds
+  KG triples, memory-version DAGs, and compression manifests where available.
+- `POST /v1/import` — import a JSON MPF envelope. Root plus
+  `preserve_owner=true` is for authoritative restore and migration; non-root
+  imports are scoped to the caller's owner+namespace.
 
-CLI helpers: `mnemos export`, `mnemos import`, and the modules under
-`mnemos/tools/`. `mnemos validate-mpf` validates an older MPF envelope, for
-operators who still hold one.
+CLI helpers: `mnemos export`, `mnemos import`, `mnemos validate-mpf`, and the
+modules under `mnemos/tools/`.
 
 ---
 
@@ -429,19 +452,20 @@ Standard HTTP status codes. Error responses are JSON:
 
 Common codes:
 
-- `400` — request validation error
+- `400` — domain or parameter error (e.g., invalid retrieval profile or unsupported provider parameter)
 - `401` — missing or invalid auth
 - `403` — role check failed
-- `404` — entity not found
+- `404` — entity not found, or an optional add-on router (such as GRAEAE consultations/providers) is not mounted
 - `409` — conflict requiring operator action, including incompatible federation schema and `MN001` branch-state reconciliation.
   A federation sync in progress is NOT a 409: `POST /v1/federation/peers/{id}/sync`
   blocks on the per-peer sync lock and returns the result of its own pass (MN-25).
 - `413` — request body exceeds `MAX_BODY_BYTES` (default 5 MB)
+- `422` — FastAPI/Pydantic request validation error
 - `429` — rate-limited (when `RATE_LIMIT_ENABLED=true`)
-- `503` — database pool unavailable, OR the route's subsystem extra isn't
-  installed (the response body names the `pip install` command to fix it).
-  Consultations/Providers (GRAEAE) and Portability/Ingest (CHARON) routes
-  return 503 on a plain `mnemos-core` install without those extras.
+- `501` — optional dependency not installed for a core route (for example `POST /v1/documents/import` without `mnemos-core[docling]`)
+- `503` — database backend or capability unavailable, or a runtime-gated subsystem extra is missing.
+  CHARON portability and ingest routes are always mounted in `mnemos-core`; absent
+  GRAEAE/KNEMON/PANTHEON add-on routers are unmounted and return `404`.
 
 ---
 
@@ -462,7 +486,7 @@ curl -s -X POST $BASE_URL/v1/memories \
 # Semantic search
 curl -s -X POST $BASE_URL/v1/memories/search \
   -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"query":"project completion","limit":5}' | jq .
+  -d '{"query":"project completion","limit":5,"semantic":true}' | jq .
 
 # Run a consultation
 curl -s -X POST $BASE_URL/v1/consultations \

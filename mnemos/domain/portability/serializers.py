@@ -12,10 +12,13 @@ import re
 import secrets
 from typing import Any, Dict, Optional, Sequence
 
-from mnemos.core.json_depth import load_stored_json
-from mnemos.core.secret_detection import SECRET_CLEAN_MARKER_KEY, redact_content, redact_derived_text, redact_transfer_field
-from mnemos.domain.memory_origin import OriginValidationError, extract_origin, validate_origin
-from mnemos.domain.models import redact_metadata_with_stored
+from mnemos.core.transfer_redaction import (  # noqa: F401 - moved; still importable from here
+    _redact_secret_strings,
+    redact_metadata,
+    redact_metadata_with_stored,
+)
+from mnemos.core.secret_detection import redact_content, redact_derived_text, redact_transfer_field
+from mnemos.core.memory_origin import extract_origin
 from mnemos.persistence.memory_references import deletion_source_entries
 from mnemos.persistence.row_types import NonIntegralValueError, normalize_integer_row_value
 
@@ -152,32 +155,6 @@ def _plain(value: Any) -> Any:
     return list(value) if isinstance(value, (tuple, set, frozenset)) else value
 
 
-def _redact_secret_strings(value: Any) -> Any:
-    """Recursively redact credential-shaped spans from JSON-ish export data.
-
-    Mapping keys are redacted as well as values. Two keys that redact to the
-    same text are kept apart with a numeric suffix, so no entry is dropped.
-    """
-    if isinstance(value, str):
-        return redact_content(value)
-    if isinstance(value, dict):
-        out: Dict[Any, Any] = {}
-        for key, item in value.items():
-            clean_key = redact_content(key) if isinstance(key, str) and key else key
-            if clean_key != key:
-                base, serial = clean_key, 2
-                while clean_key in out or clean_key in value:
-                    clean_key = f"{base}_{serial}"
-                    serial += 1
-            out[clean_key] = _redact_secret_strings(item)
-        return out
-    if isinstance(value, list):
-        return [_redact_secret_strings(v) for v in value]
-    if isinstance(value, tuple):
-        return tuple(_redact_secret_strings(v) for v in value)
-    return value
-
-
 def _derive_prov_activity_type(row) -> str:
     """Derive a PROV activity-type discriminator from MNEMOS row context.
 
@@ -216,70 +193,6 @@ def redact_branch_name(name: Any, memory_id: Any) -> Any:
     key = str(configured).encode("utf-8") or _BRANCH_NAME_FALLBACK_KEY
     message = json.dumps(["export-branch-name", str(memory_id), name]).encode("utf-8")
     return "redacted-" + hmac.new(key, message, hashlib.sha256).hexdigest()[:16]
-
-
-def redact_metadata(metadata: Any, *, source: Any = None) -> Any:
-    """Apply recorded paths and current classification before exporting metadata."""
-    if isinstance(metadata, (str, bytes, bytearray)):
-        try:
-            metadata = load_stored_json(metadata)
-        except ValueError:
-            return None
-    if not isinstance(metadata, dict):
-        return _redact_secret_strings(metadata)
-    original = metadata
-    metadata = redact_metadata_with_stored(metadata)
-    # An imported MIF concept can retain its own summary and embedding
-    # source text alongside the variant table. Apply the body's coordinates
-    # before stripping the recorded spans or projecting the concept again.
-    envelope = metadata.get("mif")
-    if isinstance(envelope, dict):
-        row = {**dict(source or {}), "metadata": original}
-        sources = [row]
-        archive = row.get(ARCHIVE_FIELD)
-        if isinstance(archive, dict) and isinstance(archive.get("memory"), dict):
-            sources.append(archive["memory"])
-        envelope = dict(envelope)
-        if isinstance(envelope.get("summary"), str):
-            summary = redact_derived_text(envelope["summary"], *sources)
-            envelope["summary"] = "[REDACTED]" if summary is None else summary
-        embedding = envelope.get("embedding")
-        if isinstance(embedding, dict) and isinstance(embedding.get("sourceText"), str):
-            text = redact_derived_text(embedding["sourceText"], *sources)
-            envelope["embedding"] = {**embedding, "sourceText": "[REDACTED]" if text is None else text}
-        metadata = {**metadata, "mif": envelope}
-    # These markers describe the original text and metadata paths. The
-    # exported copy may have different offsets, keys and classification.
-    markers = {"secret_redact_fields", "secret_redact_spans", "secret_redact_metadata", SECRET_CLEAN_MARKER_KEY}
-    metadata = _redact_secret_strings({key: value for key, value in metadata.items() if key not in markers})
-    # The origin block's own string fields (ref, title, ...) were just
-    # redacted along with the rest of the metadata. Rebuild the block
-    # from the redacted values and re-validate it, so that a default export
-    # carries only redacted text in the origin block.
-    #
-    # The optional content_hash is always dropped here: it is a sha256
-    # hex digest, which the redactor masks as a credential-shaped span,
-    # so it cannot survive validation and is never emitted by a
-    # non-secret-inclusive export anyway. The rest of the block is
-    # re-validated; if redaction left it malformed (e.g. a ref that was
-    # entirely a secret), the block is dropped rather than emitted
-    # unredacted or invalid.
-    stored_origin = metadata.get("origin")
-    if isinstance(stored_origin, dict):
-        redacted_origin = {key: value for key, value in stored_origin.items() if key != "content_hash"}
-        try:
-            validated = validate_origin(redacted_origin)
-        except OriginValidationError:
-            # A stored block that no longer validates is left out of the
-            # export; the rest of the metadata is still emitted.
-            validated = None
-        if validated is not None:
-            metadata["origin"] = validated
-        else:
-            metadata.pop("origin", None)
-    elif stored_origin is not None:
-        metadata.pop("origin", None)
-    return metadata
 
 
 def _record_provenance_v0_2(row) -> Dict[str, Any]:

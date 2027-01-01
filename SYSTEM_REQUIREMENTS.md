@@ -1,7 +1,7 @@
 # System Requirements
 
 Reference for operators planning a MNEMOS deployment. Covers the
-resource floor for each of the operating modes that the current v8.1.0 release line supports
+resource floor for each of the operating modes that the current v8.1.1 release line supports
 today, plus what drops off at each tier.
 
 Profiles are descriptive sizing tiers. The feature set is controlled by
@@ -134,7 +134,9 @@ Compose v2 are recommended. Allocate at least 4 GB RAM and 2 CPU cores for a
 small local stack, 8 GB RAM and 4 CPU cores for routine server testing, and
 16 GB+ RAM with 8+ CPU cores for production-like multi-service stacks.
 
-The API listens on `5002` by default, and `mnemos serve mcp-http` on `5003`.
+The API listens on `5002` by default, and `mnemos serve mcp-http` defaults to
+`5003` (pass `--port 5004` when pairing with `MNEMOS_MCP_PORT` /
+`mnemos remote status`, which default to `5004`).
 PostgreSQL uses `5432`, Redis uses `6379`, and reverse proxies should terminate
 TLS before forwarding to MNEMOS. Outbound network access is only required for
 the LLM, embedding, webhook, federation, or package-index services that the

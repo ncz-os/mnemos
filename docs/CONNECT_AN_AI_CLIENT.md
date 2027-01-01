@@ -12,9 +12,12 @@ through it.
 
 ## What you need
 
-- A running MNEMOS MCP edge: `mnemos serve mcp-http --port 5004`. Port **5004**
-  serves both the MCP transport and the OAuth discovery, authorize and token
-  endpoints. Port 5002 is the REST API; do not tunnel that for a connector.
+- A running MNEMOS MCP edge: `mnemos serve mcp-http --port 5004`. Pass
+  `--port 5004` explicitly when launching through the CLI (the CLI default is
+  `5003`, whereas `MNEMOS_MCP_PORT` and `mnemos remote status` default to
+  `5004`). Port **5004** serves both the MCP transport and the OAuth discovery,
+  authorize and token endpoints. Port 5002 is the REST API; do not tunnel that
+  for a connector.
 - A tunnel or reverse proxy that terminates TLS in front of `127.0.0.1:5004`.
 - Two credentials kept apart:
   - **OAuth admin passphrase** (`MNEMOS_OAUTH_ADMIN_PASSPHRASE`) — typed on
@@ -32,10 +35,10 @@ each flow uses is stated in full under
 ## 1. Expose the MCP edge
 
 Pick one tunnel. Each example targets the MCP edge on **5004** and is a
-systemd unit that carries `PartOf=mnemos-api.service` so the tunnel follows
-the server through restarts and upgrades. Do not use `BindsTo=`: a unit bound
-with `BindsTo=` stops with the server and stays down after an image roll or
-restart.
+systemd unit that carries `PartOf=mnemos.service` (or `PartOf=mnemos-api.service`
+on Podman quadlet installs) so the tunnel follows the server through restarts
+and upgrades. Do not use `BindsTo=`: a unit bound with `BindsTo=` stops with
+the server and stays down after an image roll or restart.
 
 ### ngrok with a reserved domain
 
@@ -43,9 +46,9 @@ restart.
 # /etc/systemd/system/mnemos-tunnel.service
 [Unit]
 Description=ngrok tunnel for the MNEMOS MCP edge
-After=network-online.target mnemos-api.service
+After=network-online.target mnemos.service
 Wants=network-online.target
-PartOf=mnemos-api.service
+PartOf=mnemos.service
 
 [Service]
 ExecStart=/usr/local/bin/ngrok http 5004 --url=https://mnemos.example.com
@@ -73,9 +76,9 @@ ingress:
 # /etc/systemd/system/mnemos-tunnel.service
 [Unit]
 Description=Cloudflare tunnel for the MNEMOS MCP edge
-After=network-online.target mnemos-api.service
+After=network-online.target mnemos.service
 Wants=network-online.target
-PartOf=mnemos-api.service
+PartOf=mnemos.service
 
 [Service]
 ExecStart=/usr/local/bin/cloudflared tunnel run <tunnel-id>
@@ -92,9 +95,9 @@ WantedBy=multi-user.target
 # /etc/systemd/system/mnemos-tunnel.service
 [Unit]
 Description=Tailscale Funnel for the MNEMOS MCP edge
-After=network-online.target mnemos-api.service
+After=network-online.target mnemos.service
 Wants=network-online.target
-PartOf=mnemos-api.service
+PartOf=mnemos.service
 
 [Service]
 ExecStart=/usr/bin/tailscale funnel 5004
@@ -127,9 +130,11 @@ MNEMOS_OAUTH_ADMIN_PASSPHRASE=<admin passphrase>
 MNEMOS_MCP_AUTH_ENABLED=true
 ```
 
-`MNEMOS_PUBLIC_URL` is accepted as a fallback when `MNEMOS_OAUTH_ISSUER` is
-unset, but the issuer wins when both are set. Restart the MCP edge after
-changing either.
+The MCP edge itself requires `MNEMOS_OAUTH_ISSUER` to enable OAuth and fails
+closed when it is unset; restart the MCP edge after changing it.
+`MNEMOS_PUBLIC_URL` is only a fallback used by `mnemos remote status` and
+`mnemos remote connect-info` when `MNEMOS_OAUTH_ISSUER` is unset (the issuer
+wins when both are set).
 
 Leave `MNEMOS_OAUTH_SIGNING_KEY` unset unless you have a reason to override
 it: the first boot generates and persists one in the node database.
@@ -261,7 +266,7 @@ accepted. The page never echoes the value and never shows the bearer token.
 |---|---|---|
 | Consent page says the passphrase was not accepted | The static bearer token or an access token was pasted instead of the admin passphrase | Enter `MNEMOS_OAUTH_ADMIN_PASSPHRASE` and press Retry |
 | `404` on `/.well-known/oauth-protected-resource/<path>` | The server predates path-suffixed discovery | Upgrade the MCP edge; it serves the suffixed path its clients derive |
-| Connector worked, then stopped after a restart | The tunnel unit used `BindsTo=` and stayed down | Change the unit to `PartOf=mnemos-api.service`, then `systemctl daemon-reload` and restart the tunnel unit |
+| Connector worked, then stopped after a restart | The tunnel unit used `BindsTo=` and stayed down | Change the unit to `PartOf=mnemos.service` (or `PartOf=mnemos-api.service` for Podman quadlets), then `systemctl daemon-reload` and restart the tunnel unit |
 | `Invalid OAuth issuer` | `MNEMOS_OAUTH_ISSUER` does not match the public URL | Set it to the exact public HTTPS URL and restart the MCP edge |
 | ngrok shows an interstitial page | The free tier shows a browser warning before forwarding | Use a reserved domain in ngrok, or a Cloudflare named tunnel or Tailscale Funnel, so the connector gets through without the warning |
 | Connector URL returns `404` | The path is not `/mcp` and not a configured alias | Use `<public URL>/mcp` or add the alias to `MNEMOS_MCP_EXTRA_PATHS` |

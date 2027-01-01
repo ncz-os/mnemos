@@ -29,7 +29,7 @@ from mnemos.core.server_metadata import (
     metadata_for_update,
 )
 from mnemos.core.stored_metadata import StoredMetadataError
-from mnemos.domain.memory_origin import ORIGIN_METADATA_KEY
+from mnemos.core.memory_origin import ORIGIN_METADATA_KEY
 from mnemos.domain.models import MemoryUpdateRequest
 from mnemos.domain.portability.serializers import _MPF_V0_2_RECORD_FIELDS_METADATA_KEY
 from mnemos.persistence.visibility import VisibilityFilter, VisibilityScope

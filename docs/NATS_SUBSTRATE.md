@@ -134,9 +134,10 @@ operator can run the producer and the consumer on different nodes.
 The `pantheon_routing_audit` table is created by
 `mnemos/db_migrations/migrations_v4_2_pantheon_routing_audit.sql`, which is in
 the installer's canonical migration list (scoped to the `pantheon` migration
-group), with SQLite / MySQL / MariaDB / Oracle / Db2 mirrors alongside it. A
-normal install or upgrade applies it; there is no manual step before enabling
-the worker.
+group), with SQLite / Oracle / Db2 mirrors alongside it (MySQL and MariaDB do
+not currently ship a `pantheon_routing_audit` migration). A normal install or
+upgrade applies it on supported engines; there is no manual step before
+enabling the worker.
 
 ### GRAEAE consultation fan-out — `mnemos.consultation.>` (`MNEMOS_CONSULTATION`)
 

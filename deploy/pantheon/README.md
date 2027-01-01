@@ -4,6 +4,11 @@ This directory contains **ops artifacts only** for moving the public gateway
 endpoint from the single-process shadow/dev launch to a production PANTHEON
 worker pool behind a reverse proxy.
 
+> **Prerequisite:** `mnemos.api.pantheon_shadow:app` is provided by the
+> `mnemos-pantheon` add-on distribution (included in `ghcr.io/ncz-os/mnemos-enterprise`
+> or installed via the `pantheon` extra); it does not exist in a bare `mnemos-core`
+> checkout.
+
 Current dev launch:
 
 ```sh

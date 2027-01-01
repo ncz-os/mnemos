@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from mnemos.domain.memory_origin import OriginValidationError, extract_origin, validate_origin
+from mnemos.core.memory_origin import OriginValidationError, extract_origin, validate_origin
 from mnemos.domain.portability.export import _decode_deletion_log_cursor, _encode_deletion_log_cursor
 from mnemos.domain.portability.serializers import _memory_to_record
 from mnemos.domain.portability.timestamps import MalformedTimestampError, _parse_iso

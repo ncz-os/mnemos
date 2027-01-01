@@ -1,6 +1,6 @@
 # MNEMOS Deployment & Configuration Guide
 
-**Status**: v8.1.0 current.
+**Status**: v8.1.1 current.
 
 ---
 
@@ -19,42 +19,58 @@ Examples:
 
 ```bash
 mnemos serve --profile server
-mnemos serve --profile edge
-mnemos serve --profile dev
+mnemos serve --profile edge --host 127.0.0.1
+mnemos serve --profile dev --host 127.0.0.1
 ```
 
-`MNEMOS_PROFILE=personal` is an alias that resolves to `edge`.
+`MNEMOS_PROFILE=personal` is an alias that resolves to `edge`. Because `edge`
+and `dev` default to authentication off, pass `--host 127.0.0.1` (or set
+`MNEMOS_ALLOW_UNAUTHENTICATED_NETWORK_BIND=1` on a trusted LAN).
 
 ---
 
 ## Quick Start
 
 ### Prerequisites
-- PostgreSQL 12+ for the `server` profile, or SQLite for `edge`/`dev`
+- PostgreSQL 15+ for the `server` profile, or SQLite for `edge`/`dev`
 - Redis only if you run more than one worker — see [Runtime Scaling](#runtime-scaling)
 - Python 3.13+ when installing the Python package; none when running a container image
-- LLM provider API keys (Together AI or Groq free tier recommended)
+- (Optional) LLM provider API keys (Together AI or Groq free tier recommended) if using GRAEAE `/v1/consultations`
 - (Optional) GPU or local inference endpoint for APOLLO's LLM fallback and self-hosted LLMs
 
 ### Installation
 
-The pip package is **`mnemos-core`**. `mnemos` is the published container image
-name, not a pip package — `pip install mnemos` and `pip install mnemos-os` will
-not get you MNEMOS.
+The pip package is **`mnemos-core`** (installed from the GitLab checkout — it
+is not published on PyPI). The only published container image is
+`ghcr.io/ncz-os/mnemos-enterprise` — `pip install mnemos` and
+`pip install mnemos-os` will not get you MNEMOS.
 
 ```bash
-python -m pip install 'mnemos-core[edge]'
+git clone --branch v8.1.1 https://gitlab.com/ncz-os/mnemos.git
+cd mnemos
+python -m pip install -e '.[edge]'
 mnemos install --profile dev
-mnemos serve --profile dev
+mnemos serve --profile dev --host 127.0.0.1
 ```
 
-The API will be available at `http://localhost:5002`.
+The API will be available at `http://localhost:5002`. To use `/v1/consultations*`
+and `/v1/providers`, also install `mnemos-graeae` (and its dependency
+`mnemos-knemon`) or run `ghcr.io/ncz-os/mnemos-enterprise`.
 
-For the no-host-Python path, run the container image:
+For the no-host-Python path, run the container image. On a new install with
+authentication on (the container default), `MNEMOS_API_KEY` (32+ characters) is
+registered as the first root API key while `api_keys` is empty (and ignored once
+any key exists):
 
 ```bash
-docker run -p 5002:5002 -v mnemos-data:/data ghcr.io/ncz-os/mnemos-enterprise:8.1.0
+export MNEMOS_API_KEY=$(openssl rand -hex 32)
+docker run -p 5002:5002 -v mnemos-data:/data \
+  -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
+  ghcr.io/ncz-os/mnemos-enterprise:8.1.1
 ```
+
+To run with authentication off on a non-loopback bind, set both
+`MNEMOS_AUTH_ENABLED=false` and `MNEMOS_ALLOW_UNAUTHENTICATED_NETWORK_BIND=1`.
 
 ---
 
@@ -69,7 +85,7 @@ Before raising `MNEMOS_WORKERS`, install the `redis` extra and point the
 counters at a shared store:
 
 ```bash
-python -m pip install 'mnemos-core[server,redis]'
+python -m pip install -e '.[server,redis]'
 export RATE_LIMIT_STORAGE_URI=redis://localhost:6379/1
 export MNEMOS_WORKERS=4
 ```
@@ -212,10 +228,11 @@ PG_DATABASE=mnemos
 PG_USER=mnemos
 PG_PASSWORD=your_secure_password
 
-# API key (required)
+# API key (32+ characters; registered as the first root API key on a new
+# install while api_keys is empty, ignored once any key exists)
 MNEMOS_API_KEY=$(openssl rand -hex 32)
 
-# At least one LLM provider (required for /v1/consultations)
+# At least one LLM provider (optional for core memory; required for GRAEAE /v1/consultations)
 # Sign up for free tier at Together AI or Groq
 TOGETHER_API_KEY=your_key    # Free tier available
 # OR
@@ -224,7 +241,9 @@ GROQ_API_KEY=your_key         # Free tier available
 # That's it. Everything else is optional.
 ```
 
-No GPU needed. No inference server needed. Just these 5 variables and you're running MNEMOS in production with full reasoning capability via GRAEAE.
+No GPU needed. No inference server needed. With `mnemos-graeae` installed (or
+using `ghcr.io/ncz-os/mnemos-enterprise`), these variables run MNEMOS in
+production with full reasoning capability via GRAEAE.
 
 ### Full configuration
 See `.env.example` for complete options including GPU setup, compression contests, rate limiting, webhooks, OAuth, federation, and observability.
@@ -259,12 +278,13 @@ ollama serve &
 # Pull a small model (works on CPU)
 ollama pull phi  # 2.7B, fast on CPU
 
-# Configure MNEMOS (optional — only if using for embeddings)
+# Configure MNEMOS (optional — for APOLLO LLM fallback; for HTTP embeddings
+# set MNEMOS_EMBED_MODEL=endpoint, MNEMOS_EMBED_HTTP_URL, and MNEMOS_EMBED_HTTP_MODEL)
 export GPU_PROVIDER_HOST=http://localhost
 export GPU_PROVIDER_PORT=11434
 
 # Start MNEMOS
-mnemos serve --profile dev
+mnemos serve --profile dev --host 127.0.0.1
 ```
 
 **Option 2: vLLM (CPU or GPU)**
@@ -282,7 +302,7 @@ export GPU_PROVIDER_HOST=http://localhost
 export GPU_PROVIDER_PORT=8000
 
 # Start MNEMOS
-mnemos serve --profile dev
+mnemos serve --profile dev --host 127.0.0.1
 ```
 
 **The real question:** Do you need any of this? **Probably not.** Just use Together AI or Groq (free tier).
@@ -290,7 +310,7 @@ mnemos serve --profile dev
 export TOGETHER_API_KEY=your_key
 export GROQ_API_KEY=your_key
 
-mnemos serve --profile dev
+mnemos serve --profile dev --host 127.0.0.1
 # That's it. No GPU, no inference server, no hassle.
 ```
 
@@ -298,8 +318,10 @@ mnemos serve --profile dev
 
 ## Docker Deployment
 
-Set `MNEMOS_API_KEY` to a REST bearer token in `.env` or export it from the
-shell. Keep your existing key, or generate one with `openssl rand -hex 32`.
+Set `MNEMOS_API_KEY` to a 32+ character REST bearer token in `.env` or export it
+from the shell. On a new install with authentication on, startup registers it as
+the first root API key while `api_keys` is empty (and does nothing once any key
+exists). Keep your existing key, or generate one with `openssl rand -hex 32`.
 Clients send it as `Authorization: Bearer <key>`. `/health` is available to
 health probes without a token.
 
@@ -364,7 +386,9 @@ promotion, and HAProxy/PgBouncer-style writer endpoints.
 
 ## Portability, MORPHEUS, and Compression Operations
 
-Portability uses MIF v1.5.0 through `GET /v1/export` and `POST /v1/import`.
+`GET /v1/export` and `POST /v1/import` exchange JSON **MPF envelopes**
+(`MPFEnvelope`). MIF v1.5.0 directory bundles are handled by the CLI
+(`mnemos export --format mif --out DIR` and `mnemos import DIR --from mif`).
 Use root plus `preserve_owner=true` only for authoritative restores or
 migrations; non-root imports are scoped to the caller's owner+namespace. The
 CLI helpers are available through `mnemos export`, `mnemos import`, and the
@@ -385,6 +409,9 @@ built-in engines are APOLLO and ARTEMIS.
 ## Core API Endpoints
 
 ### Consultations (GRAEAE Reasoning)
+
+Requires `mnemos-graeae` (included in `ghcr.io/ncz-os/mnemos-enterprise`).
+
 ```bash
 # POST /v1/consultations - Create consultation
 curl -X POST http://localhost:5002/v1/consultations \
@@ -447,6 +474,9 @@ curl -X POST http://localhost:5002/v1/memories/{id}/merge \
 ```
 
 ### Providers (Model Registry & Routing)
+
+Requires `mnemos-graeae` (included in `ghcr.io/ncz-os/mnemos-enterprise`).
+
 ```bash
 # GET /v1/providers - List available providers
 curl -X GET http://localhost:5002/v1/providers \
@@ -552,8 +582,7 @@ ANTHROPIC_API_KEY=xxx      # Optional, paid
 # GPU_PROVIDER_PORT=8000
 
 CORS_ORIGINS=https://app.example.com,https://api.example.com
-ENVIRONMENT=production
-LOG_LEVEL=INFO
+MNEMOS_LOG_LEVEL=INFO
 ```
 
 ### 3. Systemd Service (Linux)
@@ -564,13 +593,16 @@ Description=MNEMOS Memory System
 After=network.target postgresql.service
 
 [Service]
-Type=notify
+Type=simple
 User=mnemos
 WorkingDirectory=/opt/mnemos
+Environment="MNEMOS_PROFILE=server"
+Environment="MNEMOS_BIND=0.0.0.0"
+Environment="MNEMOS_PORT=5002"
 EnvironmentFile=/opt/mnemos/.env
-ExecStart=/opt/mnemos/venv/bin/mnemos serve --profile ${MNEMOS_PROFILE:-server} \
-  --host ${MNEMOS_BIND:-0.0.0.0} \
-  --port ${MNEMOS_PORT:-5002}
+ExecStart=/opt/mnemos/venv/bin/mnemos serve --profile ${MNEMOS_PROFILE} \
+  --host ${MNEMOS_BIND} \
+  --port ${MNEMOS_PORT}
 Restart=always
 RestartSec=10
 
@@ -626,11 +658,12 @@ psql -U mnemos -d mnemos -c "SELECT COUNT(*) FROM memories;"
 
 ### GPU Provider Not Found
 ```bash
-# Verify GPU provider is running
-curl http://$GPU_PROVIDER_HOST:$GPU_PROVIDER_PORT/health
+# Verify GPU provider is running (GPU_PROVIDER_HOST already includes http://)
+curl "${GPU_PROVIDER_HOST}:${GPU_PROVIDER_PORT}/health"
 
-# Check MNEMOS logs
-grep "GPU\|compression\|APOLLO" /var/log/mnemos.log
+# Check MNEMOS logs (systemd or container)
+journalctl -u mnemos -g "GPU|compression|APOLLO"
+# or: docker logs <container> 2>&1 | grep -E "GPU|compression|APOLLO"
 ```
 
 ### Memory Search Slow
@@ -644,7 +677,7 @@ psql -d mnemos -c "REINDEX TABLE memories;"
 
 ### High Latency
 - Reduce `GRAEAE_CONSENSUS_QUORUM_SIZE` (default: 3 providers)
-- Enable response caching: `GRAEAE_CACHE_ENABLED=true`
+- Keep response caching enabled (`GRAEAE_CACHE_ENABLED=true`, enabled by default)
 - Check network connectivity to LLM providers
 
 ### 409: Memory branch state is inconsistent

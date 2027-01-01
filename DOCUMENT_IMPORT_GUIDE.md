@@ -15,7 +15,7 @@ This installs:
 - `mnemos-core` — always mounts the `/v1/documents/import` routes
 - `docling>=2.5.0` — Main document parsing library
 - `docling-core>=2.0.0` — Core parsing utilities
-- `pillow>=10.0.0` — Image handling for PDF/multi-format support
+- `pillow>=13.0.0` — Image handling for PDF/multi-format support
 
 Without the `docling` extra, the routes remain mounted and return an explicit
 missing-dependency response for formats that need Docling.
@@ -41,8 +41,9 @@ POST /v1/documents/import
 Content-Type: multipart/form-data
 
 file: <document file>
-category: "documents"  # Optional, defaults to "documents"
-subcategory: "pdfs"     # Optional
+project_tag: "my-project"  # Required
+category: "documents"      # Optional, defaults to "documents"
+subcategory: "pdfs"        # Optional
 ```
 
 **Response (200 OK):**
@@ -70,7 +71,8 @@ POST /v1/documents/batch-import
 Content-Type: multipart/form-data
 
 files: <multiple document files>
-category: "documents"
+project_tag: "my-project"  # Required
+category: "documents"      # Optional, defaults to "documents"
 ```
 
 **Response:** Array of import results (one per document)
@@ -89,7 +91,7 @@ with open("research_paper.pdf", "rb") as f:
     response = client.post(
         "/v1/documents/import",
         files={"file": f},
-        data={"category": "research", "subcategory": "papers"}
+        data={"project_tag": "my-project", "category": "research", "subcategory": "papers"}
     )
     result = response.json()
     print(f"Created {result['memories_created']} memory records")
@@ -103,15 +105,17 @@ with open("research_paper.pdf", "rb") as f:
 # Single document
 curl -X POST http://localhost:5002/v1/documents/import \
   -F "file=@document.pdf" \
+  -F "project_tag=my-project" \
   -F "category=documents" \
   -F "subcategory=reports" \
   -H "Authorization: Bearer $TOKEN"
 
 # Batch import
 curl -X POST http://localhost:5002/v1/documents/batch-import \
-  -F "file=@doc1.pdf" \
-  -F "file=@doc2.docx" \
-  -F "file=@doc3.xlsx" \
+  -F "files=@doc1.pdf" \
+  -F "files=@doc2.docx" \
+  -F "files=@doc3.xlsx" \
+  -F "project_tag=my-project" \
   -F "category=bulk_import" \
   -H "Authorization: Bearer $TOKEN"
 ```
@@ -232,7 +236,8 @@ curl -X POST http://localhost:5002/v1/memories/search \
 
 # Create memory branch (e.g., for annotations)
 curl -X POST http://localhost:5002/v1/memories/{memory_id}/branch \
-  -d '{"branch_name": "annotated"}' \
+  -H "Content-Type: application/json" \
+  -d '{"name": "annotated"}' \
   -H "Authorization: Bearer $TOKEN"
 
 # Update memory with additional context
@@ -285,8 +290,8 @@ A chunk listed in `unconfirmed_memory_ids` is in a **commit-ambiguous** state. T
 ### Retry contract
 
 Each chunk carries an `import_chunk_key` derived from
-`sha256(owner_id NUL namespace NUL source_file NUL chunk_num)`, with a unique
-index on the column (migration
+`sha256(owner_id NUL namespace NUL source_file NUL chunk_num NUL sha256(content) NUL permission_mode NUL category NUL subcategory NUL project_tag)`,
+with a unique index on the column (migration
 `migrations_v4_2_document_import_chunk_idempotency.sql`). The chunk INSERT uses
 `ON CONFLICT (import_chunk_key) DO UPDATE SET import_chunk_key =
 EXCLUDED.import_chunk_key RETURNING id`, so:

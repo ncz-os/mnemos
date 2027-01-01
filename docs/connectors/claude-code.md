@@ -44,11 +44,3 @@ which applies to any MCP client that speaks SSE, including Claude Code.
 
 - Port 5002 is the unified API port for both MNEMOS and GRAEAE.
 - GRAEAE reasoning is available as the `graeae_consult` MCP tool, or over REST at `POST http://<mnemos-host>:5002/v1/consultations` with a Bearer token. Both require the `graeae` extra to be installed.
-
-## Idempotent fix script (for pre-v5.x configs)
-
-```bash
-python3 ~/.claude/scripts/fix-mnemos-mcp-auth.py
-```
-
-Safe to run multiple times.

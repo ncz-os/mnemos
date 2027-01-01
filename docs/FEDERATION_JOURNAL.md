@@ -258,7 +258,7 @@ The receiver now accounts for it:
 - Migration `0069_federation_sync_skipped_deleted.sql` adds the
   `skipped_deleted` column to `federation_sync_log` on all five dialect
   directories; `finish_sync_log` takes it as a per-sync **delta** and
-  `fetch_sync_log` / `GET .../sync-log` return it.
+  `fetch_sync_log` / `GET /v1/federation/peers/{peer_id}/log` return it.
 - One capped WARNING per sync carries the count, not one per row.
 
 `skipped_deleted` is a delta for that sync; `rows_without_embedding` next to it

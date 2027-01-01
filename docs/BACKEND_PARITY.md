@@ -29,10 +29,10 @@ mariadb, oracle, db2) and answers two questions for every cell:
    `test_<capability>_<backend>*.py`?
 
 Summary: **155/210** cells have a surface and a test candidate
-(◐ surface + test candidate), **34** cells expose a surface
+(◐ surface + test candidate), **39** cells expose a surface
 without a test candidate, **1** cells have a test candidate for a
-stub backend implementation, and **20** cells have neither
-implementation nor test. (Categories sum to 210: 155 + 34 + 1 + 20 = 210.)
+stub backend implementation, and **15** cells have neither
+implementation nor test. (Categories sum to 210: 155 + 39 + 1 + 15 = 210.)
 
 ## Matrix
 
@@ -67,7 +67,7 @@ implementation nor test. (Categories sum to 210: 155 + 34 + 1 + 20 = 210.)
 | advisory_locks (Postgres advisory locks) | — no surface or test candidate | ◐ surface, no test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate |  |
 | replica_reads (replica read barrier) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | db2: inherited: replica_consistency from OracleBackend |
 | federation_journal (distinct journal table) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |  |
-| morpheus HTTP-trigger (POST /admin/morpheus/runs) | — no surface or test candidate | ◐ surface, no test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate | — no surface or test candidate |  |
+| morpheus HTTP-trigger (POST /admin/morpheus/runs) | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | db2: inherited: morpheus from OracleBackend |
 | kronos recall series (all six shipped engines) | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | mariadb: inherited: recall_series from MysqlBackend • db2: inherited: recall_series from OracleBackend |
 | retention (RetentionRepository: bounded log pruning) | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate |  |
 | agent_identities (AgentIdentityRepository) | ◐ surface, no test candidate | ◐ surface, no test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | ◐ surface + test candidate | mariadb: inherited: agent_identities from MysqlBackend |
@@ -105,9 +105,9 @@ reflects the surface; the flag still controls delivery.
 
 ## 'no surface, no test' cells — hand-verified split
 
-The 20 enumerated cells were
+The 15 enumerated cells were
 hand-verified 2026-10-17. They fall into two disjoint classes:
-**correctly absent** (20) and **real backlog**
+**correctly absent** (15) and **real backlog**
 (0). The split is recorded in the module-level constants
 ``_CORRECTLY_ABSENT_CELLS`` / ``_REAL_BACKLOG_CELLS`` and is hard-asserted
 against the live matrix below, so any future change that moves a
@@ -128,23 +128,21 @@ left this class: every shipped engine now implements the
 recall-series repository, so the row is fully served and the
 routes answer with a real series everywhere.
 
-### Correctly absent (20) — MUST stay absent
+### Correctly absent (15) — MUST stay absent
 
 Postgres-only features that other backends cannot and must not
 claim. RLS / LISTEN-NOTIFY / advisory locks are Postgres
-server features; the ``morpheus_http_trigger`` route calls
-``require_postgres_pool_or_503``.
+server features.
 Each of the five non-Postgres backends (sqlite, mysql, mariadb,
-oracle, db2) is correctly absent for all four of these rows.
+oracle, db2) is correctly absent for all three of these rows.
 Blanket-closing these would write Postgres features onto
 backends that do not have them.
 
 * ``row_level_security`` (Postgres RLS) — sqlite, mysql, mariadb, oracle, db2
 * ``listen_notify`` (Postgres LISTEN/NOTIFY) — sqlite, mysql, mariadb, oracle, db2
 * ``advisory_locks`` (Postgres advisory locks) — sqlite, mysql, mariadb, oracle, db2
-* ``morpheus_http_trigger`` — sqlite, mysql, mariadb, oracle, db2
 
-(20 cells: 4 Postgres-only rows × 5 non-Postgres backends.)
+(15 cells: 3 Postgres-only rows × 5 non-Postgres backends.)
 
 The ``kronos_routes`` row left this set when the recall-series read
 moved behind the persistence ABC. It is served wherever the
@@ -185,13 +183,12 @@ Per-operation rows are the ones this count changed: ``versions`` and
 facade, so a backend with a test but incomplete operations reads here
 with the missing operations named in the row, not as support.
 
-## 34 'surface, no test candidate' — production-risk priority
+## 39 'surface, no test candidate' — production-risk priority
 
 Production runs ``OracleBackend``, so an Oracle cell that exposes a
 surface but has no test candidate is the highest risk: a silent
 regression on a backend we deploy would not be caught. Triage the
-Oracle rows in this class first (knowledge-graph, versions,
-compression, federation, oauth, full-text search, morpheus), then any
+Oracle rows in this class first (morpheus_http_trigger, kronos_routes), then any
 other backend in active use. Any backend in production should carry a
 test candidate for its surface cells.
 
@@ -233,9 +230,7 @@ branch creation and merging for REST and branch creation for MCP.
 The `federation_journal` capability is detected by the presence of
 `mnemos.persistence.federation_journal.feed_query` *and* an explicit
 `_ensure_<backend>_federation_journal(...)` call in `open()`. The
-HTTP-trigger `morpheus_http_trigger` row is Postgres-only by
-construction (see `mnemos/api/routes/morpheus.py`, which calls
-`require_postgres_pool_or_503`). The `kronos_routes` row is decided by
+`kronos_routes` row is decided by
 the `kronos_series` capability claim: `mnemos/api/routes/kronos.py`
 reads through the repository ABC and has no pool guard to key on.
 

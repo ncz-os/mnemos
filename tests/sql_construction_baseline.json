@@ -209,15 +209,15 @@
       }
     },
     "mnemos/core/lifecycle.py": {
-      "1792": {
+      "1798": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: select_cols, sim_col, where"
       },
-      "1868": {
+      "1874": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: rank_col, select_cols, where"
       },
-      "1878": {
+      "1884": {
         "class": "b",
         "reason": "interpolates reviewed statement fragment(s) built from module constants or validated values: ilike_where, select_cols"
       }

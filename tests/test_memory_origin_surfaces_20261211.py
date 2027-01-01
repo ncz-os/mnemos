@@ -141,7 +141,7 @@ class TestMCPOrignValidation:
 
     def test_origin_schema_content_hash_matches_validator_case_insensitivity(self):
         from mnemos.mcp.tools.memory import _origin_schema
-        from mnemos.domain.memory_origin import validate_origin
+        from mnemos.core.memory_origin import validate_origin
 
         # The validator accepts uppercase hex (normalizes to lowercase), so
         # the schema pattern must not be stricter than the validator.
@@ -386,7 +386,7 @@ class TestMPFExportOrigin:
         # proves the metadata path survives, so origin is never lost on
         # export/import even if the root field were ignored by a consumer.
         from mnemos.domain.portability.serializers import _memory_to_record
-        from mnemos.domain.memory_origin import extract_origin
+        from mnemos.core.memory_origin import extract_origin
 
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         row = {
@@ -550,7 +550,7 @@ class TestFederationOrigin:
 
     def test_validated_replicated_metadata_refuses_a_malformed_origin(self):
         from mnemos.domain.federation import _validated_replicated_metadata
-        from mnemos.domain.memory_origin import OriginValidationError
+        from mnemos.core.memory_origin import OriginValidationError
 
         with pytest.raises(OriginValidationError, match="mem_003"):
             _validated_replicated_metadata(
@@ -565,7 +565,7 @@ class TestFederationOrigin:
         import logging
 
         from mnemos.domain.federation import _validated_replicated_metadata
-        from mnemos.domain.memory_origin import OriginValidationError
+        from mnemos.core.memory_origin import OriginValidationError
 
         with caplog.at_level(logging.WARNING, logger="mnemos.domain.federation"):
             with pytest.raises(OriginValidationError):

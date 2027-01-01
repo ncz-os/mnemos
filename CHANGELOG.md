@@ -4,6 +4,15 @@ All notable changes to MNEMOS are documented here.
 
 ## Unreleased
 
+## 8.1.1 — 2027-01-01
+
+- A new install with authentication on registers `MNEMOS_API_KEY` (32 characters
+  or more) as the first root API key. It does nothing once any key exists.
+- The import layering contracts pass again. Origin validation and transfer
+  redaction moved to `mnemos.core`; the old import paths still work.
+- The documentation, and the generated configuration and backend parity
+  references, match the code.
+
 ## 8.1.0 — 2026-12-31
 
 Before upgrading:

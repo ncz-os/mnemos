@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from mnemos.domain.memory_origin import OriginValidationError, extract_origin, origin_metadata_update, validate_origin
+from mnemos.core.memory_origin import OriginValidationError, extract_origin, origin_metadata_update, validate_origin
 
 from .archives import read_archive
 from .schemas import MEMORY_PAYLOAD_VERSION

@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from mnemos.domain.deletion_fence import assert_no_active_deletion
-from mnemos.domain.memory_origin import validate_origin
+from mnemos.core.memory_origin import validate_origin
 
 
 def _plain(value: Any) -> Any:

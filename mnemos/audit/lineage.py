@@ -498,7 +498,7 @@ async def _check_state_and_origin(
     failures: list[str],
     warnings: list[str],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    from mnemos.domain.memory_origin import ORIGIN_METADATA_KEY, OriginValidationError, validate_origin
+    from mnemos.core.memory_origin import ORIGIN_METADATA_KEY, OriginValidationError, validate_origin
 
     snapshot = await _read_row(tx, memory_id)
     metadata = snapshot.get("metadata") if snapshot is not None else None

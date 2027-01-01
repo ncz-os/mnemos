@@ -36,8 +36,11 @@ output width together. See `.env.example`.)
 ## Run it
 
 Copy `.env.example` to `.env`. Set `DB_PASSWORD` for the chosen database and
-set `MNEMOS_API_KEY` to a bearer token generated with `openssl rand -hex 32`.
-Every profile uses that key for authenticated REST requests.
+set `MNEMOS_API_KEY` to a bearer token (32+ characters) generated with
+`openssl rand -hex 32`. On a new install with authentication on, the server
+registers `MNEMOS_API_KEY` as the first root API key while the `api_keys` table
+is empty (and ignores it once any key exists). Every profile uses that key for
+authenticated REST requests.
 
 ```bash
 docker compose --profile db2 up -d      # or: oracle | postgres | mariadb

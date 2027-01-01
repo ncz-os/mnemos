@@ -19,9 +19,12 @@ Provider families and model patterns are data in that module (`RULES` and
 the family sets beside it), not per-call conditionals. Model ids are folded
 before matching: case is ignored, a `vendor/` gateway namespace is dropped
 (`<open-weight-hub>/gpt-5.5` -> `gpt-5.5`), and access-tier / revision
-suffixes such as `:free` or `-latest` are ignored. A provider or model this
-module knows nothing about is always allowed, so an operator-added provider
-keeps its existing behaviour.
+suffixes such as `:free` or `-latest` are ignored. Pairs where neither the
+provider nor the model matches any rule above are allowed, so an operator-added
+provider with its own model keeps its existing behavior. Note that an unknown
+provider is still refused for DeepSeek or MiniMax models (direct-only rules),
+and an unknown model is still refused on an open-weight-only hub provider
+(allowlist rule).
 
 Provider ids are matched on the family, which is the id's leading run of
 segments. A deployment-flavoured spelling of a reseller — `aws-bedrock-xyz`,

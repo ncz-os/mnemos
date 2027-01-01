@@ -28,7 +28,7 @@ as these are noted in the prose under the relevant tools.
 | Transport | Run command | Endpoints / framing |
 |---|---|---|
 | stdio | `mnemos serve mcp-stdio` (`mnemos/mcp/stdio.py`) | JSON-RPC over stdin/stdout; the client spawns the process directly. Backend defaults to `http://localhost:5002`; override with the `MNEMOS_BASE` env var. |
-| HTTP/SSE | `mnemos serve mcp-http` (`mnemos/mcp/http.py`) | Streamable HTTP on `POST /mcp`; SSE on `GET /sse` with messages via `POST /messages/`. CLI defaults: host `0.0.0.0`, port `5003`. The standalone `python3 mnemos/mcp/http.py` entry point (`main`) defaults to `--host 127.0.0.1 --port 5004`. |
+| HTTP/SSE | `mnemos serve mcp-http` (`mnemos/mcp/http.py`) | Streamable HTTP on `POST`, `GET`, and `DELETE /mcp`; SSE on `GET /sse` with messages via `POST /messages/`. CLI defaults: host `0.0.0.0`, port `5003`. The standalone `python3 mnemos/mcp/http.py` entry point (`main`) defaults to `--host 127.0.0.1 --port 5004`. |
 
 The two defaults differ on purpose: the CLI command is what an operator runs
 on a host, so it binds `0.0.0.0:5003`; running the module bare keeps the
@@ -67,20 +67,21 @@ unchanged.
 Write tools (`_WRITE_TOOLS`): `update_memory`, `supersede_memory`, `unsupersede_memory`, `create_memory`,
 `delete_memory`, `kg_create_triple`, `update_triple`, `delete_triple`,
 `bulk_create_memories`, `branch_memory`, `checkout_memory`, `log_memory`,
-`graeae_consult`, `import_agent_pack`, `intake_register_source`,
-`intake_unregister_source`, `intake_pull_source`.
+`graeae_consult`, `import_agent_pack`, `compile_records`, `intake_register_source`,
+`intake_unregister_source`, `intake_pull_source`, and (opt-in) `hive_job_create`.
 
 `diff_memory_commits` is **not** a write tool: its handler only reads two
 commit rows and diffs them in process.
 
 ## Tool groups
 
-The full registry is 48 tools. Six appear only when the matching optional
+The canonical registry is 48 tools. Six appear only when the matching optional
 extra is installed (`pantheon` for the two `pantheon_*` tools, `graeae` for
 the two `graeae_*` tools, `kronos` for the two `kronos_*` tools);
 `_filter_unavailable_tools` in `mnemos/mcp/tools/__init__.py` removes them
-from the registry at startup when the extra is absent, so a deployment
-exposes 42–48 tools.
+from the registry at startup when the extra is absent, so a default deployment
+exposes 42–48 tools. Setting `MNEMOS_MCP_HIVE_TOOLS` adds 3 opt-in Hive job
+tools (`hive_job_list`, `hive_job_get`, `hive_job_create`), up to 51 tools.
 
 | Group | Module | Tools |
 |---|---|---|
@@ -93,8 +94,10 @@ exposes 42–48 tools.
 | Deletion log | `mnemos/mcp/tools/deletions.py` | `list_deletions` |
 | Source intake | `mnemos/mcp/tools/intake.py` | `intake_list_sources`, `intake_get_source`, `intake_pull_source`, `intake_register_source`, `intake_unregister_source` |
 | Observability (KRONOS) | `mnemos/mcp/tools/kronos.py` | `kronos_anomalies`*, `kronos_forecast`* |
+| Hive jobs (opt-in) | `mnemos/mcp/tools/hive.py` | `hive_job_list`†, `hive_job_get`†, `hive_job_create`† |
 
-\* Only registered when the matching optional extra is installed.
+\* Only registered when the matching optional extra is installed.  
+† Only registered when `MNEMOS_MCP_HIVE_TOOLS` is enabled.
 
 The two PINAKES wiki tools `export_agent_pack` and `import_agent_pack`
 are the MCP surface of the agent-pack export (V8-P10, PINAKES 6.3): the
@@ -434,7 +437,7 @@ Report the source trust tier recorded for one PINAKES page and whether it may pu
 
 Plan a source trust-tier attribution for one PINAKES page. The tier is validated the same way the compiler path validates it: a page's first trusted tier must be an identified reviewer's attestation, and a raise moves one tier at a time. Returns `recorded: false` with a stable reason code on refusal; an accepted plan returns `persisted: false`, because the verb reports a decision and the write is the review lifecycle's.
 
-**Write tool:** yes. **Extra:** none.
+**Write tool:** no. **Extra:** none.
 
 ```json
 {"name": "attribute_source", "arguments": {"namespace": "handbook", "slug": "guides/onboarding", "tier": "imported"}}
@@ -609,7 +612,7 @@ Fetch commit content and metadata by hash.
 {"name": "checkout_memory", "arguments": {"memory_id": "mem_123", "commit_hash": "abc1234"}}
 ```
 
-Each successful read is recorded in the caller's journal under the `memory.checkout` topic, with the version read, the head version at that moment and a `stale` flag. `get_memory_version` and the matching REST routes are recorded the same way. List the entries with `GET /v1/journal?topic=memory.checkout`.
+Each successful read is recorded in the caller's journal under the `memory.checkout` topic, with the version read, the head version at that moment and a `stale` flag. `get_memory_version` and the matching REST routes are recorded the same way. List the entries with `GET /journal?topic=memory.checkout`.
 
 ## `list_memory_versions`
 | Parameter | Type | Required | Default |

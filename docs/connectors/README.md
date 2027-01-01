@@ -66,7 +66,7 @@ these EXACT names when building per-tool allow/deny lists in the
 host agent's config (Cline ``autoApprove``, ChatGPT custom
 connector permissions, etc.) — partial matches don't fire.
 
-Source of truth: ``mnemos/mcp/tools/{memory,pinakes,kg,dag,models,graeae,deletions,kronos}.py``,
+Source of truth: ``mnemos/mcp/tools/{memory,pinakes,kg,dag,models,graeae,deletions,intake,kronos}.py``,
 or the ordered list at ``_TOOL_ORDER`` in ``mnemos/mcp/tools/__init__.py``.
 
 **48 tools total; some are capability-filtered.** The registry constant
@@ -98,7 +98,6 @@ Tools marked **write** below are the ``_WRITE_TOOLS`` set in
 | ``answer_question``        | pinakes   | Cited answer over one corpus             |
 | ``read_article``           | pinakes   | One page's body by slug                  |
 | ``read_records``           | pinakes   | Read compiled records under a token budget |
-| ``compile_records``        | pinakes   | Compile memories into cited records (root) |
 | ``export_agent_pack``      | pinakes   | Export an agent pack                     |
 | ``get_source_trust``       | pinakes   | Source tier + publish decision for a page|
 | ``attribute_source``       | pinakes   | Plan a source-tier attribution (reviewer)|
@@ -119,21 +118,24 @@ Tools marked **write** below are the ``_WRITE_TOOLS`` set in
 | ``kronos_anomalies``       | kronos    | Recall-pattern anomaly detection — needs the `kronos` extra |
 | ``kronos_forecast``        | kronos    | Recall-load forecast — needs the `kronos` extra |
 
-**Write tools (require approval; see per-connector guidance) — 15:**
+**Write tools (require approval; see per-connector guidance) — 18 (plus opt-in ``hive_job_create``):**
 
-| Tool                    | Surface  | Mutation shape                          |
+| Tool                    | Surface  | Action / guard                           |
 |-------------------------|----------|------------------------------------------|
 | ``create_memory``       | memory   | INSERT new row                           |
 | ``update_memory``       | memory   | UPDATE existing row by id                |
+| ``supersede_memory``    | memory   | Mark one memory superseded by another    |
+| ``unsupersede_memory``  | memory   | Clear supersession on a memory           |
 | ``delete_memory``       | memory   | DELETE existing row by id (DAG tombstone)|
 | ``bulk_create_memories``| memory   | INSERT N new rows                        |
 | ``kg_create_triple``    | kg       | INSERT new KG triple                     |
 | ``update_triple``       | kg       | UPDATE existing KG triple. **No ``kg_`` prefix in MCP registry.** |
 | ``delete_triple``       | kg       | DELETE existing KG triple. **No ``kg_`` prefix in MCP registry.** |
 | ``branch_memory``       | dag      | INSERT new branch on a memory's DAG      |
-| ``checkout_memory``     | dag      | INSERT a new commit row from a snapshot  |
-| ``log_memory``          | dag      | INSERT a new commit row                  |
+| ``checkout_memory``     | dag      | Fetch commit by hash (GET; records a `memory.checkout` journal entry; classified in `_WRITE_TOOLS`) |
+| ``log_memory``          | dag      | Walk commit DAG from branch HEAD (GET; classified in `_WRITE_TOOLS`) |
 | ``graeae_consult``      | graeae   | Run a consultation — needs the `graeae` extra |
+| ``compile_records``     | pinakes  | Compile memories into cited records (root) |
 | ``import_agent_pack``   | pinakes  | Import an agent pack                     |
 | ``intake_register_source``   | intake | Register a source                     |
 | ``intake_unregister_source`` | intake | Unregister a source                   |
@@ -144,9 +146,10 @@ vs the rest of the KG tools is a registry quirk — autoApprove /
 deny-list configs match exact names, so listing ``kg_delete_triple``
 does NOTHING while leaving ``delete_triple`` available.
 
-``checkout_memory``, ``log_memory``, and ``branch_memory`` are writes
-(they create commit/branch rows), while ``diff_memory_commits`` is
-read-only despite the "DAG" naming.
+``branch_memory`` creates a branch row; ``checkout_memory`` and ``log_memory``
+read commit/log endpoints via GET (``checkout_memory`` also records a journal
+entry) and are both listed in ``_WRITE_TOOLS``, whereas ``diff_memory_commits``
+is read-only despite the "DAG" naming.
 
 **Optional Hive job tools (off by default).** A deployment that also
 runs a GRAEAE Hive bus can serve three job tools from
@@ -214,8 +217,8 @@ Full per-tool parameter reference: [docs/MCP_TOOLS.md](../MCP_TOOLS.md).
 
 ### Coding agents
 
-- [Claude Code](./claude-code.md) — `.claude.json` SSH-spawned stdio MCP,
-  with HTTP/SSE notes for `:5003`.
+- [Claude Code](./claude-code.md) — `~/.claude.json` local stdio MCP pointing
+  at the REST API on `:5002` (no SSH required), plus remote HTTP/SSE notes.
 - [Cursor](./cursor.md) — `~/.cursor/mcp.json` setup and restart guidance.
 - [Codex CLI](./codex-cli.md) — `codex mcp add mnemos` plus
   `~/.codex/config.toml` for Codex `0.125.0+` (LAN stdio); OAuth 2.1 remote
@@ -416,7 +419,7 @@ that lineage:
   when their owner's workload outgrows what file-backed local-first
   storage can handle. No migration, no code changes in the agent.
 - **CHARON** is the ferryman between memory systems with different
-  schemas. The adapters in `tools/adapters/` carry data across from
+  schemas. The adapters in `mnemos/tools/adapters/` carry data across from
   MemPalace, Mem0, Letta, Graphiti, and Cognee without losing
   provenance. MPF (Memory Portability Format) is the envelope; each
   adapter is a translator between a foreign schema and the envelope.

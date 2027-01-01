@@ -52,7 +52,7 @@ The `--preserve-metadata` flag on `memory_import.py json` routes
 through the MPF envelope path (`POST /v1/import?preserve_owner=true`)
 so the original `id`, `owner_id`, `namespace`, `subcategory`,
 timestamps, and provenance fields are kept verbatim. Without it, the
-importer POSTs to `/memories` and the server assigns fresh ids plus
+importer POSTs to `/v1/memories` and the server assigns fresh ids plus
 rewrites owner/namespace to the caller's identity.
 
 ### End-to-end example
@@ -78,7 +78,7 @@ python3 -m mnemos.tools.memory_import json \
     --file memories-v2.jsonl \
     --jsonl \
     --preserve-metadata \
-    --endpoint http://localhost:5003 \
+    --endpoint http://localhost:5002 \
     --api-key $MNEMOS_ROOT_TOKEN
 ```
 
@@ -116,7 +116,7 @@ the new `--preserve-metadata` flag.
 | `--file PATH` | Path to `.json` or `.jsonl` file. |
 | `--jsonl` | Force JSONL parsing (auto-enabled for `.jsonl`). |
 | `--category NAME` | Fallback category when records don't carry one. |
-| `--preserve-metadata` | Route through `/v1/import` (MPF) instead of `/memories`. |
+| `--preserve-metadata` | Route through `/v1/import` (MPF) instead of `/v1/memories`. |
 
 Accepts plain arrays, `{"memories": [...]}` / `{"data": [...]}`
 wrapped objects, AND full MPF envelopes — `records[*].payload` is

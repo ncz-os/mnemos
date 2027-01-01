@@ -40,6 +40,37 @@ _SECRET_RE = re.compile(r"(PASSPHRASE|PASSWORD|SECRET|TOKEN|API_KEY|_KEY$|DSN|PR
 #: Matches an environment variable name used as a string literal in code.
 _ENV_LITERAL_RE = re.compile(r"^MNEMOS_[A-Z0-9_]+$")
 _MAX_NOTE = 600
+#: Names that match the secret pattern but hold a budget or a switch.
+_NOT_SECRET_RE = re.compile(r"(TOKEN_BUDGET|_TOKENS$|ALLOW_PRIVATE)")
+
+#: Fields filled by a default factory, whose variable name is not the field name.
+_FACTORY_ENV_NAMES = {
+    ("_AuditSettings", "require_session_secret"): "MNEMOS_REQUIRE_SESSION_SECRET",
+    ("_AuditSettings", "require_chain_key"): "MNEMOS_REQUIRE_AUDIT_CHAIN_KEY",
+    ("_AuditSettings", "chain"): "MNEMOS_AUDIT_CHAIN",
+    ("_AuditSettings", "root_private_key"): "MNEMOS_AUDIT_ROOT_PRIVKEY",
+    ("_HiveMindSettings", "system_hive_url"): "HIVE_URL",
+    ("_HiveMindSettings", "mcp_hive_url"): "HIVE_URL",
+    ("_HiveMindSettings", "mcp_mnemos_url"): "MNEMOS_URL",
+    ("_HiveMindSettings", "mcp_mnemos_token"): "MNEMOS_TOKEN",
+    ("_HiveMindSettings", "mcp_port"): "PORT",
+}
+#: Fields computed by the settings classes, not read from a variable.
+_COMPUTED_FIELDS = {("_ServerSettings", "base_configured"), ("_ServicesSettings", "resolution")}
+#: MNEMOS_* literals that name streams, buckets, errors or prefixes, not variables.
+_NOT_VARIABLES = {
+    "MNEMOS_CONSULTATION",
+    "MNEMOS_FEDERATION",
+    "MNEMOS_MEMORY",
+    "MNEMOS_PANTHEON",
+    "MNEMOS_PANTHEON_DISPATCH",
+    "MNEMOS_WEBHOOK",
+    "MNEMOS_WEBHOOKS_OUTBOX",
+    "MNEMOS_GRAEAE_CONCURRENCY",
+    "MNEMOS_GRAEAE_RATE_LIMIT",
+    "MNEMOS_EMBED_DIM_REFUSE",
+    "MNEMOS_KNEMON_",
+}
 
 
 def _clean_environment() -> None:
@@ -94,7 +125,7 @@ def _format_default(names: list[str], field: Any) -> str:
     if field.default_factory is not None:
         return "computed"
     default = field.default
-    if any(_SECRET_RE.search(n) for n in names):
+    if any(_SECRET_RE.search(n) and not _NOT_SECRET_RE.search(n) for n in names):
         return "empty" if default in ("", None) else "set (not shown)"
     if default is None:
         return "unset"
@@ -129,7 +160,10 @@ def _collect_settings(extra_notes: dict[str, str]) -> tuple[dict[str, list[dict[
             continue
         rows: list[dict[str, str]] = []
         for name, field in model.model_fields.items():
-            names = _env_names(model, name, field)
+            if (model.__name__, name) in _COMPUTED_FIELDS:
+                continue
+            factory_name = _FACTORY_ENV_NAMES.get((model.__name__, name))
+            names = [factory_name] if factory_name else _env_names(model, name, field)
             known.update(names)
             note = field.description or comments.get((model.__name__, name), "")
             added = extra_notes.get(names[0], "")
@@ -158,7 +192,7 @@ def _other_variables(known: set[str]) -> list[tuple[str, str]]:
         rel = path.relative_to(REPO).as_posix()
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and _ENV_LITERAL_RE.match(node.value):
-                if node.value not in known and node.value not in seen:
+                if node.value not in known and node.value not in seen and node.value not in _NOT_VARIABLES:
                     seen[node.value] = rel
     return sorted(seen.items())
 

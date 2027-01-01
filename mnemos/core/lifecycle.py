@@ -1466,6 +1466,12 @@ async def _lifespan_resources(app):
     except Exception:
         logger.exception("[NATS] startup hook failed; publishing disabled")
 
+    # A new install with authentication on has no key to sign in with.
+    if _persistence_backend is not None and not replica_mode_enabled():
+        from mnemos.persistence.bootstrap_key import seed_bootstrap_api_key
+
+        await seed_bootstrap_api_key(_persistence_backend, settings)
+
     # Post-DB startup hooks (federation NATS consumers, webhook NATS
     # triggers, etc.). Hooks register at API-layer boot time via
     # register_post_db_startup_hook so core/lifecycle does not need

@@ -14,7 +14,7 @@ from mnemos.domain.intake.connector import (
     FetchRefusal,
     IntakeConnector,
 )
-from mnemos.domain.memory_origin import validate_origin
+from mnemos.core.memory_origin import validate_origin
 
 
 def _instant() -> str:

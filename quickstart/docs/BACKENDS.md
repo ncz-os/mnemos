@@ -1,14 +1,17 @@
 # Choosing a backend (all free, all official containers)
 
-mnemos is backend-agnostic: the same image + the same MIF memory model run on any of four
-**free** databases with a native vector type. Pick one with a compose profile
-(`docker compose --profile <name> up -d`). mnemos self-provisions its schema (vector column +
-index) on first connect — no manual DDL.
+mnemos is backend-agnostic: the same `ghcr.io/ncz-os/mnemos-enterprise` image +
+the same MIF memory model run on any of four **free** databases with a native
+vector type. Pick one with a compose profile (`docker compose --profile <name> up -d`).
+mnemos self-provisions its schema (including the `VECTOR({{embedding_dim}}, FLOAT32)`
+column, plus vector index DDL on backends that ship one — Oracle semantic search runs
+as an exact cosine scan with no vector index DDL created by mnemos) on first connect —
+no manual DDL.
 
 | Profile | Engine | Free tier | Vector | Notes |
 |---|---|---|---|---|
 | `db2` | IBM Db2 Community Edition | free (`LICENSE=accept`) | native `VECTOR` + vector index | **Recommended lead** — fewest CE limits |
-| `oracle` | Oracle AI Database 26ai **Free** | free | AI Vector Search (HNSW/IVF) | see EE note below |
+| `oracle` | Oracle AI Database 26ai **Free** | free | AI Vector Search (exact cosine scan; no index DDL created) | see EE note below |
 | `postgres` | PostgreSQL + pgvector | open source | pgvector HNSW | most familiar |
 | `mariadb` | MariaDB 11.7+ | open source | community `VECTOR` | pure OSS path |
 
@@ -94,9 +97,10 @@ The **pure-OSS backend** for users who want no vendor tiers at all. DSN:
 Whatever backend + embedder you choose, **`MNEMOS_EMBEDDING_DIM` must equal the embedder's
 output dimension** (bge-m3 = 1024, nomic-embed-text = 768). The env var is
 `MNEMOS_EMBEDDING_DIM` (aliases `MNEMOS_EMBEDDING_DIM` / `PG_EMBEDDING_DIM`).
-`MNEMOS_DATABASE_EMBEDDING_DIM` is **not** a recognized key — using it silently defaults to
-768 and every store fails with a vector-dimension cast error. This applies to all four
-backends.
+`MNEMOS_DATABASE_EMBEDDING_DIM` is **not** a recognized key — using it silently
+falls back to the configured model width (`1024` for `bge-m3`) and every store
+against a mismatched embedder fails with a vector-dimension cast error. This
+applies to all four backends.
 
 ---
 

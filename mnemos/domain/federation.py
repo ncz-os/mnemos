@@ -60,7 +60,7 @@ from mnemos.domain.federation_peer_state import (
     classify_contact_failure,
     describe_state_change,
 )
-from mnemos.domain.memory_origin import (
+from mnemos.core.memory_origin import (
     OriginValidationError,
     extract_origin,
     origin_metadata_update,

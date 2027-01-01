@@ -1,6 +1,6 @@
 # NCZ MNEMOS Operations — Multi-Node Deployment & Maintenance
 
-**Status:** Canonical (v8.1.0 production line)
+**Status:** Canonical (v8.1.1 production line)
 **Audience:** Operators, SREs, release engineers
 **Scope:** Continuous operation and maintenance of MNEMOS production + staging + test clusters
 
@@ -8,7 +8,7 @@
 
 ## 1. Overview
 
-This document specifies the operational practices for running MNEMOS across multiple physical nodes. MNEMOS ships as a single Python package; production deployment spans at least three tiers — production (pg-host + gpu-host), staging (oracle-host), and test (ephemeral docker-compose + test database). The topology is fronted by a load balancer (nginx on nas-host), backed by a replicated PostgreSQL cluster (pgha-primary + pgha-standby), and capable of federation (peer-to-peer memory sync with sister MNEMOS deployments).
+This document specifies the operational practices for running MNEMOS across multiple physical nodes. MNEMOS ships as split Python distributions (`mnemos-core` plus optional add-on distributions such as `mnemos-graeae`, `mnemos-knemon`, and `mnemos-pantheon`, bundled together in `ghcr.io/ncz-os/mnemos-enterprise`); production deployment spans at least three tiers — production (pg-host + gpu-host), staging (oracle-host), and test (ephemeral docker-compose + test database). The topology is fronted by a load balancer (nginx on nas-host), backed by a replicated PostgreSQL cluster (pgha-primary + pgha-standby), and capable of federation (peer-to-peer memory sync with sister MNEMOS deployments).
 
 This doc covers:
 - Topology and roles (what runs where)
@@ -415,8 +415,9 @@ ssh root@<host> "createdb -U postgres mnemos_restore_test"
 ssh root@<host> \
   "gunzip < $BACKUP | psql -U postgres -d mnemos_restore_test"
 
-# 5. Verify app can read
-PG_DATABASE=mnemos_restore_test python -m pytest tests/test_memories.py -k "test_list" -v
+# 5. Verify app can read (point a staging instance at mnemos_restore_test)
+curl -fsS "http://<host>:5002/v1/memories?limit=5" \
+  -H "Authorization: Bearer $TOKEN"
 
 # 6. Cleanup
 ssh root@<host> "dropdb -U postgres mnemos_restore_test"
@@ -435,7 +436,7 @@ The pgha-primary/pgha-standby replication layer is **failover**, not **backup**.
 **Existing monitoring:**
 - Grafana + Prometheus + cAdvisor on pg-host
 - Per-node `/health` endpoint (returns JSON status + version)
-- Structured logging via `structlog` → stdout → journalctl (or docker logs)
+- Optional structured JSON logging via `structlog` (install `.[structlog]` and set `MNEMOS_STRUCTURED_LOGS=true`; plain stdlib logging to stdout → journalctl / docker logs is the default)
 - Request-ID correlation via `mnemos/core/observability.py` (soft-optional deps)
 
 **Current gaps:**
@@ -468,7 +469,7 @@ Response (JSON):
 ```json
 {
   "status": "healthy",
-  "version": "8.1.0",
+  "version": "8.1.1",
   "profile": "server",
   "database_connected": true,
   "distillation_worker": "healthy"
@@ -526,9 +527,9 @@ ssh root@<host> "
   nginx -s reload
 "
 
-# 2. Verify: all traffic routes only to gpu-host
-curl http://<host>/ -v
-# (should see X-Request-Server: gpu-host or similar header)
+# 2. Verify: health probe succeeds and nginx logs route only to gpu-host
+curl -fsS http://<host>/health -v
+# (confirm upstream address in nginx access log or an nginx-injected upstream header)
 
 # 3. Wait for existing connections to drain (30–60 sec)
 sleep 60
@@ -553,12 +554,11 @@ ssh root@<host> "
   nginx -s reload
 "
 
-# 3. Verify: traffic routes to both nodes
+# 3. Verify: health probes succeed and nginx routes to both upstreams
 for i in {1..5}; do
-  curl http://<host>/ -H "Authorization: Bearer $TOKEN" | \
-    jq '.debug.node'
+  curl -fsS http://<host>/health | jq '{status, version, role}'
 done
-# Should see both pg-host and gpu-host in results
+# Check nginx access logs (or an nginx add_header X-Upstream $upstream_addr;) to confirm both pg-host and gpu-host served requests
 ```
 
 ### 8.4 Alternative: health-check-driven drain
@@ -674,19 +674,23 @@ Federation (peer-to-peer memory sync) is specified in `mnemos/api/routes/federat
 
 ### 11.2 What happens when a peer is unreachable
 
-Currently: node logs an error and retries on next sync interval (default 1h). **No active heartbeat.**
+Currently: the worker (`federation_worker_loop` in `mnemos/domain/federation.py`)
+polls for due peers every 60 seconds, syncs each peer on its configured
+`sync_interval_secs` (default `300` seconds / 5 minutes), and backs off retries
+for unreachable peers. **No active heartbeat.**
 
-Risk: Silent failure — if gpu-host goes down mid-night, pg-host won't know for 1–2 hours.
+Risk: Silent failure — if a peer goes down, the primary only detects it on the
+next scheduled sync pass.
 
 ### 11.3 Required: Peer heartbeat detection
 
-Implement lightweight heartbeat check in `mnemos/api/routes/federation.py`:
+Implement lightweight heartbeat check in `mnemos/domain/federation.py`:
 
 ```python
 async def check_peer_health(peer_url: str, token: str, timeout: int = 5) -> bool:
     """Return True if peer is responsive, False otherwise."""
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with make_untrusted_client(timeout=timeout) as client:
             response = await client.get(
                 f"{peer_url}/health",
                 headers={"Authorization": f"Bearer {token}"}
@@ -696,12 +700,12 @@ async def check_peer_health(peer_url: str, token: str, timeout: int = 5) -> bool
         return False
 ```
 
-Wire into the sync loop:
+Wire into `federation_worker_loop` (`mnemos/domain/federation.py`):
 
 ```python
-# In FederationManager.sync_all()
-if not await check_peer_health(peer.url, peer.token):
-    logger.warning(f"peer {peer.name} unreachable for 1h; escalate")
+# Inside federation_worker_loop()
+if not await check_peer_health(peer["url"], peer["token"]):
+    logger.warning("peer %s unreachable; escalate", peer["name"])
     # Alert + metric increment
 ```
 
@@ -965,4 +969,4 @@ sudo journalctl -u mnemos -f
 ---
 
 **Maintained by:** Operations team
-**Status:** Active, current for the v8.1.0 production line
+**Status:** Active, current for the v8.1.1 production line

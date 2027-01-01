@@ -20,10 +20,9 @@ Cline can use MNEMOS from VS Code by adding a `mnemos` MCP server to the extensi
 > Set MNEMOS_TOKEN from ~/.api_keys_master.json or source your shell env.
 
 Open Cline settings, then merge this into the `mcpServers` object.
-The `autoApprove` list includes read-only tools only; write tools should
-still prompt for approval. `graeae_consult` and the `pantheon_*` tools are
-deliberately excluded even though they're read-only — they spend LLM
-budget and are rate-limited, so leave them on manual approval.
+The `autoApprove` list includes read-only tools only; tools in `_WRITE_TOOLS`
+(including `graeae_consult`, `log_memory`, and `checkout_memory`) stay on
+manual approval, and the read-only `pantheon_*` tools are excluded as well.
 
 ```json
 {
@@ -43,9 +42,9 @@ budget and are rate-limited, so leave them on manual approval.
         "get_stats",
         "kg_search",
         "kg_timeline",
-        "log_memory",
         "diff_memory_commits",
-        "checkout_memory",
+        "list_memory_versions",
+        "get_memory_version",
         "recommend_model",
         "list_deletions",
         "kronos_anomalies",

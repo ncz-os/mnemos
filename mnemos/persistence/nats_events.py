@@ -223,12 +223,12 @@ def federation_memory_upsert_event(row: Mapping[str, Any] | Any) -> dict[str, An
     event_id = bounded_federation_event_id(f"federation.memory.upsert.{memory_id}.{updated or 'unknown'}")
     # The redaction every federation path applies before text leaves the node.
     from mnemos.core.secret_detection import HISTORY_TEXT_FIELDS
-    from mnemos.domain.federation.native_bridge import _redacted_row
+    from mnemos.core.transfer_redaction import redacted_row
 
     raw = {key: _row_value(row, key) for key in ("content", "verbatim_content", *HISTORY_TEXT_FIELDS)}
     raw["stored_compressed_content"] = _row_value(row, "compressed_content")
     raw["metadata"] = _row_value(row, "metadata")
-    fields = _redacted_row(raw)
+    fields = redacted_row(raw)
     content = fields["content"] or ""
     rating = _row_value(row, "quality_rating")
 

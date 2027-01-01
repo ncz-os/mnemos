@@ -19,18 +19,18 @@ Nothing in this directory is fleet-specific; each host reads
 
 ```bash
 # 1. copy the script to a privileged path
-sudo install -m 0755 tools/backup/mnemos-backup-daily.sh \
+sudo install -m 0755 mnemos/tools/backup/mnemos-backup-daily.sh \
     /usr/local/bin/mnemos-backup-daily.sh
 
 # 2. copy the config example and customize
-sudo install -m 0644 tools/backup/mnemos-backup.conf.example \
+sudo install -m 0644 mnemos/tools/backup/mnemos-backup.conf.example \
     /etc/mnemos-backup.conf
 sudo editor /etc/mnemos-backup.conf
 
 # 3. install systemd units
-sudo install -m 0644 tools/backup/mnemos-backup-daily.service \
+sudo install -m 0644 mnemos/tools/backup/mnemos-backup-daily.service \
     /etc/systemd/system/
-sudo install -m 0644 tools/backup/mnemos-backup-daily.timer \
+sudo install -m 0644 mnemos/tools/backup/mnemos-backup-daily.timer \
     /etc/systemd/system/
 sudo systemctl daemon-reload
 
@@ -189,7 +189,7 @@ export RESTIC_PASSWORD_FILE=/mnt/datapool/scripts/.mnemos-offsite.passphrase
 restic init
 
 # Install the nightly script
-install -m 0755 tools/backup/mnemos-offsite-restic.sh \
+install -m 0755 mnemos/tools/backup/mnemos-offsite-restic.sh \
     /mnt/datapool/scripts/mnemos-offsite-restic.sh
 ```
 

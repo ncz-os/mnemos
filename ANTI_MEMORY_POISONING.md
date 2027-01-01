@@ -131,21 +131,21 @@ curl -X POST http://localhost:5002/v1/memories/{id}/branch \
   -d '{"name": "bugfix-api-v2-to-v3", "from_commit": "<hash>"}'
 
 # 4. Make correction on bugfix branch
-curl -X POST http://localhost:5002/v1/memories/{id}/revert/123 \
-  -d '{"branch": "bugfix-api-v2-to-v3"}'
+curl -X POST "http://localhost:5002/v1/memories/{id}/revert/123?branch=bugfix-api-v2-to-v3"
 
 # 5. Merge back to main after validation
 curl -X POST http://localhost:5002/v1/memories/{id}/merge \
+  -H "Content-Type: application/json" \
   -d '{"source_branch": "bugfix-api-v2-to-v3", "strategy": "latest-wins"}'
 ```
 
 #### Detecting Poisoning
 ```bash
 # List all memories injected into a session
-curl http://localhost:5002/v1/sessions/{id}/history
+curl http://localhost:5002/v1/sessions/{id}
 
 # Check if specific memory caused a problem
-curl http://localhost:5002/v1/memories/{id}/log | jq '.commits[] | select(.snapshot_at > "2026-04-19T00:00:00")'
+curl http://localhost:5002/v1/memories/{id}/log | jq '.[] | select(.snapshot_at > "2026-04-19T00:00:00")'
 
 # Diff old vs new to spot drift
 curl 'http://localhost:5002/v1/memories/{id}/diff?from=1&to=10'

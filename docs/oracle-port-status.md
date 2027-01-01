@@ -29,37 +29,54 @@ instantiates `OracleBackend`. Handlers and the API layer are dialect-agnostic â€
 they consume the `PersistenceBackend` ABC, so switching to Oracle is a DSN
 change and nothing else.
 
-`OracleBackend.capabilities` declares `core`, `oauth`, `sessions`,
-`consultations`, `federation`, `audit`, `state` and `acl`.
+`OracleBackend.capabilities` declares 14 capabilities: `core`, `oauth`,
+`sessions`, `consultations`, `federation`, `audit`, `state`, `acl`,
+`pinakes_review`, `export_snapshot`, `pinakes_records`, `agent_identities`,
+`source_intake`, and `retrieval_weight`.
 
 ## Repository surface
 
-`OracleBackend` exposes 17 repository properties, every one backed by a
-concrete Oracle implementation. Attribute lookup never raises.
+`OracleBackend` exposes 31 repository properties backed by concrete Oracle or
+shared dialect-aware implementations (plus the internal `_retention`
+`OracleRetentionRepository` used by the retention worker).
 
-| Repository property | Class | Methods |
-|---|---|---|
-| `memories` | `OracleMemoryRepository` | 28 |
-| `kg_triples` | `OracleKGRepository` | 3 |
-| `memory_versions` | `OracleVersionRepository` | 4 |
-| `memory_branches` | `OracleBranchRepository` | 4 |
-| `compression` | `OracleCompressionRepository` | 5 |
-| `compression_queue` | `OracleCompressionQueueRepository` | 7 |
-| `morpheus` | `OracleMorpheusRepository` | 17 |
-| `webhooks` | `OracleWebhookRepository` | 13 |
-| `nats_dispatch_log` | `OracleNatsDispatchLogRepository` | 1 |
-| `consultations_audit` | `OracleConsultationAuditRepository` | 11 |
-| `oauth` | `OracleOAuthRepository` | 12 |
-| `sessions` | `OracleSessionsRepository` | 9 |
-| `consultations` | `OracleConsultationsRepository` | 8 |
-| `federation` | `OracleFederationRepository` | 23 |
-| `state_kv` | `OracleStateRepository` | 5 |
-| `audit_chain` | `OracleAuditChainRepository` | 9 |
-| `acl` | `OracleAclRepository` | 4 |
+| Repository property | Class |
+|---|---|
+| `memories` | `OracleMemoryRepository` |
+| `kg_triples` | `OracleKGRepository` |
+| `memory_versions` | `OracleVersionRepository` |
+| `memory_branches` | `OracleBranchRepository` |
+| `compression` | `OracleCompressionRepository` |
+| `compression_queue` | `OracleCompressionQueueRepository` |
+| `morpheus` | `OracleMorpheusRepository` |
+| `webhooks` | `OracleWebhookRepository` |
+| `nats_dispatch_log` | `OracleNatsDispatchLogRepository` |
+| `admin_lifecycle` | `AdminLifecycleRepository` |
+| `shared_lock` | `SharedLockRepository` |
+| `deletion_fence` | `DeletionFenceAdapter` |
+| `pinakes_review` | `PinakesReviewAdapter` |
+| `export_snapshots` | `ExportSnapshotAdapter` |
+| `pinakes_records` | `CompiledRecordAdapter` |
+| `consultations_audit` | `OracleConsultationAuditRepository` |
+| `model_registry` | `OracleModelRegistryRepository` |
+| `agent_identities` | `OracleAgentIdentityRepository` |
+| `source_intake` | `OracleSourceIntakeRepository` |
+| `schedule_store` | `OracleScheduleStoreRepository` |
+| `retrieval_weights` | `OracleRetrievalWeightRepository` |
+| `oauth` | `OracleOAuthRepository` |
+| `sessions` | `OracleSessionsRepository` |
+| `consultations` | `OracleConsultationsRepository` |
+| `federation` | `OracleFederationRepository` |
+| `state_kv` | `OracleStateRepository` |
+| `replica_consistency` | `UnsupportedReplicaConsistencyRepository` |
+| `audit_chain` | `OracleAuditChainRepository` |
+| `acl` | `OracleAclRepository` |
+| `kronos_series` | `OracleKronosRepository` |
+| `mcp_audit` | `MCPAuditWriter` |
 
-Semantic search runs on Oracle AI Database 26ai `VECTOR(*, FLOAT32)` columns with
-`VECTOR_DISTANCE(..., COSINE)`; the `(*, dim)` typing lets one column serve
-every configured embedding dimension.
+Semantic search runs on Oracle AI Database 26ai `VECTOR({{embedding_dim}}, FLOAT32)`
+columns (dimension substituted at schema provisioning from `MNEMOS_EMBEDDING_DIM`,
+default `1024`) with `VECTOR_DISTANCE(..., COSINE)`.
 
 ### Model registry / consultation audit
 
@@ -155,14 +172,14 @@ ORA-00955 / ORA-02275 / ORA-01430 / ORA-04081 as idempotent-replay signals.
 `federation_remote_updated`, `recall_count`, `last_recalled_at`,
 `content_hash` and `embedding`.
 
-Two deliberate divergences from the Postgres schema:
+Additional schema notes:
 
 - **`peer_mnemos_version` / `last_schema_check_at`** on `federation_peers` are
   present and written by `update_peer_schema_check`.
-- **`memories.consolidated_into` / `consolidated_at`** â€” the Oracle path
-  records canonicalisation in `federation_consolidation_tombstones` and
-  soft-deletes the source row instead of carrying in-place consolidation
-  metadata on `memories`.
+- **`memories.consolidated_into` / `consolidated_at`** are present on Oracle
+  (`0045_consolidated_into.sql`, `0061d_morpheus_phase_parity.sql`,
+  `0107_consolidation_target_width.sql`) and updated alongside
+  `federation_consolidation_tombstones`.
 
 ## Testing
 

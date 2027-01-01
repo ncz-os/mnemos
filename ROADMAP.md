@@ -9,7 +9,7 @@ list wishlist items, speculative features, or aspirational claims.
 
 ---
 
-## Current status — v8.1.0
+## Current status — v8.1.1
 
 The 8.0 line is current. What it delivered:
 
@@ -60,11 +60,10 @@ What v7.0.0 delivered — a consolidation release, not a feature release:
 - **CHARON intra-page streaming export**, distinct from the still-deferred MPF
   v0.3 cross-page snapshot consistency work.
 
-The full adversarial-review trail for the release, including what was found
-wrong in the `7.0.0.dev0` line and fixed before the pin, is in
-[`docs/V7_REVIEW_REMEDIATION.md`](./docs/V7_REVIEW_REMEDIATION.md). Work merged
-to `master` after the v7.0.0 tag — and therefore not in the published artifact —
-is listed under *Unreleased* in [`CHANGELOG.md`](./CHANGELOG.md).
+The full adversarial-review trail for v7.0.0, including what was found wrong in
+the `7.0.0.dev0` line and fixed before the pin, is in
+[`docs/V7_REVIEW_REMEDIATION.md`](./docs/V7_REVIEW_REMEDIATION.md). Subsequent
+releases through `8.1.1` are recorded in [`CHANGELOG.md`](./CHANGELOG.md).
 
 Carried forward from the 6.x line:
 
@@ -154,15 +153,11 @@ Shipped:
   transactional commit order.
 - ✅ A cross-link knowledge graph: `[[slug]]` becomes an outbound `links_to`
   triple, with backlinks derived at query time so editing one page never drifts
-  a neighbour.
-
-Planned:
-
+  a neighbor.
 - ✅ **P1 — reachability:** a `namespace` parameter on the `search_memories`
   and `list_memories` MCP tools, fenced to the caller's principal scope, plus
-  `read_article(slug, namespace)` for a slug lookup inside one corpus. This is
-  the smallest change that lets an agent query a corpus end to end through the
-  existing MNEMOS MCP; both transports serve the same registry.
+  `read_article(slug, namespace)` for a slug lookup inside one corpus. Both
+  transports serve the same registry.
 - ✅ **P2 — wiki verb set:** `list_articles`, `search_articles`, `get_concept`,
   `trace_lineage`, `list_sources`, and `answer_question`, each a thin wrapper
   over `/v1/memories?namespace=` and `/v1/kg/triples`, resolved to exactly one
@@ -171,12 +166,18 @@ Planned:
 - ✅ **P3 — review lifecycle:** hand-edit protection through the
   `content_hash` write fence, and `draft → verified → published` with
   confidence scores and rejection feedback (`mnemos/domain/pinakes/review.py`).
-- 📋 **P4 — concept layer:** synthesized concept pages above source pages, with
-  cross-source dedup and merge — one article per concept — plus incremental
-  compile. This is the largest new build.
+- ✅ **P4 (MNEMOS-side) — compiled records and concept merge:** compiled
+  records (`compile_records`, `read_records`, `/v1/pinakes/*`), endpoint
+  rotation with failover, and scheduled upkeep.
 - ✅ **P5 — external-source trust:** source trust tiers and a publish gate
   for externally sourced pages; corpus text stays framed as reference data
   (`mnemos/domain/pinakes/trust.py`).
+
+Planned:
+
+- 📋 **P4 (remaining) — frontend wiki concept pages and incremental compile:**
+  synthesized frontend wiki concept pages above source pages and incremental
+  re-compilation of changed sources.
 
 ---
 

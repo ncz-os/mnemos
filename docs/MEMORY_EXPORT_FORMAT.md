@@ -3,7 +3,7 @@
 > **The native portability format is now MIF v1.5.0 — the
 > [Memory Interchange Format](https://mif-spec.dev).** Export and import a MIF
 > bundle (a directory of `<conceptType>/<uuid>.md` concept files plus a
-> `mif-manifest.json`) with `mnemos export --format mif <dir>` and
+> `mif-manifest.json`) with `mnemos export --format mif --out <dir>` and
 > `mnemos import <dir> --from mif`. The mapping and bundle primitives live in
 > `mnemos.portability` (`mnemos.portability.charon` → `export_bundle` /
 > `import_bundle`) in `mnemos-core`.
@@ -298,9 +298,8 @@ extension (MNEMOS does).
 
 ## Kind registry (v0.1)
 
-The MPF spec maintains a small curated list of record kinds in
-`docs/mpf_kinds.md`. v0.1 seeds it with four kinds. New kinds require a
-spec PR plus reference payload schema.
+The MPF spec defines a small curated list of record kinds (seeded with four
+kinds in v0.1). New kinds require a spec PR plus reference payload schema.
 
 | Kind | Payload schema source | Intended for |
 |---|---|---|
@@ -376,7 +375,7 @@ defaults.
 
 When migrating a v2.4 memory_versions record into v3.x, the importer
 computes a `commit_hash` using the same semantics as
-`db/migrations_v3_dag.sql`:
+`mnemos/db_migrations/migrations_v3_dag.sql`:
 
 ```
 sha256( convert_to(memory_id || '|' || version_num || '|' || content || '|' || snapshot_at, 'UTF8') )
@@ -538,7 +537,7 @@ Embeddings are optional. When present, two encodings:
 
 The importer MAY regenerate embeddings with its own model if the
 export's `embeddings.model` differs from its configured model. This is
-the default for cross-system imports (MNEMOS uses `nomic-embed-text`;
+the default for cross-system imports (MNEMOS defaults to `bge-m3`;
 Mem0 uses OpenAI `text-embedding-3-small`; these aren't interchangeable).
 
 ---

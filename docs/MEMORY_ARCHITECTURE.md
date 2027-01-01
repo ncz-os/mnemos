@@ -55,7 +55,7 @@ field; the content is opaque text payload, the id is metadata.
 ### 2.2 Federation-prefixed ids
 
 When a memory arrives via federation pull, its local id is
-`<peer_name>:<remote_id>`. The local-vs-federated distinction is
+`fed:<peer_name>:<remote_id>`. The local-vs-federated distinction is
 load-bearing — a search filter that excludes federation rows
 (`federation_source IS NULL`) keeps loops out of the per-instance
 "native" view. The full id is exposed to operators in API
@@ -139,7 +139,7 @@ engine-neutral on every shipped backend):
 Origin is **optional** and **bounded**. Malformed values are
 rejected with a clear 4xx at every write surface (REST, MCP,
 federation replication), never silently dropped. The shared
-validator in `mnemos/domain/memory_origin.py` is the single writer
+validator in `mnemos/core/memory_origin.py` is the single writer
 of the shape.
 
 Origin is preserved through version history and revert (each
@@ -299,11 +299,11 @@ fleet without bloating the install.
 ### 5.4 Hot-path expansion
 
 The compression read paths preferring compressed variants over raw
-content is incremental. As of v8.1.0:
+content is incremental. As of v8.1.1:
 
 * `/v1/memories/search` honors `include_compressed` to swap
   variants into the response.
-* `/v1/rehydrate` and the OpenAI-compat gateway prefer compressed
+* `/v1/memories/rehydrate` and the OpenAI-compat gateway prefer compressed
   variants automatically (operator-configurable).
 * Federation feed and MCP tool responses are NOT yet compressed-
   variant aware (v4.2.0a12+ candidate). When they land, peer
@@ -313,7 +313,7 @@ content is incremental. As of v8.1.0:
 
 For hosts with NVIDIA CUDA discrete GPUs that DO run MNEMOS
 (future deployments at scale; not the current fleet), the
-`mnemos-os[gpu]` extra installs `fastembed-gpu` which uses the
+`mnemos-core[gpu]` extra installs `fastembed-gpu` which uses the
 ONNX CUDA execution provider. This gives 5-15× embedding speedup
 on a real workload without dragging in the torch+nvidia wheel.
 
@@ -416,15 +416,16 @@ roll local state backward to an older version.
 
 MNEMOS supports six persistence backends:
 
-* **PostgreSQL** (`postgres` profile) — the original production target.
+* **PostgreSQL** (`server` profile) — the original production target.
   pgvector HNSW for embeddings, asyncpg for I/O, full transactional
   semantics with optional RLS.
-* **Oracle AI Database 26ai** (enterprise) — HNSW INMEMORY NEIGHBOR GRAPH on the
-  native `VECTOR(768, FLOAT32)` type; JSON Duality View; TDE column
-  encryption; oracledb thin-mode driver by default. Module:
-  `mnemos/persistence/oracle.py`.
+* **Oracle AI Database 26ai** (enterprise) — `VECTOR({{embedding_dim}}, FLOAT32)`
+  (default `1024`) with exact cosine scan (MNEMOS creates no Oracle vector index
+  DDL); JSON Duality View; TDE column encryption; oracledb thin-mode driver by
+  default. Module: `mnemos/persistence/oracle.py`.
 * **IBM Db2 12.1.5** (enterprise) — DiskANN vector
-  index on `VECTOR(768, FLOAT32)` with the `VECTOR_DISTANCE` function.
+  index on `VECTOR({{embedding_dim}}, FLOAT32)` (default `1024`) with the
+  `VECTOR_DISTANCE` function.
   Runtime app-path `semantic_search` is overridden in
   `Db2MemoryRepository` to emit
   `VECTOR_DISTANCE(..., EUCLIDEAN)` + `FETCH APPROX FIRST K ROWS ONLY`,
@@ -531,16 +532,17 @@ MNEMOS exposes four observability surfaces:
 
 ### 8.2 LIFO middleware ordering
 
-A common trap with FastAPI middleware is that the registration
-order is LIFO at request time: the FIRST middleware registered
-is the OUTERMOST wrapper at runtime. MNEMOS's middleware stack
-puts the auth check INSIDE the trace span (so unauthenticated
-requests don't pollute traces) but OUTSIDE the metric counter
-(so we count auth failures as "auth_failures"). The order is:
+A common trap with Starlette/FastAPI middleware is that `add_middleware`
+registration order is LIFO at request time: the **last** middleware registered
+is the **outermost** wrapper at runtime. MNEMOS registers `_BodySizeLimitASGI`,
+`PrometheusMiddleware`, `TracingMiddleware`, `SlowAPIMiddleware`,
+`SessionMiddleware`, `CORSMiddleware`, and `RequestIDMiddleware` in that order
+so `RequestIDMiddleware` runs outermost and binds `request_id` before any
+downstream middleware logs or rejects a request:
 
 ```
-register: tracing → auth → metrics → routes
-runtime:  tracing wraps auth wraps metrics wraps routes
+register: _BodySizeLimitASGI → Prometheus → Tracing → SlowAPI → Session → CORS → RequestID
+runtime:  RequestID wraps CORS wraps Session wraps SlowAPI wraps Tracing wraps Prometheus wraps _BodySizeLimitASGI wraps routes
 ```
 
 This is documented in `mnemos/core/lifecycle.py` (process-level
@@ -577,10 +579,10 @@ producer version. The format is intentionally JSON-array-shaped
 for streaming-friendly parsing; sidecar files (compression
 manifests, KG triples) reference the parent memory by id.
 
-The format is moving toward MIF (Memory Interchange Format)
-alignment — see `project_mpf_paused_align_to_mif.md`. v0.1.1 is
-the frozen MNEMOS-side shape; v1.0 will land as part of the MIF
-contribution.
+MIF v1.5.0 (Memory Interchange Format) is now the native portability format
+(see `docs/CHARON.md`); MPF envelopes remain supported for REST `/v1/export`
+and `/v1/import` (including v0.3 resumable export snapshots) and legacy offline
+migration.
 
 ### 9.2 Round-trip discipline
 
@@ -616,8 +618,6 @@ round-trip on the native subset.
   eventually-consistent pull; MNEMOS does not promise a
   cross-instance read-your-writes guarantee. For that, run a
   single Postgres with read replicas.
-* **Per-memory ACLs beyond owner/namespace/permission_mode.**
-  Group ACLs + finer-grained sharing are v5.0+ candidates.
 
 ---
 
@@ -627,11 +627,11 @@ round-trip on the native subset.
 * `ROADMAP.md` — forward-looking scope.
 * `COMPRESSION.md` — engine + judge selection rubric.
 * `DREAM_STATE_DESIGN.md` — MORPHEUS / ARTEMIS internals.
-* `KNOSSOS.md` — KG triple storage + traversal.
+* `KNOSSOS.md` — MemPalace-compatible MCP shim.
 * `PANTHEON.md` — LLM gateway + provider routing.
 * `NATS_OPERATIONS.md` — operator runbook for the v4.2 NATS
   substrate.
-* `STREAMING_REPLICATION.md` — federation pull/push semantics.
+* `STREAMING_REPLICATION.md` — PostgreSQL WAL streaming replication runbook.
 * `SQLITE_PROFILE.md` — edge-tier deployment guide.
 * `SCALING.md` — production sizing + horizontal scale.
 * `oracle-port-status.md` — Oracle AI Database 26ai backend status + parity coverage.
@@ -644,4 +644,4 @@ round-trip on the native subset.
 
 ---
 
-*v1.0 — 2026-05-08. Tracks MNEMOS server v8.1.0*
+*v1.0 — 2026-05-08. Tracks MNEMOS server v8.1.1*

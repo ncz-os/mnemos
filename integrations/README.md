@@ -9,9 +9,9 @@ Each bundle contains:
 - A **README** with install steps specific to that framework.
 
 All bundles talk to MNEMOS through the stdio MCP transport (`mnemos serve
-mcp-stdio`, implemented by `mnemos.mcp.stdio`). **You must set `MNEMOS_BASE`**
-to your MNEMOS deployment's URL — there is no default. MNEMOS is network
-infrastructure; localhost is not a meaningful fallback.
+mcp-stdio`, implemented by `mnemos.mcp.stdio`). `MNEMOS_BASE` defaults to
+`http://localhost:5002` in `mnemos.mcp.stdio`; set `MNEMOS_BASE` explicitly in
+every bundle config to point at your MNEMOS deployment URL.
 
 | Bundle | Discovery | Access | Enforcement |
 |--------|-----------|--------|-------------|
@@ -65,5 +65,5 @@ The Claude Code hooks (bundle in `claude-code/hooks/`) already handle `MNEMOS_AP
 
 Alternative transports for operators who don't want the token in a local env file:
 
-1. Run the MCP server on the same host as MNEMOS with MNEMOS bound to loopback (`listen_host = "127.0.0.1"`). Local MCP connects without auth; external network can't reach MNEMOS directly.
+1. Run the MCP server on the same host as MNEMOS with MNEMOS bound to loopback (`bind = "127.0.0.1"` in `[server]`, or `MNEMOS_BIND=127.0.0.1`). Local MCP connects without auth; external network can't reach MNEMOS directly.
 2. Use SSH transport: `command: ssh` and `args: ["user@host", "/opt/mnemos/venv/bin/mnemos", "serve", "mcp-stdio"]`. Credentials ride the SSH channel, not the MCP config.

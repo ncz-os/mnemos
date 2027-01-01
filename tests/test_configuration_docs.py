@@ -65,6 +65,9 @@ def test_secret_settings_never_print_a_value():
     for row in text.splitlines():
         if re.search(r"(PASSPHRASE|PASSWORD|SECRET|API_KEY|_TOKEN)", row.split("|")[1] if row.count("|") >= 5 else ""):
             default = row.split("|")[2].strip()
+            # Token budgets and allow switches match the pattern but are not secrets.
+            if re.search(r"(TOKEN_BUDGET|_TOKENS`|ALLOW_PRIVATE)", row.split("|")[1]):
+                continue
             assert "`" not in default, f"a value is printed for a secret-looking setting: {row}"
 
 

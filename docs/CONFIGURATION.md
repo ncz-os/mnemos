@@ -51,7 +51,6 @@ Which layers run, which database backs them, and how the server identifies itsel
 | `MNEMOS_PORT` | `5002` | `[server] port` |  |
 | `MNEMOS_WORKERS` | `1` | `[server] workers` |  |
 | `MNEMOS_BASE` | `http://localhost:5002` | `[server] base` |  |
-| `BASE_CONFIGURED` | `false` | `[server] base_configured` |  |
 | `MNEMOS_API_KEY` | empty | `[server] api_key` |  |
 | `MNEMOS_INTERNAL_AUDIT_TOKEN` | empty | `[server] internal_audit_token` | Round-3 residual #1 of #146: bridge-only credential for the MCP audit ingestion endpoint. Bridges include `X-Mnemos-Audit-Token: <value>` on POST /v1/internal/mcp_audit. The route accepts ONLY this token (rejects normal API/session bearer tokens) so any token holder can't append forged audit rows. When unset, the endpoint operates in legacy mode (any authenticated caller) and emits a warning at startup. |
 | `MNEMOS_PROFILE` | `personal` | `[server] profile` |  |
@@ -181,13 +180,13 @@ Model providers and the reasoning, routing and dispatch layers that use them.
 | `MNEMOS_PANTHEON_DEFAULT_MAX_COST`, `MNEMOS_PANTHEON_DEFAULT_MAX_COST_USD_PER_MTOK` | `10.0` | `[pantheon] default_max_cost_usd_per_mtok` |  |
 | `MNEMOS_PANTHEON_ROUTING_LOG_QUEUE_SIZE` | `2000` | `[pantheon] routing_log_queue_size` |  |
 | `MNEMOS_PANTHEON_ROUTING_LOG_DRAIN_WORKERS` | `1` | `[pantheon] routing_log_drain_workers` |  |
-| `MNEMOS_PANTHEON_REASONING_OUTPUT_TOKEN_BUDGET` | set (not shown) | `[pantheon] reasoning_output_token_budget` |  |
+| `MNEMOS_PANTHEON_REASONING_OUTPUT_TOKEN_BUDGET` | `8000` | `[pantheon] reasoning_output_token_budget` |  |
 | `MNEMOS_PANTHEON_UPSTREAM_TIMEOUT_SECONDS`, `PANTHEON_UPSTREAM_TIMEOUT_SECONDS`, `PANTHEON_UPSTREAM_TIMEOUT` | `60.0` | `[pantheon] upstream_timeout_seconds` |  |
 | `MNEMOS_PANTHEON_PASSTHROUGH_ENABLED` | `true` | `[pantheon] passthrough_enabled` |  |
 | `MNEMOS_PANTHEON_PASSTHROUGH_PROVIDER` | `nvidia` | `[pantheon] passthrough_provider` |  |
 | `MNEMOS_PANTHEON_PASSTHROUGH_DEFAULT_INPUT_COST_PER_MTOK` | `5.0` | `[pantheon] passthrough_default_input_cost_per_mtok` |  |
 | `MNEMOS_PANTHEON_PASSTHROUGH_DEFAULT_OUTPUT_COST_PER_MTOK` | `30.0` | `[pantheon] passthrough_default_output_cost_per_mtok` |  |
-| `MNEMOS_PANTHEON_PASSTHROUGH_DEFAULT_ESTIMATED_OUTPUT_TOKENS` | set (not shown) | `[pantheon] passthrough_default_estimated_output_tokens` |  |
+| `MNEMOS_PANTHEON_PASSTHROUGH_DEFAULT_ESTIMATED_OUTPUT_TOKENS` | `4096` | `[pantheon] passthrough_default_estimated_output_tokens` |  |
 | `MNEMOS_PANTHEON_SHADOW_PORT` | `4101` | `[pantheon] shadow_port` |  |
 | `MNEMOS_PANTHEON_SHADOW_NO_AUTH` | `true` | `[pantheon] shadow_no_auth` |  |
 | `MNEMOS_PANTHEON_CATALOG_CACHE_PATH` | unset | `[pantheon] catalog_cache_path` |  |
@@ -211,14 +210,14 @@ Model providers and the reasoning, routing and dispatch layers that use them.
 
 | Environment variable | Default | TOML key | Notes |
 |---|---|---|---|
-| `SYSTEM_HIVE_URL` | computed | `[hive_mind] system_hive_url` |  |
-| `MCP_HIVE_URL` | computed | `[hive_mind] mcp_hive_url` |  |
+| `HIVE_URL` | computed | `[hive_mind] system_hive_url` |  |
+| `HIVE_URL` | computed | `[hive_mind] mcp_hive_url` |  |
 | `AGENT_HOST` | computed | `[hive_mind] agent_host` |  |
 | `HEARTBEAT_INTERVAL` | computed | `[hive_mind] heartbeat_interval` |  |
 | `CLAIM_JOBS` | computed | `[hive_mind] claim_jobs` |  |
-| `MCP_MNEMOS_URL` | computed | `[hive_mind] mcp_mnemos_url` |  |
-| `MCP_MNEMOS_TOKEN` | computed | `[hive_mind] mcp_mnemos_token` |  |
-| `MCP_PORT` | computed | `[hive_mind] mcp_port` |  |
+| `MNEMOS_URL` | computed | `[hive_mind] mcp_mnemos_url` |  |
+| `MNEMOS_TOKEN` | computed | `[hive_mind] mcp_mnemos_token` |  |
+| `PORT` | computed | `[hive_mind] mcp_port` |  |
 | `AGENT_BUS_DB` | computed | `[hive_mind] agent_bus_db` |  |
 
 ### `kronos`
@@ -301,10 +300,10 @@ Compression, background jobs, retrieval weighting and the audit chain.
 
 | Environment variable | Default | TOML key | Notes |
 |---|---|---|---|
-| `REQUIRE_SESSION_SECRET` | computed | `[audit] require_session_secret` |  |
-| `REQUIRE_CHAIN_KEY` | computed | `[audit] require_chain_key` |  |
-| `CHAIN` | computed | `[audit] chain` |  |
-| `ROOT_PRIVATE_KEY` | computed | `[audit] root_private_key` |  |
+| `MNEMOS_REQUIRE_SESSION_SECRET` | computed | `[audit] require_session_secret` |  |
+| `MNEMOS_REQUIRE_AUDIT_CHAIN_KEY` | computed | `[audit] require_chain_key` |  |
+| `MNEMOS_AUDIT_CHAIN` | computed | `[audit] chain` |  |
+| `MNEMOS_AUDIT_ROOT_PRIVKEY` | computed | `[audit] root_private_key` |  |
 
 ### `tools`
 
@@ -328,7 +327,7 @@ Peer replication and the NATS substrate.
 | `MNEMOS_FEDERATION_PEERS` | empty | `[federation] peers` |  |
 | `MNEMOS_FEDERATION_NATS_PEERS` | computed | `[federation] nats_peers` |  |
 | `FEDERATION_ALLOW_INSECURE` | `true` | `[federation] allow_insecure` | LAN federation is the deployed posture: peers are hosts you control on a private network with no public route. Both of these defaulted to False, which made that posture impossible -- peer registration runs the webhook SSRF guard, so an RFC1918 base_url was refused outright with "url host resolves to a non-routable address", and an http:// peer was refused for not being https. A fleet could not register its own peers. Set BOTH to false for OFFSITE federation, or any peering with parties or networks you do not control. allow_insecure=false additionally matters there because the peer auth token… |
-| `FEDERATION_ALLOW_PRIVATE` | set (not shown) | `[federation] allow_private` |  |
+| `FEDERATION_ALLOW_PRIVATE` | `true` | `[federation] allow_private` |  |
 | `MNEMOS_FEDERATION_NATS_QUEUE_GROUP` | empty | `[federation] nats_queue_group` | When set, federation NATS receivers join a JetStream queue group under a SHARED durable consumer per (peer, subject) instead of their default single-replica per-(peer, subject) durable. JetStream load-balances messages across replicas in the same group; this is the supported multi-replica deployment shape (Audit Finding 5). Empty (default) preserves single-replica behavior with no cross-replica coordination — flip to a non-empty group name only after every replica is known to be on a build that understands it. |
 | `MNEMOS_FEDERATION_ANTI_ENTROPY_INTERVAL_SECS` | `3600` | `[federation] anti_entropy_interval_secs` | Anti-entropy (decision M12 item 4): how often, in seconds, the sync worker runs a digest diff + bounded repair pass for a peer that has just synced successfully. 0 disables the periodic pass — the manual ``POST /v1/federation/peers/{id}/anti-entropy`` trigger still works. The cursor-only sync path is blind to rows it should have but never saw, so this is the only thing that closes that hole in the steady state; it defaults to on at a low cadence rather than off. |
 | `FEDERATION_MAX_RESPONSE_BYTES` | `67108864` | `[federation] max_response_bytes` | NG2-MN-004: the outbound byte cap for a peer response. The pull path reads a peer answer as a STREAM and stops at this many bytes; a peer that sends more is a transient sync failure, never a buffer. The inbound side has had a bound since SEC-04 (_BodySizeLimitASGI in mnemos/api/main.py); without this one a registered peer could answer a feed pull with a multi-GB JSON body and take the worker (which also serves the API in the default profile) down. The default (64 MiB) is comfortably above the worst legitimate page: FEDERATION_BATCH_LIMIT (100) rows x the 1 MB per-content cap, plus the base64… |
@@ -368,7 +367,7 @@ Peer replication and the NATS substrate.
 | `WEBHOOK_REPAIR_BURST_SECONDS` | `60.0` | `[webhook] repair_burst_seconds` |  |
 | `WEBHOOK_REPAIR_BURST_INTERVAL` | `5.0` | `[webhook] repair_burst_interval` |  |
 | `WEBHOOK_REPAIR_PERIODIC_INTERVAL` | `300.0` | `[webhook] repair_periodic_interval` |  |
-| `WEBHOOK_ALLOW_PRIVATE_HOSTS` | set (not shown) | `[webhook] allow_private_hosts` |  |
+| `WEBHOOK_ALLOW_PRIVATE_HOSTS` | `false` | `[webhook] allow_private_hosts` |  |
 
 ## Operations
 
@@ -402,7 +401,7 @@ Limits, resilience, logging and observability.
 | `MNEMOS_STRUCTURED_LOGS` | `false` | `[observability] structured_logs` |  |
 | `MNEMOS_TRACING_ENABLED` | `true` | `[observability] tracing_enabled` |  |
 | `MNEMOS_METRICS_ENABLED` | `true` | `[observability] metrics_enabled` |  |
-| `MNEMOS_METRICS_REQUIRE_AUTH` | `false` | `[observability] metrics_require_auth` | When True, /metrics requires the same Bearer token as the rest of the API. Default False matches the Prometheus convention of network-scoping the scrape endpoint via ingress / firewall rather than per-request auth. Operators in environments where the /metrics endpoint is reachable from less-trusted networks (shared cloud Prometheus, public-internet-routed clusters) flip this on. |
+| `MNEMOS_METRICS_REQUIRE_AUTH` | `false` | `[observability] metrics_require_auth` | When True, /metrics requires a Bearer token from a root-role API key. Default False matches the Prometheus convention of network-scoping the scrape endpoint via ingress / firewall rather than per-request auth. Operators in environments where the /metrics endpoint is reachable from less-trusted networks (shared cloud Prometheus, public-internet-routed clusters) flip this on. |
 | `OTEL_SERVICE_NAME` | `mnemos` | `[observability] otel_service_name` |  |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | empty | `[observability] otel_exporter_otlp_endpoint` |  |
 
@@ -439,14 +438,11 @@ These are read directly by the code named beside them rather than through the ty
 | `MNEMOS_AGENT_PACK_MAX_TOTAL_BYTES` | `mnemos/core/config.py` |
 | `MNEMOS_AGENT_PACK_MAX_WORK_BYTES` | `mnemos/core/config.py` |
 | `MNEMOS_ALLOW_UNAUTHENTICATED_NETWORK_BIND` | `mnemos/core/network_guard.py` |
-| `MNEMOS_AUDIT_CHAIN` | `mnemos/core/config.py` |
-| `MNEMOS_AUDIT_ROOT_PRIVKEY` | `mnemos/audit/crypto.py` |
 | `MNEMOS_AUDIT_SEALER_BATCH_SIZE` | `mnemos/workers/audit_sealer.py` |
 | `MNEMOS_AUDIT_SEALER_ENABLED` | `mnemos/core/services.py` |
 | `MNEMOS_AUDIT_SEALER_POLL_INTERVAL` | `mnemos/workers/audit_sealer.py` |
 | `MNEMOS_AUDIT_SEALER_WINDOW_SECONDS` | `mnemos/workers/audit_sealer.py` |
 | `MNEMOS_CONFIG_PATH` | `mnemos/core/config.py` |
-| `MNEMOS_CONSULTATION` | `mnemos/nats/client.py` |
 | `MNEMOS_CREATE_DB` | `mnemos/installer/__main__.py` |
 | `MNEMOS_CREATE_SERVICE` | `mnemos/installer/__main__.py` |
 | `MNEMOS_DB2_TEXT_SEARCH` | `mnemos/core/config.py` |
@@ -465,7 +461,6 @@ These are read directly by the code named beside them rather than through the ty
 | `MNEMOS_EMBED_CIX_MAX_SEQ_LEN` | `mnemos/core/config.py` |
 | `MNEMOS_EMBED_CIX_MODEL_PATH` | `mnemos/core/config.py` |
 | `MNEMOS_EMBED_CIX_TOKENIZER_ID` | `mnemos/core/config.py` |
-| `MNEMOS_EMBED_DIM_REFUSE` | `mnemos/installer/db.py` |
 | `MNEMOS_EMBED_HTTP_CONCURRENCY` | `mnemos/core/config.py` |
 | `MNEMOS_EMBED_HTTP_CONNECT_TIMEOUT` | `mnemos/core/config.py` |
 | `MNEMOS_EMBED_HTTP_FALLBACK_BATCH` | `mnemos/core/config.py` |
@@ -488,13 +483,10 @@ These are read directly by the code named beside them rather than through the ty
 | `MNEMOS_EXPORT_SNAPSHOT_MAX_LIVE` | `mnemos/domain/portability/snapshots.py` |
 | `MNEMOS_EXPORT_SNAPSHOT_TTL_SECONDS` | `mnemos/domain/portability/snapshots.py` |
 | `MNEMOS_EXPORT_STREAM_TIMEOUT_SECONDS` | `mnemos/core/config.py` |
-| `MNEMOS_FEDERATION` | `mnemos/nats/client.py` |
 | `MNEMOS_FEDERATION_FEED_INCLUDE_PRIVATE` | `mnemos/core/config.py` |
 | `MNEMOS_FEDERATION_JOURNAL_COMPACTION` | `mnemos/core/config.py` |
 | `MNEMOS_FEDERATION_LOCAL_EMBED_ENABLED` | `mnemos/core/services.py` |
 | `MNEMOS_FEDERATION_REPLICA_FENCE` | `mnemos/core/config.py` |
-| `MNEMOS_GRAEAE_CONCURRENCY` | `mnemos/core/resilience.py` |
-| `MNEMOS_GRAEAE_RATE_LIMIT` | `mnemos/core/resilience.py` |
 | `MNEMOS_GRAEAE_URL` | `mnemos/installer/agent.py` |
 | `MNEMOS_HIVE_TIMEOUT` | `mnemos/core/config.py` |
 | `MNEMOS_HIVE_TOKEN` | `mnemos/core/config.py` |
@@ -509,7 +501,6 @@ These are read directly by the code named beside them rather than through the ty
 | `MNEMOS_IMPORT_REQUEST_BYTES` | `mnemos/tools/memory_import.py` |
 | `MNEMOS_INSTALLER_CLAUDE_MODEL` | `mnemos/installer/agent.py` |
 | `MNEMOS_INSTALL_DOCLING` | `mnemos/installer/__main__.py` |
-| `MNEMOS_KNEMON_` | `mnemos/core/config.py` |
 | `MNEMOS_KRONOS_BACKEND` | `mnemos/core/config.py` |
 | `MNEMOS_LISTEN_PORT` | `mnemos/installer/__main__.py` |
 | `MNEMOS_MCP_HIVE_AGENT_HOST` | `mnemos/core/config.py` |
@@ -524,7 +515,6 @@ These are read directly by the code named beside them rather than through the ty
 | `MNEMOS_MCP_NATS_RAW` | `mnemos/core/config.py` |
 | `MNEMOS_MCP_SESSION_IDLE_SECONDS` | `mnemos/core/config.py` |
 | `MNEMOS_MCP_SESSION_STARTUP_SECONDS` | `mnemos/core/config.py` |
-| `MNEMOS_MEMORY` | `mnemos/federation/nats_consumer.py` |
 | `MNEMOS_MIGRATION_TIMEOUT_SECONDS` | `mnemos/installer/db.py` |
 | `MNEMOS_MORPHEUS_ORPHAN_TIMEOUT_HOURS` | `mnemos/core/config.py` |
 | `MNEMOS_MORPHEUS_SCHEDULED_ENABLED` | `mnemos/persistence/base.py` |
@@ -545,8 +535,6 @@ These are read directly by the code named beside them rather than through the ty
 | `MNEMOS_ORACLE_POOL_MIN` | `mnemos/core/config.py` |
 | `MNEMOS_ORACLE_STMT_CACHE_SIZE` | `mnemos/core/config.py` |
 | `MNEMOS_ORACLE_THICK` | `mnemos/core/config.py` |
-| `MNEMOS_PANTHEON` | `mnemos/nats/client.py` |
-| `MNEMOS_PANTHEON_DISPATCH` | `mnemos/core/resilience.py` |
 | `MNEMOS_PINAKES_COMPILED_AUDIT_ENABLED` | `mnemos/core/config.py` |
 | `MNEMOS_PINAKES_COMPILE_API_KEY` | `mnemos/core/config.py` |
 | `MNEMOS_PINAKES_COMPILE_BASE_URL` | `mnemos/core/config.py` |
@@ -569,9 +557,7 @@ These are read directly by the code named beside them rather than through the ty
 | `MNEMOS_PROFILE_OVERRIDE` | `mnemos/core/config.py` |
 | `MNEMOS_PROVENANCE_HMAC_KEY` | `mnemos/core/provenance.py` |
 | `MNEMOS_REPLICA_MODE` | `mnemos/core/config.py` |
-| `MNEMOS_REQUIRE_AUDIT_CHAIN_KEY` | `mnemos/core/config.py` |
 | `MNEMOS_REQUIRE_CAPABILITIES` | `mnemos/core/config.py` |
-| `MNEMOS_REQUIRE_SESSION_SECRET` | `mnemos/core/config.py` |
 | `MNEMOS_RERANKER_MODEL` | `mnemos/core/config.py` |
 | `MNEMOS_RERANKER_TIMEOUT_SECS` | `mnemos/core/config.py` |
 | `MNEMOS_RERANKER_URL` | `mnemos/core/config.py` |
@@ -618,9 +604,5 @@ These are read directly by the code named beside them rather than through the ty
 | `MNEMOS_STYX_SOURCE_MODE` | `mnemos/tools/styx/config.py` |
 | `MNEMOS_STYX_SQLITE_PATH` | `mnemos/tools/styx/config.py` |
 | `MNEMOS_STYX_WORK_DIR` | `mnemos/tools/styx/config.py` |
-| `MNEMOS_TOKEN` | `mnemos/core/config.py` |
-| `MNEMOS_URL` | `mnemos/core/config.py` |
 | `MNEMOS_VECTOR_DIM_MAX` | `mnemos/core/config.py` |
-| `MNEMOS_WEBHOOK` | `mnemos/nats/client.py` |
-| `MNEMOS_WEBHOOKS_OUTBOX` | `mnemos/nats/client.py` |
 | `MNEMOS_WORKER_ENABLED` | `mnemos/core/services.py` |

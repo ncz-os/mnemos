@@ -3,7 +3,7 @@
 **Quick comparison between bare metal and Docker deployments**
 
 > The bare-metal vs Docker tradeoffs and resource floors below are current
-> for 6.3.
+> for 8.1.1.
 
 ---
 
@@ -78,7 +78,7 @@ Isolation:  Complete (separate from system)
 
 ### Bare Metal
 ```
-Requirement: PostgreSQL 13+ with pgvector
+Requirement: PostgreSQL 15+ with pgvector
 Installation Steps:
   1. apt install postgresql-16 postgresql-16-pgvector
   2. sudo systemctl start postgresql
@@ -262,7 +262,7 @@ Complexity: Moderate
 
 ### Bare Metal
 ```
-Outbound (Required):
+Outbound (Optional — only for GRAEAE LLM providers):
   ✅ 443/tcp to LLM provider (api.together.ai, api.groq.com, etc.)
   ✅ 1-10 Mbps bandwidth
   ✅ <500ms latency
@@ -280,7 +280,7 @@ Setup: Manual firewall rules (UFW, iptables, etc.)
 
 ### Docker
 ```
-Outbound (Required):
+Outbound (Optional — only for GRAEAE LLM providers):
   ✅ Same as bare metal (443/tcp to LLM)
   ✅ Auto-configured via Docker network
 
@@ -304,7 +304,9 @@ Setup: Automatic (docker compose handles it)
 
 ### Both Identical
 ```
-Requirement: API key for one LLM provider
+Requirement: Optional — core memory and in-process embeddings need zero
+             external LLM API keys; at least one provider key is only
+             required when using GRAEAE consultations.
 
 Recommended (Free Tier):
   • Together AI (TOGETHER_API_KEY) — $5/month free tier
@@ -355,9 +357,9 @@ Database Data:
   • Backup: docker cp, volume snapshot, or cloud backup
 
 Configuration:
-  • Location: .env file (bound to container)
+  • Location: .env file (gitignored; kept outside version control)
   • Size: <1 KB
-  • Backup: Git-tracked (in repo)
+  • Backup: External secret store or encrypted backup (never commit to Git)
 
 Disk Type:
   • SSD recommended (same as bare metal)
@@ -444,10 +446,12 @@ Rollback: Manual (restore from backup)
 
 ### Docker
 ```
-MNEMOS Update:
-  1. docker compose pull
-  2. docker compose up -d (restart, auto-migrate)
+MNEMOS Update (root Compose builds locally):
+  1. git pull
+  2. docker compose up -d --build (rebuild, restart, auto-migrate)
   3. Done
+  (If deploying the prebuilt ghcr.io/ncz-os/mnemos-enterprise image instead,
+   pull the new image tag and recreate the container.)
 
 PostgreSQL Update:
   1. Change image version in docker-compose.yml

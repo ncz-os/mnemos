@@ -1140,7 +1140,7 @@ def _derive_concept(
         props[_VAULTED_PROPERTY] = True
     # Preserve only a valid origin through the MIF property channel. Foreign
     # or malformed metadata stays out of the first-class MIF carrier.
-    from mnemos.domain.memory_origin import validate_origin
+    from mnemos.core.memory_origin import validate_origin
 
     try:
         origin_block = validate_origin(meta.get("origin"))
@@ -1232,7 +1232,7 @@ def concept_to_memory(concept: dict[str, Any]) -> dict[str, Any]:
     # malformed carrier is not accepted into memory metadata.
     origin_json = props.get("mnemos:origin")
     if isinstance(origin_json, str):
-        from mnemos.domain.memory_origin import validate_origin
+        from mnemos.core.memory_origin import validate_origin
 
         try:
             origin_data = loads_strict(origin_json, label="mnemos:origin")

@@ -9,7 +9,7 @@ from fastapi import FastAPI
 
 from mnemos.api.dependencies import UserContext, get_current_user
 from mnemos.api.routes import memories
-from mnemos.domain.memory_origin import normalize_stored_metadata
+from mnemos.core.memory_origin import normalize_stored_metadata
 from mnemos.domain.models import MemorySupersessionRequest, row_to_memory
 from mnemos.persistence.supersession import SupersessionConflict, SupersessionForbidden
 from mnemos.persistence.visibility import VisibilityFilter, VisibilityScope

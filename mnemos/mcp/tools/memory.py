@@ -16,7 +16,7 @@ from mnemos.domain.memory_citations import (
     reject_malformed_reserved_citations,
     validate_citations,
 )
-from mnemos.domain.memory_origin import (
+from mnemos.core.memory_origin import (
     ORIGIN_KINDS,
     OriginValidationError,
     reject_malformed_reserved_origin,

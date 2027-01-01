@@ -123,13 +123,15 @@ pytest -q tests/test_persistence_parity.py tests/test_oracle_live.py tests/test_
 ```
 
 The MySQL and MariaDB backends are covered by their own live suites rather
-than the parity harness, and read separate env vars:
+than the parity harness, and read separate env vars (`tests/test_mysql_backend.py`
+is unit/mock-only):
 
 ```bash
 export MYSQL_DSN='mysql://mnemos:<password>@localhost:3306/mnemos'
 export MARIADB_DSN='mariadb://mnemos:<password>@localhost:3306/mnemos'
 
-pytest -q tests/test_mysql_backend.py tests/test_mariadb_backend.py
+pytest -q tests/test_mysql_versions_live.py tests/test_mysql_kg_live.py \
+  tests/test_mysql_graph_reference_exactness_live.py tests/test_mariadb_backend.py
 ```
 
 Without these env vars, the default `pytest -q` run exercises the

@@ -15,7 +15,7 @@ but each catches a different shape of problem:
 | Structured logs              | yes        | Per-request narrative, error stack traces   |
 | Prometheus metrics           | yes        | Rate / latency / saturation aggregates      |
 | OpenTelemetry tracing        | opt-in     | Cross-service request spans                 |
-| Audit hash chain             | yes        | Tamper-evident write history                |
+| Audit hash chain             | opt-in (`MNEMOS_AUDIT_CHAIN=on` or `required`; default `off`) | Tamper-evident write history |
 
 This guide focuses on the metrics + Grafana setup. Logs are
 covered in `OPERATIONS.md`; tracing lives in the `[tracing]`
@@ -90,7 +90,7 @@ Drop to 10s only if you're actively debugging a latency spike.
 
 ## 3. The shipped metrics
 
-As of v8.1.0 the stable metric surface is:
+As of v8.1.1 the stable metric surface is:
 
 ### 3.1 HTTP request rate
 
@@ -425,4 +425,4 @@ across the scrape window in Prometheus.
 
 ---
 
-*v1.0 — 2026-05-08. Tracks MNEMOS server v8.1.0*
+*v1.0 — 2026-05-08. Tracks MNEMOS server v8.1.1*

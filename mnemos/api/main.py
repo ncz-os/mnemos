@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from mnemos.api import embedding_store_access  # noqa: F401 - registers the model fetch's store functions
 from mnemos.api.routes.acl import router as acl_router
 from mnemos.api.routes.admin import router as admin_router
 from mnemos.api.routes.admin_agents import router as admin_agents_router

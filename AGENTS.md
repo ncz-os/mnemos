@@ -62,7 +62,7 @@ modules:
   stiphos:    { dist: mnemos-stiphos,  extra: null,       kind: service,  arch: [amd64, arm64], port: 8080, note: "separate service, not in the everything image" }
 
 backends:           # selected at RUNTIME via MNEMOS_DATABASE_DSN, not by image
-  sqlite:   { driver: bundled,  dsn: "sqlite:////data/mnemos.db", arch: [amd64, arm64], default: true }
+  sqlite:   { driver: aiosqlite, extra: sqlite, dsn: "sqlite:////data/mnemos.db", arch: [amd64, arm64], default: true, note: "pre-installed in mnemos-enterprise; bare-metal pip installs require the sqlite extra (aiosqlite + sqlite-vec)" }
   postgres: { driver: asyncpg,  dsn: "postgres://USER:PASS@HOST:5432/DB", arch: [amd64, arm64] }
   oracle:   { driver: oracledb, extra: oracle, dsn: "oracle://USER:PASS@HOST:1521/SERVICE", arch: [amd64, arm64], thin: true }
   db2:      { driver: ibm_db,   extra: db2,    dsn: "db2://USER:PASS@HOST:50000/DB", arch: [amd64], note: "no arm64 Linux wheel exists and the sdist fails to build there; every other backend, including oracle, is arm64-clean (verified 2026-09-10, O6N, incl. a live query against a real production Oracle DB)" }
@@ -122,18 +122,26 @@ Given `requested` (a set of module ids) and `backend` (one backend id) and
       stiphos line, which applies here too).
    d. Before starting, follow "Choosing the embedding model" below.
       Pass any existing model settings with --env-file or -e.
-      run: docker run -p 5002:5002 -v mnemos-data:/data \
+      For a new install with authentication on (the container default), generate
+      and keep a 32+ character MNEMOS_API_KEY so startup registers it as the
+      first root API key while api_keys is empty (ignored once any key exists):
+      run: export MNEMOS_API_KEY=$(openssl rand -hex 32)
+           docker run -p 5002:5002 -v mnemos-data:/data \
             -e MNEMOS_DATABASE_DSN='<backends[backend].dsn>' \
+            -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
             ghcr.io/ncz-os/mnemos-enterprise:latest
-        (omit the -e line to use the default SQLite backend; the same
-        command works unmodified on amd64 or arm64 — docker/podman resolve
-        the right platform layer automatically)
+        (omit the MNEMOS_DATABASE_DSN line to use the default SQLite backend;
+        the same command works unmodified on amd64 or arm64 — docker/podman
+        resolve the right platform layer automatically. Running with
+        authentication off on a non-loopback bind requires both
+        MNEMOS_AUTH_ENABLED=false and MNEMOS_ALLOW_UNAUTHENTICATED_NETWORK_BIND=1.)
 
 3. IF deploy == pip (bare metal / no-container, any arch):
    - extras = [ modules[m].extra for m in requested if m not in {core,stiphos} and extra ]
             + [ backends[backend].extra if present ]
    - if arch == arm64: ensure 'openvino' is NOT in extras; prefer extra "server", which does not pull openvino.
-   - Install core from the canonical GitLab checkout first: python -m pip install -e .
+   - Install core from the canonical GitLab checkout first:
+     python -m pip install -e '.[sqlite]' (or include backends[backend].extra for another backend).
    - Install requested add-ons from their GitLab URLs in dependency order (graeae, knemon, pantheon). CHARON is already in core.
    - Public PyPI names are not published; module extras alone cannot bootstrap these packages.
    - if "stiphos" in requested: ALSO pip install 'mnemos-stiphos[mcp] @ git+https://gitlab.com/ncz-os/mnemos-stiphos.git' and run it as a separate service.
@@ -144,46 +152,59 @@ Given `requested` (a set of module ids) and `backend` (one backend id) and
 ## Canonical recipes
 
 For `docker run`, pass any operator settings with `--env-file` or `-e` before the
-image name. Keep a volume mounted at `/data` for the local model cache.
+image name. Keep a volume mounted at `/data` for the local model cache. On a new
+install with authentication on, set `MNEMOS_API_KEY` (32+ characters) and keep
+it in a shell variable; startup registers it as the first root API key while
+`api_keys` is empty and ignores it once any key exists.
 
 ```bash
+export MNEMOS_API_KEY=$(openssl rand -hex 32)
+
 # Everything, SQLite (amd64 or arm64 — same command either way; docker
 # resolves the right platform layer automatically):
-docker run -p 5002:5002 -v mnemos-data:/data ghcr.io/ncz-os/mnemos-enterprise:latest
+docker run -p 5002:5002 -v mnemos-data:/data \
+  -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
+  ghcr.io/ncz-os/mnemos-enterprise:latest
 
 # Everything on PostgreSQL
 docker run -p 5002:5002 \
   -e MNEMOS_DATABASE_DSN='postgres://mnemos:pass@db:5432/mnemos' \
+  -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
   ghcr.io/ncz-os/mnemos-enterprise:latest
 
 # Everything on Oracle (thin) — works on amd64 and arm64
 docker run -p 5002:5002 \
   -e MNEMOS_DATABASE_DSN='oracle://MNEMOS:pass@ora:1521/ORCLPDB1' \
+  -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
   ghcr.io/ncz-os/mnemos-enterprise:latest
 
 # Db2 — amd64 ONLY, even in this container (no arm64 Linux wheel for ibm_db)
 docker run --platform linux/amd64 -p 5002:5002 \
   -e MNEMOS_DATABASE_DSN='db2://MNEMOS:pass@db2:50000/MNEMOS' \
+  -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
   ghcr.io/ncz-os/mnemos-enterprise:latest
 
 # MariaDB 11.7+ (aiomysql driver also serves this) — amd64 and arm64
 docker run -p 5002:5002 \
   -e MNEMOS_DATABASE_DSN='mariadb://mnemos:pass@mariadb:3306/mnemos' \
+  -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
   ghcr.io/ncz-os/mnemos-enterprise:latest
 
 # Bare metal / no-container install (any arch) — pip, not a container.
-# kernel + reasoning + routing, arm64-safe (no openvino):
+# kernel + SQLite + reasoning + routing, arm64-safe (no openvino):
 git clone https://gitlab.com/ncz-os/mnemos
 cd mnemos
-python -m pip install -e .
+python -m pip install -e '.[sqlite]'
 pip install 'git+https://gitlab.com/ncz-os/graeae.git'
 pip install 'git+https://gitlab.com/ncz-os/knemon.git'
 pip install 'git+https://gitlab.com/ncz-os/pantheon.git'
 
-# pip: everything + enterprise drivers (any arch except db2, which needs amd64)
+# pip: everything + enterprise drivers
 # After installing core and add-ons above, install architecture-compatible
-# driver extras from the checkout (Db2 requires amd64).
-python -m pip install -e '.[enterprise]'
+# driver extras from the checkout: `.[enterprise]` pulls `db2` unconditionally
+# (amd64 only); on arm64 install `.[oracle,mysql]` instead.
+python -m pip install -e '.[enterprise]'       # amd64
+python -m pip install -e '.[oracle,mysql]'     # arm64
 
 # Hive service (stiphos) — pip-only, no container image exists. Run
 # alongside a container deployment above or a bare pip install, either way.
@@ -213,7 +234,8 @@ one. Two modes, not mutually exclusive:
    Codex, stable URL, API-scriptable — or ngrok, faster to try but the free
    tier rotates the URL), and `MNEMOS_OAUTH_ISSUER` /
    `MNEMOS_OAUTH_ADMIN_PASSPHRASE` / `MNEMOS_DATABASE_DSN` set before
-   starting `mnemos serve mcp-http`. Full walkthrough:
+   starting `mnemos serve mcp-http --port 5004` (the CLI default is `5003`,
+   whereas `mnemos remote status` probes `5004`). Full walkthrough:
    [docs/connectors/chatgpt-pro-developer-mode.md](docs/connectors/chatgpt-pro-developer-mode.md),
    Codex-specific notes in
    [docs/connectors/codex-cli.md](docs/connectors/codex-cli.md).
@@ -235,8 +257,8 @@ short version, in order:
 3. Run `mnemos remote status`. It must exit 0 before you tell the operator
    anything works. Each failing check prints its fix. Add `--json` to parse it.
 4. Run `mnemos remote connect-info <client>` (`claude-code`, `claude-ai`,
-   `chatgpt`, `cursor` or `generic`) and give the operator the printed steps.
-   Do not write the steps from memory.
+   `chatgpt`, `codex`, `cursor` or `generic`) and give the operator the printed
+   steps. Do not write the steps from memory.
 
 Which credential goes where, because mixing them up is the common failure:
 
@@ -331,8 +353,12 @@ setting it fills.
 - **Profile.** `MNEMOS_PROFILE` (`server`, `edge` or `dev`; `personal` is an
   old name for `edge`) sets the backend and whether API auth is on by default.
   Ask which fits the host.
-- **API access.** Whether REST auth is on (`MNEMOS_AUTH_ENABLED`) and, if the
-  operator wants a fixed bearer token for header clients, `MNEMOS_MCP_TOKEN`.
+- **API access.** Whether REST auth is on (`MNEMOS_AUTH_ENABLED`) — on a new
+  install with auth on, `MNEMOS_API_KEY` (32+ characters) registers as the
+  first root API key while `api_keys` is empty and is ignored once any key
+  exists; running with auth off on a non-loopback bind also requires
+  `MNEMOS_ALLOW_UNAUTHENTICATED_NETWORK_BIND=1`. If the operator wants a fixed
+  bearer token for header clients, set `MNEMOS_MCP_TOKEN`.
 - **Client connectivity.** See "Client connectivity" above. For remote clients
   set `MNEMOS_OAUTH_ISSUER` to the public HTTPS origin and
   `MNEMOS_OAUTH_ADMIN_PASSPHRASE`. OAuth clients enter the passphrase once on
@@ -347,17 +373,19 @@ setting it fills.
   alone.
 - **Compiled records.** See "PINAKES compile model" above.
 - **Document import (Docling).** Ask whether the operator wants documents
-  converted into memories. If yes, install the extra on the host that does the
-  conversion (`pip install 'mnemos-core[docling]'`; large, downloads models on
-  first use) and, if conversions should run in parallel on that host, set
-  `MNEMOS_DOCLING_MAX_CONCURRENCY` (default 1). The container installer reads
+  converted into memories. If yes, install the extra from the checkout on the
+  host that does the conversion (`python -m pip install -e '.[docling]'`;
+  large, downloads models on first use) and, if conversions should run in
+  parallel on that host, set `MNEMOS_DOCLING_MAX_CONCURRENCY` (default 1).
+  The bare-metal unattended installer (`mnemos install --unattended`) reads
   `MNEMOS_INSTALL_DOCLING`. Details: [docs/DOCLING.md](docs/DOCLING.md).
 - **Reasoning providers.** Which model providers the operator has keys for.
   Keys come from the operator; never write one into a file in the repo.
 - **Federation and NATS.** Only if the operator runs more than one node:
   `MNEMOS_FEDERATION_ENABLED`, `MNEMOS_NATS_URL`.
 
-After changing any setting, restart the API and confirm with `mnemos doctor`.
+After changing any setting, restart the API and confirm with `curl -fsS http://localhost:5002/health`
+(and `mnemos doctor` for installed extras and hardware accelerators).
 
 ### Choosing the embedding model
 
@@ -408,14 +436,16 @@ with `endpoint` and does not verify that server.
 ## Verification
 
 ```bash
-docker exec <ctr> mnemos doctor        # lists installed extras/bundles + backend health
-curl -fsS http://localhost:5002/health # everything/core/enterprise
+docker exec <ctr> mnemos doctor        # lists host accelerators and installed extras/bundles
+curl -fsS http://localhost:5002/health # live backend, DB health, and embedding state
 curl -fsS http://localhost:8080/health # stiphos
 ```
 
-`mnemos doctor` is the source of truth for what is actually installed and which
-backend is live. Routes for absent subsystems return HTTP 503 with the exact
-`pip install` command to enable them.
+`mnemos doctor` reports host accelerators and installed optional extras/bundles
+(it does not connect to the database or check `docling`; check `docling` with
+`python -c "import docling"`). Use `GET /health` for live backend and database
+health. Routes for absent subsystems return HTTP 503 with the exact install
+guidance to enable them.
 
 ---
 

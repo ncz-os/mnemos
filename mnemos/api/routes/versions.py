@@ -20,7 +20,7 @@ from mnemos.persistence.visibility import (
     VisibilityScope,
 )
 from mnemos.api.read_policy import _should_frame_data, _should_redact_secrets, history_label
-from mnemos.domain.memory_origin import extract_origin
+from mnemos.core.memory_origin import extract_origin
 from mnemos.domain.models import (
     MemoryItem,
     MemoryOrigin,

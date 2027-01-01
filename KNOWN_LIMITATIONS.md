@@ -1,4 +1,4 @@
-# Known limitations — v7.0.0
+# Known limitations — v8.1.1
 
 This file lists known operational caveats that aren't bugs in the strict
 sense but are worth surfacing for self-hosting operators. Each entry gives
@@ -26,94 +26,59 @@ direct-database MCP workers to untrusted clients.
 and tool name, backed by the same shared rate-limit storage as the HTTP
 route limiter.
 
-## GDPR right-to-be-forgotten — final-verify race
+## GDPR right-to-be-forgotten — write fence and verify-loop retries
 
-**Where:** `mnemos/workers/deletion_request_worker.py`.
+**Where:** `mnemos/persistence/deletion_fence.py`,
+`mnemos/persistence/worker_lifecycle.py`, and
+`mnemos/workers/deletion_request_worker.py`.
 
-**Trigger:** all three at once — the target user is actively writing
-memories during their own deletion sweep, the deployment runs multiple
-worker replicas, and the write lands in the millisecond gap between the
-worker's zero-row verify `SELECT` and its `UPDATE deletion_requests SET
-status = 'soft_deleted'`.
+**Behavior:** A target-scope write fence is active across all six backends
+(`lock_deletion_scope` + `DeletionFenceRepository.active_for_scope`) so guarded
+memory, KG, journal, state, entity, and session writes order against an active
+deletion sweep rather than racing the final verify pass.
 
-**Symptom:** the memory committed in that gap keeps `deleted_at = NULL`
-while the audit row reports the wipe as complete.
-
-**Recovery:** cancel the completed deletion request and create a new one.
-The next sweep picks up the escaped row.
-
-**Proper fix:** a target-scope write fence — an advisory lock keyed on the
-target `user_id`, taken by every memory, KG, and session write path while a
-covering deletion request is active. That is invasive: every write path in
-the codebase would have to consult the fence. The verify-pass loop catches
-everything except this final-millisecond window.
-
-## GDPR right-to-be-forgotten — verify-loop exhaustion
-
-**Where:** the same module.
-
-**Trigger:** sustained heavy writes against the deletion target while the
-worker sweeps, until the bounded retry exhausts and the request stays in
+If sustained concurrent writes still exhaust the bounded verify-pass attempts
+during a sweep, the worker resets the request back to `status = 'confirmed'` so
+the next dequeue retries automatically rather than leaving the row stuck in
 `status = 'sweep_verifying'`.
 
-**Symptom:** the deletion request is stuck. The worker's dequeue query only
-picks up `status = 'confirmed'`, and the admin `cancel` and `restore`
-endpoints reject `sweep_verifying`. The active-row partial unique index
-also keeps blocking new deletion requests for the same target.
-
-**Recovery:** update the row directly to either re-run or abort:
-
-```sql
--- Re-run: the worker picks this up on its next dequeue.
-UPDATE deletion_requests
-   SET status = 'confirmed'
- WHERE id = '<deletion-request-uuid>'
-   AND status = 'sweep_verifying';
-
--- Abort: cancels the request. Create a new one if you still want the wipe.
-UPDATE deletion_requests
-   SET status = 'cancelled'
- WHERE id = '<deletion-request-uuid>'
-   AND status = 'sweep_verifying';
-```
-
-**Proper fix:** the same write-fence story as the final-verify race. Until
-then, bounded retry plus manual recovery is a reasonable shape for
-self-hosted MNEMOS, where operators have direct database access.
+**Operational notes:**
+- `POST /admin/deletion-requests/{request_id}/cancel` only cancels `requested`
+  or `confirmed` requests and returns HTTP 409 for `soft_deleted` or
+  `hard_deleted` requests. To wipe newly written data after a deletion request
+  has already completed, create a new deletion request.
+- Direct manual SQL writes that bypass MNEMOS write paths are outside the
+  application write fence.
 
 ## Parts of the HTTP surface still require a PostgreSQL pool
 
-**Where:** every call site of
-`mnemos.api.persistence_helpers.require_postgres_pool_or_503`.
+**Where:** call sites of
+`mnemos.api.persistence_helpers.require_postgres_pool_or_503` and
+`mnemos.api.routes._postgres_only._require_postgres_backend`.
 
-**Symptom:** the routes below hand-roll PostgreSQL SQL against
-`lifecycle.get_pool_manager()` rather than going through the persistence ABC.
-Core populates `lifecycle._pool` only for the PostgreSQL profile, so on SQLite,
-MySQL, MariaDB, Oracle and Db2 each returns **HTTP 503** with an explanatory
-detail. They fail loudly, not silently.
+**Symptom:** the routes below hand-roll PostgreSQL SQL against the Postgres
+pool rather than going through the persistence ABC. On SQLite, MySQL, MariaDB,
+Oracle and Db2 each returns **HTTP 503** with an explanatory detail. They fail
+loudly, not silently.
 
 | Module | Routes |
 |---|---|
 | `api/routes/admin.py` | `POST`/`GET /admin/users`; `POST`/`GET`/`PATCH`/`DELETE /admin/oauth/providers`; `GET /admin/oauth/identities` |
-| `api/routes/webhooks.py` | all five: `POST`/`GET /v1/webhooks`, `GET`/`DELETE /v1/webhooks/{id}`, `GET /v1/webhooks/{id}/deliveries` |
-| `api/routes/kg.py` | `POST`/`GET`/`PATCH`/`DELETE /v1/kg/triples`, `GET /v1/kg/timeline/{subject}` |
-| `api/routes/versions.py` | `POST .../revert/{n}` (`GET .../versions`, `GET .../versions/{n}` and `GET .../diff` are ABC-routed: list/get/contents go through `VersionRepository` — `list_memory_versions`, `get_memory_version` and `fetch_version_contents` — now implemented on all six backends; SQLite writes snapshots in-repo like the Postgres trigger) |
-| `api/routes/dag.py` | `GET .../log`, `GET .../branches`, `POST .../branch`, `GET .../commits/{hash}`, `POST .../merge` |
-| `api/routes/memories.py` | `GET /v1/memories/{id}?restore=true`, `GET /v1/memories/{id}/compression-manifests`, `POST /v1/memories/rehydrate` |
-| `api/routes/kronos.py` | `GET /admin/kronos/anomalies`, `/drift`, `/forecast` |
+| `api/routes/memories.py` | `GET /v1/memories/{id}/compression-manifests`, `POST /v1/memories/rehydrate` |
+| `api/routes/entities.py` | `POST`/`GET /entities`, `GET`/`PATCH`/`DELETE /entities/{entity_id}`, `POST /entities/{entity_id}/link`, `GET /entities/{entity_id}/related` |
+| `api/routes/morpheus.py` | `GET /v1/morpheus/runs`, `GET /v1/morpheus/runs/{run_id}/clusters` |
 
-**Not all of these are the same kind of gap.** KRONOS is PostgreSQL-only *by
-design* (see [docs/KRONOS.md](docs/KRONOS.md)). The webhook routes are the
-opposite case: a complete `WebhookRepository` ABC is already implemented for all
-six backends (`persistence/{postgres,sqlite,mysql,mariadb,oracle,db2}.py`) and
-the routes simply do not use it. `POST`/`GET /admin/users` need their own
-migrations first — SQLite's `users` table has no `display_name`/`email` and
-requires a NOT NULL UNIQUE `username`, and MySQL's has no `created_at`.
+`POST`/`GET /admin/users` need their own migrations first — SQLite's `users`
+table has no `display_name`/`email` and requires a NOT NULL UNIQUE `username`,
+and MySQL's has no `created_at`. Webhooks, KG triples, memory versions and
+reverts, DAG branches/log/merge, memory restore (`?restore=true`), KRONOS
+recall series, `POST /admin/morpheus/runs`, `GET /v1/morpheus/runs/{run_id}`,
+and `DELETE /admin/morpheus/runs/{run_id}` route through the persistence ABC.
 
 **Recovery:** run the `server` profile on PostgreSQL if a deployment depends on
-these surfaces. Memory CRUD, search, sessions, the API-key admin routes and —
-as of the change listed under *Unreleased* in [CHANGELOG.md](CHANGELOG.md) — the
-CHARON `/v1/export` and `/v1/import` routes work on every backend.
+these surfaces. Memory CRUD, search, sessions, webhooks, KG, versioning/DAG,
+KRONOS, API-key admin routes, and the CHARON `/v1/export` and `/v1/import`
+routes work on every backend.
 
 **Note:** the machine-generated [docs/BACKEND_PARITY.md](docs/BACKEND_PARITY.md)
 tracks capability groups at the persistence layer. It does not track which HTTP
@@ -197,8 +162,6 @@ that remain between engines:
   parent, even when the transaction has an older read view. MariaDB with
   strict snapshot isolation can refuse a concurrent edit of the same memory
   (error 1020) before any version is written.
-- `POST /v1/memories/{id}/revert/{n}` is still PostgreSQL-only (see the
-  route table above).
 
 **Recovery:** no operator action needed.
 
@@ -216,16 +179,16 @@ receives a unique-constraint error.
 
 **Recovery:** retry in a new transaction.
 
-## SQLite live-memory visibility renderers still use the bare ``0`` falsifier (NG2-MN-019 follow-up)
+## SQLite live-memory visibility renderer still uses the bare ``0`` falsifier (NG2-MN-019 follow-up)
 
-**Where:** `mnemos/persistence/sqlite.py` — `_read_visibility_clause`
-(line ~425) and the `_render_visibility` READABLE path (line ~606).
+**Where:** `mnemos/persistence/sqlite.py` — `_render_sqlite_visibility`
+(READABLE path).
 
 **Symptom:** the versions renderers introduced by NG2-MN-019
-(`_version_visibility_clause` at line 477, plus the MySQL/Oracle/Db2
-versions renderers) use an explicit ``0=1`` boolean literal for an empty
-group list, but the pre-existing SQLite live-memory renderers still emit
-the bare ``group_clause = "0"`` literal in the same
+(`_version_visibility_clause` in `mnemos/persistence/sqlite.py`, plus the
+MySQL/Oracle/Db2 versions renderers) use an explicit ``0=1`` boolean literal
+for an empty group list, but the pre-existing SQLite live-memory renderer
+still emits the bare ``group_clause = "0"`` literal in the same
 ``AND group_id IS NOT NULL AND {group_clause}`` position. This is
 semantically correct on SQLite — an integer is cast to boolean — but it
 is inconsistent with the convention now pinned across every other
@@ -234,21 +197,21 @@ renderer in the persistence layer and in
 
 **Impact:** none observed; SQLite evaluates `0` as false. This entry
 documents the residual inconsistency so a future normalization pass does
-not mistake the live-memory renderers for already-fixed code. The
+not mistake the live-memory renderer for already-fixed code. The
 versions renderers are the ones exercised by
 `test_version_visibility_empty_groups_render_explicit_falsifier` and
 `test_version_visibility_nonempty_groups_render_in_clause_all_backends`.
 
-**Recovery:** normalize both live-memory renderers to `0=1` in a
-follow-up task; no behaviour change is required on SQLite.
+**Recovery:** normalize `_render_sqlite_visibility` to `0=1` in a
+follow-up task; no behavior change is required on SQLite.
 
 ## Memory audit chain: MySQL/MariaDB live-engine validation pending
 
 **Where:** `mnemos/persistence/mysql.py::MysqlAuditChainRepository` (served by
 both `MysqlBackend` and the inheriting `MariadbBackend`), with chain tables
-provisioned by `migrations_mysql/0075_memory_audit_chain.sql` and the
-DDL-identical `migrations_mariadb/0075_memory_audit_chain.sql` (also created
-by `MysqlBackend.open()`).
+provisioned by `mnemos/db_migrations/migrations_mysql/0075_memory_audit_chain.sql`
+and the DDL-identical `mnemos/db_migrations/migrations_mariadb/0075_memory_audit_chain.sql`
+(also created by `MysqlBackend.open()`).
 
 **Status:** the backend now serves a real `AuditChainRepository`. Signed
 entries are written in the caller's transaction (so a required-audit append

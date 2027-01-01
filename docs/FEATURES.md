@@ -137,7 +137,7 @@ Pages referenced from the table, so a reader can go straight to them:
 
 | Feature | Purpose | Status | Source | Documented in |
 |---|---|---|---|---|
-| Container image | Single multi-arch enterprise image with all drivers | stable | `Dockerfile.enterprise`, `Dockerfile.everything`, `Dockerfile.core` | README.md, docs/INSTALL.md |
+| Container image | Single multi-arch enterprise image (`ghcr.io/ncz-os/mnemos-enterprise`, amd64 + arm64; Db2 driver on amd64 only) | stable | `Dockerfile.enterprise`, `Dockerfile.everything`, `Dockerfile.core` | README.md, docs/INSTALL.md |
 | Deployment profiles | `server`, `edge`, `dev` runtime settings | stable | `pyproject.toml`, `mnemos/cli/main.py` | docs/INSTALL.md |
 | Generic backup scaffolding | Per-host rsync plus `pg_dump` push, central retention, off-site copy | stable | `mnemos/tools/backup/` | mnemos/tools/backup/README.md |
 | Production deployment | Versioned enterprise image with runtime database selection | stable | `Dockerfile.enterprise` | [Production guide](DEPLOY_PRODUCTION.md) |
@@ -161,7 +161,7 @@ invoke directly.
 | ABC-first guard | Check that raw pool access stays inside `mnemos/persistence/` | stable | `scripts/check_abc_first_guard.py` | AGENTS.md |
 | Migration parity check | Compare migration sets across backends | stable | `scripts/check_migration_parity.py` | AGENTS.md (rule reference) |
 | Cross-backend benchmark | Vector-search benchmark across PostgreSQL, Oracle, Db2, SQLite | stable | `scripts/archive/bench_v4.py` | README.md |
-| Embedding backfills | Embed the memories without a vector | stable | `mnemos db backfill-embeddings`, `scripts/backfill_embeddings.py`, `scripts/backfill_embeddings_http.py` | **undocumented** |
+| Embedding backfills | Embed the memories without a vector | stable | `mnemos db backfill-embeddings`, `scripts/backfill_embeddings.py`, `scripts/backfill_embeddings_http.py` | docs/EMBEDDING_MODEL.md, AGENTS.md |
 | Vault backfill | Backfill vault-namespace rows for an existing store | stable | `scripts/archive/vault_backfill.py` | **undocumented** |
 | Oracle ↔ PostgreSQL copy | Copy a corpus between Oracle and PostgreSQL | stable | `scripts/oracle_to_postgres_copy.py`, docs/MIGRATING-ORACLE-TO-POSTGRES.md | docs/MIGRATING-ORACLE-TO-POSTGRES.md |
 | Live proof runs | End-to-end runs against each real backend | stable | `scripts/archive/oracle_proof_run.py`, `scripts/archive/postgres_proof_run.py`, `scripts/archive/db2_proof_run.py`, `scripts/archive/sqlite_proof_run.py` | docs/BACKEND_PARITY.md (results) |
@@ -185,13 +185,6 @@ These are implemented and reachable, and have no page beyond this table:
   (`mnemos/cli/main.py`).
 - **`mnemos db ensure-schema`** — creates or updates the backend schema
   outside the installer (`mnemos/cli/main.py`).
-- **Embedding backfill** — `mnemos db backfill-embeddings` and
-  `scripts/backfill_embeddings*.py` embed the memories without a vector. The
-  archived `scripts/archive/backfill_sqlite_embeddings.py` is not supported: it
-  writes binary values that the server refuses to open. For a store it was run
-  on, back up the database, run
-  `UPDATE memories SET embedding = NULL WHERE typeof(embedding) = 'blob';`,
-  start the server and run `mnemos db backfill-embeddings --apply`.
 - **Vault backfill script** — `scripts/archive/vault_backfill.py` adds vault rows
   for a store that predates vault handling.
 

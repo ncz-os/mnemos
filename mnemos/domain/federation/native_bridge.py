@@ -6,6 +6,12 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from mnemos.core.transfer_redaction import (  # noqa: F401 - moved; still importable from here
+    _redact_field,
+    redacted_feed_metadata,
+)
+from mnemos.core.transfer_redaction import redacted_row as _redacted_row
+
 try:
     import mnemos_native_search as _NATIVE_FEDERATION  # type: ignore[import-not-found]
 except ImportError:
@@ -58,75 +64,10 @@ def _feed_payload(row: Mapping[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def _redact_field(value: Any) -> Any:
-    if value is None:
-        return None
-    from mnemos.core.secret_detection import redact_content
-
-    return redact_content(str(value))
-
-
-def redacted_feed_metadata(value: Any, *, source: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
-    """A row's metadata as a peer may receive it.
-
-    Leaves flagged when the row was written are masked first, then every
-    remaining string is redacted the way a shareable export redacts it.
-    Metadata that is not a JSON object is left out: a replica could not merge
-    it, and its content cannot be checked.
-    """
-    from mnemos.domain.portability.serializers import redact_metadata
-
-    cleaned = redact_metadata(dict(value) if isinstance(value, Mapping) else value, source=source)
-    return cleaned if isinstance(cleaned, dict) and cleaned else None
-
-
 def _is_vault_row(row: Mapping[str, Any]) -> bool:
     from mnemos.core.secret_detection import is_vault_designated
 
     return is_vault_designated(row)
-
-
-def _redacted_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    # Native serializers receive raw DB rows and bypass the Pydantic
-    # _memory_item_from_row redaction path.  Apply the same federation
-    # retrieval policy here before either the Rust extension or pure-Python
-    # serializer can emit bytes: vault rows never leave the node, and every
-    # content-bearing field is span-redacted for credentials.
-    out = dict(row)
-    if out.get("type") in ("consolidation", "withdrawal"):
-        # Tombstone variants carry no live content — they exist only to
-        # tell the receiver "drop this id" or "redirect to canonical".
-        # No redaction needed; the receiver applies its own deletion.
-        return out
-    from mnemos.core.secret_detection import HISTORY_TEXT_FIELDS, redact_transfer_field
-    from mnemos.core.stored_metadata import read_metadata
-
-    # Keep each field in its own coordinates through masking. Identical
-    # copies also share any spans recorded under the other field name.
-    if "metadata" in out:
-        out["metadata"] = read_metadata(out["metadata"])
-    row = dict(out)
-    out.pop("stored_compressed_content", None)
-    journal_variant = out.pop("journal_compressed", None)
-    for key in ("content", "compressed_content", "verbatim_content"):
-        if row.get(key) is not None:
-            out[key] = redact_transfer_field(row, key)
-    if (
-        journal_variant and row.get("compressed_content") == journal_variant
-        and out["compressed_content"] != "[REDACTED]"
-    ):
-        out["content"] = out["compressed_content"]
-        out["verbatim_content"] = None
-    for key in HISTORY_TEXT_FIELDS:
-        if key in out:
-            out[key] = _redact_field(out[key])
-    # Both serializers serve the same string category for uncategorized rows.
-    if "category" in out and out["category"] is None:
-        out["category"] = ""
-    if "metadata" in out:
-        metadata = out["metadata"]
-        out["metadata"] = redacted_feed_metadata(metadata, source=row) if isinstance(metadata, Mapping) else None
-    return out
 
 
 def _redacted_non_vault_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:

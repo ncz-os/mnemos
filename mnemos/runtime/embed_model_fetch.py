@@ -251,12 +251,33 @@ async def _download_until_ready(target: FetchTarget, *, client: Any, sleep: Call
     return True
 
 
+@dataclass(frozen=True)
+class StoreAccess:
+    """What completing a store needs from the layers above this one."""
+
+    backfill: Callable[..., Awaitable[Any]]
+    new_cursor: Callable[[], Any]
+    read_transaction: Callable[[Any], Any]
+
+
+_store_access: StoreAccess | None = None
+
+
+def register_store_access(access: StoreAccess) -> None:
+    global _store_access
+    _store_access = access
+
+
+def _access() -> StoreAccess:
+    if _store_access is None:
+        raise RuntimeError("embedding store access is not registered")
+    return _store_access
+
+
 async def _has_pending(backend: Any) -> bool:
     """Whether a memory of this store still waits for its vector."""
-    from mnemos.persistence.stored_width import read_transaction
-
     try:
-        async with read_transaction(backend) as tx:
+        async with _access().read_transaction(backend) as tx:
             return await backend.memories.has_pending_embeddings(tx)
     except Exception as exc:  # noqa: BLE001 - a later pass looks again
         logger.warning("[embed-model] pending memories could not be checked (%s)", type(exc).__name__)
@@ -272,12 +293,10 @@ async def _embed_pending(
     after it, so the store counts as complete only when a second pass finds
     nothing new.
     """
-    from mnemos.domain.embedding_backfill import backfill_embeddings
-
     delay = RETRY_INITIAL_SECONDS
     complete = 0
     for _ in range(MAX_BACKFILL_PASSES):
-        result = await backfill_embeddings(backend, apply=True)
+        result = await _access().backfill(backend, apply=True)
         logger.info("[embed-model] embedded %d stored memories; %d pending", result["embedded"], result["pending"])
         if result["stopped"]:
             break
@@ -296,10 +315,7 @@ async def _reconcile_pending(
     backend: Any, target: FetchTarget, sleep: Callable[[float], Awaitable[Any]], *, validated_width: int
 ) -> None:
     """Continue bounded sweeps for memories that commit after initial recovery."""
-    from mnemos.domain.embedding_backfill import backfill_embeddings
-    from mnemos.domain.federation.local_embed import PendingEmbeddingCursor
-
-    cursor = PendingEmbeddingCursor()
+    cursor = _access().new_cursor()
     while True:
         await sleep(RECONCILE_INTERVAL_SECONDS)
         try:
@@ -307,7 +323,7 @@ async def _reconcile_pending(
                 if not holder:
                     continue
                 if await _has_pending(backend):
-                    await backfill_embeddings(
+                    await _access().backfill(
                         backend, apply=True, limit=RECONCILE_MAX_ROWS, cursor=cursor, validated_width=validated_width
                     )
                 else:

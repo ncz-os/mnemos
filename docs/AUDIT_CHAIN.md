@@ -172,9 +172,10 @@ mnemos worker audit-sealer --window-seconds 60 --batch-size 1000 --poll-interval
 # equivalent: python -m mnemos.workers.audit_sealer
 ```
 
-It honours exactly the same configuration as the embedded worker: with
-`MNEMOS_AUDIT_CHAIN` not `on` it starts nothing (the entries stay signed and a
-later sealer seals them), and a missing root key is a startup error.
+It honors exactly the same configuration as the embedded worker: unless
+`MNEMOS_AUDIT_CHAIN` is `on` or `required`, it starts nothing (any existing
+signed entries remain unsealed until a later sealer runs), and a missing root
+key is a startup error.
 
 Seal cadence is read from `MNEMOS_AUDIT_SEALER_WINDOW_SECONDS`,
 `MNEMOS_AUDIT_SEALER_BATCH_SIZE` and `MNEMOS_AUDIT_SEALER_POLL_INTERVAL`
@@ -357,8 +358,9 @@ curl -H "Authorization: Bearer $TOKEN" http://mnemos:5002/v1/audit/health
 Returns the snapshot with `chain_enabled=False` when the env var is off or a
 signing key is unusable, while `chain_configured` preserves the requested flag
 state and `chain_error` explains a broken configuration. The tables remain
-inspectable in either case. Returns 503 when the backend has no audit_chain repo
-(MySQL and MariaDB).
+inspectable in either case. Returns 503 if a backend exposes no `audit_chain`
+repository (all six shipped backends — PostgreSQL, SQLite, Oracle, Db2,
+MySQL, and MariaDB — implement `AuditChainRepository`).
 
 **Recommended alerts:**
 
@@ -416,7 +418,7 @@ ok = verify_inclusion(
 | Update | `PATCH /v1/memories/{id}` | `"update"` |
 | Delete | `DELETE /v1/memories/{id}` | `"delete"` |
 | Federation replicate (inbound) | `_store_memories` in federation pull | `"replicate"` |
-| Archive | `POST /v1/admin/persephone/archive/{memory_id}` | `"archive"` |
+| Archive | `POST /admin/persephone/archive/{memory_id}` | `"archive"` |
 
 Each entry signs over: `entry_id, memory_id (16-byte SHA-256-of-mem-id-str), prev_entry_id, prev_entry_hash, op, payload_hash, writer_id, writer_pubkey, signed_at`. The signature does NOT cover `global_root`, `global_seq`, or `signature` itself — the sealer stamps those columns post-sign without invalidating the entry.
 
@@ -433,8 +435,8 @@ The signed payload has a version, so the set of attested fields can grow without
 | 3 | version 2 plus `actor` | the nine columns plus `payload_version: 3` and `actor` |
 
 - **Version 1** is every entry signed before payload versions existed. Its canonical bytes carry no version key, so those entries verify exactly as they did when they were written and new entries chain onto them. No migration and no re-signing is needed, and the chain tables are unchanged.
-- **Version 2** is what current builds write. The entry attests who owned the memory, which namespace it was in and its permission mode, as the audited mutation left them. An absent owner or namespace is signed as the empty string; the permission mode is signed as a plain integer (or `null` when the row has none), so the same row signs to the same bytes on every engine.
-- **Version 3** is what current builds write. It adds `actor`: the agent id of the signed request that caused the mutation, or the empty string when no signed agent acted (API key, OAuth, daemon, federation). The actor is stored in the `memory_audit_chain.actor` column (migration `0085_memory_audit_actor` on SQLite, PostgreSQL, MySQL and MariaDB, `0086` on Oracle, `0089` on Db2) and is part of the signed bytes, so a stored value cannot be relabeled: an entry is rebuilt with exactly the stored actor, and a changed, erased or added value fails verification. Oracle stores the empty string as NULL, so its column is nullable and a NULL reads back as the empty string; every engine therefore treats no actor the same way.
+- **Version 2** was written by earlier builds before payload version 3 added `actor`. The entry attests who owned the memory, which namespace it was in and its permission mode, as the audited mutation left them. An absent owner or namespace is signed as the empty string; the permission mode is signed as a plain integer (or `null` when the row has none), so the same row signs to the same bytes on every engine.
+- **Version 3** is what current builds write (`CURRENT_PAYLOAD_VERSION = 3`). It adds `actor`: the agent id of the signed request that caused the mutation, or the empty string when no signed agent acted (API key, OAuth, daemon, federation). The actor is stored in the `memory_audit_chain.actor` column (migration `0085_memory_audit_actor` on SQLite, PostgreSQL, MySQL and MariaDB, `0086` on Oracle, `0089` on Db2) and is part of the signed bytes, so a stored value cannot be relabeled: an entry is rebuilt with exactly the stored actor, and a changed, erased or added value fails verification. Oracle stores the empty string as NULL, so its column is nullable and a NULL reads back as the empty string; every engine therefore treats no actor the same way.
 - **Which writers record an actor.** The memory create, update, delete and bulk-create routes and the session-ingest route pass the request's agent id. The other audit writers record no actor (the empty string) until a follow-up threads the acting agent through them: admin archive and restore, document import, deduplication, Persephone, Morpheus, federation and Charon/portability import. They run from workers or take only a user id, so no signed-agent request context reaches them today.
 - **An agent request is never recorded without its actor.** If the access fields cannot be established (no memory row and none supplied) a version 3 entry cannot be built, and the version 1 fallback carries no actor. For a request with an actor the write is refused with `AuditActorUnattestableError` in every audit mode (`on` as well as `required`; `write_configured_audit_entry` re-raises it instead of logging), so the mutation fails instead of landing with the agent missing; a write with no actor still falls back to version 1.
 - **Older peers cannot verify version 3 entries.** A build that predates payload version 3 does not know the version and cannot verify those signatures, and a federation peer on such a build will report them as unverifiable. The same holds for a rollback to a build that predates version 3: it cannot verify entries written after the upgrade. Upgrade every peer that verifies the chain before turning the signed agent identity on, and do not roll back past this change once version 3 entries exist. Version 1 and version 2 entries are unchanged and keep verifying everywhere.

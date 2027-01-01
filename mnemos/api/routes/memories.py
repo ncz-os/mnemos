@@ -80,7 +80,7 @@ from mnemos.core.server_metadata import REPLICA_METADATA_KEYS, metadata_for_upda
 from mnemos.domain.portability.archives import holds_only_placeholder
 from mnemos.persistence.base import DuplicateMemoryError, memory_insert_succeeded
 from mnemos.domain.memory_citations import CitationValidationError
-from mnemos.domain.memory_origin import (
+from mnemos.core.memory_origin import (
     OriginValidationError,
     StoredMetadataError,
     origin_metadata_update,

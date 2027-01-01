@@ -31,8 +31,8 @@ and mirrors the canonical Postgres migration list.
 - `JSONB` -> JSON text, queried through SQLite JSON1 where needed
 - `TIMESTAMPTZ` -> ISO-8601 `TEXT`
 - `TEXT[]` / `UUID[]` -> JSON text arrays
-- `pgvector vector(768)` -> `sqlite-vec` `vec0` when available, plus a JSON
-  fallback table for portable tests
+- `pgvector vector({{embedding_dim}})` (default `1024`) -> `sqlite-vec` `vec0`
+  when available, plus a JSON fallback table for portable tests
 - PostgreSQL full-text search -> SQLite FTS5
 - Partial unique indexes -> SQLite partial unique indexes
 
@@ -69,9 +69,9 @@ other five backends**, and that is worth understanding before relying on it:
   the implementation issues a trivial `SELECT` immediately after `BEGIN` to pin
   it at transaction entry. Without that, rows committed in between would be
   visible and the guarantee would be quietly weaker.
-- `readonly=True` is a server-enforced prohibition on the other five backends
-  and only a snapshot/locking hint here. A write issued on a `readonly=True`
-  SQLite transaction still succeeds; do not rely on SQLite to *reject* one.
+- `readonly=True` is enforced on SQLite via `PRAGMA query_only=1` (restored in
+  `finally`), so writes issued inside a `readonly=True` transaction fail with
+  `sqlite3.OperationalError` and roll back.
 
 Round-tripping (export, restore into a second empty database, idempotent
 re-import, tenant/vault scoping, and a concurrent-write snapshot test) is

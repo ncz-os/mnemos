@@ -56,7 +56,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
-from mnemos.domain.memory_origin import (
+from mnemos.core.memory_origin import (
     OriginValidationError,
     extract_origin,
     origin_metadata_update,

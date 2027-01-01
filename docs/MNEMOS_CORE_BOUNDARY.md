@@ -14,13 +14,14 @@ groq/claude/perplexity/xai/gemini concurred).
 > `mnemos-core` is carved, and PANTHEON, KNEMON, GRAEAE, CHARON, and the HIVE
 > (now **STIPHOS**) are live as separate `ncz-os` repos — each a `mnemos.*` PEP 420
 > namespace distribution depending only on `mnemos-core`:
-> `ncz-os/{graeae,knemon,pantheon,charon,mnemos-stiphos}` (gitlab + github;
-> codeberg mirror). Turnkey images are published to `ghcr.io/ncz-os`
-> (`mnemos-core`, `mnemos`, `mnemos-enterprise`, `mnemos-stiphos`).
+> `ncz-os/{graeae,knemon,pantheon,mnemos-stiphos}` (gitlab + github;
+> codeberg mirror; standalone `charon` was archived when CHARON returned to core).
+> The single published container image on `ghcr.io/ncz-os` is `mnemos-enterprise`
+> (multi-arch amd64 + arm64; Db2 driver on amd64 only; the earlier `mnemos-core`,
+> `mnemos`, and `mnemos-stiphos` container images were retired).
 > Phases 2 and 3 below are therefore **done**; the document is retained as the
-> ratified design/decision record. One cleanup remains open — the
-> `lifecycle.py::_close_graeae_engine_if_loaded()` lazy-import, which is guarded
-> and inert rather than broken (see [Phase-1 status](#phase-1-status-this-track)).
+> ratified design/decision record. The shutdown cleanup-hook inversion is also
+> complete (`register_lifespan_cleanup_hook` in `mnemos/core/lifecycle.py`).
 > See [INSTALL.md](INSTALL.md), [LAYERED_INSTALL.md](LAYERED_INSTALL.md),
 > and [../AGENTS.md](../AGENTS.md) for the current install/topology surface.
 
@@ -118,27 +119,15 @@ These define `mnemos-core`. Rules for the extracted packages:
 - ✅ `EXTRA_PROBES` registers `knemon`/`graeae`/`hive` (`5a8ce3f`).
 - ✅ Import boundary verified clean (core hard-imports zero add-ons).
 - ✅ KNEMON routes gated via `extra_guards.require_extra` → 503-when-disabled (`3a2a879`, codex-approved).
-- ✅ Step-2 audit done. The dependency-inversion is **almost entirely moot**: core has
-  **one-way** dependence already (add-ons import core, not vice versa). Embedding is
-  `mnemos.runtime.embedder` (core-adjacent, in-process — not an extracted add-on), so no
-  `Embedder` injection needed. Budget (KNEMON) is never imported by core. **Sole remaining
-  coupling:** `mnemos/core/lifecycle.py::_close_graeae_engine_if_loaded()` names
-  `mnemos.domain.graeae.engine.get_graeae_engine` to close the engine at shutdown.
-- ⚠️ **Hook inversion: still outstanding, but no longer a breakage risk.** GRAEAE has
-  physically left the tree, and the coupling survived the move because the lazy import is
-  guarded: `_close_graeae_engine_if_loaded()` wraps the import in `try/except ImportError`
-  and returns early when the add-on is absent, and the shutdown call site additionally logs
-  and swallows any exception from it. A `mnemos-core`-only install therefore shuts down
-  cleanly; the coupling is **inert**, not broken. What has not happened is the inversion
-  itself — core still hardcodes a `mnemos.domain.graeae` module path.
-  - Fix (still open): invert via the existing `_lifespan_cleanup_hooks` — GRAEAE registers
-    its own engine-close hook and core stops naming graeae at all. It is delicate because
-    the hook must still cover the "API-hook-registration-skipped" shutdown path, which is
-    exactly why the guarded lazy import was left in place.
+- ✅ Step-2 audit and cleanup-hook inversion done. Core has **one-way**
+  dependence (add-ons import core, not vice versa). Embedding is
+  `mnemos.runtime.embedder` (core-adjacent, in-process — not an extracted
+  add-on), budget (KNEMON) is never imported by core, and the former
+  `lifecycle.py::_close_graeae_engine_if_loaded()` lazy import has been removed
+  and replaced by `register_lifespan_cleanup_hook` (`mnemos/core/lifecycle.py`).
 
-Net: **Phase-1, Phase-2 and Phase-3 are complete** — `mnemos-core` is carved and the add-ons
-ship as separate `ncz-os` distributions. The one open item is the cleanup-hook inversion
-above, which is a tidiness fix rather than a functional gap.
+Net: **Phase-1, Phase-2, Phase-3, and the cleanup-hook inversion are complete**
+— `mnemos-core` is carved and the add-ons ship as separate `ncz-os` distributions.
 
 ## Public add-on API
 

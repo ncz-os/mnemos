@@ -12,37 +12,23 @@ See the announcement matrix for results.
 
 ## Contract
 
-Each adapter exposes two functions:
+The shipped peer adapters live under `mnemos/tools/adapters/` (one module per
+system) and expose a uniform CLI + Python surface:
 
-```python
-def from_mpf(envelope: dict) -> dict[str, list[dict]]:
-    """Convert an MPF envelope into native records grouped by kind.
-
-    Returns e.g. {'memories': [...], 'kg_triples': [...]} where the
-    inner dicts are shaped per the peer's schema. Sidecar arrays
-    are converted to whatever the peer's KG / version / compression
-    surface looks like (or omitted when the peer has no equivalent).
-    """
-
-
-def to_mpf(records: dict[str, list[dict]]) -> dict:
-    """Convert native peer records into an MPF v0.1.1 envelope.
-
-    The inverse of from_mpf. Lossy fields (peer-specific extensions
-    that don't fit MPF) go into the per-record `metadata` object
-    under a producer-namespaced key (e.g. `letta_archive_id`).
-    """
-```
+- `iter_records(...)` — stream native records from the peer's export or store
+- `build_envelope(...)` — assemble a versioned MPF envelope (with sidecars where
+  supported)
+- `main(argv=None)` — CLI entry point (also invoked by `mnemos import --from <peer>`)
 
 ## Five adapters
 
 | System | Adapter file | Native record | Sidecar fit |
 |---|---|---|---|
-| Mem0 | `mem0.py` | `Memory` (id + memory + user_id + agent_id + metadata + categories) | kg_triples ↔ Graph Memory mode; memory_versions ↔ history() endpoint |
-| Letta | `letta.py` | `Passage` (id + text + archive_id + organization_id + tags) | None native — passages have no version model. Map archive_id ↔ namespace |
-| Graphiti | `graphiti.py` | `EpisodicNode` + `EntityNode` + `EntityEdge` (graph-native) | kg_triples ↔ EntityEdge with valid_at/valid_until match 1:1 |
-| Cognee | `cognee.py` | `DataPoint` subclass + extracted graph | kg_triples ↔ post-cognify graph nodes/edges |
-| MemPalace | `mempalace.py` | drawer entry (text + wing + room + drawer) + diary | kg_triples ↔ temporal entity-relationship graph (SQLite-backed) |
+| Mem0 | `mnemos/tools/adapters/mem0.py` | `Memory` (id + memory + user_id + agent_id + metadata + categories) | kg_triples ↔ Graph Memory mode; memory_versions ↔ history() endpoint |
+| Letta | `mnemos/tools/adapters/letta.py` | `Passage` (id + text + archive_id + organization_id + tags) | None native — passages have no version model. Map archive_id ↔ namespace |
+| Graphiti | `mnemos/tools/adapters/graphiti.py` | `EpisodicNode` + `EntityNode` + `EntityEdge` (graph-native) | kg_triples ↔ EntityEdge with valid_at/valid_until match 1:1 |
+| Cognee | `mnemos/tools/adapters/cognee.py` | `DataPoint` subclass + extracted graph | kg_triples ↔ post-cognify graph nodes/edges |
+| MemPalace | `mnemos/tools/adapters/mempalace.py` | drawer entry (text + wing + room + drawer) + diary | kg_triples ↔ temporal entity-relationship graph (SQLite-backed) |
 
 ## Field-loss policy
 
@@ -57,6 +43,5 @@ round-trip through MNEMOS unchanged.
 
 ## Status
 
-Adapter scaffolding only — wire shapes documented, code coming after
-the CHARON branch lands. Pin: see commit `feat(charon): v0.2 — full
-MPF sidecar round-trip` for the schema this targets.
+All five adapters are shipped under `mnemos/tools/adapters/` and wired into
+`mnemos import --from {mem0,letta,graphiti,cognee,mempalace}`.

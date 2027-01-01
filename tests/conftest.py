@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+
+import mnemos.api.embedding_store_access  # noqa: F401 - registers the model fetch's store functions
 from httpx import ASGITransport, AsyncClient
 
 # Fixtures consumed by the MCP OAuth / budget-ledger test modules. They live in

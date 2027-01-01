@@ -95,5 +95,8 @@ Removes hook entries from `settings.json` but leaves `~/.claude/mnemos-hooks/` s
 | `MNEMOS_CONTEXT_LIMIT` | default 5 | Max memories injected on SessionStart |
 | `MNEMOS_SEARCH_LIMIT` | default 3 | Max results injected on UserPromptSubmit |
 | `MNEMOS_SEARCH_MIN_CHARS` | default 20 | Min prompt length for retrieval |
-| `MNEMOS_SESSION_CATEGORY` | default `session_activity` | Category tag for transcripts |
 | `MNEMOS_HOOK_LOG` | default `/tmp/mnemos-hooks.log` | Hook activity log |
+
+Note: `/ingest/session` assigns categories automatically (`session_activity`,
+`session_code`, `session_tools`); `MNEMOS_SESSION_CATEGORY` is not sent by
+`mnemos-stop.sh`.

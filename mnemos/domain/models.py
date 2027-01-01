@@ -8,6 +8,10 @@ from typing import Any, Dict, List, Literal, Mapping, Optional
 
 from pydantic import BaseModel, Field, StrictInt, ValidationError, field_validator
 
+from mnemos.core.transfer_redaction import (  # noqa: F401 - moved; still importable from here
+    _bounded_meta_json_loads,
+    redact_metadata_with_stored,
+)
 from mnemos.core.stored_metadata import read_metadata
 from mnemos.domain.memory_citations import (
     CITATION_ROLES,
@@ -19,7 +23,7 @@ from mnemos.domain.memory_citations import (
     reject_malformed_reserved_citations,
     validate_citations,
 )
-from mnemos.domain.memory_origin import (
+from mnemos.core.memory_origin import (
     ORIGIN_REF_MAX_LENGTH,
     ORIGIN_TITLE_MAX_LENGTH,
     extract_origin,
@@ -75,7 +79,7 @@ class MemoryOrigin(BaseModel):
     ``source_*`` records WHO wrote the memory, ``origin`` records WHERE
     the content came from. Stored under the reserved metadata key
     ``origin`` (no schema change; engine-neutral on all six backends).
-    Validated by the shared :func:`mnemos.domain.memory_origin.
+    Validated by the shared :func:`mnemos.core.memory_origin.
     validate_origin` helper — this model mirrors its bounds so the
     OpenAPI schema advertises them and FastAPI answers a malformed
     block with a 422 before any handler runs.
@@ -141,7 +145,7 @@ class MemoryOrigin(BaseModel):
             # Keeping REST validation tied to this helper prevents a looser
             # request-layer parser from accepting date-only or naive values,
             # and returns the canonical UTC form at the model boundary.
-            from mnemos.domain.memory_origin import (
+            from mnemos.core.memory_origin import (
                 OriginValidationError,
                 validate_origin,
             )
@@ -165,7 +169,7 @@ class MemoryOrigin(BaseModel):
     def to_stored_block(self) -> dict[str, Any]:
         """The canonical stored block, re-validated through the shared helper.
 
-        Mirrors the field set of :func:`mnemos.domain.memory_origin.validate_origin`
+        Mirrors the field set of :func:`mnemos.core.memory_origin.validate_origin`
         so the block that reaches storage is always validator-shaped. The
         shared validator only returns ``None`` for absent input, so a
         constructed model (which requires ``kind`` and ``ref``) always
@@ -332,7 +336,7 @@ class MemoryItem(BaseModel):
     # V8-O01: where the content came from — the reserved metadata key
     # ``origin`` surfaced as its own field on get/list/search results.
     # None when the row carries no origin. See
-    # ``mnemos.domain.memory_origin``.
+    # ``mnemos.core.memory_origin``.
     origin: Optional[MemoryOrigin] = None
     # The valid entries of the reserved metadata key ``citations`` (MIF
     # Citation objects). None when the row carries none. See
@@ -757,65 +761,6 @@ def redact_row_fields(
         redact_transfer_field({**fields, "metadata": raw_meta}, "compressed_content") if compressed else compressed,
         mask("verbatim_content", verbatim) if verbatim else verbatim,
     )
-
-
-def _bounded_meta_json_loads(raw_meta: Any) -> dict | None:
-    """Read a bounded JSON metadata object."""
-    parsed = read_metadata(raw_meta)
-    return dict(parsed) if isinstance(parsed, Mapping) else None
-
-
-def redact_metadata_with_stored(raw_meta: Any, stored_meta: Any = None) -> Any:
-    """Mask metadata leaves selected by stored paths and current classification.
-
-    Memory responses pass the bounded, parsed metadata object here. Direct
-    callers that pass unreadable JSON text receive that input unchanged.
-    Stored paths name keys and indices. Paths absent from the object are ignored.
-    """
-    if isinstance(raw_meta, (str, bytes, bytearray)):
-        parsed = _bounded_meta_json_loads(raw_meta)
-        if parsed is None:
-            return raw_meta
-        raw_meta = parsed
-    if not isinstance(raw_meta, dict) or not raw_meta:
-        return raw_meta
-    stored = raw_meta if stored_meta is None else stored_meta
-    if isinstance(stored, (str, bytes, bytearray)):
-        # FB118: the stored marker parses itself too (bounded); when it does
-        # not resolve, fall back to raw's own marker — masking still applies.
-        # Falling back narrows the marker source to the record's own copy, so
-        # it can mask MORE than the old code (never less): pre-FB118 a string
-        # ``stored_meta`` never yielded a marker at all.
-        parsed_stored = _bounded_meta_json_loads(stored)
-        stored = parsed_stored if parsed_stored is not None else raw_meta
-    recorded = stored.get("secret_redact_metadata") if isinstance(stored, dict) else None
-    # Nothing records that a stored row's metadata was classified as a whole:
-    # rows of earlier versions, restored snapshots and keys added after the
-    # write carry no paths or only some of them. The values are classified on
-    # every masked read and the recorded paths are kept as well.
-    from mnemos.core.persisted_text_classification import metadata_redaction_paths
-
-    paths = [*(recorded if isinstance(recorded, (list, tuple)) else ()), *metadata_redaction_paths(raw_meta)]
-    if not paths:
-        return raw_meta
-    import copy as _copy
-
-    out = _copy.deepcopy(raw_meta)
-    for path in paths:
-        if not isinstance(path, (list, tuple)) or len(path) < 1:
-            continue
-        node: Any = out
-        try:
-            for key in path[:-1]:
-                node = node[key]
-            final = path[-1]
-            value = node[final]
-            # A container path marks a subtree nested too deep to classify.
-            if isinstance(value, (str, dict, list)):
-                node[final] = "[REDACTED]"
-        except (KeyError, IndexError, TypeError):
-            continue
-    return out
 
 
 async def rows_to_memories(

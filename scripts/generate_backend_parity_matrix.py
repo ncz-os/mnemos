@@ -139,8 +139,8 @@ BACKEND_CLASSES: dict[str, tuple[str, str]] = {
 _NON_PG = frozenset({"sqlite", "mysql", "mariadb", "oracle", "db2"})
 
 # Postgres-only rows: each non-Postgres backend is correctly absent.
-# RLS / LISTEN-NOTIFY / advisory locks are Postgres server features and the
-# HTTP-trigger route calls require_postgres_pool_or_503. ``kronos_routes``
+# RLS / LISTEN-NOTIFY / advisory locks are Postgres server features.
+# ``kronos_routes``
 # left this set when the recall-series read moved behind the persistence ABC:
 # every shipped engine now advertises the capability through its own
 # repository (Oracle and Db2 through the Oracle-derived implementations).
@@ -148,7 +148,6 @@ _PG_ONLY_ROWS = (
     "row_level_security",
     "listen_notify",
     "advisory_locks",
-    "morpheus_http_trigger",
 )
 
 _CORRECTLY_ABSENT_CELLS: frozenset[tuple[str, str]] = frozenset(
@@ -194,8 +193,10 @@ assert not (_CORRECTLY_ABSENT_CELLS & _REAL_BACKLOG_CELLS), "correctly-absent an
 # real-backlog enumeration (the capability row documents the split). It
 # was 20 + 2 = 22 once the MySQL family served the sessions repository,
 # and 20 + 0 = 20 once the MySQL family served the ACL repository.
-assert len(_CORRECTLY_ABSENT_CELLS) + len(_REAL_BACKLOG_CELLS) == 20, (
-    f"correctly-absent + real-backlog split must sum to 20, got "
+# ``morpheus_http_trigger`` left both sets when the route moved to the
+# backend-neutral queue: 15 + 0 = 15.
+assert len(_CORRECTLY_ABSENT_CELLS) + len(_REAL_BACKLOG_CELLS) == 15, (
+    f"correctly-absent + real-backlog split must sum to 15, got "
     f"{len(_CORRECTLY_ABSENT_CELLS)} + {len(_REAL_BACKLOG_CELLS)}"
 )
 
@@ -537,10 +538,9 @@ def _capabilities() -> tuple[Capability, ...]:
             id="morpheus_http_trigger",
             label="morpheus HTTP-trigger (POST /admin/morpheus/runs)",
             test_keyword="admin_morpheus",
-            impl_kind="route_gate",
-            impl_property=(),
-            note="Manual POST trigger route — Postgres-only.",
-            only_on=frozenset({"postgres"}),
+            impl_kind="repo_property",
+            impl_property=("morpheus",),
+            note="v3.3 MORPHEUS run-lifecycle ABC.",
         ),
         Capability(
             id="kronos_routes",
@@ -3118,6 +3118,10 @@ def _render_markdown(cells: list[Cell]) -> str:
     impl_only = sum(1 for c in cells if c.implemented and not c.tested)
     stub_with_test = sum(1 for c in cells if not c.implemented and c.tested)
     gaps = sum(1 for c in cells if not c.implemented and not c.tested)
+    oracle_untested = (
+        ", ".join(c.capability for c in cells if c.backend == "oracle" and c.implemented and not c.tested)
+        or "none at present"
+    )
     # The four categories sum to len(cells); if they don't, the renderer
     # would be silently undercounting one of the categories — fail loudly
     # so the matrix never lies about itself.
@@ -3245,19 +3249,17 @@ def _render_markdown(cells: list[Cell]) -> str:
         f"\n"
         f"Postgres-only features that other backends cannot and must not\n"
         f"claim. RLS / LISTEN-NOTIFY / advisory locks are Postgres\n"
-        f"server features; the ``morpheus_http_trigger`` route calls\n"
-        f"``require_postgres_pool_or_503``.\n"
+        f"server features.\n"
         f"Each of the five non-Postgres backends (sqlite, mysql, mariadb,\n"
-        f"oracle, db2) is correctly absent for all four of these rows.\n"
+        f"oracle, db2) is correctly absent for all three of these rows.\n"
         f"Blanket-closing these would write Postgres features onto\n"
         f"backends that do not have them.\n"
         f"\n"
         f"* ``row_level_security`` (Postgres RLS) — sqlite, mysql, mariadb, oracle, db2\n"
         f"* ``listen_notify`` (Postgres LISTEN/NOTIFY) — sqlite, mysql, mariadb, oracle, db2\n"
         f"* ``advisory_locks`` (Postgres advisory locks) — sqlite, mysql, mariadb, oracle, db2\n"
-        f"* ``morpheus_http_trigger`` — sqlite, mysql, mariadb, oracle, db2\n"
         f"\n"
-        f"(20 cells: 4 Postgres-only rows × 5 non-Postgres backends.)\n"
+        f"(15 cells: 3 Postgres-only rows × 5 non-Postgres backends.)\n"
         f"\n"
         f"The ``kronos_routes`` row left this set when the recall-series read\n"
         f"moved behind the persistence ABC. It is served wherever the\n"
@@ -3303,8 +3305,7 @@ def _render_markdown(cells: list[Cell]) -> str:
         f"Production runs ``OracleBackend``, so an Oracle cell that exposes a\n"
         f"surface but has no test candidate is the highest risk: a silent\n"
         f"regression on a backend we deploy would not be caught. Triage the\n"
-        f"Oracle rows in this class first (knowledge-graph, versions,\n"
-        f"compression, federation, oauth, full-text search, morpheus), then any\n"
+        f"Oracle rows in this class first ({oracle_untested}), then any\n"
         f"other backend in active use. Any backend in production should carry a\n"
         f"test candidate for its surface cells.\n"
         f"\n"
@@ -3346,9 +3347,7 @@ def _render_markdown(cells: list[Cell]) -> str:
         f"The `federation_journal` capability is detected by the presence of\n"
         f"`mnemos.persistence.federation_journal.feed_query` *and* an explicit\n"
         f"`_ensure_<backend>_federation_journal(...)` call in `open()`. The\n"
-        f"HTTP-trigger `morpheus_http_trigger` row is Postgres-only by\n"
-        f"construction (see `mnemos/api/routes/morpheus.py`, which calls\n"
-        f"`require_postgres_pool_or_503`). The `kronos_routes` row is decided by\n"
+        f"`kronos_routes` row is decided by\n"
         f"the `kronos_series` capability claim: `mnemos/api/routes/kronos.py`\n"
         f"reads through the repository ABC and has no pool guard to key on.\n"
         f"\n"

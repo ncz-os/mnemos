@@ -50,7 +50,7 @@ def project_mif_derivation(row: Dict[str, Any]) -> Dict[str, Any]:
     """Project native lineage and source metadata from an MPF payload."""
     memory = concept_export_row(row)
     if memory.get("origin") is not None:
-        from mnemos.domain.memory_origin import origin_metadata_update
+        from mnemos.core.memory_origin import origin_metadata_update
 
         memory["metadata"] = origin_metadata_update(memory.get("metadata"), memory["origin"])
     derivation = memory.pop("derivation", None)

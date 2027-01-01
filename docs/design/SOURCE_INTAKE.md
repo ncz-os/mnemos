@@ -28,7 +28,7 @@ Concretely, on `master` today:
 - The engine files (`mnemos/persistence/sqlite.py`, `postgres.py`,
   `mysql.py`, `mariadb.py`, `oracle.py`, `db2.py`) have no intake
   column, table, repository, or facade accessor.
-- The origin contract (V8-O01, `mnemos/domain/memory_origin.py`) can
+- The origin contract (V8-O01, `mnemos/core/memory_origin.py`) can
   record that a memory came from a URL or document — kind, ref, title,
   retrieved_at, content_hash — but nothing produces those values
   automatically.
@@ -847,7 +847,7 @@ decompose it.
 - `mnemos/persistence/base.py` — the repository ABC pattern this
   mirrors (`ModelRegistryRepository`, `AgentIdentityRepository`,
   `DeletionFenceRepository`).
-- `mnemos/domain/memory_origin.py` — the V8-O01 origin contract the
+- `mnemos/core/memory_origin.py` — the V8-O01 origin contract the
   ingested memories carry.
 - `mnemos/core/safe_http.py`, `mnemos/core/net_validation.py` — the
   outbound policy factories and address-class validation the URL

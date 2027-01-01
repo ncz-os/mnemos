@@ -52,6 +52,7 @@
     "scripts/update_model_registry.py": "Model-registry update script run manually."
   },
   "external_api": {
+    "mnemos/domain/memory_origin.py": "Compatibility import path for add-on packages; the module moved to mnemos.core.memory_origin.",
     "mnemos/domain/providers.py": "mnemos-graeae, mnemos-pantheon",
     "mnemos/llm.py": "mnemos-knemon",
     "mnemos/api/extra_guards.py": "mnemos-knemon"

@@ -144,7 +144,7 @@ Write a MIF bundle instead of posting, then import it:
 ```bash
 python -m mnemos.tools.docling_import --source ./docs --recursive \
   --emit-mif ./doc-bundle
-mnemos import ./doc-bundle --from mif --endpoint http://localhost:5002
+MNEMOS_BASE=http://localhost:5002 mnemos import ./doc-bundle --from mif
 ```
 
 `--emit-mif` refuses an empty path and checks that the MIF writer
@@ -155,12 +155,14 @@ id — a re-imported document or a symlink plus its target.
 Through the unified CLI:
 
 ```bash
-mnemos import ./report.pdf --from docling --category documents
+mnemos import ./report.pdf --from docling
 mnemos import ./docs --from docling --namespace team-a
 ```
 
 The CLI passes `--source` when the argument is a directory and `--file` when it
-is not, then forwards `--owner-id`, `--namespace`, and the endpoint.
+is not, then forwards `--owner-id`, `--namespace`, and the `MNEMOS_BASE`
+endpoint (to pass `--category`, call `python -m mnemos.tools.docling_import`
+directly).
 
 ## Exporting memories back in Docling-ready form
 

@@ -16,8 +16,8 @@ optional dependency because its conversion stack is large.
 | Distribution | Layer | Depends on |
 |---|---|---|
 | `mnemos-core` | kernel, CHARON MIF/MPF portability, migrate-in adapters, ingest, STYX | — |
-| `mnemos-graeae` | GRAEAE multi-muse reasoning bus | core |
-| `mnemos-pantheon` | PANTHEON model catalog/facade | core |
+| `mnemos-graeae` | GRAEAE multi-muse reasoning bus | core, `mnemos-knemon` |
+| `mnemos-pantheon` | PANTHEON model catalog/facade | core, `mnemos-graeae`, `mnemos-knemon` |
 | `mnemos-knemon` | KNEMON cost/model routing + usage ledger | core |
 | `mnemos-stiphos` | **STIPHOS hive** — agent coordination, job queue, cost-tier dispatch (beta) | core |
 

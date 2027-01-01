@@ -1,6 +1,6 @@
 # NCZ MNEMOS Specification
 
-**Version**: v8.1.0 current (major release; continues the v6.0.0
+**Version**: v8.1.1 current (major release; continues the v6.0.0
 split-distribution line and supersedes the v5.0.1 / v5.0.0 GA line from
 2026-05-02). Oracle AI Database 26ai, IBM Db2 12.1.5, MySQL and MariaDB
 backends sit behind the EPIMONE `PersistenceBackend` ABC alongside PostgreSQL and SQLite.
@@ -15,7 +15,7 @@ backends sit behind the EPIMONE `PersistenceBackend` ABC alongside PostgreSQL an
 > [MNEMOS_CORE_BOUNDARY.md](MNEMOS_CORE_BOUNDARY.md), [INSTALL.md](INSTALL.md), and
 > [LAYERED_INSTALL.md](LAYERED_INSTALL.md).
 
-**Status**: Authoritative for MNEMOS 6.3.
+**Status**: Authoritative for MNEMOS 8.1.1.
 The persistence surface is PostgreSQL, SQLite, Oracle AI Database 26ai,
 IBM Db2 12.1.5, MySQL and MariaDB — six backends. Behavior
 not described here is either undefined (report as a bug) or scoped to a
@@ -72,9 +72,9 @@ exercised by the shared parity test suite. Apache-2.0.
     `mnemos/persistence/postgres.py`
   - `SqliteBackend` (aiosqlite + sqlite-vec + FTS5 + JSON1 + WAL) —
     `mnemos/persistence/sqlite.py`
-  - `OracleBackend` (oracledb + Oracle AI Database 26ai HNSW INMEMORY NEIGHBOR GRAPH +
-    JSON Duality + optional TDE) — `mnemos/persistence/oracle.py`
-  - `Db2Backend` (ibm_db + Db2 12.1.5 EAP `VECTOR(768, FLOAT32)` + DiskANN
+  - `OracleBackend` (oracledb + Oracle AI Database 26ai `VECTOR({{embedding_dim}}, FLOAT32)`
+    exact cosine scan + JSON Duality + optional TDE) — `mnemos/persistence/oracle.py`
+  - `Db2Backend` (ibm_db + Db2 12.1.5 EAP `VECTOR({{embedding_dim}}, FLOAT32)` + DiskANN
     vector index — functionality validated using `EUCLIDEAN`, the metric
     supported by the 12.1.5 EAP vector index). **Runs through Db2 Oracle Compatibility
     Mode** (`DB CFG ORA_COMPATIBILITY ON`) — subclasses `OracleBackend` and
@@ -88,12 +88,12 @@ exercised by the shared parity test suite. Apache-2.0.
     overridden with native Db2 SQL (`VECTOR_DISTANCE(..., EUCLIDEAN)` +
     `FETCH APPROX FIRST`) so the DiskANN index actually engages on the
     user-facing query path. Module: `mnemos/persistence/db2.py`
-  - `MySQLBackend` (aiomysql + MySQL 9.0+ `VECTOR` columns and
+  - `MysqlBackend` (aiomysql + MySQL 9.0+ `VECTOR` columns and
     `VECTOR_DISTANCE` / `TO_VECTOR`). `VECTOR_DISTANCE` ships in MySQL
     Enterprise / HeatWave and the managed services built on them, not in
     Community Edition — this is the Enterprise/cloud MySQL-family backend.
     Module: `mnemos/persistence/mysql.py`
-  - `MariaDBBackend` (aiomysql + MariaDB 11.7+ `VECTOR` columns,
+  - `MariadbBackend` (aiomysql + MariaDB 11.7+ `VECTOR` columns,
     `VEC_DISTANCE_COSINE` / `VEC_FromText`, HNSW `VECTOR INDEX`). MariaDB
     Community ships native vector search, making this the default
     open-source self-hosted backend. It reuses the MySQL pool, transaction,
@@ -130,12 +130,15 @@ exercised by the shared parity test suite. Apache-2.0.
 - **Observability**: request-ID ContextVar, Prometheus `/metrics`,
   OpenTelemetry spans (opt-in), structured JSON logs (opt-in).
 - **MORPHEUS**: operator-triggered dream-state runs with REPLAY / CLUSTER /
-  SYNTHESISE / CONSOLIDATE / EXTRACT / COMMIT phases, cluster introspection,
-  namespace scoping, and rollback by `morpheus_run_id`.
+  CONSOLIDATE (optional, between CLUSTER and SYNTHESISE) / SYNTHESISE /
+  EXTRACT / COMMIT phases, cluster introspection, namespace scoping, and
+  rollback by `morpheus_run_id`.
 - **PERSEPHONE**: cold-set archival with zstd-compressed archive storage and
   eligibility forecasting.
 - **Deletion lifecycle**: GDPR right-to-be-forgotten deletion-request lifecycle
-  with soft-delete and hard-delete workers.
+  with target-scope write fencing across all six backends, bounded verify
+  retries (resetting to `confirmed` on verify exhaustion), and soft-delete /
+  hard-delete workers.
 - **KRONOS**: CPU recall-pattern anomaly detection, namespace drift detection,
   recall-load forecasting, and PERSEPHONE eligibility forecast.
 - **NATS substrate**: bounded v0.2 slice for PANTHEON routing-log publication
@@ -145,9 +148,6 @@ exercised by the shared parity test suite. Apache-2.0.
 
 ### 2.2 Explicitly out of scope
 
-- A target-scope write fence for the GDPR final-verify race. The v5.0
-  deletion-request workflow ships with the bounded verify loop documented in
-  `KNOWN_LIMITATIONS.md`.
 - Federation per-peer ACL beyond the current peer credentials, namespace
   filters, category filters, and feed role gate.
 - Redis-backed PANTHEON cap buckets, KRONOS Tesseract GPU integration, Hatchet
@@ -189,11 +189,12 @@ mnemos/
   cli/             unified Typer command surface
 ```
 
-Seven import-linter contracts enforce the architecture in CI: layered
+Eight import-linter contracts enforce the architecture in CI: layered
 api -> domain -> persistence/db -> core; API routes do not call `mnemos.db`
 directly; domain modules remain sibling-independent; MCP does not call route
-handlers as functions; webhooks are independent from domain; core has no upward
-dependencies; persistence has no upward dependencies.
+handlers as functions; routes do not import each other's private names;
+webhooks are independent from domain; persistence has no upward dependencies;
+core has no upward dependencies.
 
 ### 3.1 Storage layer
 
@@ -241,7 +242,7 @@ warning when used with multiple workers.
 | Module | `persistence/postgres.py` | `persistence/sqlite.py` | `persistence/oracle.py` | `persistence/db2.py` | `persistence/mysql.py` | `persistence/mariadb.py` |
 | Driver | asyncpg | aiosqlite | oracledb (thin by default) | ibm_db | aiomysql | aiomysql |
 | Minimum server | PostgreSQL 16 to 19 with pgvector (CI runs 16 and 19) | SQLite 3.35.0 (enforced at open by `_check_sqlite_version`) | Oracle AI Database 26ai | Db2 12.1.5 EAP | MySQL 9.0+ (Enterprise / HeatWave) | MariaDB 11.7+ |
-| Vector search | pgvector HNSW (`vector`) | sqlite-vec when available, cosine fallback otherwise | HNSW INMEMORY NEIGHBOR GRAPH (`VECTOR(768, FLOAT32)`) | DiskANN (`VECTOR(768, FLOAT32)`, `EUCLIDEAN`) — see note | `VECTOR` + `TO_VECTOR` / `VECTOR_DISTANCE` | `VECTOR` + `VEC_FromText` / `VEC_DISTANCE_COSINE`, HNSW `VECTOR INDEX` |
+| Vector search | pgvector HNSW (`vector`) | sqlite-vec when available, cosine fallback otherwise | Exact cosine scan (`VECTOR({{embedding_dim}}, FLOAT32)`, default `1024`) | DiskANN (`VECTOR({{embedding_dim}}, FLOAT32)`, default `1024`, `EUCLIDEAN`) — see note | `VECTOR` + `TO_VECTOR` / `VECTOR_DISTANCE` | `VECTOR` + `VEC_FromText` / `VEC_DISTANCE_COSINE`, HNSW `VECTOR INDEX` |
 | Full-text search | tsvector / `plainto_tsquery` | FTS5 | Oracle Text (LIKE/INSTR fallback today) | LIKE/INSTR fallback | `FULLTEXT` + `MATCH … AGAINST` | `FULLTEXT` + `MATCH … AGAINST` |
 | JSON | `jsonb` | JSON text + JSON1 | JSON Duality View | JSON BSON | native `JSON` columns | `LONGTEXT` + `JSON_VALID` CHECK (no `CAST(… AS JSON)`) |
 | Placeholders | `$n` numeric | `?` positional | `:name` named | `?` positional (translated from `:name`) | `%s` positional | `%s` positional |
@@ -275,7 +276,14 @@ live in that package and the backend repositories.
 
 ## 4. Data Model
 
-### 4.1 Tables (32)
+### 4.1 Core tables (32 core tables shown; 95 tables across full migration set)
+
+The table below lists the 32 core tables; subsequent migrations add tables for
+deletion requests/log, PERSEPHONE archival, PANTHEON routing/budget/cooldowns,
+KNEMON usage ledger/plans, audit chain, ACLs, PINAKES compiled records/review/
+scheduler, export snapshots, agent identities, source intake, retrieval weights,
+MCP OAuth/audit, federation journal/tombstones, and MORPHEUS queues/leases (95
+tables total across the Postgres migration set).
 
 | # | Table | Tenancy | Purpose |
 |---|-------|---------|---------|
@@ -316,9 +324,9 @@ live in that package and the backend repositories.
 `fed:peer:...` federated prefix conventions), UUID (`gen_random_uuid`)
 for version IDs and per-row surrogates.
 
-**Vector column**: `vector(768)` on `memories.embedding` (pgvector
-extension). Default embedding dimension is 768; configurable via
-`EMBED_MODEL` + `EMBED_DIM` when swapping models.
+**Vector column**: `vector({{embedding_dim}})` on `memories.embedding` (pgvector
+extension). Default embedding dimension is `1024` (`bge-m3`); configurable via
+`MNEMOS_EMBED_MODEL` and `MNEMOS_EMBEDDING_DIM` when swapping models.
 
 **Content-addressed column**: `memory_versions.commit_hash` (SHA-256
 of memory_id + version_num + content + snapshot_at). Unique index.
@@ -331,11 +339,15 @@ ordered per dialect: the Postgres chain at the top level of that directory plus
 `mnemos/db_migrations/migrations_sqlite/`, `migrations_oracle/`,
 `migrations_db2/`, `migrations_mysql/`, and `migrations_mariadb/`.
 
-The canonical Postgres order is the 76-entry `migration_files` list in
-`mnemos/installer/db.py`, mirrored by the `docker-compose.yml` and
+The canonical Postgres order is the 92-entry `mnemos/db_migrations/postgres_manifest.txt`
+(loaded by `postgres_migration_paths()` in `mnemos/persistence/schema.py` and
+consumed by `mnemos/installer/db.py`), mirrored by the `docker-compose.yml` and
 `docker-compose.staging.yml` initdb mounts. Component-scoped installs apply a
 subset of it via `selected_migration_groups()`; the order within the subset is
-preserved because later migrations assume earlier schema.
+preserved because later migrations assume earlier schema. Entries 1–76 below
+cover the historical v1–v5.4 + initial numbered baseline; entries 77–92 extend
+it through v8.1 (see `mnemos/db_migrations/postgres_manifest.txt` for the full
+92-entry list).
 
 1. `migrations.sql` (v1 baseline)
 2. `migrations_v1_multiuser.sql` (users, api_keys, groups, RLS policies)
@@ -450,45 +462,53 @@ belongs to the same memory before ordinary UPDATE/DELETE writes.
 | I13 | Webhook URLs are validated at subscribe time and delivery time, including DNS resolution and metadata-host denial. |
 | I14 | Webhook retry chains have at most one live successor attempt per attempt number and one terminal succeeded row per `(subscription_id, event_type, payload_hash)` chain. |
 | I15 | API keys persisted as `sha256(token)`; tokens never stored plaintext. |
-| I16 | `memory.metadata` may carry the reserved key `origin` — a bounded block validated by `mnemos/domain/memory_origin.validate_origin` (kind, ref, optional title, retrieved_at, content_hash). A malformed `origin` written through the generic `metadata` field is refused with 4xx at the edge, never silently dropped. |
+| I16 | `memory.metadata` may carry the reserved key `origin` — a bounded block validated by `mnemos/core/memory_origin.validate_origin` (kind, ref, optional title, retrieved_at, content_hash). A malformed `origin` written through the generic `metadata` field is refused with 4xx at the edge, never silently dropped. |
 
 ## 5. Interface Contracts
 
-### 5.1 REST (114 route declarations, 21 routers)
+### 5.1 REST (155 route declarations, 28 core routers)
 
-Core surface breakdown, one row per router module in `mnemos/api/routes/`:
+Core surface breakdown, one row per core router module mounted unconditionally
+in `mnemos/api/main.py` (from `mnemos/api/routes/`):
 
 | Router | Routes | Representative path |
 |--------|--------|---------------------|
-| `admin.py` | 25 | `POST /admin/users`, `POST /admin/users/{id}/apikeys`, `POST /admin/compression/enqueue-all` |
-| `federation.py` | 11 | `POST /v1/federation/peers`, `GET /v1/federation/feed`, `GET /v1/federation/schema` |
-| `memories.py` | 9 | `POST /v1/memories/search`, `GET /v1/memories/{id}`, `POST /v1/memories/rehydrate` |
+| `admin.py` | 27 | `POST /admin/users`, `POST /admin/users/{id}/apikeys`, `POST /admin/compression/enqueue-all` |
+| `federation.py` | 18 | `POST /v1/federation/peers`, `GET /v1/federation/feed`, `GET /v1/federation/schema` |
+| `memories.py` | 11 | `POST /v1/memories/search`, `GET /v1/memories/{id}`, `POST /v1/memories/rehydrate` |
+| `intake.py` | 8 | `POST /v1/intake/sources`, `POST /v1/intake/sources/{id}/pull` |
 | `entities.py` | 7 | `POST /entities`, `GET /entities/{id}`, `POST /entities/{id}/link` |
+| `audit.py` | 6 | `GET /v1/audit/pubkey`, `GET /v1/audit/proof`, `GET /v1/audit/inclusion_proof` |
 | `dag.py` | 5 | `GET /v1/memories/{id}/log`, `POST /v1/memories/{id}/branch`, `POST /v1/memories/{id}/merge` |
 | `kg.py` | 5 | `POST /v1/kg/triples`, `GET /v1/kg/triples`, `GET /v1/kg/timeline/{subject}` |
-| `morpheus.py` | 5 | `GET /v1/morpheus/runs`, `GET /v1/morpheus/runs/{id}/clusters` |
+| `morpheus.py` | 5 | `GET /v1/morpheus/runs`, `POST /admin/morpheus/runs`, `GET /v1/morpheus/runs/{id}/clusters` |
 | `oauth.py` | 5 | `GET /auth/oauth/{provider}/login`, `GET /auth/oauth/{provider}/callback` |
+| `pinakes.py` | 5 | `POST /v1/pinakes/records/compile`, `GET /v1/pinakes/records`, `POST /v1/pinakes/packs/export` |
+| `portability.py` | 5 | `GET /v1/export`, `POST /v1/import`, `POST /v1/export/snapshots` |
 | `sessions.py` | 5 | `POST /v1/sessions`, `POST /v1/sessions/{id}/messages` |
 | `webhooks.py` | 5 | `POST /v1/webhooks`, `GET /v1/webhooks/{id}/deliveries` |
-| `audit.py` | 4 | `GET …/pubkey`, `GET …/proof`, `GET …/inclusion_proof` |
+| `admin_agents.py` | 4 | `POST /admin/agents`, `GET /admin/agents`, `PUT/DELETE /admin/agents/{id}` |
 | `openai_compat.py` | 4 | `POST /v1/chat/completions`, `GET /v1/models` |
 | `state.py` | 4 | `GET /state/{key}`, `PUT /state/{key}` |
-| `versions.py` | 4 | `GET /v1/memories/{id}/versions`, `GET /v1/memories/{id}/diff` |
+| `versions.py` | 4 | `GET /v1/memories/{id}/versions`, `GET /v1/memories/{id}/diff`, `POST /v1/memories/{id}/revert/{n}` |
 | `acl.py` | 3 | per-principal memory grants |
 | `admin_decay.py` | 3 | category-decay administration |
 | `journal.py` | 3 | `GET /journal`, `POST /journal` |
-| `kronos.py` | 3 | `GET /v1/kronos/anomalies`, `GET /v1/kronos/drift`, `GET /v1/kronos/forecast` |
+| `kronos.py` | 3 | `GET /admin/kronos/anomalies`, `GET /admin/kronos/drift`, `GET /admin/kronos/forecast` |
+| `tunnels.py` | 3 | `GET /admin/tunnels/status`, `POST /admin/tunnels/start`, `DELETE /admin/tunnels/stop` |
+| `document_import.py` | 2 | `POST /v1/documents/import`, `POST /v1/documents/batch-import` (501 without `docling` extra) |
 | `health.py` | 2 | `GET /health`, `GET /stats` |
-| `mcp_audit.py` | 1 | `POST /mcp_audit` |
+| `ingest.py` | 1 | `POST /ingest/session` |
+| `mcp_audit.py` | 1 | `POST /v1/internal/mcp_audit` |
 | `narrate.py` | 1 | `GET /v1/memories/{id}/narrate` (APOLLO dense-form narration) |
 
-Add-on distributions mount further routers on top of these when installed and
-enabled: GRAEAE adds `consultations` and `providers`, CHARON adds `portability`
-and `ingest` (MPF export/import and document import), PANTHEON adds
-`/pantheon/v1`, and KNEMON adds the ledger, dashboard, router, and utilization
-surfaces. Core boots and serves the table above with none of them present; the
-Prometheus `/metrics` router is mounted separately from
-`mnemos/core/observability.py`.
+CHARON (`portability`, `ingest`, and `document_import`) is mounted
+unconditionally in `mnemos-core`. Add-on distributions mount further routers on
+top of these when installed and enabled: GRAEAE adds `consultations` and
+`providers`, PANTHEON adds `/pantheon/v1`, and KNEMON adds the ledger,
+dashboard, router, and utilization surfaces. Core boots and serves the table
+above with none of them present; the Prometheus `/metrics` router is mounted
+separately from `mnemos/core/observability.py`.
 
 All REST endpoints use Pydantic request/response models (defined in
 `mnemos/domain/models.py`). All non-public endpoints require Bearer auth or
@@ -522,44 +542,71 @@ response is empty — no fabricated hits. Covered by
 `tests/persistence/test_search_fts_after_floor_contract.py` (live arm per
 engine whose DSN env var is set).
 
-### 5.2 MCP (stdio and HTTP/SSE, 48 tools)
+### 5.2 MCP (stdio and HTTP/SSE, 48 canonical tools + 3 opt-in Hive tools)
 
-Entry points: `mnemos.mcp.stdio` and `mnemos.mcp.http`. Both use
-the shared tool registry under `mnemos/mcp/tools/`. Tool manifest:
+Entry points: `mnemos.mcp.stdio` and `mnemos.mcp.http`. Both use the shared
+tool registry under `mnemos/mcp/tools/` (`_TOOL_ORDER` in
+`mnemos/mcp/tools/__init__.py`, 48 canonical tools, plus 3 opt-in Hive job
+tools when `MNEMOS_MCP_HIVE_TOOLS` is enabled). Full parameter reference:
+`docs/MCP_TOOLS.md`.
 
-| Tool | Maps to REST |
-|------|--------------|
-| `create_memory`       | `POST /v1/memories` |
-| `bulk_create_memories`| `POST /v1/memories/bulk` |
-| `get_memory`          | `GET /v1/memories/{id}` |
-| `list_memories`       | `GET /v1/memories` |
-| `read_article`        | `GET /v1/memories?namespace=&meta=` (PINAKES letter by slug) |
-| `search_memories`     | `POST /v1/memories/search` |
-| `update_memory`       | `PATCH /v1/memories/{id}` |
-| `delete_memory`       | `DELETE /v1/memories/{id}` |
-| `get_stats`           | `GET /stats` |
-| `kg_create_triple`    | `POST /v1/kg/triples` |
-| `kg_search`           | `GET /v1/kg/triples` |
-| `kg_timeline`         | `GET /v1/kg/timeline/{subject}` |
-| `update_triple`       | `PATCH /v1/kg/triples/{id}` |
-| `delete_triple`       | `DELETE /v1/kg/triples/{id}` |
-| `log_memory`          | `GET /v1/memories/{id}/log` |
-| `branch_memory`       | `POST /v1/memories/{id}/branch` |
+| Tool | Maps to REST / module |
+|------|-----------------------|
+| `search_memories` | `POST /v1/memories/search` |
+| `update_memory` | `PATCH /v1/memories/{id}` |
+| `supersede_memory` | `POST /v1/memories/{id}/supersede` |
+| `unsupersede_memory` | `DELETE /v1/memories/{id}/supersede` |
+| `get_memory` | `GET /v1/memories/{id}` |
+| `create_memory` | `POST /v1/memories` |
+| `delete_memory` | `DELETE /v1/memories/{id}` |
+| `list_memories` | `GET /v1/memories` |
+| `read_article` | PINAKES page lookup by slug (`mnemos/mcp/tools/pinakes.py`) |
+| `list_articles` | PINAKES page listing |
+| `search_articles` | PINAKES corpus search |
+| `get_concept` | PINAKES page + outbound links |
+| `trace_lineage` | PINAKES backlinks |
+| `list_sources` | PINAKES corpus sources |
+| `answer_question` | PINAKES cited answer |
+| `read_records` | PINAKES token-budgeted compiled records |
+| `compile_records` | PINAKES compile memories into records |
+| `export_agent_pack` | PINAKES agent-pack export |
+| `import_agent_pack` | PINAKES agent-pack import |
+| `get_source_trust` | PINAKES source trust tier |
+| `attribute_source` | PINAKES trust-tier attribution plan |
+| `get_stats` | `GET /stats` |
+| `kg_create_triple` | `POST /v1/kg/triples` |
+| `kg_search` | `GET /v1/kg/triples` |
+| `kg_timeline` | `GET /v1/kg/timeline/{subject}` |
+| `update_triple` | `PATCH /v1/kg/triples/{id}` |
+| `delete_triple` | `DELETE /v1/kg/triples/{id}` |
+| `bulk_create_memories` | `POST /v1/memories/bulk` |
+| `log_memory` | `GET /v1/memories/{id}/log` |
+| `branch_memory` | `POST /v1/memories/{id}/branch` |
 | `diff_memory_commits` | DAG commit diff helper |
-| `checkout_memory`     | `GET /v1/memories/{id}/commits/{commit}` |
-| `recommend_model`     | `GET /v1/providers/recommend` |
-| `list_deletions`      | `GET /admin/deletion-log` |
-| `pantheon_list_models`| in-process PANTHEON catalog (`models_response`) — capability-filtered (needs `pantheon`) |
-| `pantheon_route_explain`| in-process PANTHEON router (`explain_route`) — capability-filtered (needs `pantheon`) |
-| `graeae_consult`      | in-process engine (`/v1/consultations` path) — capability-filtered (needs the `graeae` extra) |
-| `graeae_get_consultation`| in-process consultation recall — capability-filtered (needs the `graeae` extra) |
-| `kronos_anomalies`    | `GET /admin/kronos/anomalies` — capability-filtered (needs the `kronos` extra) |
-| `kronos_forecast`     | `GET /admin/kronos/forecast` — capability-filtered (needs the `kronos` extra) |
+| `checkout_memory` | `GET /v1/memories/{id}/commits/{commit}` |
+| `list_memory_versions` | `GET /v1/memories/{id}/versions` |
+| `get_memory_version` | `GET /v1/memories/{id}/versions/{n}` |
+| `verify_memory_lineage` | `GET /v1/audit/proof` / lineage verification |
+| `recommend_model` | `GET /v1/providers/recommend` |
+| `pantheon_list_models` | in-process PANTHEON catalog — capability-filtered (needs `pantheon`) |
+| `pantheon_route_explain` | in-process PANTHEON router — capability-filtered (needs `pantheon`) |
+| `graeae_consult` | in-process engine (`/v1/consultations` path) — capability-filtered (needs `graeae`) |
+| `graeae_get_consultation` | in-process consultation recall — capability-filtered (needs `graeae`) |
+| `list_deletions` | `GET /admin/deletion-log` |
+| `intake_list_sources` | `GET /v1/intake/sources` |
+| `intake_get_source` | `GET /v1/intake/sources/{id}` |
+| `intake_pull_source` | `POST /v1/intake/sources/{id}/pull` |
+| `intake_register_source` | `POST /v1/intake/sources` |
+| `intake_unregister_source` | `DELETE /v1/intake/sources/{id}` |
+| `kronos_anomalies` | `GET /admin/kronos/anomalies` — capability-filtered (needs `kronos`) |
+| `kronos_forecast` | `GET /admin/kronos/forecast` — capability-filtered (needs `kronos`) |
+
+Opt-in Hive job tools (enabled via `MNEMOS_MCP_HIVE_TOOLS`, `mnemos/mcp/tools/hive.py`):
+`hive_job_list`, `hive_job_get`, `hive_job_create` (bringing the maximum to 51).
 
 The 6 capability-filtered tools above are removed from the registry at
 startup (`_filter_unavailable_tools` in `mnemos/mcp/tools/__init__.py`)
-when their backing extra isn't installed — check `mnemos/mcp/tools/__init__.py`'s
-`_TOOL_ORDER` for the canonical full list.
+when their backing extra isn't installed.
 
 MCP contract-wire regression test: `tests/test_mcp_stdio_wire.py`.
 
@@ -727,36 +774,44 @@ timestamp)`. Chain-verify endpoint: `GET /v1/consultations/audit/verify`
 
 ### 8.2 Python dependencies (required core runtime)
 
-The 18 entries in `[project].dependencies`:
+The 28 entries in `[project].dependencies` (`pyproject.toml`):
 
 ```
-fastapi>=0.115.0,<0.137       # HTTP surface; upper bound below the router-nesting refactor
-uvicorn[standard]>=0.30.0     # ASGI server
-gunicorn>=22.0.0              # Multi-worker process manager
-starlette>=0.40.0             # Middleware + session cookie
-pydantic>=2.8.0               # Models / validation
-pydantic-settings>=2.0.0,<2.12 # Settings singleton; upper bound preserves env-over-init precedence
-python-multipart>=0.0.9       # File upload handling
-asyncpg>=0.29.0               # Postgres async driver (primary)
-httpx>=0.27.0                 # Outbound HTTP (providers, federation, webhooks)
-llama-cpp-python>=0.3         # In-process GGUF embedding generation
-slowapi>=0.1.9                # Rate limiting
-limits>=3.6.0                 # SlowAPI backend
-python-dotenv>=1.0.0          # .env loading
-mcp>=1.0.0,<2                 # MCP stdio + HTTP/SSE server
-authlib>=1.3.0                # OAuth/OIDC
-PyJWT>=2.8.0                  # Token signing/verification
-itsdangerous>=2.2.0           # Starlette session signing
-typer>=0.9.0                  # Unified CLI
+fastapi>=0.163.2,<0.170          # HTTP surface
+uvicorn[standard]>=0.30.0        # ASGI server
+gunicorn>=27.0.0                 # Multi-worker process manager
+starlette>=1.10.0                # Middleware + session cookie
+pydantic>=2.8.0                  # Models / validation
+pydantic-settings>=2.0.0,<2.12   # Settings singleton; upper bound preserves env-over-init precedence
+python-multipart>=0.0.34         # File upload handling
+cryptography>=50.0.2             # Ed25519 / audit-chain signing
+asyncpg>=0.29.0                  # Postgres async driver (primary)
+httpx>=0.27.0                    # Outbound HTTP (providers, federation, webhooks)
+llama-cpp-python>=0.3            # In-process GGUF embedding generation
+slowapi>=0.1.9                   # Rate limiting
+limits>=3.6.0                    # SlowAPI backend
+python-dotenv>=1.0.0             # .env loading
+mcp>=1.30.0,<2                   # MCP stdio + HTTP/SSE server
+authlib>=1.9.0                   # OAuth/OIDC
+PyJWT>=2.15.0                    # Token signing/verification
+anyio>=4.14.2                    # Async runtime primitives
+certifi>=2026.10.18              # TLS CA bundle
+idna>=3.15                       # IDNA hostname handling
+itsdangerous>=2.2.0              # Starlette session signing
+typer>=0.9.0                     # Unified CLI
+jsonschema>=4.0.0                # MIF / MPF schema validation (CHARON)
+PyYAML>=6.0                      # MIF frontmatter parsing (CHARON)
+pyrage>=1.1                      # Age encryption (STYX)
+boto3>=1.34                      # S3 / R2 backup target (STYX)
+google-api-python-client>=2.100  # Google Drive backup target (STYX)
+google-auth>=2.23                # Google auth (STYX)
 ```
 
-Two upper bounds are load-bearing rather than conservative. FastAPI 0.137
-nests included routes under `_IncludedRouter`, which breaks the `app.routes`
-introspection the codebase, the tests, and the MCP path-wiring check rely on.
-pydantic-settings 2.12 inverted the precedence between `validation_alias` env
-vars and init kwargs; MNEMOS constructs `_DatabaseSettings(**db_section)` from
-TOML and relies on `PG_BACKEND` / `PG_DSN` env vars overriding those values.
-Lift either pin only after the corresponding path is re-verified.
+`pydantic-settings` is pinned `<2.12` because 2.12 inverted the precedence
+between `validation_alias` env vars and init kwargs; MNEMOS constructs
+`_DatabaseSettings(**db_section)` from TOML and relies on `PG_BACKEND` /
+`PG_DSN` env vars overriding those values. Lift the pin only after the runtime
+override path is re-verified.
 
 `psycopg` / `psycopg2` are deliberately not dependencies: both are LGPL-3.0 and
 the runtime closure is kept on permissive licenses. The installer's API-key path
@@ -769,8 +824,10 @@ imports them lazily and falls back to llama-cpp when absent.
 
 ### 8.3 Python dependencies (optional extras)
 
-35 extras on the `mnemos-core` distribution. Bundle extras recurse through
-`mnemos-core[...]`, so they require pip >= 21.2 or uv.
+34 extras on the `mnemos-core` distribution (`pyproject.toml`). Bundle extras
+recurse through `mnemos-core[...]`, so they require pip >= 21.2 or uv.
+First-party add-ons (`mnemos-pantheon`, `mnemos-graeae`, `mnemos-knemon`,
+`mnemos_hot`) are not published on PyPI and are pinned to GitLab VCS URLs.
 
 ```
 [project.optional-dependencies]
@@ -780,28 +837,30 @@ tracing    = [opentelemetry-api >=1.27.0, opentelemetry-sdk >=1.27.0,
               opentelemetry-exporter-otlp-proto-http >=1.27.0]
 structlog  = [structlog >=25.0.0]
 metrics    = [prometheus_client >=0.20.0]       # real /metrics scrape output
-docling    = [docling >=2.5.0, docling-core >=2.0.0, pillow >=10.0.0]
+docling    = [docling >=2.5.0, docling-core >=2.0.0, pillow >=13.0.0]
 
 # Backends
 sqlite     = [aiosqlite >=0.20.0, sqlite-vec >=0.1.6]
 oracle     = [oracledb >=4.0.1]                 # thin mode; no Instant Client required
-db2        = [ibm_db >=3.2.4]                   # pulls the Db2 CLI driver at build time
+db2        = [ibm_db >=3.2.4]                   # pulls the Db2 CLI driver at build time (amd64 only)
 mysql      = [aiomysql >=0.2.0]                 # MySQL 9.0+ and MariaDB 11.7+
 enterprise = [mnemos-core[oracle,db2,mysql]]
 
 # Feature layers
 morpheus   = [numpy >=1.24]
 persephone = [zstandard >=0.25]
-pantheon   = [mnemos-pantheon >=0.2,<0.3]
+pantheon   = [mnemos-pantheon @ git+https://gitlab.com/ncz-os/pantheon.git@<sha>,
+              mnemos-graeae @ git+..., mnemos-knemon @ git+...]
 kronos     = [numpy >=1.24]
 kronos-gpu = [cupy >=12]
 knossos    = []
 apollo     = []
 artemis    = [networkx >=3.3, scipy >=1.11]
 nats       = [nats-py >=2.14.0]
-hot        = [mnemos-hot >=0.2.0]
-knemon     = [mnemos-knemon >=0.1,<0.2]
-graeae     = [mnemos-graeae >=0.1,<0.2]
+hot        = [mnemos_hot @ git+https://gitlab.com/ncz-os/mnemos-hot-rs.git@<sha>]
+knemon     = [mnemos-knemon @ git+https://gitlab.com/ncz-os/knemon.git@<sha>]
+graeae     = [mnemos-graeae @ git+https://gitlab.com/ncz-os/graeae.git@<sha>,
+              mnemos-knemon @ git+...]
 
 # Deployment bundles
 edge       = [aiosqlite >=0.20.0, sqlite-vec >=0.1.6]
@@ -809,7 +868,7 @@ server     = [mnemos-core[nats,persephone,pantheon,knemon,graeae]]
 ml         = [mnemos-core[morpheus,kronos,apollo,artemis,hot]]
 interop    = [mnemos-core[knossos]]
 full       = [mnemos-core[morpheus,persephone,kronos,knossos,apollo,artemis,nats,hot,edge],
-              mnemos-pantheon, mnemos-knemon, mnemos-graeae]
+              mnemos-pantheon @ git+..., mnemos-knemon @ git+..., mnemos-graeae @ git+...]
 
 # Embedder acceleration
 semantic   = [fastembed >=0.3.0]                # CPU embeddings, ONNX, no torch
@@ -819,8 +878,10 @@ openvino   = [openvino >=2025.0, optimum-intel[openvino] >=1.20, transformers >=
 cuda       = [torch >=2.3, transformers >=4.40]  # install with the PyTorch CUDA index
 amd        = [torch >=2.3, transformers >=4.40]  # install with the PyTorch ROCm index
 
-dev        = [import-linter >=2.0.0, pytest >=8.0.0, pytest-asyncio >=0.23.0,
-              pytest-cov >=5.0.0, ruff >=0.5.0]
+dev        = [import-linter >=2.0.0, aiosqlite >=0.20.0, sqlite-vec >=0.1.6,
+              numpy >=1.24, zstandard >=0.25, nats-py >=2.14.0, aiomysql >=0.2.0,
+              pytest >=8.0.0, pytest-asyncio >=0.23.0, pytest-cov >=5.0.0,
+              hypothesis >=6.100.0, ruff >=0.5.0]
 ```
 
 The `semantic` / `gpu` / `phi` runtime extras are deliberately **torch-free**.
@@ -908,7 +969,7 @@ the pip install.
   by the Oracle / Db2 `semantic_search` paths. NaN / Inf are always
   rejected; the cap protects against accidental giant-array binds.
 
-Backend selection precedence, resolved by `_select_backend_name()` in
+Backend selection precedence, resolved by `_select_persistence_backend()` in
 `mnemos/core/lifecycle.py` (highest first):
 
 1. An explicitly set `MNEMOS_DATABASE_DSN` — its scheme decides
@@ -944,7 +1005,6 @@ Backend selection precedence, resolved by `_select_backend_name()` in
 - `MNEMOS_CONFIG`, `MNEMOS_INSTALL_DOCLING`
 - `MNEMOS_CREATE_DB`, `MNEMOS_CREATE_SERVICE`, `MNEMOS_SERVICE_USER`
 - `MNEMOS_REDIS_URL` (optional SlowAPI backend)
-- `MNEMOS_ELO_PATH` (Arena.ai Elo import path)
 - `MNEMOS_LISTEN_PORT` (registry-sync sub-process)
 - `MNEMOS_INSTALLER_CLAUDE_MODEL`
 - `MNEMOS_BASE`, `MNEMOS_CLIENT_*` (client-side config for MCP)
@@ -1014,11 +1074,10 @@ keys without a separate namespace use the account namespace. OAuth sessions,
 linked sign-in identities, and group memberships are account-wide and are
 removed with the account during full deletion.
 
-### 10.4 Known gaps (as of v8.1.0)
+### 10.4 Known gaps (as of v8.1.1)
 
-- GDPR deletion requests can still hit the documented final-verify race or
-  sweep-verifying exhaustion under sustained target writes; see
-  `KNOWN_LIMITATIONS.md`.
+- Direct manual SQL writes outside MNEMOS write paths bypass the GDPR
+  target-scope write fence; see `KNOWN_LIMITATIONS.md`.
 - Federation per-peer ACLs beyond bearer identity, role gate, namespace
   filters, and category filters remain future work.
 - No in-process secrets encryption layer (values read from env + config
@@ -1059,8 +1118,10 @@ or single-worker opt-out and is unsafe for horizontally scaled production.
 - `pg_dump` + rolling storage for Postgres (see `mnemos/tools/backup/`).
 - SQLite profile backups must include the `.sqlite3`, WAL, and shm files or
   checkpoint first.
-- MPF v0.1 `/v1/export` endpoint for portable snapshots (not a
-  backup substitute — no audit-log preservation in v0.1).
+- MIF v1.5.0 (`mnemos export --format mif --out DIR`) and MPF v0.1–v0.3
+  (`/v1/export`, including resumable v0.3 export snapshots and sidecars) for
+  portable snapshots; use database backups (`pg_dump`, SQLite checkpoints) or
+  STYX encrypted backups for full operational backup/restore.
 
 ## 12. Complexity Indicators
 
@@ -1074,28 +1135,36 @@ Raw metrics measured from the checked-out tree unless noted.
 | Python files | 206 | Modules under `mnemos/`, excluding tests |
 | Test files | 297 | `tests/**/test_*.py`; unit + integration + live-gated E2E |
 | Test count | ~3,780 collected cases | `pytest --collect-only`; includes parametrized cases. Modules gated on an uninstalled extra fail collection rather than being counted |
-| REST endpoints | 114 route declarations | Across 21 core routers in `mnemos/api/routes/`; add-on distributions mount more (§5.1) |
-| MCP tools | 25 registered | Memory CRUD + KG + stats + DAG + model recommendation + PANTHEON + GRAEAE + deletions + KRONOS; optional PANTHEON/GRAEAE/KRONOS tools are filtered from `tools/list` when their extras are unavailable |
-| DB tables | 32 | See §4.1 |
-| Migrations | 76 ordered Postgres migrations | Canonical list in `mnemos/installer/db.py`; dialect mirrors for SQLite, Oracle, Db2, MySQL, MariaDB under `mnemos/db_migrations/` |
+| REST endpoints | 155 route declarations | Across 28 core routers in `mnemos/api/routes/`; add-on distributions mount more (§5.1) |
+| MCP tools | 48 canonical (+3 opt-in Hive) | Memory CRUD, PINAKES, KG, stats, DAG/versions, lineage, intake, model recommendation, PANTHEON, GRAEAE, deletions, KRONOS; optional PANTHEON/GRAEAE/KRONOS tools are filtered from `tools/list` when their extras are unavailable |
+| DB tables | 95 total (32 core in §4.1) | See §4.1 |
+| Migrations | 92 ordered Postgres migrations | Canonical manifest `mnemos/db_migrations/postgres_manifest.txt` (loaded by `mnemos/installer/db.py`); dialect mirrors for SQLite, Oracle, Db2, MySQL, MariaDB under `mnemos/db_migrations/` |
 | Named concepts | ~40 | See Appendix H |
 | Persistence backends | 6 | Postgres, SQLite, Oracle, Db2, MySQL, MariaDB |
 | External service protocols | 4 | Database wire, HTTP (providers + peers + webhooks + GPU), OAuth/OIDC, MCP stdio |
-| Required Python deps | 18 | See §8.2 |
-| Optional dep groups | 35 | See §8.3 |
+| Required Python deps | 28 | See §8.2 |
+| Optional dep groups | 34 | See §8.3 |
 | Env vars (MNEMOS_ prefix) | ~105 | Of ~160 total settings aliases in `mnemos/core/config.py`; see §9.1 |
 | FK edges | 22+ | Explicit ON DELETE on every edge |
-| Invariants | 15 | See §4.4 |
+| Invariants | 16 | See §4.4 (`I1`–`I16`) |
 | State machines | 5 | Circuit breaker, queue, DAG, OAuth state, audit hash-chain |
 
-Registered MCP tools in `mnemos/mcp/tools/__init__.py`: `search_memories`,
-`update_memory`, `get_memory`, `create_memory`, `delete_memory`,
-`list_memories`, `read_article`, `get_stats`, `kg_create_triple`,
-`kg_search`, `kg_timeline`, `update_triple`, `delete_triple`, `bulk_create_memories`, `log_memory`,
-`branch_memory`, `diff_memory_commits`, `checkout_memory`, `recommend_model`,
-`pantheon_list_models`, `pantheon_route_explain`, `graeae_consult`,
-`graeae_get_consultation`, `list_deletions`, `kronos_anomalies`,
-`kronos_forecast`.
+Canonical MCP tools in `mnemos/mcp/tools/__init__.py` (`_TOOL_ORDER`, 48):
+`search_memories`, `update_memory`, `supersede_memory`, `unsupersede_memory`,
+`get_memory`, `create_memory`, `delete_memory`, `list_memories`,
+`read_article`, `list_articles`, `search_articles`, `get_concept`,
+`trace_lineage`, `list_sources`, `answer_question`, `read_records`,
+`compile_records`, `export_agent_pack`, `import_agent_pack`,
+`get_source_trust`, `attribute_source`, `get_stats`, `kg_create_triple`,
+`kg_search`, `kg_timeline`, `update_triple`, `delete_triple`,
+`bulk_create_memories`, `log_memory`, `branch_memory`, `diff_memory_commits`,
+`checkout_memory`, `list_memory_versions`, `get_memory_version`,
+`verify_memory_lineage`, `recommend_model`, `pantheon_list_models`,
+`pantheon_route_explain`, `graeae_consult`, `graeae_get_consultation`,
+`list_deletions`, `intake_list_sources`, `intake_get_source`,
+`intake_pull_source`, `intake_register_source`, `intake_unregister_source`,
+`kronos_anomalies`, `kronos_forecast` (plus 3 opt-in Hive tools:
+`hive_job_list`, `hive_job_get`, `hive_job_create`).
 
 ### 12.1 Effort-estimation dimensions (for a scoping tool)
 
@@ -1215,6 +1284,17 @@ See `CHANGELOG.md` for the authoritative list. Selected milestones:
   PERSEPHONE archival, PANTHEON v0.1/v0.2, KRONOS v0.1, compression-derivation
   DAG wiring, NATS routing-audit substrate, MCP cross-tenant security gates,
   document-import idempotency, connector smoke tests, and release-doc sync.
+- **v6.0.0–v6.4.x** — Split-distribution architecture (`mnemos-core` +
+  add-ons), MIF v1.5.0 native portability, six persistence backends (SQLite,
+  PostgreSQL, Oracle, Db2, MySQL, MariaDB), Ed25519/Merkle audit chain,
+  per-memory ACLs, secret-vault exclusion, and `mnemos_hot` Rust accelerator.
+- **v7.0.0–v7.3.x** — Consolidation, audit coverage gate, generated backend
+  parity matrix, CHARON streaming export, and PINAKES wiki substrate.
+- **v8.0.0–v8.1.1** — Six-backend repository parity across DAG/versions/KG/
+  reverts/MCP audit, memory `origin` and signed recall receipts, signed agent
+  identities, PINAKES compiled records and scheduled upkeep, MPF v0.3 resumable
+  export snapshots, agent-pack export/import, `mnemos remote` CLI, and
+  first-run `MNEMOS_API_KEY` root key bootstrap.
 
 ---
 
@@ -1228,15 +1308,15 @@ See `CHANGELOG.md` for the authoritative list. Selected milestones:
 10. openai_compat  11. sessions       12. health
 13. admin          14. oauth          15. federation
 16. webhooks       17. ingest         18. portability
-19. ingest          20. distillation worker 21. registry_sync
+19. document_import 20. distillation worker 21. registry_sync
 22. MCP stdio/HTTP server 23. persistence backends 24. unified CLI
 
-## B. REST endpoint inventory (114 core route declarations, router-grouped)
+## B. REST endpoint inventory (155 core route declarations, router-grouped)
 
 See §5.1 for the per-router breakdown; the full list is in the router modules at
 `mnemos/api/routes/*.py`. Enabled add-on distributions mount additional routers.
 
-## C. Table inventory (32)
+## C. Table inventory (32 core tables)
 
 api_keys, compression_quality_log, consultation_memory_refs,
 entities, federation_peers, federation_sync_log, graeae_audit_log,
@@ -1252,10 +1332,11 @@ memory_stats.
 
 ## D. Migration inventory
 
-All migration chains are ordered as applied. §4.2 carries the canonical
-76-entry Postgres order; the dialect mirrors live in
-`mnemos/db_migrations/migrations_sqlite/`, `migrations_oracle/`,
-`migrations_db2/`, `migrations_mysql/`, and `migrations_mariadb/`.
+All migration chains are ordered as applied. `mnemos/db_migrations/postgres_manifest.txt`
+holds the canonical 92-entry Postgres order (with entries 1–76 summarized in
+§4.2); the dialect mirrors live in `mnemos/db_migrations/migrations_sqlite/`,
+`migrations_oracle/`, `migrations_db2/`, `migrations_mysql/`, and
+`migrations_mariadb/`.
 
 ## E. Test inventory (297 test files)
 

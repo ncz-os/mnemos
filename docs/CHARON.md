@@ -464,7 +464,7 @@ travel in `mnemos:versionDag`, `mnemos:compressionManifest`,
 `mnemos:kgTriples`, `mnemos:memories` and `mnemos:tombstones`. Document records
 from another producer are kept in the unpacked bundle but are not stored in
 MNEMOS; the import report counts them under `documents_not_stored`.
-`mnemos export mif --corpus FILE.corpus.json` writes one.
+`python -m mnemos.tools.memory_export mif --out DIR --corpus FILE.corpus.json` writes one.
 
 `unpack_container` needs a new or empty directory. A container has to hold the
 memories, sidecars and row counts that its bundle declared; a memory record is
@@ -680,7 +680,7 @@ python -m mnemos.tools.memory_import mif --source ./bundle --endpoint http://loc
 `--owner-id`, `--namespace`, `--limit`, `--mpf-version`, `--full` (keep ids,
 ownership and internal provenance; the default is shareable) and `--corpus`.
 `memory_import mif` takes `--source`, `--endpoint`, `--api-key`, `--dry-run`,
-`--preserve-metadata`, `--owner-id`, and `--namespace`.
+`--preserve-metadata`, `--restore-vault`, `--owner-id`, and `--namespace`.
 
 ### Python
 

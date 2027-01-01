@@ -68,7 +68,7 @@ the MemPalace tool-response shape.
 | **tunnel** (cross-wing link) | `kg_triple` with `predicate="tunnel:<label>"` | Round-trips via `/v1/kg/triples` |
 | **diary** (per-agent log) | memory with `source_agent=<name>` + `category="diary"` | 1:1 mapping |
 | **AAAK compressed card** | compression_manifest entry | Ride through under `metadata.aaak` |
-| **Palace config** (`mempalace.yaml`) | (implicit) | KNOSSOS emits a compatibility file on first connect |
+| **Palace config** (`mempalace.yaml`) | (implicit) | Configured via `MNEMOS_BASE`, `MNEMOS_API_KEY`, and `KNOSSOS_WING_AXIS` environment variables (KNOSSOS does not write a `mempalace.yaml` file) |
 
 ---
 
@@ -123,17 +123,20 @@ prompts and harnesses; no code change in the agent.
 ### 3. (Optional) Migrate an existing palace
 
 ```bash
-python -m mnemos.tools.knossos_mcp migrate \
-    --from-palace ~/.mempalace/palace \
-    --endpoint $MNEMOS_BASE \
-    --api-key $MNEMOS_API_KEY \
-    --as-wing you@team.com              # your user_id in the team instance
+python -m mnemos.tools.adapters.mempalace \
+    --palace ~/.mempalace/palace \
+    --post "$MNEMOS_BASE" \
+    --api-key "$MNEMOS_API_KEY" \
+    --wing-axis namespace
+# or via the unified CLI:
+MNEMOS_BASE="$MNEMOS_BASE" MNEMOS_API_KEY="$MNEMOS_API_KEY" \
+    mnemos import ~/.mempalace/palace --from mempalace
 ```
 
 This reads MemPalace's ChromaDB directly (no dependency on MemPalace's
 Python runtime), wraps each drawer as an MPF `kind: memory` record,
-and `POST`s to `/v1/import` with `preserve_owner=true`. Original
-drawer IDs and metadata are kept.
+and `POST`s to `/v1/import`. Original drawer IDs and metadata are kept
+unless `--no-restore-ids` is passed.
 
 ---
 
@@ -200,7 +203,8 @@ MPF envelopes (`mnemos/tools/memory_import.py`, `mnemos/tools/memory_export.py`,
 `docs/MEMORY_EXPORT_FORMAT.md`). A full MemPalace → MNEMOS migration uses both:
 
 1. CHARON one-time bulk import of the existing palace (via
-   `mnemos.tools.knossos_mcp migrate --from-palace`).
+   `python -m mnemos.tools.adapters.mempalace` or
+   `mnemos import <palace> --from mempalace`).
 2. KNOSSOS ongoing MCP traffic going forward.
 
 Other memory systems get the same pattern — CHARON for bulk

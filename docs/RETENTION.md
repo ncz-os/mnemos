@@ -1,10 +1,13 @@
 # Bounded log retention
 
-MNEMOS keeps four durable logs that grow without bound unless pruned:
-`federation_sync_log`, `webhook_deliveries`, `nats_dispatch_log`, and the
-MCP OAuth token table. The retention worker (`mnemos/workers/retention.py`)
-removes old rows in bounded batches. Every engine implements the same
-contract (`mnemos/persistence/retention.py`); only the SQL spelling differs.
+MNEMOS keeps six durable log/state stores that grow without bound unless pruned:
+`federation_sync_log`, `webhook_deliveries`, `nats_dispatch_log`, the MCP OAuth
+token table, `agent_identity_nonces`, and source-intake history. The retention
+worker (`mnemos/workers/retention.py`) removes old rows in bounded batches
+through `backend._retention` (`mnemos/persistence/retention.py`) for the first
+five stores and `backend.source_intake.prune_intake_history(...)` for intake
+history. Every engine implements the same contract; only the SQL spelling
+differs.
 
 ## Tables and safety floors
 
@@ -50,8 +53,13 @@ The agent-identity nonce sweep (`agent_identity_nonces`, aged on
 `MNEMOS_RETENTION_AGENT_NONCE_MAX_AGE_SECONDS` (default 900) and
 `MNEMOS_RETENTION_AGENT_NONCE_BATCH_SIZE` (default 1000).
 
+The source-intake history sweep (`backend.source_intake.prune_intake_history`)
+uses `MNEMOS_RETENTION_INTAKE_MAX_AGE_SECONDS` and
+`MNEMOS_RETENTION_INTAKE_BATCH_SIZE`.
+
 Each table has a max-age and a
 batch-size setting in `mnemos/core/config.py` (the `retention_*`
 settings) and a shared sleep interval between passes. The worker reads
-the repository from the backend's `_retention` attribute, so it runs
-unchanged on every engine.
+the core retention repository from the backend's `_retention` attribute and
+prunes intake history via `backend.source_intake`, so it runs unchanged on
+every engine.

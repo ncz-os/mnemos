@@ -31,7 +31,7 @@ import pytest
 import pytest_asyncio
 
 from mnemos.domain.federation import FEDERATION_ID_PREFIX, _store_memories
-from mnemos.domain.memory_origin import (
+from mnemos.core.memory_origin import (
     OriginValidationError,
     extract_origin,
     origin_metadata_update,
@@ -946,7 +946,7 @@ def test_replicated_quality_rating_string_branch_exact_table() -> None:
 
 
 def test_mpf_payload_origin_is_required_to_be_valid() -> None:
-    from mnemos.domain.memory_origin import validate_origin
+    from mnemos.core.memory_origin import validate_origin
 
     with pytest.raises(OriginValidationError):
         validate_origin({"kind": "url", "content_hash": "a" * 64 + "\n"})

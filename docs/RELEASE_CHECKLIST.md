@@ -190,7 +190,7 @@ just released:
 - [ ] Run the cron once manually:
       `ssh <user>@<host> '/usr/local/bin/bridge-tier2-nightly.sh'`
 - [ ] Confirm the daily summary memory landed in MNEMOS:
-      `curl -s -H 'Authorization: Bearer <token>' "http://<host>:5002/v1/memories/search?subcategory=bridge-tier2&limit=1"`
+      `curl -s -X POST -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' -d '{"query":"bridge-tier2","subcategory":"bridge-tier2","limit":1}' "http://<host>:5002/v1/memories/search"`
 
 ---
 
@@ -216,15 +216,17 @@ broken flows in the bug tracker before announcing GA.
 ### Cursor / Cline / Continue / Codex CLI / Zed
 
 - [ ] Each surface's MCP server registration is intact; the tool list
-      includes the canonical 25 MNEMOS tools (fewer if optional extras
+      includes the canonical 48 MNEMOS tools (fewer if optional extras
       like `pantheon`, `graeae`, or `kronos` aren't installed on that
       backend — see `mnemos/mcp/tools/__init__.py`'s `_TOOL_ORDER`).
 - [ ] One search query in each surface produces a result. Spot-check.
 
 ### ChatGPT (Pro Developer Mode)
 
-- [ ] Settings → Connectors → Add → MCP server → URL =
-      `https://<your-public-mnemos-mcp-host>:5003/sse` + Bearer token.
+- [ ] Settings → Connectors → Add custom connector → URL =
+      `https://<your-public-mnemos-mcp-host>/mcp` using OAuth 2.1 (leave
+      client ID and client secret empty; approve the consent page with
+      `MNEMOS_OAUTH_ADMIN_PASSPHRASE`). See `docs/CONNECT_AN_AI_CLIENT.md`.
 - [ ] New chat → "Search MNEMOS for memories about infrastructure".
 - [ ] Verify ChatGPT shows "Calling search_memories..." and the final
       response references actual MNEMOS data.
@@ -315,8 +317,8 @@ For each runner that's part of the operator's stack:
   `Dockerfile.core` (architecture-specific native extension build, no
   emulation) → `Dockerfile.everything` (all optional extras — morpheus,
   persephone, pantheon, kronos, knossos, apollo, artemis, nats, edge —
-  plus the 4 split-out add-on wheels charon/graeae/knemon/pantheon,
-  pinned per-overlay in `.github/addons.lock.json`) → `Dockerfile.enterprise`
+  plus the 3 split-out add-on wheels graeae/knemon/pantheon,
+  pinned per-overlay in `.github/addons.lock.json`; CHARON ships in core) → `Dockerfile.enterprise`
   (final layer). `Dockerfile.full` and the base `Dockerfile` still exist
   in the repo but are not what the release pipeline builds or the fleet
   runs — do not update `Dockerfile.full` expecting it to affect a release.

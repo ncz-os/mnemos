@@ -13,10 +13,10 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime
 from typing import Any
 
+from mnemos.core.transfer_redaction import ARCHIVE_FIELD
 from mnemos.core.secret_detection import is_vault_designated, redact_transfer_field, with_vault_designation
 from mnemos.persistence.archive_format import ARCHIVE_CONTENT_PREFIX, is_archive_stub
 
-ARCHIVE_FIELD = "archive"
 _REDACTED_STUB = re.compile(re.escape(ARCHIVE_CONTENT_PREFIX) + r"\[REDACTED[^\]\s]*\]")
 
 

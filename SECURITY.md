@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| 7.0.x | Yes — current release line |
-| 6.4.x | Security fixes only; upgrade to 7.0 |
+| 8.1.x | Yes — current release line |
+| 8.0.x | Security fixes only; upgrade to 8.1 |
 | Earlier | No |
 
 Only the most recent release line receives fixes. If you are on an
@@ -14,7 +14,7 @@ supported code.
 
 ## Current security invariants
 
-These hold in 6.3:
+These hold in 8.1:
 
 - Memory read visibility is symmetric across list/get/search/rehydrate,
   OpenAI-compatible gateway context, version history, DAG history, and MCP
@@ -67,22 +67,22 @@ These hold in 6.3:
 
 ## Container hardening
 
-`mnemos-core`, `mnemos` (the "everything" image), and `mnemos-enterprise`
-all drop root as their final build layer and run as a fixed non-root
-account (`uid 10001`, `gid 0` — the existing `root` group, not a dedicated
-one). Every directory the process writes to (`/app`, `/data`,
-`/opt/mnemos`, `/home/mnemos`) is owned `10001:0` with mode `g=u`, so the
-image also runs correctly under a hosted platform's own injected arbitrary
-UID as long as that UID carries GID 0 — the standard Kubernetes restricted
-`PodSecurityStandard` / OpenShift restricted-SCC pattern. Set
-`securityContext.runAsNonRoot: true` (and `runAsUser`/`runAsGroup` if your
-platform requires an explicit value rather than the image default) — no
-image rebuild needed to satisfy it.
+The published container image (`ghcr.io/ncz-os/mnemos-enterprise`, together
+with its internal build stages `Dockerfile.core` and `Dockerfile.everything`)
+drops root as its final build layer and runs as a fixed non-root account
+(`uid 10001`, `gid 0` — the existing `root` group, not a dedicated one). Every
+directory the process writes to (`/app`, `/data`, `/opt/mnemos`,
+`/home/mnemos`) is owned `10001:0` with mode `g=u`, so the image also runs
+correctly under a hosted platform's own injected arbitrary UID as long as that
+UID carries GID 0 — the standard Kubernetes restricted `PodSecurityStandard` /
+OpenShift restricted-SCC pattern. Set `securityContext.runAsNonRoot: true` (and
+`runAsUser`/`runAsGroup` if your platform requires an explicit value rather
+than the image default) — no image rebuild needed to satisfy it.
 
-Each derived image (`mnemos`, `mnemos-enterprise`) switches back to `root`
-only for its own install layer (pip/apt/curl-fetched binaries) and restores
-`10001:0` as its last instruction, so no published image ships root as its
-actual runtime default.
+The derived build stage (`Dockerfile.enterprise`) switches back to `root` only
+for its own install layer (pip/apt/curl-fetched binaries) and restores
+`10001:0` as its last instruction, so the published `mnemos-enterprise` image
+never ships root as its runtime default.
 
 This changed the image's default `HOME` from `/root` to `/home/mnemos`. A
 deployment that bind-mounts credentials into `/root/.config/...` (as an

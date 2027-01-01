@@ -13,7 +13,7 @@ separate distributions included in the container. See the
 
 | Image | Contains | Arch | Pull |
 |---|---|---|---|
-| `ghcr.io/ncz-os/mnemos-enterprise` | **Everything**: core (including CHARON/STYX) + GRAEAE + PANTHEON + KNEMON in one API process, plus rclone and the Oracle / MySQL / MariaDB / Db2 drivers | `amd64` + `arm64` (Db2 driver on the amd64 layer only) | `docker pull ghcr.io/ncz-os/mnemos-enterprise:8.1.0` |
+| `ghcr.io/ncz-os/mnemos-enterprise` | **Everything**: core (including CHARON/STYX) + GRAEAE + PANTHEON + KNEMON in one API process, plus rclone and the Oracle / MySQL / MariaDB / Db2 drivers | `amd64` + `arm64` (Db2 driver on the amd64 layer only) | `docker pull ghcr.io/ncz-os/mnemos-enterprise:8.1.1` |
 
 The build is still OCI-layered internally -- `Dockerfile.core` and
 `Dockerfile.everything` are separate BuildKit Bake targets built `FROM` one
@@ -31,31 +31,45 @@ removed from the registry; `ghcr.io/ncz-os/mnemos-enterprise` is the only image.
 
 ### Run the enterprise image with SQLite
 
+The container starts with authentication on. On a new install, passing a 32+
+character `MNEMOS_API_KEY` registers it as the first root API key while the
+`api_keys` table is empty (and does nothing once any key exists). Keep it in a
+shell variable so you can pass it in requests:
+
 ```bash
+export MNEMOS_API_KEY=$(openssl rand -hex 32)
 docker run --rm -p 127.0.0.1:5002:5002 -v mnemos-data:/data \
   -e MNEMOS_DATABASE_DSN=sqlite:////data/mnemos.db \
-  ghcr.io/ncz-os/mnemos-enterprise:8.1.0
+  -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
+  ghcr.io/ncz-os/mnemos-enterprise:8.1.1
 # → http://localhost:5002/health
 ```
 
 ### Run against an external database (runtime backend selection)
 
-The backend is chosen by `MNEMOS_DATABASE_DSN` at runtime — no rebuild:
+The backend is chosen by `MNEMOS_DATABASE_DSN` at runtime — no rebuild. Pass
+`-e MNEMOS_API_KEY="$MNEMOS_API_KEY"` on a new install to bootstrap the first
+root API key:
 
 ```bash
+export MNEMOS_API_KEY=$(openssl rand -hex 32)
+
 # PostgreSQL + pgvector
 docker run -p 127.0.0.1:5002:5002 \
   -e MNEMOS_DATABASE_DSN='postgres://user:pass@db.example.com:5432/mnemos' \
-  ghcr.io/ncz-os/mnemos-enterprise:8.1.0
+  -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
+  ghcr.io/ncz-os/mnemos-enterprise:8.1.1
 
 # Oracle Database 26ai (thin mode — no extra driver install needed)
 docker run -p 127.0.0.1:5002:5002 \
   -e MNEMOS_DATABASE_DSN='oracle://MNEMOS:pass@db.example.com:1521/ORCLPDB1' \
-  ghcr.io/ncz-os/mnemos-enterprise:8.1.0
+  -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
+  ghcr.io/ncz-os/mnemos-enterprise:8.1.1
 
 # IBM Db2 — amd64 layer only (the ibm_db driver has no arm64 wheel)
 docker run -p 127.0.0.1:5002:5002 \
   -e MNEMOS_DATABASE_DSN='db2://MNEMOS:pass@db.example.com:50000/MNEMOS' \
+  -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
   ghcr.io/ncz-os/mnemos-enterprise:latest
 
 # MariaDB 11.7+ — native vector search in the FREE Community edition
@@ -64,6 +78,7 @@ docker run -p 127.0.0.1:5002:5002 \
 # vector backend for the MySQL family.
 docker run -p 127.0.0.1:5002:5002 \
   -e MNEMOS_DATABASE_DSN='mariadb://mnemos:pass@db.example.com:3306/mnemos' \
+  -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
   ghcr.io/ncz-os/mnemos-enterprise:latest
 
 # MySQL 9.0+ — VECTOR_DISTANCE ships only in Enterprise/HeatWave (NOT
@@ -71,6 +86,7 @@ docker run -p 127.0.0.1:5002:5002 \
 # vector search, use MariaDB above.
 docker run -p 127.0.0.1:5002:5002 \
   -e MNEMOS_DATABASE_DSN='mysql://mnemos:pass@db.example.com:3306/mnemos' \
+  -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
   ghcr.io/ncz-os/mnemos-enterprise:latest
 ```
 
@@ -128,7 +144,7 @@ Use a Python 3.13 or newer virtual environment. Install the base distribution
 from GitLab. Public package names alone cannot install the add-ons.
 
 ```sh
-git clone --branch v8.1.0 https://gitlab.com/ncz-os/mnemos.git
+git clone --branch v8.1.1 https://gitlab.com/ncz-os/mnemos.git
 cd mnemos
 python -m pip install -e '.[sqlite]'
 ```
@@ -177,7 +193,7 @@ uvicorn mnemos.hive_mind.service:app --host 127.0.0.1 --port 8080
 | `edge` | `aiosqlite`, `sqlite-vec` |
 | `server` | `nats`, `persephone`, `pantheon`, `knemon`, `graeae` |
 | `ml` | `morpheus`, `kronos`, `apollo`, `artemis`, `hot` |
-| `full` | `server` + ML + `edge` + all three add-on dists |
+| `full` | `server` + ML + `edge` + `knossos` (`interop`) + all three add-on dists |
 | `enterprise` | `oracle`, `db2`, `mysql` |
 
 ### Adding a subsystem later
@@ -185,7 +201,8 @@ uvicorn mnemos.hive_mind.service:app --host 127.0.0.1 --port 8080
 ```bash
 python -m pip install -e '.[docling]'  # optional heavy document conversion
 systemctl restart mnemos
-mnemos doctor                        # reports installed extras/bundles
+python -c "import docling"             # verify Docling is importable (mnemos doctor does not check docling)
+mnemos doctor                          # reports host accelerators and installed extras/bundles
 ```
 
 ---
@@ -217,7 +234,7 @@ DSN scheme detection:
 |---|---|
 | `postgres://…` / `postgresql://…` | PostgreSQL + pgvector |
 | `oracle://…` / `oracle+oracledb://…` | Oracle Database 26ai |
-| `db2://…` / `ibm_db://…` | IBM Db2 12.1.5 |
+| `db2://…` / `ibm_db2://…` / `db2+ibm_db://…` | IBM Db2 12.1.5 |
 | `mysql://…` | MySQL 9.0+ |
 | `mariadb://…` | MariaDB 11.7+ |
 | `sqlite:///…` | SQLite + sqlite-vec |
@@ -232,9 +249,10 @@ Both implement the same `PersistenceBackend` ABC (EPIMONE,
 ### Oracle Database 26ai
 
 The `oracledb` driver is **thin mode by default** — no Oracle Instant Client
-required, so Oracle works on the plain `mnemos` everything image (and on arm64).
-Vector column is `VECTOR(768, FLOAT32)`; index is HNSW INMEMORY NEIGHBOR GRAPH
-(requires Database In-Memory). Migration set:
+required, so Oracle works on `ghcr.io/ncz-os/mnemos-enterprise` (both amd64 and
+arm64). The vector column is `VECTOR({{embedding_dim}}, FLOAT32)` (default
+`1024` for `bge-m3`). MNEMOS creates no Oracle vector index DDL (Oracle semantic
+search runs as an exact cosine scan). Migration set:
 `mnemos/db_migrations/migrations_oracle/`.
 
 Pool tuning env (Oracle eng review, 2026-05-21):
@@ -253,12 +271,12 @@ Pool tuning env (Oracle eng review, 2026-05-21):
 Needs the `mnemos-enterprise` image (or `python -m pip install -e '.[db2]'` on a
 host with the Db2 CLI driver). `Db2Backend` runs on Db2 Oracle Compatibility
 Mode and overrides `semantic_search` with native Db2 SQL so the DiskANN index
-engages. Vector column `VECTOR(768, FLOAT32)`; `VECTOR_DISTANCE(..., EUCLIDEAN)`
-+ `FETCH APPROX FIRST K ROWS ONLY`.
+engages. Vector column `VECTOR({{embedding_dim}}, FLOAT32)` (default `1024`);
+`VECTOR_DISTANCE(..., EUCLIDEAN)` + `FETCH APPROX FIRST K ROWS ONLY`.
 
 - `db2set DB2_VECTOR_INDEXING=YES` (then `db2stop && db2start`) is **required**
-  before the DiskANN index can be created/engaged. `mnemos doctor` surfaces this
-  via `Db2Backend.is_vector_indexing_enabled`.
+  before the DiskANN index can be created/engaged. `Db2Backend.open()` probes
+  this registry setting at startup and exposes `Db2Backend.is_vector_indexing_enabled`.
 - `MNEMOS_DB2_VECTOR_INDEX`: `approx` (default, engages DiskANN) | `exact` (parity/debug)
 
 See [docs/db2-eap-recipe-2026-05-20.md](db2-eap-recipe-2026-05-20.md) and
@@ -276,7 +294,7 @@ mnemos export --format mpf --out /tmp/mnemos-backup.mpf.json
 # 2. Point at the new DSN (driver must be installed — enterprise image for Db2)
 export MNEMOS_DATABASE_DSN='oracle://MNEMOS:pass@db.example.com:1521/service_name'
 # 3. Apply migrations on the new backend
-mnemos install --profile server
+mnemos db ensure-schema
 # 4. Import
 mnemos import --from mpf /tmp/mnemos-backup.mpf.json
 ```
@@ -287,13 +305,21 @@ See [docs/MEMORY_EXPORT_FORMAT.md](MEMORY_EXPORT_FORMAT.md).
 
 ## Running without tokens on a trusted LAN
 
-The MCP HTTP/SSE edge (`mnemos serve mcp-http`, port 5003) uses the same
-on/off rule as the REST API, so a home or lab deployment needs no tokens and
-has none to leak.
+The MCP HTTP/SSE edge (`mnemos serve mcp-http` — CLI default port `5003`; pass
+`--port 5004` when pairing with `MNEMOS_MCP_PORT` / `mnemos remote status`)
+uses the same on/off rule as the REST API, so a home or lab deployment needs no
+tokens and has none to leak.
+
+When running the REST API with authentication off (`MNEMOS_AUTH_ENABLED=false`)
+on a non-loopback bind — including inside a container, which starts uvicorn
+directly on `0.0.0.0` — you must also set
+`MNEMOS_ALLOW_UNAUTHENTICATED_NETWORK_BIND=1`. Without it, startup refuses to
+expose an unauthenticated root-equivalent API to the network.
 
 | Variable | Values | Default |
 |---|---|---|
 | `MNEMOS_AUTH_ENABLED` | `true` / `false` | profile: `server` on; `edge`, `personal`, `dev` off. Images built from `Dockerfile.core` (and so the enterprise image on top of it), `Dockerfile.split` and `Dockerfile.oracle` set it to `true` |
+| `MNEMOS_ALLOW_UNAUTHENTICATED_NETWORK_BIND` | `1` / `true` / `yes` | unset (required alongside `MNEMOS_AUTH_ENABLED=false` for non-loopback or container binds) |
 | `MNEMOS_MCP_AUTH_ENABLED` | `true` / `false` (also `1`/`0`, `yes`/`no`, `on`/`off`) | unset: same as the resolved `MNEMOS_AUTH_ENABLED` |
 | `MNEMOS_MCP_TOKENS` / `MNEMOS_MCP_TOKEN` | bearer tokens | required only while MCP auth is on |
 
@@ -327,7 +353,8 @@ is required, the server refuses to start without one, and requests without a
 valid bearer get 401.
 
 Turn it on explicitly (`MNEMOS_MCP_AUTH_ENABLED=true`) before you publish
-port 5003 through a tunnel, reverse proxy or port forward. Off means anyone
+the MCP edge port (`5003` CLI default, or `5004` with `--port 5004`) through a
+tunnel, reverse proxy or port forward. Off means anyone
 who can reach the port can read and write memories. See
 [docs/REMOTE_ACCESS.md](REMOTE_ACCESS.md) for tunnel, VPN/Tailscale, and
 reverse-proxy exposure patterns.

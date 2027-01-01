@@ -1,6 +1,6 @@
 # MNEMOS Quick Start Requirements
 
-**Applies to**: current v8.1.0 release line
+**Applies to**: current v8.1.1 release line
 **TL;DR**: Python 3.13+ for package installs, or no host Python at all if you
 run the container image. Use SQLite for `edge`/`dev`, or PostgreSQL 16 for
 `server` — plus Redis only if you run more than one worker.
@@ -11,11 +11,19 @@ run the container image. Use SQLite for `edge`/`dev`, or PostgreSQL 16 for
 ## Container (Fastest Deploy)
 
 ```bash
-docker run -p 5002:5002 -v mnemos-data:/data ghcr.io/ncz-os/mnemos-enterprise:8.1.0
+export MNEMOS_API_KEY=$(openssl rand -hex 32)
+docker run -p 5002:5002 -v mnemos-data:/data \
+  -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
+  ghcr.io/ncz-os/mnemos-enterprise:8.1.1
 ```
 
-SQLite-backed, zero configuration, no host Python. Pin an exact version (`:8.1.0`)
-to keep a fleet on identical code.
+SQLite-backed, no host Python. On a new install with authentication on (the
+container default), `MNEMOS_API_KEY` (32+ characters) is registered as the
+first root API key while `api_keys` is empty (and ignored once any key exists).
+Keep it in `$MNEMOS_API_KEY` to authenticate requests. Pin an exact version
+(`:8.1.1`) to keep a fleet on identical code. To run with authentication off on
+a non-loopback bind, set both `MNEMOS_AUTH_ENABLED=false` and
+`MNEMOS_ALLOW_UNAUTHENTICATED_NETWORK_BIND=1`.
 
 **Total Time**: ~2 minutes
 
@@ -32,14 +40,16 @@ sudo apt update && sudo apt install -y python3.13 python3.13-venv python3.13-dev
 # 2. System dependencies (1 minute)
 sudo apt install -y git curl build-essential libpq-dev
 
-# 3. MNEMOS package (2 minutes)
+# 3. MNEMOS package from the GitLab checkout (2 minutes; not published on PyPI)
+git clone --branch v8.1.1 https://gitlab.com/ncz-os/mnemos.git
+cd mnemos
 python3.13 -m venv ~/.venvs/mnemos
 source ~/.venvs/mnemos/bin/activate
-pip install 'mnemos-core[edge]'
+python -m pip install -e '.[edge]'
 
-# 4. SQLite-backed dev profile
+# 4. SQLite-backed dev profile (bind loopback because dev disables auth)
 mnemos install --profile dev
-mnemos serve --profile dev
+mnemos serve --profile dev --host 127.0.0.1
 ```
 
 For a production `server` profile, add PostgreSQL + pgvector. Add Redis too if
@@ -48,9 +58,11 @@ counters are process-local without it:
 
 ```bash
 sudo apt install -y postgresql-16 postgresql-16-pgvector postgresql-client redis-server
+git clone --branch v8.1.1 https://gitlab.com/ncz-os/mnemos.git
+cd mnemos
 python3.13 -m venv venv
 source venv/bin/activate
-pip install 'mnemos-core[server,redis]'
+python -m pip install -e '.[server,redis]'
 export MNEMOS_PROFILE=server
 export RATE_LIMIT_STORAGE_URI=redis://localhost:6379/1
 mnemos install --profile server
@@ -72,10 +84,12 @@ curl -fsSL https://get.docker.com | sh
 sudo usermod -aG docker $USER
 
 # 2. Clone and configure (5 minutes)
-git clone https://gitlab.com/ncz-os/mnemos
+git clone --branch v8.1.1 https://gitlab.com/ncz-os/mnemos.git
 cd mnemos
 cp .env.example .env
-# Edit .env if needed
+# Required: set a non-empty MNEMOS_API_KEY (32+ chars, e.g. openssl rand -hex 32)
+# in .env or export it in your shell before starting Compose.
+export MNEMOS_API_KEY=$(openssl rand -hex 32)
 
 # 3. Start (2 minutes)
 docker compose up -d
@@ -111,7 +125,7 @@ migrations.
 ## Required Services
 
 ```
-PostgreSQL 13+
+PostgreSQL 15+
 ├─ Extensions: pgvector, pgcrypto, uuid-ossp
 ├─ Port: 5432 (local or remote)
 └─ Storage: 10GB+ (depends on data)
@@ -119,7 +133,7 @@ PostgreSQL 13+
 Python 3.13+
 └─ asyncio, FastAPI, asyncpg, uvicorn
 
-LLM Provider (pick one)
+LLM Provider (optional — only needed for GRAEAE consultations; core memory + in-process embeddings need none)
 ├─ Together AI (free tier: $5/month)
 ├─ Groq (free tier: unlimited, rate-limited)
 ├─ OpenAI (pay-as-you-go, ~$0.01-0.10 per query)
@@ -131,24 +145,25 @@ LLM Provider (pick one)
 
 ## Configuration (5 Minutes)
 
-**Minimal Setup (5 required variables)**:
+**Minimal Setup**:
 ```bash
 # .env
 PG_HOST=localhost                    # PostgreSQL server
 PG_DATABASE=mnemos                   # Database name
 PG_USER=mnemos_user                  # Database user
 PG_PASSWORD=mnemos_local             # Database password
-MNEMOS_API_KEY=my-secret-key-here    # API authentication
+MNEMOS_API_KEY=<openssl rand -hex 32> # 32+ chars; registers as first root key on a new install
 
-# LLM Provider (pick ONE)
-TOGETHER_API_KEY=xxx                 # OR
-GROQ_API_KEY=xxx                     # OR
-OPENAI_API_KEY=xxx                   # etc.
+# Optional LLM Provider (only for GRAEAE consultations)
+# TOGETHER_API_KEY=xxx               # OR
+# GROQ_API_KEY=xxx                   # OR
+# OPENAI_API_KEY=xxx                 # etc.
 ```
 
 **Optional**:
 ```bash
-GPU_PROVIDER_HOST=http://localhost:8000        # For local LLM
+GPU_PROVIDER_HOST=http://localhost             # For local LLM (APOLLO fallback)
+GPU_PROVIDER_PORT=8000                         # Port for GPU_PROVIDER_HOST
 RATE_LIMIT_STORAGE_URI=redis://localhost:6379/1  # Shared rate-limit/circuit-breaker state (multi-worker only)
 RATE_LIMIT_ENABLED=true                        # For rate limiting
 ```
@@ -277,15 +292,15 @@ docker compose up postgres      # Docker
 
 **"MNEMOS_API_KEY not set"**
 ```bash
-export MNEMOS_API_KEY=$(uuidgen)
-# or add to .env file
+export MNEMOS_API_KEY=$(openssl rand -hex 32)
+# or add to .env file (32+ characters)
 ```
 
 **"Port 5002 already in use"**
 ```bash
 lsof -i :5002
 kill -9 <PID>
-# or use a different port: mnemos serve --profile dev --port 5003
+# or use a different port: mnemos serve --profile dev --host 127.0.0.1 --port 5003
 ```
 
 **"Connection timeout to api.together.ai"**
@@ -328,4 +343,4 @@ kill -9 <PID>
 
 ---
 
-**Version**: v7.3.4
+**Version**: v8.1.1

@@ -2,7 +2,7 @@
 
 Covers the whole origin contract without any backend or server:
 
-1. the shared validator (:mod:`mnemos.domain.memory_origin`) accepts the
+1. the shared validator (:mod:`mnemos.core.memory_origin`) accepts the
    bounded shape and refuses every malformed one with a field-named error;
 2. the reserved-key rule: a generic metadata write carrying a differently
    shaped ``origin`` is refused, never silently dropped;
@@ -32,7 +32,7 @@ from typing import Any
 
 import pytest
 
-from mnemos.domain.memory_origin import (
+from mnemos.core.memory_origin import (
     ORIGIN_KINDS,
     OriginValidationError,
     StoredMetadataError,
@@ -597,7 +597,7 @@ async def test_bulk_route_collects_helper_level_origin_errors(monkeypatch: pytes
     collects it as a per-item error instead of raising or dropping it."""
     _stub_side_effects(monkeypatch)
     from mnemos.api import memory_mutations
-    from mnemos.domain.memory_origin import OriginValidationError
+    from mnemos.core.memory_origin import OriginValidationError
 
     # The merge helper refuses a malformed block with the field-named error.
     with pytest.raises(OriginValidationError):

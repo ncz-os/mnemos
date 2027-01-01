@@ -9,7 +9,7 @@
 
 # NCZ MNEMOS
 
-NCZ MNEMOS v8.1.0 is a memory service for applications and agents that need
+NCZ MNEMOS v8.1.1 is a memory service for applications and agents that need
 to carry context across sessions. Developers can store notes, search them
 and trace an answer back to its sources through the [API](API_DOCUMENTATION.md)
 or [MCP tools](docs/MCP_TOOLS.md). Operators choose where the data lives,
@@ -54,19 +54,28 @@ through a tunnel, set the issuer and admin passphrase, run
 ## Start locally
 
 Choose one installation path. The container includes the add-ons and uses
-a named volume for SQLite. Pin an exact version (`:8.1.0`) for repeatable starts.
+a named volume for SQLite. Pin an exact version (`:8.1.1`) for repeatable starts.
 
 ```sh
+export MNEMOS_API_KEY=$(openssl rand -hex 32)
 docker run --rm -p 127.0.0.1:5002:5002 -v mnemos-data:/data \
   -e MNEMOS_DATABASE_DSN=sqlite:////data/mnemos.db \
-  ghcr.io/ncz-os/mnemos-enterprise:8.1.0
+  -e MNEMOS_API_KEY="$MNEMOS_API_KEY" \
+  ghcr.io/ncz-os/mnemos-enterprise:8.1.1
 ```
+
+On a new install with authentication on, the server registers `MNEMOS_API_KEY`
+(32+ characters) as the first root API key while the `api_keys` table is empty,
+and ignores it once any key exists. Keep the key in `$MNEMOS_API_KEY` for API
+and client requests. To run with authentication off on a non-loopback bind,
+set both `MNEMOS_AUTH_ENABLED=false` and
+`MNEMOS_ALLOW_UNAUTHENTICATED_NETWORK_BIND=1`.
 
 For a core installation with SQLite, use pip in a Python 3.13 or newer
 virtual environment. Install `mnemos-core` from the GitLab checkout.
 
 ```sh
-git clone --branch v8.1.0 https://gitlab.com/ncz-os/mnemos.git
+git clone --branch v8.1.1 https://gitlab.com/ncz-os/mnemos.git
 cd mnemos
 python -m pip install -e '.[sqlite]'
 MNEMOS_SQLITE_PATH=mnemos.db mnemos serve --profile edge --host 127.0.0.1
