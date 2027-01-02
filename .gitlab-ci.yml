@@ -248,6 +248,8 @@ lint:env-discipline:
 
 test:unit:
   stage: test
+  # The suite runs past the 30 minute project default.
+  timeout: 1h
   tags: [argos, ncz-os]
   script:
     - ulimit -n "$(ulimit -Hn)"
@@ -511,6 +513,7 @@ test:multi-worker:
   before_script: []
   script:
     - |
+      export MNEMOS_API_KEY="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
       cat > docker-compose.multi-worker.ci.yml <<'YAML'
       services:
         postgres:
@@ -768,6 +771,7 @@ test:journal-sql:
 # shard 1 only.
 test:composition:
   stage: test
+  timeout: 1h
   image: python:3.13-slim
   parallel: 4
   before_script:

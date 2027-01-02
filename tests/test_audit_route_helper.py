@@ -1609,3 +1609,149 @@ async def test_write_configured_audit_entry_refuses_an_agent_write_it_cannot_att
             snapshot=snapshot,
             writer_id="alice",
         )
+
+
+# ─── engine-specific vector text, row audit, and transaction-fatal paths ────
+
+
+def test_normalize_embedding_decodes_base64_stored_bytes():
+    from mnemos.audit.route_helper import normalize_embedding
+
+    raw = b"\x00\x00\x80?"
+    assert normalize_embedding(base64.b64encode(raw).decode()) == raw
+
+
+@pytest.mark.parametrize(
+    ("dialect", "server_version", "table"),
+    [
+        ("sqlite", "", None),
+        ("mysql", "9.1.0", "FROM memories "),
+        ("mysql", "12.3.1-MariaDB", "FROM memory_embeddings "),
+    ],
+)
+@pytest.mark.asyncio
+async def test_fetch_vector_text_per_engine(monkeypatch, dialect, server_version, table):
+    from mnemos.audit.route_helper import fetch_vector_text
+    from mnemos.persistence import worker_lifecycle
+
+    seen = []
+
+    class _Ops:
+        def __init__(self, tx, name):
+            self.dialect = name
+
+        async def scalar(self, sql, memory_id):
+            seen.append((sql, memory_id))
+            return "[1]"
+
+    monkeypatch.setattr(worker_lifecycle, "_Ops", _Ops)
+    monkeypatch.setattr(worker_lifecycle, "transaction_dialect", lambda tx: dialect)
+    tx = SimpleNamespace(conn=SimpleNamespace(server_version=server_version))
+
+    result = await fetch_vector_text(tx, "mem_v")
+
+    if table is None:
+        assert result is None and not seen
+    else:
+        assert result == "[1]"
+        assert table in seen[0][0] and seen[0][1] == "mem_v"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.asyncio
+async def test_write_row_audit_signs_only_when_enabled(monkeypatch, enabled):
+    from mnemos.audit import route_helper
+    from mnemos.core import config
+
+    written = []
+
+    async def _snapshot(tx, memory_id):
+        return {"content": memory_id}
+
+    async def _write(backend, tx, **kw):
+        written.append(kw)
+
+    monkeypatch.setattr(config, "audit_chain_enabled_flag", lambda: enabled)
+    monkeypatch.setattr(route_helper, "fetch_audit_snapshot", _snapshot)
+    monkeypatch.setattr(route_helper, "write_configured_audit_entry", _write)
+
+    await route_helper.write_row_audit(object(), object(), op="update", memory_id_str="mem_r", writer_id="alice")
+
+    assert [w["snapshot"] for w in written] == ([{"content": "mem_r"}] if enabled else [])
+
+
+@pytest.mark.asyncio
+async def test_write_transaction_audit_unknown_engine_has_no_repository(monkeypatch):
+    from mnemos.audit import route_helper
+    from mnemos.core import config
+    from mnemos.persistence import worker_lifecycle
+
+    backends = []
+
+    async def _write(backend, tx, **kw):
+        backends.append(backend)
+
+    monkeypatch.setattr(config, "audit_chain_enabled_flag", lambda: True)
+    monkeypatch.setattr(worker_lifecycle, "transaction_dialect", lambda tx: "other")
+    monkeypatch.setattr(route_helper, "write_configured_audit_entry", _write)
+
+    await route_helper.write_transaction_audit(
+        object(), op="create", memory_id_str="mem_u", snapshot={}, writer_id="alice"
+    )
+
+    assert backends[0].audit_chain is None
+
+
+@pytest.mark.asyncio
+async def test_configured_audit_write_reraises_transaction_fatal_error(monkeypatch):
+    from mnemos.audit import route_helper
+    from mnemos.core import config
+
+    fatal = RuntimeError("transaction ended by server")
+
+    async def _boom(*a, **kw):
+        raise fatal
+
+    monkeypatch.setattr(config, "audit_chain_enabled_flag", lambda: True)
+    monkeypatch.setattr(config, "audit_chain_required_flag", lambda: False)
+    monkeypatch.setattr(
+        config, "get_settings", lambda: SimpleNamespace(server=SimpleNamespace(session_secret="x" * 32))
+    )
+    monkeypatch.setattr(route_helper, "write_snapshot_audit_entry", _boom)
+    monkeypatch.setattr(route_helper, "is_transaction_fatal_error", lambda exc: exc is fatal)
+
+    with pytest.raises(RuntimeError) as caught:
+        await route_helper.write_configured_audit_entry(
+            object(), object(), op="create", memory_id_str="mem_f", snapshot={}, writer_id="alice"
+        )
+    assert caught.value is fatal
+
+
+@pytest.mark.asyncio
+async def test_audit_write_reraises_fatal_error_without_savepoint_rollback(sqlite_backend, monkeypatch):
+    from mnemos.audit import route_helper, write_audit_entry
+
+    fatal = RuntimeError("transaction ended by server")
+
+    async def _boom(*a, **kw):
+        raise fatal
+
+    monkeypatch.setattr(sqlite_backend.audit_chain, "insert_audit_entry", _boom)
+    monkeypatch.setattr(route_helper, "is_transaction_fatal_error", lambda exc: exc is fatal)
+
+    with pytest.raises(RuntimeError) as caught:
+        async with sqlite_backend.transactional() as tx:
+            await write_audit_entry(
+                sqlite_backend,
+                tx,
+                op="create",
+                memory_id_str="mem_1779637500003_fatal0",
+                content="hi",
+                category="facts",
+                subcategory=None,
+                metadata=None,
+                embedding=None,
+                writer_id="alice",
+                session_secret=b"x" * 32,
+            )
+    assert caught.value is fatal

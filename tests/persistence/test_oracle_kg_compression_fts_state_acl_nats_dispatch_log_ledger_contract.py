@@ -143,6 +143,7 @@ def _sqls(cursor: FakeOracleCursor) -> list[str]:
 @pytest.mark.asyncio
 async def test_oracle_kg_triple_insert_fetch_roundtrip() -> None:
     """Oracle KG insert-then-fetch uses guarded INSERT and bind agreement."""
+    pytest.importorskip("oracledb")
     from mnemos.persistence.oracle import OracleKGRepository
 
     repo = OracleKGRepository()
