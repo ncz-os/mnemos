@@ -204,3 +204,7 @@ Please include:
 - what happened
 - reproduction steps
 - relevant logs or tracebacks
+
+## Contributor license agreement
+
+Contributions also need your agreement to [CLA.md](CLA.md). You keep your copyright.
